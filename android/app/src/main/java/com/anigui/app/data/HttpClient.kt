@@ -1,0 +1,134 @@
+package com.anigui.app.data
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+object HttpClient {
+    const val CHROME_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    const val SYNC_UA = "ani-gui-sync/1.0"
+
+    val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    fun clientWithTimeout(connectSec: Long, readSec: Long): OkHttpClient =
+        client.newBuilder()
+            .connectTimeout(connectSec, TimeUnit.SECONDS)
+            .readTimeout(readSec, TimeUnit.SECONDS)
+            .build()
+
+    fun getBytes(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 12,
+        userAgent: String = CHROME_UA
+    ): ByteArray {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        clientWithTimeout(minOf(timeoutSec, 12L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code} for $url")
+            }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (bytes.size > 32 * 1024 * 1024) {
+                throw IOException("Response exceeds 32 MiB cap")
+            }
+            val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
+            if (preview.contains("<title>just a moment")) {
+                throw IOException("Cloudflare challenge detected for $url")
+            }
+            return bytes
+        }
+    }
+
+    fun getText(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 12,
+        userAgent: String = CHROME_UA
+    ): String = String(getBytes(url, headers, timeoutSec, userAgent), Charsets.UTF_8)
+
+    fun postJson(
+        url: String,
+        jsonBody: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 12,
+        userAgent: String = CHROME_UA
+    ): Pair<Int, String> {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json; charset=utf-8")
+            .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        clientWithTimeout(minOf(timeoutSec, 8L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            return resp.code to body
+        }
+    }
+
+    fun postForm(
+        url: String,
+        formBody: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 12,
+        userAgent: String = CHROME_UA
+    ): Pair<Int, String> {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+            .post(formBody.toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType()))
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        clientWithTimeout(minOf(timeoutSec, 8L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            return resp.code to body
+        }
+    }
+
+    fun headContentLength(url: String, headers: Map<String, String> = emptyMap(), timeoutSec: Long = 5): Long {
+        val c = clientWithTimeout(timeoutSec, timeoutSec)
+        try {
+            val headReq = Request.Builder().url(url).head().header("User-Agent", CHROME_UA).apply {
+                headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            }.build()
+            c.newCall(headReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val cl = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                    if (cl > 0L) return cl
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val rangeReq = Request.Builder().url(url).get()
+                .header("User-Agent", CHROME_UA)
+                .header("Range", "bytes=0-0")
+                .apply {
+                    headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+                }.build()
+            c.newCall(rangeReq).execute().use { resp ->
+                val cr = resp.header("Content-Range") ?: ""
+                val total = cr.substringAfter('/', "").trim().toLongOrNull() ?: 0L
+                if (total > 0L) return total
+                val cl = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                if (resp.code == 200 && cl > 0L) return cl
+            }
+        } catch (_: Exception) {
+        }
+        return 0L
+    }
+}

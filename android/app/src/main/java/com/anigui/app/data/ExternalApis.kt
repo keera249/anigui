@@ -1,0 +1,461 @@
+package com.anigui.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLEncoder
+import java.util.Calendar
+import java.util.TimeZone
+
+object ExternalApis {
+    private const val ANILIST_URL = "https://graphql.anilist.co"
+    private const val ANISKIP_URL = "https://api.aniskip.com"
+    private const val ANIMESCHEDULE_URL = "https://animeschedule.net"
+
+    fun safeAnilistImageUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return try {
+            val uri = URI(url)
+            val host = uri.host?.lowercase() ?: return null
+            if (uri.scheme.equals("https", ignoreCase = true) &&
+                (host == "anilist.co" || host.endsWith(".anilist.co"))
+            ) url else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun stripHtmlDescription(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw
+            .replace(Regex("""<\s*br\s*/?>""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""</?\s*p[^>]*>""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""<[^>]+>"""), "")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun postAnilist(query: String, variables: JSONObject, timeoutSec: Long = 12): JSONObject? {
+        val body = JSONObject().put("query", query).put("variables", variables).toString()
+        val (code, resp) = HttpClient.postJson(ANILIST_URL, body, timeoutSec = timeoutSec)
+        if (code != 200) return null
+        return runCatching { JSONObject(resp).optJSONObject("data") }.getOrNull()
+    }
+
+    private fun parseAnilistMedia(m: JSONObject): AnimeSearchResult {
+        val id = m.optInt("id", 0).toString()
+        val titleObj = m.optJSONObject("title")
+        val eng = titleObj?.optString("english")?.takeIf { it != "null" }.orEmpty()
+        val rom = titleObj?.optString("romaji")?.takeIf { it != "null" }.orEmpty()
+        val display = eng.ifBlank { rom.ifBlank { "Anime #$id" } }
+        val coverObj = m.optJSONObject("coverImage")
+        val cover = safeAnilistImageUrl(
+            coverObj?.optString("extraLarge")?.takeIf { it != "null" && it.isNotBlank() }
+                ?: coverObj?.optString("large")?.takeIf { it != "null" && it.isNotBlank() }
+        )
+        val banner = safeAnilistImageUrl(m.optString("bannerImage").takeIf { it != "null" && it.isNotBlank() })
+        val genres = mutableListOf<String>()
+        m.optJSONArray("genres")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val g = arr.optString(i, "")
+                if (g.isNotBlank()) genres.add(g)
+            }
+        }
+        return AnimeSearchResult(
+            animeId = "$id::",
+            anilistId = id,
+            title = display,
+            englishTitle = eng,
+            romajiTitle = rom,
+            format = m.optString("format", "").takeIf { it != "null" }.orEmpty(),
+            coverUrl = cover,
+            bannerUrl = banner,
+            averageScore = if (m.isNull("averageScore")) null else m.optInt("averageScore"),
+            episodesCount = if (m.isNull("episodes")) null else m.optInt("episodes"),
+            seasonYear = if (m.isNull("seasonYear")) null else m.optInt("seasonYear"),
+            genres = genres,
+            description = stripHtmlDescription(m.optString("description", ""))
+        )
+    }
+
+    fun fetchAnilistMetadataBatch(anilistIds: List<String>): Map<String, AnimeSearchResult> {
+        val ids = anilistIds.mapNotNull { it.removePrefix("al:").trim().toIntOrNull() }.distinct()
+        if (ids.isEmpty()) return emptyMap()
+        val query = """
+            query (${'$'}ids: [Int]) {
+              Page(page: 1, perPage: 25) {
+                media(id_in: ${'$'}ids, type: ANIME) {
+                  id
+                  title { english romaji }
+                  coverImage { extraLarge large }
+                  bannerImage
+                  averageScore
+                  format
+                  episodes
+                  seasonYear
+                  genres
+                  description(asHtml: false)
+                }
+              }
+            }
+        """.trimIndent()
+
+        val out = mutableMapOf<String, AnimeSearchResult>()
+        for (chunk in ids.chunked(25)) {
+            val vars = JSONObject().put("ids", JSONArray(chunk))
+            val data = runCatching { postAnilist(query, vars, 12) }.getOrNull() ?: continue
+            val media = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
+            for (i in 0 until media.length()) {
+                val m = media.optJSONObject(i) ?: continue
+                val parsed = parseAnilistMedia(m)
+                out[parsed.anilistId] = parsed
+            }
+        }
+        return out
+    }
+
+    fun fetchDiscoveryFeed(): DiscoveryFeed {
+        val fields = """
+            id
+            title { english romaji }
+            coverImage { extraLarge large }
+            bannerImage
+            averageScore
+            format
+            episodes
+            seasonYear
+            genres
+            description(asHtml: false)
+        """.trimIndent()
+        val query = """
+            query {
+              latest: Page(page: 1, perPage: 16) {
+                media(type: ANIME, isAdult: false, status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC]) { $fields }
+              }
+              trending: Page(page: 1, perPage: 16) {
+                media(type: ANIME, isAdult: false, sort: [TRENDING_DESC, POPULARITY_DESC]) { $fields }
+              }
+              topRated: Page(page: 1, perPage: 16) {
+                media(type: ANIME, isAdult: false, sort: [SCORE_DESC, POPULARITY_DESC]) { $fields }
+              }
+            }
+        """.trimIndent()
+        val data = postAnilist(query, JSONObject(), 15) ?: return DiscoveryFeed()
+        fun readList(key: String): List<AnimeSearchResult> {
+            val arr = data.optJSONObject(key)?.optJSONArray("media") ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+        }
+        return DiscoveryFeed(
+            latest = readList("latest"),
+            trending = readList("trending"),
+            topRated = readList("topRated")
+        )
+    }
+
+    fun fetchDiscoveryCategoryPage(
+        category: DiscoveryCategory,
+        page: Int,
+        perPage: Int = 24
+    ): Pair<List<AnimeSearchResult>, Boolean> {
+        val clamped = perPage.coerceIn(1, 50)
+        val filter = when (category) {
+            DiscoveryCategory.Latest -> "status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC]"
+            DiscoveryCategory.Trending -> "sort: [TRENDING_DESC, POPULARITY_DESC]"
+            DiscoveryCategory.TopRated -> "sort: [SCORE_DESC, POPULARITY_DESC]"
+        }
+        val query = """
+            query (${'$'}page: Int, ${'$'}perPage: Int) {
+              Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                pageInfo { hasNextPage }
+                media(type: ANIME, isAdult: false, $filter) {
+                  id
+                  title { english romaji }
+                  coverImage { extraLarge large }
+                  bannerImage
+                  averageScore
+                  format
+                  episodes
+                  seasonYear
+                  genres
+                  description(asHtml: false)
+                }
+              }
+            }
+        """.trimIndent()
+        val vars = JSONObject().put("page", page).put("perPage", clamped)
+        val data = postAnilist(query, vars, 15) ?: return emptyList<AnimeSearchResult>() to false
+        val pageObj = data.optJSONObject("Page") ?: return emptyList<AnimeSearchResult>() to false
+        val hasNext = pageObj.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false
+        val arr = pageObj.optJSONArray("media") ?: JSONArray()
+        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+        return items to hasNext
+    }
+
+    fun fetchFranchise(rootAnilistId: String): List<FranchiseEntry> {
+        val rootId = rootAnilistId.removePrefix("al:").trim().toIntOrNull() ?: return emptyList()
+        val allowedRels = setOf("PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SUMMARY", "SPIN_OFF", "ALTERNATIVE", "COMPILATION")
+        val traverseRels = setOf("PREQUEL", "SEQUEL", "PARENT")
+
+        val collected = linkedMapOf<Int, FranchiseEntry>()
+        val visited = hashSetOf<Int>()
+        var frontier = listOf(rootId)
+
+        val query = """
+            query (${'$'}ids: [Int]) {
+              Page(page: 1, perPage: 25) {
+                media(id_in: ${'$'}ids, type: ANIME) {
+                  id
+                  title { english romaji }
+                  format
+                  seasonYear
+                  startDate { year month day }
+                  episodes
+                  averageScore
+                  coverImage { large }
+                  relations {
+                    edges {
+                      relationType
+                      node {
+                        id
+                        type
+                        title { english romaji }
+                        format
+                        seasonYear
+                        startDate { year month day }
+                        episodes
+                        averageScore
+                        coverImage { large }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        fun toEntry(node: JSONObject, rel: String): FranchiseEntry {
+            val id = node.optInt("id", 0)
+            val t = node.optJSONObject("title")
+            val eng = t?.optString("english")?.takeIf { it != "null" }.orEmpty()
+            val rom = t?.optString("romaji")?.takeIf { it != "null" }.orEmpty()
+            val sd = node.optJSONObject("startDate")
+            val y = sd?.takeIf { !it.isNull("year") }?.optInt("year")
+                ?: if (node.isNull("seasonYear")) null else node.optInt("seasonYear")
+            val mo = sd?.takeIf { !it.isNull("month") }?.optInt("month") ?: 99
+            val d = sd?.takeIf { !it.isNull("day") }?.optInt("day") ?: 99
+            return FranchiseEntry(
+                anilistId = id.toString(),
+                title = eng.ifBlank { rom.ifBlank { "Anime #$id" } },
+                englishTitle = eng,
+                romajiTitle = rom,
+                format = node.optString("format", "").takeIf { it != "null" }.orEmpty(),
+                seasonYear = y,
+                startMonth = mo,
+                startDay = d,
+                episodesCount = if (node.isNull("episodes")) null else node.optInt("episodes"),
+                coverUrl = safeAnilistImageUrl(node.optJSONObject("coverImage")?.optString("large")),
+                averageScore = if (node.isNull("averageScore")) null else node.optInt("averageScore"),
+                relationType = rel
+            )
+        }
+
+        for (hop in 0 until 6) {
+            val batchIds = frontier.filter { visited.add(it) }.take(25)
+            if (batchIds.isEmpty() || collected.size >= 60) break
+            val data = runCatching { postAnilist(query, JSONObject().put("ids", JSONArray(batchIds)), 12) }.getOrNull() ?: break
+            val mediaArr = data.optJSONObject("Page")?.optJSONArray("media") ?: break
+            val nextFrontier = mutableListOf<Int>()
+            for (i in 0 until mediaArr.length()) {
+                val m = mediaArr.optJSONObject(i) ?: continue
+                val mid = m.optInt("id", 0)
+                if (mid > 0 && !collected.containsKey(mid)) {
+                    collected[mid] = toEntry(m, if (mid == rootId) "ROOT" else "")
+                }
+                val edges = m.optJSONObject("relations")?.optJSONArray("edges") ?: continue
+                for (j in 0 until edges.length()) {
+                    val e = edges.optJSONObject(j) ?: continue
+                    val relType = e.optString("relationType", "")
+                    if (relType !in allowedRels) continue
+                    val node = e.optJSONObject("node") ?: continue
+                    if (node.optString("type", "") != "ANIME") continue
+                    val nid = node.optInt("id", 0)
+                    if (nid <= 0) continue
+                    if (!collected.containsKey(nid) && collected.size < 60) {
+                        collected[nid] = toEntry(node, relType)
+                    }
+                    if (relType in traverseRels && nid !in visited) {
+                        nextFrontier.add(nid)
+                    }
+                }
+            }
+            frontier = nextFrontier.distinct()
+        }
+
+        fun formatRank(fmt: String): Int = when (fmt.uppercase()) {
+            "TV" -> 0
+            "TV_SHORT" -> 1
+            "MOVIE" -> 2
+            "OVA" -> 3
+            "ONA" -> 4
+            "SPECIAL" -> 5
+            else -> 6
+        }
+
+        return collected.values.sortedWith(
+            compareBy<FranchiseEntry> { it.seasonYear == null }
+                .thenBy { it.seasonYear ?: Int.MAX_VALUE }
+                .thenBy { it.startMonth }
+                .thenBy { it.startDay }
+                .thenBy { formatRank(it.format) }
+                .thenBy { it.anilistId.toIntOrNull() ?: Int.MAX_VALUE }
+        )
+    }
+
+    fun fetchLatestAiringTimes(anilistIds: List<String>): Map<String, Long> {
+        val ids = anilistIds.mapNotNull { it.removePrefix("al:").trim().toIntOrNull() }.distinct()
+        if (ids.isEmpty()) return emptyMap()
+
+        val query = """
+            query (${'$'}ids: [Int]) {
+              Page(page: 1, perPage: 25) {
+                media(id_in: ${'$'}ids, type: ANIME) {
+                  id
+                  status
+                  endDate { year month day }
+                  airingSchedule(notYetAired: false, page: 1, perPage: 50) {
+                    pageInfo { lastPage }
+                    nodes { episode airingAt }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val lastPageQuery = """
+            query (${'$'}id: Int, ${'$'}page: Int) {
+              Media(id: ${'$'}id, type: ANIME) {
+                airingSchedule(notYetAired: false, page: ${'$'}page, perPage: 50) {
+                  nodes { episode airingAt }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val out = mutableMapOf<String, Long>()
+        for (chunk in ids.chunked(25)) {
+            val data = runCatching { postAnilist(query, JSONObject().put("ids", JSONArray(chunk)), 12) }.getOrNull() ?: continue
+            val arr = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val id = m.optInt("id", 0)
+                if (id <= 0) continue
+                val sched = m.optJSONObject("airingSchedule")
+                val lastPage = sched?.optJSONObject("pageInfo")?.optInt("lastPage", 1) ?: 1
+                var nodes = sched?.optJSONArray("nodes")
+                if (lastPage > 1) {
+                    val lp = runCatching {
+                        postAnilist(lastPageQuery, JSONObject().put("id", id).put("page", lastPage), 10)
+                    }.getOrNull()
+                    lp?.optJSONObject("Media")?.optJSONObject("airingSchedule")?.optJSONArray("nodes")?.let { nodes = it }
+                }
+                var latestAt = 0L
+                if (nodes != null) {
+                    for (j in 0 until nodes!!.length()) {
+                        val at = nodes!!.optJSONObject(j)?.optLong("airingAt", 0L) ?: 0L
+                        if (at > latestAt) latestAt = at
+                    }
+                }
+                if (latestAt == 0L) {
+                    val status = m.optString("status", "")
+                    if (status == "FINISHED" || status == "CANCELLED") {
+                        val ed = m.optJSONObject("endDate")
+                        val y = ed?.takeIf { !it.isNull("year") }?.optInt("year")
+                        if (y != null && y > 1970) {
+                            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+                            cal.set(
+                                y,
+                                ((ed.takeIf { !it.isNull("month") }?.optInt("month") ?: 12) - 1).coerceIn(0, 11),
+                                (ed.takeIf { !it.isNull("day") }?.optInt("day") ?: 28).coerceIn(1, 31),
+                                23, 59, 59
+                            )
+                            latestAt = cal.timeInMillis / 1000L
+                        }
+                    }
+                }
+                if (latestAt > 0L) out[id.toString()] = latestAt
+            }
+        }
+        return out
+    }
+
+    fun fetchAniSkipSegments(malId: String, epNo: String): List<SkipSegment> {
+        val cleanMal = malId.trim()
+        if (cleanMal.isBlank() || cleanMal == "0") return emptyList()
+        val epInt = epNo.substringBefore('.').trim().ifBlank { "1" }
+        val url = "$ANISKIP_URL/v2/skip-times/$cleanMal/$epInt?types=op&types=ed&types=mixed-op&types=mixed-ed&types=recap&episodeLength=0"
+        return try {
+            val txt = HttpClient.getText(url, timeoutSec = 6)
+            val obj = JSONObject(txt)
+            if (!obj.optBoolean("found", false)) return emptyList()
+            val results = obj.optJSONArray("results") ?: return emptyList()
+            val out = mutableListOf<SkipSegment>()
+            for (i in 0 until results.length()) {
+                val r = results.optJSONObject(i) ?: continue
+                val type = r.optString("skipType", "").lowercase()
+                val kind = when (type) {
+                    "op", "mixed-op" -> "op"
+                    "ed", "mixed-ed" -> "ed"
+                    "recap" -> "recap"
+                    else -> continue
+                }
+                val interval = r.optJSONObject("interval") ?: continue
+                val start = interval.optDouble("startTime", 0.0)
+                val end = interval.optDouble("endTime", 0.0)
+                if (end > start) out.add(SkipSegment(kind, start, end))
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun fetchAnimeSchedule(query: String): List<ScheduleEntry> {
+        val q = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
+        val txt = HttpClient.getText("$ANIMESCHEDULE_URL/api/v3/anime?q=$q", timeoutSec = 12)
+        val arr = JSONObject(txt).optJSONArray("anime") ?: return emptyList()
+        val out = mutableListOf<ScheduleEntry>()
+        val subEpRe = Regex("""release-time-type-subs[^>]*>[^<]*?(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val dubEpRe = Regex("""release-time-type-dub[^>]*>[^<]*?(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val subTimeRe = Regex("""class="countdown-time"[^>]*datetime="([^"]+)"""")
+        val dubTimeRe = Regex("""class="countdown-time countdown-time-dub"[^>]*datetime="([^"]+)"""")
+
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val a = arr.optJSONObject(i) ?: continue
+            val title = a.optString("title", "")
+            val romaji = a.optString("romaji", "")
+            val status = a.optString("status", "")
+            val route = a.optString("route", "")
+            var nextSubEp = ""
+            var nextSubTime = ""
+            var nextDubEp = ""
+            var nextDubTime = ""
+            if (!status.equals("Finished", ignoreCase = true) && route.isNotBlank()) {
+                runCatching {
+                    val page = HttpClient.getText("$ANIMESCHEDULE_URL/anime/$route", timeoutSec = 10)
+                    nextSubEp = subEpRe.find(page)?.groupValues?.get(1).orEmpty()
+                    nextSubTime = subTimeRe.find(page)?.groupValues?.get(1).orEmpty()
+                    nextDubEp = dubEpRe.find(page)?.groupValues?.get(1).orEmpty()
+                    nextDubTime = dubTimeRe.find(page)?.groupValues?.get(1).orEmpty()
+                }
+            }
+            out.add(ScheduleEntry(title, romaji, status, route, nextSubEp, nextSubTime, nextDubEp, nextDubTime))
+        }
+        return out
+    }
+}

@@ -1,0 +1,1436 @@
+package com.anigui.app.state
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.anigui.app.data.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+data class LoginLoadingState(
+    val profile: PublicProfile,
+    val statusText: String,
+    val ready: Boolean = false
+)
+
+data class DownloadQualityModalState(
+    val anime: AnimeSearchResult,
+    val episodes: List<String>,
+    val probing: Boolean = true,
+    val candidates: List<StreamCandidate> = emptyList(),
+    val estimatedSizes: Map<Int, Long> = emptyMap(),
+    val selectedCandidateIndex: Int = 0,
+    val selectedQualityPref: String = "best",
+    val error: String? = null
+)
+
+data class UiState(
+    // Auth & Sync
+    val syncServerUrl: String = DEFAULT_SYNC_SERVER_URL,
+    val cloudConnected: Boolean = false,
+    val profiles: List<PublicProfile> = emptyList(),
+    val localAccounts: List<AccountProfile> = emptyList(),
+    val selectedLoginProfile: PublicProfile? = null,
+    val loginLoading: LoginLoadingState? = null,
+    val activeProfile: PublicProfile? = null,
+    val activePinHash: String = "",
+    val lastSyncMessage: String = "",
+    val isSyncing: Boolean = false,
+
+    // Settings & Navigation
+    val settings: AppSettings = AppSettings(),
+    val currentTab: NavTab = NavTab.Home,
+    val detailsReturnTab: NavTab = NavTab.Home,
+    val isPlayerFullscreen: Boolean = false,
+
+    // Status / Busy banners
+    val busyMessage: String? = null,
+    val infoToast: String? = null,
+    val errorToast: String? = null,
+
+    // Library & History
+    val library: LibraryState = LibraryState(),
+    val history: List<WatchHistoryEntry> = emptyList(),
+    val cwHidden: Map<String, HiddenCwEntry> = emptyMap(),
+    val latestEpisodes: List<LatestEpisodeAlert> = emptyList(),
+    val checkingLatest: Boolean = false,
+    val removeCwTarget: WatchHistoryEntry? = null,
+
+    // Search & Discover
+    val searchQuery: String = "",
+    val autocompleteResults: List<AnimeSearchResult> = emptyList(),
+    val showAutocomplete: Boolean = false,
+    val searchResults: List<AnimeSearchResult> = emptyList(),
+    val discoveryFeed: DiscoveryFeed = DiscoveryFeed(),
+    val expandedDiscovery: DiscoveryCategory? = null,
+    val expandedDiscoveryItems: List<AnimeSearchResult> = emptyList(),
+    val expandedDiscoveryPage: Int = 1,
+    val expandedDiscoveryHasMore: Boolean = false,
+
+    // Details
+    val detailsAnime: AnimeSearchResult? = null,
+    val detailsEpisodes: List<String> = emptyList(),
+    val detailsLoadingEpisodes: Boolean = false,
+    val detailsFranchise: List<FranchiseEntry> = emptyList(),
+    val detailsLoadingFranchise: Boolean = false,
+
+    // Playback
+    val activeSession: PlaybackSession? = null,
+
+    // Downloads modal
+    val downloadModal: DownloadQualityModalState? = null,
+
+    // Schedule
+    val scheduleQuery: String = "",
+    val scheduleResults: List<ScheduleEntry> = emptyList(),
+    val scheduleLoading: Boolean = false,
+
+    // Offline Subtitle Translator status
+    val translatorBusy: Boolean = false,
+    val translatorResultPath: String? = null
+) {
+    val visibleContinueWatching: List<WatchHistoryEntry>
+        get() = history.filter { entry ->
+            val hidden = cwHidden[entry.anilistId]
+            !(hidden != null && entry.resume == null && entry.timestamp <= hidden.historyTimestamp)
+        }
+}
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    val store = Store(app)
+    val downloadManager = DownloadManager(store)
+
+    private val _ui = MutableStateFlow(UiState())
+    val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    private var autocompleteJob: Job? = null
+    private var debouncedSyncJob: Job? = null
+    private var periodicSyncJob: Job? = null
+    private var subtitleBgJob: Job? = null
+
+    init {
+        val settings = store.loadSettings()
+        val syncUrl = store.loadSyncServerUrl()
+        val localAccounts = store.loadAccounts()
+        _ui.update {
+            it.copy(
+                settings = settings,
+                syncServerUrl = syncUrl,
+                localAccounts = localAccounts,
+                profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) }
+            )
+        }
+        refreshProfilesFromServer()
+    }
+
+    // --- Toast & Busy helpers ---
+    fun dismissToast() = _ui.update { it.copy(infoToast = null, errorToast = null) }
+    private fun showInfo(msg: String) = _ui.update { it.copy(infoToast = msg, errorToast = null) }
+    private fun showError(msg: String) = _ui.update { it.copy(errorToast = msg, infoToast = null) }
+
+    // --- Language & Settings ---
+    fun toggleLanguage() {
+        val next = if (_ui.value.settings.language == AppLanguage.English) AppLanguage.Arabic else AppLanguage.English
+        saveSettings(_ui.value.settings.copy(language = next))
+    }
+
+    fun saveSettings(newSettings: AppSettings) {
+        store.saveSettings(newSettings)
+        _ui.update { it.copy(settings = newSettings) }
+    }
+
+    // --- Sync Server & Profiles ---
+    fun refreshProfilesFromServer(customUrl: String? = null) {
+        val url = (customUrl ?: _ui.value.syncServerUrl).trim().trimEnd('/')
+        if (customUrl != null) {
+            store.saveSyncServerUrl(url)
+            _ui.update { it.copy(syncServerUrl = url) }
+        }
+        if (url.isBlank()) {
+            val local = store.loadAccounts()
+            _ui.update { it.copy(cloudConnected = false, localAccounts = local, profiles = local.map { a -> PublicProfile.fromAccount(a) }) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val remote = SyncBackend.fetchProfiles(url)
+                if (remote.isNotEmpty()) {
+                    // Merge remote public profiles with local accounts preserving local hashes
+                    val localMap = store.loadAccounts().associateBy { it.id }
+                    val mergedAccounts = remote.map { pub ->
+                        val prev = localMap[pub.id]
+                        AccountProfile(
+                            id = pub.id,
+                            name = pub.name,
+                            isAdmin = pub.isAdmin,
+                            pinHash = prev?.pinHash ?: if (pub.id == ADMIN_USER_ID && pub.usingDefaultPin) hashPin(ADMIN_USER_ID, DEFAULT_ADMIN_PIN) else "",
+                            usingDefaultPin = pub.usingDefaultPin,
+                            avatar = pub.avatar,
+                            updatedAt = pub.updatedAt
+                        )
+                    }
+                    store.saveAccounts(mergedAccounts)
+                    _ui.update {
+                        it.copy(
+                            cloudConnected = true,
+                            profiles = remote,
+                            localAccounts = mergedAccounts
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                val local = store.loadAccounts()
+                _ui.update {
+                    it.copy(
+                        cloudConnected = false,
+                        localAccounts = local,
+                        profiles = local.map { a -> PublicProfile.fromAccount(a) }
+                    )
+                }
+                if (customUrl != null) showError("Sync server unreachable: ${e.message}")
+            }
+        }
+    }
+
+    fun selectProfileForPin(profile: PublicProfile?) {
+        _ui.update { it.copy(selectedLoginProfile = profile, errorToast = null) }
+    }
+
+    fun submitPin(profile: PublicProfile, pin: String) {
+        if (!isValidPin(pin)) {
+            showError("PIN must be 4 digits.")
+            return
+        }
+        val pinHash = hashPin(profile.id, pin)
+        val syncUrl = _ui.value.syncServerUrl
+        viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
+            _ui.update {
+                it.copy(
+                    selectedLoginProfile = null,
+                    loginLoading = LoginLoadingState(profile, "Verifying 4-digit PIN..."),
+                    errorToast = null
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    if (syncUrl.isNotBlank()) {
+                        val remote = SyncBackend.loginRemote(syncUrl, profile.id, pinHash)
+                        // Persist verified pin hash locally
+                        val accounts = store.loadAccounts().toMutableList()
+                        val idx = accounts.indexOfFirst { it.id == profile.id }
+                        val updatedAcc = AccountProfile(
+                            id = remote.profile.id,
+                            name = remote.profile.name,
+                            isAdmin = remote.profile.isAdmin,
+                            pinHash = pinHash,
+                            usingDefaultPin = remote.profile.usingDefaultPin,
+                            avatar = remote.profile.avatar,
+                            updatedAt = remote.profile.updatedAt
+                        )
+                        if (idx >= 0) accounts[idx] = updatedAcc else accounts.add(updatedAcc)
+                        store.saveAccounts(accounts)
+
+                        _ui.update {
+                            it.copy(loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history..."))
+                        }
+                        SyncBackend.syncProfileBidirectional(store, syncUrl, remote.profile.id, pinHash, remote.state)
+                        Result.success(remote.profile)
+                    } else {
+                        val local = store.loadAccounts().firstOrNull { it.id == profile.id }
+                            ?: throw IllegalStateException("Profile not found")
+                        if (local.pinHash != pinHash) throw IllegalArgumentException("Wrong 4-digit PIN.")
+                        Result.success(PublicProfile.fromAccount(local))
+                    }
+                } catch (e: Exception) {
+                    // Offline fallback against cached local PIN hash
+                    val local = store.loadAccounts().firstOrNull { it.id == profile.id }
+                    if (local != null && local.pinHash.isNotBlank() && local.pinHash == pinHash &&
+                        !(e.message?.contains("Wrong 4-digit PIN", ignoreCase = true) == true)
+                    ) {
+                        Result.success(PublicProfile.fromAccount(local))
+                    } else {
+                        Result.failure(e)
+                    }
+                }
+            }
+
+            result.onFailure { err ->
+                _ui.update {
+                    it.copy(
+                        loginLoading = null,
+                        selectedLoginProfile = profile,
+                        errorToast = err.message ?: "Login failed"
+                    )
+                }
+            }.onSuccess { loggedIn ->
+                _ui.update {
+                    it.copy(loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true))
+                }
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (elapsed < 750L) delay(750L - elapsed)
+                delay(420L)
+                enterLoggedInSession(loggedIn, pinHash)
+            }
+        }
+    }
+
+    private fun enterLoggedInSession(profile: PublicProfile, pinHash: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            store.pruneOldState(profile.id)
+            val lib = store.loadLibrary(profile.id)
+            val hist = store.loadHistory(profile.id)
+            val hidden = store.loadCwHidden(profile.id)
+            downloadManager.refreshSavedDownloads(lib.catalog)
+            _ui.update {
+                it.copy(
+                    loginLoading = null,
+                    activeProfile = profile,
+                    activePinHash = pinHash,
+                    currentTab = NavTab.Home,
+                    library = lib,
+                    history = hist,
+                    cwHidden = hidden,
+                    localAccounts = store.loadAccounts()
+                )
+            }
+            enrichMissingMetadata()
+            refreshDiscoveryFeed()
+            refreshLatestEpisodes()
+            startPeriodicSync()
+        }
+    }
+
+    fun logout() {
+        periodicSyncJob?.cancel()
+        val prof = _ui.value.activeProfile
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (prof != null && pinHash.isNotBlank() && url.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash, timeoutSec = 8) }
+            }
+        }
+        _ui.update {
+            it.copy(
+                activeProfile = null,
+                activePinHash = "",
+                activeSession = null,
+                isPlayerFullscreen = false,
+                currentTab = NavTab.Home,
+                latestEpisodes = emptyList()
+            )
+        }
+        refreshProfilesFromServer()
+    }
+
+    private fun startPeriodicSync() {
+        periodicSyncJob?.cancel()
+        periodicSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(5 * 60_000L)
+                syncNow(silent = true)
+            }
+        }
+    }
+
+    fun scheduleDebouncedSync() {
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(2000L)
+            syncNow(silent = true)
+        }
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(isSyncing = true) }
+            try {
+                val res = SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash)
+                val lib = store.loadLibrary(prof.id)
+                val hist = store.loadHistory(prof.id)
+                val hidden = store.loadCwHidden(prof.id)
+                _ui.update {
+                    it.copy(
+                        isSyncing = false,
+                        cloudConnected = true,
+                        activeProfile = res.profile ?: it.activeProfile,
+                        library = lib,
+                        history = hist,
+                        cwHidden = hidden,
+                        lastSyncMessage = "Synced (rev ${res.rev})"
+                    )
+                }
+                if (!silent) showInfo("Synced with cloud (rev ${res.rev})")
+            } catch (e: Exception) {
+                _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
+                if (!silent) showError("Sync failed: ${e.message}")
+            }
+        }
+    }
+
+    // --- Navigation ---
+    fun navigate(tab: NavTab) {
+        _ui.update {
+            it.copy(
+                currentTab = tab,
+                showAutocomplete = false,
+                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else it.isPlayerFullscreen
+            )
+        }
+        if (tab == NavTab.Search && _ui.value.discoveryFeed.trending.isEmpty() && _ui.value.searchResults.isEmpty()) {
+            refreshDiscoveryFeed()
+        }
+    }
+
+    fun setPlayerFullscreen(fs: Boolean) {
+        _ui.update { it.copy(isPlayerFullscreen = fs) }
+    }
+
+    // --- Metadata Enrichment & Continue Watching ---
+    private fun enrichMissingMetadata() {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val lib = _ui.value.library
+            val neededIds = (_ui.value.history.map { it.anilistId } +
+                lib.statusLists.flatMap { it.items } +
+                lib.collections.flatMap { it.items })
+                .distinct()
+                .filter { id -> lib.catalog[id]?.coverUrl.isNullOrBlank() }
+            if (neededIds.isEmpty()) return@launch
+            val fetched = ExternalApis.fetchAnilistMetadataBatch(neededIds)
+            if (fetched.isEmpty()) return@launch
+            val updatedCat = lib.catalog.toMutableMap()
+            for ((k, v) in fetched) {
+                updatedCat[k] = updatedCat[k]?.mergeWith(v) ?: v
+            }
+            val nextLib = lib.copy(catalog = updatedCat)
+            store.saveLibrary(prof.id, nextLib)
+            _ui.update { it.copy(library = nextLib) }
+            downloadManager.refreshSavedDownloads(updatedCat)
+        }
+    }
+
+    fun refreshHome() {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val hist = store.loadHistory(prof.id)
+            val hidden = store.loadCwHidden(prof.id)
+            _ui.update { it.copy(history = hist, cwHidden = hidden) }
+            refreshLatestEpisodes()
+            syncNow(silent = true)
+        }
+    }
+
+    fun requestRemoveCw(entry: WatchHistoryEntry?) {
+        _ui.update { it.copy(removeCwTarget = entry) }
+    }
+
+    fun confirmRemoveCw() {
+        val prof = _ui.value.activeProfile ?: return
+        val target = _ui.value.removeCwTarget ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.hideFromContinueWatching(prof.id, target)
+            val hist = store.loadHistory(prof.id)
+            val hidden = store.loadCwHidden(prof.id)
+            _ui.update { it.copy(history = hist, cwHidden = hidden, removeCwTarget = null) }
+            scheduleDebouncedSync()
+        }
+    }
+
+    fun clearAllContinueWatching() {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            store.clearAllContinueWatching(prof.id)
+            val hist = store.loadHistory(prof.id)
+            val hidden = store.loadCwHidden(prof.id)
+            _ui.update { it.copy(history = hist, cwHidden = hidden) }
+            scheduleDebouncedSync()
+        }
+    }
+
+    // --- 7-Day Latest Episodes Tracker ---
+    fun refreshLatestEpisodes() {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val lib = _ui.value.library
+            val histMap = _ui.value.history.associateBy { it.anilistId }
+            val trackedIds = linkedSetOf<String>()
+            _ui.value.history.forEach { trackedIds.add(it.anilistId) }
+            lib.statusLists.firstOrNull { it.id == "watching" }?.items?.forEach { trackedIds.add(it) }
+            lib.collections.forEach { col -> col.items.forEach { trackedIds.add(it) } }
+            if (trackedIds.isEmpty()) {
+                _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
+                return@launch
+            }
+            _ui.update { it.copy(checkingLatest = true) }
+            try {
+                val airing = ExternalApis.fetchLatestAiringTimes(trackedIds.toList())
+                val now = nowUnix()
+                val recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= ONE_WEEK_SECS }.keys.toList()
+                if (recentIds.isEmpty()) {
+                    _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
+                    return@launch
+                }
+                val metaMap = ExternalApis.fetchAnilistMetadataBatch(recentIds.filter { lib.catalog[it]?.coverUrl.isNullOrBlank() })
+                val miruroBase = _ui.value.settings.miruroBase
+                val alerts = coroutineScope {
+                    recentIds.chunked(4).flatMap { wave ->
+                        wave.map { alId ->
+                            async(Dispatchers.IO) {
+                                var anime = lib.catalog[alId] ?: metaMap[alId] ?: histMap[alId]?.let {
+                                    AnimeSearchResult("$alId::", alId, title = it.title)
+                                } ?: return@async null
+                                metaMap[alId]?.let { anime = anime.mergeWith(it) }
+                                if (anime.miruroId.isBlank()) {
+                                    val found = runCatching { MiruroClient.search(miruroBase, anime.title, false) }.getOrNull()
+                                    val match = found?.firstOrNull { it.anilistId == alId } ?: found?.firstOrNull()
+                                    if (match != null) anime = anime.mergeWith(match)
+                                }
+                                val eps = if (anime.miruroId.isNotBlank()) {
+                                    runCatching { MiruroClient.fetchEpisodes(miruroBase, anime.miruroId) }.getOrDefault(emptyList())
+                                } else emptyList()
+                                val latestEp = eps.lastOrNull() ?: return@async null
+                                val watchedEp = histMap[alId]?.epNo
+                                val watchedNum = watchedEp?.toDoubleOrNull() ?: 0.0
+                                val latestNum = latestEp.toDoubleOrNull() ?: 0.0
+                                val hasNew = watchedEp == null || latestNum > watchedNum
+                                LatestEpisodeAlert(
+                                    anilistId = alId,
+                                    anime = anime,
+                                    latestEp = latestEp,
+                                    totalEpisodes = eps.size,
+                                    watchedEp = watchedEp,
+                                    hasNew = hasNew,
+                                    airedAtUnix = airing[alId] ?: now
+                                )
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+                }
+                val sorted = alerts.sortedWith(compareByDescending<LatestEpisodeAlert> { it.hasNew }.thenByDescending { it.airedAtUnix })
+                _ui.update { it.copy(latestEpisodes = sorted, checkingLatest = false) }
+            } catch (_: Exception) {
+                _ui.update { it.copy(checkingLatest = false) }
+            }
+        }
+    }
+
+    // --- Search, Autocomplete & Discovery ---
+    fun onSearchQueryChanged(q: String) {
+        _ui.update { it.copy(searchQuery = q) }
+        autocompleteJob?.cancel()
+        if (q.trim().length < 2) {
+            _ui.update { it.copy(autocompleteResults = emptyList(), showAutocomplete = false) }
+            if (q.isBlank()) {
+                _ui.update { it.copy(searchResults = emptyList()) }
+                if (_ui.value.discoveryFeed.trending.isEmpty()) refreshDiscoveryFeed()
+            }
+            return
+        }
+        autocompleteJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(320L)
+            val res = runCatching {
+                val list = MiruroClient.search(_ui.value.settings.miruroBase, q.trim(), false).take(6)
+                val meta = ExternalApis.fetchAnilistMetadataBatch(list.map { it.anilistId })
+                list.map { item -> meta[item.anilistId]?.let { item.mergeWith(it) } ?: item }
+            }.getOrDefault(emptyList())
+            _ui.update { it.copy(autocompleteResults = res, showAutocomplete = res.isNotEmpty()) }
+        }
+    }
+
+    fun hideAutocomplete() = _ui.update { it.copy(showAutocomplete = false) }
+
+    fun executeSearch(queryOverride: String? = null) {
+        val q = (queryOverride ?: _ui.value.searchQuery).trim()
+        _ui.update { it.copy(showAutocomplete = false, expandedDiscovery = null) }
+        if (q.isBlank()) {
+            _ui.update { it.copy(searchResults = emptyList(), currentTab = NavTab.Search) }
+            refreshDiscoveryFeed()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(busyMessage = "Searching \"$q\"...", currentTab = NavTab.Search) }
+            try {
+                val raw = MiruroClient.search(_ui.value.settings.miruroBase, q, _ui.value.settings.exactMatch)
+                val meta = ExternalApis.fetchAnilistMetadataBatch(raw.map { it.anilistId })
+                val enriched = raw.map { r -> meta[r.anilistId]?.let { r.mergeWith(it) } ?: r }
+                _ui.update { it.copy(searchResults = enriched, busyMessage = null) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(busyMessage = null, searchResults = emptyList()) }
+                showError(e.message ?: "Search failed")
+            }
+        }
+    }
+
+    fun refreshDiscoveryFeed() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(busyMessage = "Loading Discover...") }
+            val feed = runCatching { ExternalApis.fetchDiscoveryFeed() }.getOrDefault(DiscoveryFeed())
+            _ui.update { it.copy(discoveryFeed = feed, busyMessage = null) }
+        }
+    }
+
+    fun openDiscoveryCategory(cat: DiscoveryCategory) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update {
+                it.copy(
+                    expandedDiscovery = cat,
+                    expandedDiscoveryItems = emptyList(),
+                    expandedDiscoveryPage = 1,
+                    busyMessage = "Loading category..."
+                )
+            }
+            val (items, hasMore) = runCatching { ExternalApis.fetchDiscoveryCategoryPage(cat, 1, 24) }
+                .getOrDefault(emptyList<AnimeSearchResult>() to false)
+            _ui.update {
+                it.copy(
+                    expandedDiscoveryItems = items,
+                    expandedDiscoveryPage = 1,
+                    expandedDiscoveryHasMore = hasMore,
+                    busyMessage = null
+                )
+            }
+        }
+    }
+
+    fun loadMoreDiscoveryCategory() {
+        val cat = _ui.value.expandedDiscovery ?: return
+        val nextPage = _ui.value.expandedDiscoveryPage + 1
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(busyMessage = "Loading page $nextPage...") }
+            val (items, hasMore) = runCatching { ExternalApis.fetchDiscoveryCategoryPage(cat, nextPage, 24) }
+                .getOrDefault(emptyList<AnimeSearchResult>() to false)
+            _ui.update { cur ->
+                val seen = cur.expandedDiscoveryItems.map { it.anilistId }.toHashSet()
+                val appended = cur.expandedDiscoveryItems + items.filter { seen.add(it.anilistId) }
+                cur.copy(
+                    expandedDiscoveryItems = appended,
+                    expandedDiscoveryPage = nextPage,
+                    expandedDiscoveryHasMore = hasMore,
+                    busyMessage = null
+                )
+            }
+        }
+    }
+
+    fun closeExpandedDiscovery() = _ui.update { it.copy(expandedDiscovery = null) }
+
+    // --- Anime Details & Franchise ---
+    fun openAnimeDetails(anime: AnimeSearchResult, returnTab: NavTab = _ui.value.currentTab) {
+        val safeReturn = if (returnTab == NavTab.Details || returnTab == NavTab.NowPlaying) _ui.value.detailsReturnTab else returnTab
+        val cached = _ui.value.library.catalog[anime.anilistId]
+        val initial = if (cached != null) anime.mergeWith(cached) else anime
+        _ui.update {
+            it.copy(
+                detailsAnime = initial,
+                detailsReturnTab = safeReturn,
+                detailsEpisodes = emptyList(),
+                detailsLoadingEpisodes = true,
+                detailsFranchise = emptyList(),
+                detailsLoadingFranchise = true,
+                showAutocomplete = false,
+                currentTab = NavTab.Details
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // 1. Metadata + Miruro ID + Episodes
+            launch {
+                var enriched = initial
+                if (enriched.description.isBlank() || enriched.coverUrl.isNullOrBlank()) {
+                    ExternalApis.fetchAnilistMetadataBatch(listOf(enriched.anilistId))[enriched.anilistId]?.let {
+                        enriched = enriched.mergeWith(it)
+                    }
+                }
+                if (enriched.miruroId.isBlank()) {
+                    val found = runCatching { MiruroClient.search(_ui.value.settings.miruroBase, enriched.title, false) }.getOrNull()
+                    val match = found?.firstOrNull { it.anilistId == enriched.anilistId } ?: found?.firstOrNull()
+                    if (match != null) enriched = enriched.mergeWith(match)
+                }
+                upsertCatalog(enriched)
+                val eps = if (enriched.miruroId.isNotBlank()) {
+                    runCatching { MiruroClient.fetchEpisodes(_ui.value.settings.miruroBase, enriched.miruroId) }.getOrDefault(emptyList())
+                } else emptyList()
+                _ui.update { cur ->
+                    if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                        cur.copy(detailsAnime = enriched, detailsEpisodes = eps, detailsLoadingEpisodes = false)
+                    } else cur
+                }
+            }
+            // 2. Chronological Franchise
+            launch {
+                val franchise = runCatching { ExternalApis.fetchFranchise(initial.anilistId) }.getOrDefault(emptyList())
+                _ui.update { cur ->
+                    if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                        cur.copy(detailsFranchise = franchise, detailsLoadingFranchise = false)
+                    } else cur
+                }
+            }
+        }
+    }
+
+    fun openFranchiseEntry(entry: FranchiseEntry) {
+        val anime = AnimeSearchResult(
+            animeId = "${entry.anilistId}::",
+            anilistId = entry.anilistId,
+            title = entry.title,
+            englishTitle = entry.englishTitle,
+            romajiTitle = entry.romajiTitle,
+            format = entry.format,
+            coverUrl = entry.coverUrl,
+            averageScore = entry.averageScore,
+            episodesCount = entry.episodesCount,
+            seasonYear = entry.seasonYear
+        )
+        openAnimeDetails(anime, _ui.value.detailsReturnTab)
+    }
+
+    // --- Lists & Collections Mutations ---
+    private fun upsertCatalog(anime: AnimeSearchResult) {
+        val prof = _ui.value.activeProfile ?: return
+        val lib = _ui.value.library
+        val merged = lib.catalog[anime.anilistId]?.mergeWith(anime) ?: anime
+        val next = lib.copy(catalog = lib.catalog + (anime.anilistId to merged))
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+    }
+
+    fun setStatusList(anime: AnimeSearchResult, listId: String?) {
+        val prof = _ui.value.activeProfile ?: return
+        val now = nowUnix()
+        val lib = _ui.value.library
+        val alId = anime.anilistId
+        val nextCatalog = lib.catalog + (alId to (lib.catalog[alId]?.mergeWith(anime) ?: anime))
+        val tombs = lib.statusTombstones.toMutableMap()
+        val nextLists = lib.statusLists.map { sl ->
+            val filtered = sl.items.filterNot { it == alId }
+            val iua = sl.itemUpdatedAt.toMutableMap()
+            iua.remove(alId)
+            if (sl.id == listId) {
+                tombs.remove(alId)
+                iua[alId] = now
+                sl.copy(items = listOf(alId) + filtered, updatedAt = now, itemUpdatedAt = iua)
+            } else {
+                sl.copy(items = filtered, itemUpdatedAt = iua)
+            }
+        }
+        if (listId == null) tombs[alId] = now
+        val next = lib.copy(statusLists = nextLists, catalog = nextCatalog, statusTombstones = tombs)
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+        if (listId == "watching") refreshLatestEpisodes()
+    }
+
+    fun createStatusList(name: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return
+        val lib = _ui.value.library
+        val id = slugify(trimmed, "custom", lib.statusLists.map { it.id }.toSet())
+        val next = lib.copy(statusLists = lib.statusLists + StatusList(id, trimmed, isDefault = false, updatedAt = nowUnix()))
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    fun renameStatusList(listId: String, newName: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val trimmed = newName.trim()
+        if (trimmed.isBlank() || listId in DEFAULT_STATUS_LIST_IDS) return
+        val lib = _ui.value.library
+        val next = lib.copy(statusLists = lib.statusLists.map {
+            if (it.id == listId) it.copy(name = trimmed, updatedAt = nowUnix()) else it
+        })
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    fun deleteStatusList(listId: String) {
+        val prof = _ui.value.activeProfile ?: return
+        if (listId in DEFAULT_STATUS_LIST_IDS) return
+        val now = nowUnix()
+        val lib = _ui.value.library
+        val target = lib.statusLists.firstOrNull { it.id == listId } ?: return
+        val tombs = lib.statusTombstones.toMutableMap()
+        target.items.forEach { tombs[it] = now }
+        val next = lib.copy(
+            statusLists = lib.statusLists.filterNot { it.id == listId },
+            statusTombstones = tombs,
+            deletedListIds = lib.deletedListIds + (listId to now)
+        )
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    fun toggleCollection(anime: AnimeSearchResult, collectionId: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val now = nowUnix()
+        val lib = _ui.value.library
+        val alId = anime.anilistId
+        val nextCatalog = lib.catalog + (alId to (lib.catalog[alId]?.mergeWith(anime) ?: anime))
+        val removals = lib.collectionRemovals.mapValues { it.value.toMutableMap() }.toMutableMap()
+        var added = false
+        val nextCols = lib.collections.map { col ->
+            if (col.id != collectionId) col
+            else if (alId in col.items) {
+                removals.getOrPut(collectionId) { mutableMapOf() }[alId] = now
+                col.copy(
+                    items = col.items.filterNot { it == alId },
+                    updatedAt = now,
+                    itemUpdatedAt = col.itemUpdatedAt - alId
+                )
+            } else {
+                added = true
+                removals[collectionId]?.remove(alId)
+                col.copy(
+                    items = listOf(alId) + col.items,
+                    updatedAt = now,
+                    itemUpdatedAt = col.itemUpdatedAt + (alId to now)
+                )
+            }
+        }
+        val next = lib.copy(collections = nextCols, catalog = nextCatalog, collectionRemovals = removals)
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+        if (added) refreshLatestEpisodes()
+    }
+
+    fun createCollection(name: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return
+        val lib = _ui.value.library
+        val id = slugify(trimmed, "col", lib.collections.map { it.id }.toSet())
+        val next = lib.copy(collections = lib.collections + AnimeCollection(id, trimmed, updatedAt = nowUnix()))
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    fun renameCollection(colId: String, newName: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        val lib = _ui.value.library
+        val next = lib.copy(collections = lib.collections.map {
+            if (it.id == colId) it.copy(name = trimmed, updatedAt = nowUnix()) else it
+        })
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    fun deleteCollection(colId: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val now = nowUnix()
+        val lib = _ui.value.library
+        val next = lib.copy(
+            collections = lib.collections.filterNot { it.id == colId },
+            deletedCollectionIds = lib.deletedCollectionIds + (colId to now)
+        )
+        store.saveLibrary(prof.id, next)
+        _ui.update { it.copy(library = next) }
+        scheduleDebouncedSync()
+    }
+
+    // --- Episode Range Parser (matches history.rs::resolve_episode_selection) ---
+    fun resolveEpisodeSelection(spec: String, available: List<String>): List<String> {
+        if (available.isEmpty()) return emptyList()
+        val out = linkedSetOf<String>()
+        for (rawTok in spec.trim().split(Regex("""[\s,]+"""))) {
+            val tok = rawTok.trim()
+            if (tok.isBlank()) continue
+            fun mapSpecial(v: String): String = when (v) {
+                "0" -> available.first()
+                "-1" -> available.last()
+                else -> v
+            }
+            if (tok == "-1") {
+                out.add(available.last())
+                continue
+            }
+            val dashIdx = tok.indexOf('-', startIndex = 1)
+            if (dashIdx > 0) {
+                val startEp = mapSpecial(tok.substring(0, dashIdx))
+                val endEp = mapSpecial(tok.substring(dashIdx + 1))
+                val sIdx = available.indexOf(startEp)
+                val eIdx = available.indexOf(endEp)
+                if (sIdx >= 0 && eIdx >= 0) {
+                    val lo = minOf(sIdx, eIdx)
+                    val hi = maxOf(sIdx, eIdx)
+                    for (i in lo..hi) out.add(available[i])
+                }
+            } else {
+                val ep = mapSpecial(tok)
+                if (ep in available) out.add(ep)
+            }
+        }
+        return out.toList()
+    }
+
+    // --- Playback (Online + Offline + Fast Subtitle + Background Hot-Attach + AniSkip) ---
+    fun playContinueWatching(entry: WatchHistoryEntry) {
+        val anime = _ui.value.library.catalog[entry.anilistId]
+            ?: AnimeSearchResult("${entry.anilistId}::", entry.anilistId, title = entry.title)
+        if (entry.resume != null) {
+            playEpisode(anime, entry.epNo)
+        } else {
+            // Finished this ep -> open next episode if available
+            viewModelScope.launch(Dispatchers.IO) {
+                var resolved = anime
+                if (resolved.miruroId.isBlank()) {
+                    val found = runCatching { MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false) }.getOrNull()
+                    found?.firstOrNull { it.anilistId == entry.anilistId }?.let { resolved = resolved.mergeWith(it) }
+                }
+                val eps = if (resolved.miruroId.isNotBlank()) {
+                    runCatching { MiruroClient.fetchEpisodes(_ui.value.settings.miruroBase, resolved.miruroId) }.getOrDefault(emptyList())
+                } else emptyList()
+                val idx = eps.indexOf(entry.epNo)
+                val nextEp = if (idx >= 0 && idx < eps.lastIndex) eps[idx + 1] else entry.epNo
+                playEpisode(resolved, nextEp, eps)
+            }
+        }
+    }
+
+    fun playOfflineDownload(saved: SavedDownload) {
+        val anime = _ui.value.library.catalog[saved.anilistId]
+            ?: AnimeSearchResult(saved.animeId.ifBlank { "${saved.anilistId}::${saved.malId}" }, saved.anilistId, malId = saved.malId, title = saved.title, coverUrl = saved.coverUrl)
+        val prof = _ui.value.activeProfile
+        val resume = prof?.let { store.loadResumeFor(it.id, anime.anilistId, saved.episode) }
+        val cand = StreamCandidate(
+            quality = "Offline",
+            server = "Saved on Device",
+            videoUrl = saved.videoPath,
+            audioUrl = saved.audioPath.orEmpty(),
+            isHls = false,
+            skipTimes = saved.skipTimes
+        )
+        val resolvedSub = if (!saved.subtitlePath.isNullOrBlank() && File(saved.subtitlePath).exists()) {
+            ResolvedSubtitle.LocalExternalArabic(saved.subtitlePath, "Offline AR")
+        } else ResolvedSubtitle.None
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val cues = SubtitleEngine.loadCuesForResolved(resolvedSub)
+            val skipSegs = MiruroClient.parseSkipSegments(saved.skipTimes)
+            if (prof != null && anime.anilistId.isNotBlank()) {
+                store.updateHistory(prof.id, anime.anilistId, saved.episode, anime.title)
+                _ui.update { it.copy(history = store.loadHistory(prof.id)) }
+                scheduleDebouncedSync()
+            }
+            val session = PlaybackSession(
+                anime = anime,
+                episode = saved.episode,
+                allEpisodes = listOf(saved.episode),
+                mode = _ui.value.settings.mode,
+                candidates = listOf(cand),
+                selectedIndex = 0,
+                resolvedSubtitle = resolvedSub,
+                subtitleCues = cues,
+                skipSegments = skipSegs,
+                isOffline = true,
+                initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
+                subDelayMs = if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
+            )
+            _ui.update { it.copy(activeSession = session, currentTab = NavTab.NowPlaying) }
+        }
+    }
+
+    fun playEpisode(anime: AnimeSearchResult, epNo: String, knownEpisodes: List<String> = emptyList()) {
+        // Check offline saved copy first!
+        val saved = downloadManager.findSavedEpisode(anime.anilistId, anime.title, epNo)
+        if (saved != null) {
+            playOfflineDownload(saved)
+            return
+        }
+
+        subtitleBgJob?.cancel()
+        val settings = _ui.value.settings
+        val prof = _ui.value.activeProfile
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(busyMessage = "Loading ${anime.title} Ep $epNo...") }
+            try {
+                var resolved = anime
+                if (resolved.miruroId.isBlank()) {
+                    val found = MiruroClient.search(settings.miruroBase, resolved.title, false)
+                    val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
+                        ?: throw IllegalStateException("Show not found on Miruro")
+                    resolved = resolved.mergeWith(match)
+                }
+                upsertCatalog(resolved)
+
+                val allEps = knownEpisodes.ifEmpty {
+                    _ui.value.detailsEpisodes.takeIf { _ui.value.detailsAnime?.anilistId == resolved.anilistId && it.isNotEmpty() }
+                        ?: runCatching { MiruroClient.fetchEpisodes(settings.miruroBase, resolved.miruroId) }.getOrDefault(listOf(epNo))
+                }
+                val (candidates, skipStr) = MiruroClient.fetchStreams(settings.miruroBase, resolved.miruroId, epNo, settings.mode)
+                if (candidates.isEmpty()) throw IllegalStateException("No streams found for Episode $epNo")
+
+                val chosenIdx = MiruroClient.selectQualityIndex(candidates, settings.quality)
+                val chosen = candidates[chosenIdx]
+
+                // Update watch history immediately
+                if (prof != null && resolved.anilistId.isNotBlank()) {
+                    store.updateHistory(prof.id, resolved.anilistId, epNo, resolved.title)
+                    _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                    scheduleDebouncedSync()
+                }
+
+                val resume = prof?.let { store.loadResumeFor(it.id, resolved.anilistId, epNo) }
+                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, settings.mode, chosen, settings)
+                val initialCues = SubtitleEngine.loadCuesForResolved(fastSub, chosen.referer, chosen.origin)
+                val initialSkips = MiruroClient.parseSkipSegments(skipStr)
+
+                val session = PlaybackSession(
+                    anime = resolved,
+                    episode = epNo,
+                    allEpisodes = allEps,
+                    mode = settings.mode,
+                    candidates = candidates,
+                    selectedIndex = chosenIdx,
+                    resolvedSubtitle = fastSub,
+                    subtitleCues = initialCues,
+                    subtitleLoading = needsBg,
+                    skipSegments = initialSkips,
+                    isOffline = false,
+                    initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
+                    subDelayMs = if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
+                )
+                _ui.update { it.copy(activeSession = session, currentTab = NavTab.NowPlaying, busyMessage = null) }
+
+                // Background AniSkip v2 enrichment
+                if (resolved.malId.isNotBlank()) {
+                    launch {
+                        val aniSkip = ExternalApis.fetchAniSkipSegments(resolved.malId, epNo)
+                        if (aniSkip.isNotEmpty()) {
+                            _ui.update { cur ->
+                                val s = cur.activeSession ?: return@update cur
+                                if (s.anime.anilistId != resolved.anilistId || s.episode != epNo) return@update cur
+                                val merged = s.skipSegments.toMutableList()
+                                for (seg in aniSkip) {
+                                    val existingOp = merged.indexOfFirst { it.kind == "op" }
+                                    if (seg.kind == "op" && existingOp >= 0 && (merged[existingOp].endSecs - merged[existingOp].startSecs) < 45.0 && (seg.endSecs - seg.startSecs) in 60.0..135.0) {
+                                        merged[existingOp] = seg
+                                    } else if (merged.none { it.kind == seg.kind }) {
+                                        merged.add(seg)
+                                    }
+                                }
+                                cur.copy(activeSession = s.copy(skipSegments = merged))
+                            }
+                        }
+                    }
+                }
+
+                // Background full Arabic subtitle fetch/auto-sync/GTX translation & hot-attach!
+                if (needsBg) {
+                    subtitleBgJob = launch {
+                        val fullSub = SubtitleEngine.resolveFull(store, resolved.title, epNo, settings.mode, chosen, candidates, settings)
+                        val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
+                        _ui.update { cur ->
+                            val s = cur.activeSession ?: return@update cur
+                            if (s.anime.anilistId != resolved.anilistId || s.episode != epNo) return@update cur
+                            cur.copy(activeSession = s.copy(resolvedSubtitle = fullSub, subtitleCues = fullCues, subtitleLoading = false))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.update { it.copy(busyMessage = null) }
+                showError(e.message ?: "Playback failed")
+            }
+        }
+    }
+
+    fun selectStreamCandidate(index: Int) {
+        val s = _ui.value.activeSession ?: return
+        if (index !in s.candidates.indices) return
+        val cand = s.candidates[index]
+        _ui.update { it.copy(activeSession = s.copy(selectedIndex = index, subtitleLoading = true)) }
+        subtitleBgJob?.cancel()
+        subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
+            val fullSub = SubtitleEngine.resolveFull(store, s.anime.title, s.episode, s.mode, cand, s.candidates, _ui.value.settings)
+            val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
+            _ui.update { cur ->
+                val active = cur.activeSession ?: return@update cur
+                cur.copy(activeSession = active.copy(resolvedSubtitle = fullSub, subtitleCues = cues, subtitleLoading = false))
+            }
+        }
+    }
+
+    fun switchSessionEpisode(delta: Int) {
+        val s = _ui.value.activeSession ?: return
+        val idx = s.allEpisodes.indexOf(s.episode)
+        val target = s.allEpisodes.getOrNull(idx + delta) ?: return
+        playEpisode(s.anime, target, s.allEpisodes)
+    }
+
+    fun adjustSubDelay(deltaMs: Long) {
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(subDelayMs = (s.subDelayMs + deltaMs).coerceIn(-30_000L, 30_000L)))
+        }
+    }
+
+    fun resetSubDelay() {
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(subDelayMs = 0L))
+        }
+    }
+
+    fun toggleCaptions() {
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(captionsVisible = !s.captionsVisible))
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(playbackSpeed = speed))
+        }
+    }
+
+    fun dismissMiniPlayer() {
+        _ui.update { it.copy(activeSession = null, isPlayerFullscreen = false) }
+    }
+
+    fun onSaveResumePosition(posSecs: Double, durSecs: Double, ended: Boolean) {
+        val prof = _ui.value.activeProfile ?: return
+        val s = _ui.value.activeSession ?: return
+        if (s.anime.anilistId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (ended) {
+                store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
+                // Auto-hide if it was the final episode
+                val isFinal = s.allEpisodes.lastOrNull() == s.episode
+                if (isFinal) {
+                    val entry = store.loadHistory(prof.id).firstOrNull { it.anilistId == s.anime.anilistId }
+                    if (entry != null) store.hideFromContinueWatching(prof.id, entry)
+                }
+            } else {
+                store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, posSecs, durSecs)
+            }
+            _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+            scheduleDebouncedSync()
+        }
+    }
+
+    // --- Pre-Download Quality & Size Preview Modal ---
+    fun openDownloadQualityModal(anime: AnimeSearchResult, episodes: List<String>) {
+        if (episodes.isEmpty()) return
+        _ui.update {
+            it.copy(
+                downloadModal = DownloadQualityModalState(
+                    anime = anime,
+                    episodes = episodes,
+                    probing = true,
+                    selectedQualityPref = _ui.value.settings.quality
+                )
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var resolved = anime
+                if (resolved.miruroId.isBlank()) {
+                    val found = MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false)
+                    val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
+                        ?: throw IllegalStateException("Show not found on Miruro")
+                    resolved = resolved.mergeWith(match)
+                }
+                val probeEp = episodes.first()
+                val (cands, _) = MiruroClient.fetchStreams(_ui.value.settings.miruroBase, resolved.miruroId, probeEp, _ui.value.settings.mode)
+                val defIdx = MiruroClient.selectQualityIndex(cands, _ui.value.settings.quality)
+                _ui.update { cur ->
+                    val m = cur.downloadModal ?: return@update cur
+                    cur.copy(downloadModal = m.copy(anime = resolved, probing = false, candidates = cands, selectedCandidateIndex = defIdx))
+                }
+                // Asynchronously estimate full episode size per candidate!
+                cands.forEachIndexed { idx, cand ->
+                    launch {
+                        val bytes = runCatching { downloadManager.estimateCandidateTotalBytes(cand) }.getOrDefault(0L)
+                        if (bytes > 0L) {
+                            _ui.update { cur ->
+                                val m = cur.downloadModal ?: return@update cur
+                                cur.copy(downloadModal = m.copy(estimatedSizes = m.estimatedSizes + (idx to bytes)))
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.update { cur ->
+                    val m = cur.downloadModal ?: return@update cur
+                    cur.copy(downloadModal = m.copy(probing = false, error = e.message ?: "Failed to probe streams"))
+                }
+            }
+        }
+    }
+
+    fun selectDownloadCandidate(idx: Int) {
+        _ui.update { cur ->
+            val m = cur.downloadModal ?: return@update cur
+            cur.copy(downloadModal = m.copy(selectedCandidateIndex = idx))
+        }
+    }
+
+    fun selectDownloadQualityPref(q: String) {
+        _ui.update { cur ->
+            val m = cur.downloadModal ?: return@update cur
+            cur.copy(downloadModal = m.copy(selectedQualityPref = q))
+        }
+    }
+
+    fun closeDownloadModal() = _ui.update { it.copy(downloadModal = null) }
+
+    fun confirmStartDownloads() {
+        val m = _ui.value.downloadModal ?: return
+        val settings = _ui.value.settings
+        _ui.update { it.copy(downloadModal = null) }
+        if (m.episodes.size == 1) {
+            val cand = m.candidates.getOrNull(m.selectedCandidateIndex)
+            val est = m.estimatedSizes[m.selectedCandidateIndex] ?: 0L
+            downloadManager.enqueue(m.anime, m.episodes.first(), cand?.quality ?: m.selectedQualityPref, settings, cand, est)
+        } else {
+            val matchedIdx = MiruroClient.selectQualityIndex(m.candidates, m.selectedQualityPref)
+            val est = m.estimatedSizes[matchedIdx] ?: 0L
+            for (ep in m.episodes) {
+                downloadManager.enqueue(m.anime, ep, m.selectedQualityPref, settings, null, est)
+            }
+        }
+        showInfo("Queued ${m.episodes.size} episode(s) for download")
+    }
+
+    fun resumeOrRetryDownload(job: DownloadJob) {
+        val anime = _ui.value.library.catalog[job.anilistId]
+            ?: AnimeSearchResult(job.animeId, job.anilistId, malId = job.malId, title = job.title, format = job.format)
+        downloadManager.resume(job.id, anime, _ui.value.settings)
+    }
+
+    // --- Release Countdown / Schedule ---
+    fun lookupSchedule(query: String) {
+        val q = query.trim()
+        _ui.update { it.copy(scheduleQuery = query) }
+        if (q.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(scheduleLoading = true) }
+            try {
+                val res = ExternalApis.fetchAnimeSchedule(q)
+                _ui.update { it.copy(scheduleResults = res, scheduleLoading = false) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(scheduleLoading = false) }
+                showError(e.message ?: "Schedule lookup failed")
+            }
+        }
+    }
+
+    // --- Profile Avatars & Admin User Management ---
+    fun updateAvatarFromUri(targetProfileId: String, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read selected photo")
+                val encoded = SyncBackend.encodeAvatarImage(bytes)
+                setProfileAvatar(targetProfileId, encoded)
+            } catch (e: Exception) {
+                showError(e.message ?: "Avatar upload failed")
+            }
+        }
+    }
+
+    fun setProfileAvatar(targetProfileId: String, avatarValue: String?) {
+        val active = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val syncUrl = _ui.value.syncServerUrl
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val accounts = store.loadAccounts().map { acc ->
+                    if (acc.id == targetProfileId) acc.copy(avatar = avatarValue, updatedAt = nowUnix()) else acc
+                }
+                store.saveAccounts(accounts)
+                if (syncUrl.isNotBlank()) {
+                    if (targetProfileId == active.id) {
+                        SyncBackend.updateAvatarRemote(syncUrl, active.id, pinHash, avatarValue)
+                    } else if (active.isAdmin) {
+                        SyncBackend.pushAdminAccounts(syncUrl, pinHash, accounts)
+                    }
+                }
+                val updatedPubs = accounts.map { PublicProfile.fromAccount(it) }
+                _ui.update { cur ->
+                    cur.copy(
+                        localAccounts = accounts,
+                        profiles = updatedPubs,
+                        activeProfile = if (cur.activeProfile?.id == targetProfileId) {
+                            cur.activeProfile.copy(avatar = avatarValue)
+                        } else cur.activeProfile
+                    )
+                }
+                showInfo("Profile photo updated")
+            } catch (e: Exception) {
+                showError(e.message ?: "Failed to update avatar")
+            }
+        }
+    }
+
+    fun adminAddUser(name: String, pin: String, avatar: String?) {
+        val active = _ui.value.activeProfile ?: return
+        if (!active.isAdmin) return
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) {
+            showError("Name cannot be empty")
+            return
+        }
+        if (!isValidPin(pin)) {
+            showError("PIN must be 4 digits")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = store.loadAccounts().toMutableList()
+            val id = uniqueProfileId(trimmed, current.map { it.id }.toSet())
+            current.add(
+                AccountProfile(
+                    id = id,
+                    name = trimmed,
+                    isAdmin = false,
+                    pinHash = hashPin(id, pin),
+                    usingDefaultPin = false,
+                    avatar = avatar,
+                    updatedAt = nowUnix()
+                )
+            )
+            persistAndPushAdminAccounts(current, "User \"$trimmed\" added")
+        }
+    }
+
+    fun adminRenameUser(userId: String, newName: String) {
+        val active = _ui.value.activeProfile ?: return
+        if (!active.isAdmin || newName.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = store.loadAccounts().map {
+                if (it.id == userId) it.copy(name = newName.trim(), updatedAt = nowUnix()) else it
+            }
+            persistAndPushAdminAccounts(current, "User renamed")
+        }
+    }
+
+    fun adminSetUserPin(userId: String, newPin: String) {
+        val active = _ui.value.activeProfile ?: return
+        if (!active.isAdmin) return
+        if (!isValidPin(newPin)) {
+            showError("PIN must be 4 digits")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val newHash = hashPin(userId, newPin)
+            val current = store.loadAccounts().map {
+                if (it.id == userId) it.copy(pinHash = newHash, usingDefaultPin = false, updatedAt = nowUnix()) else it
+            }
+            // Note: Worker checks currentAdmin.pin_hash against EXISTING admin PIN before saving!
+            val oldAdminPinHash = _ui.value.activePinHash
+            store.saveAccounts(current)
+            val url = _ui.value.syncServerUrl
+            if (url.isNotBlank()) {
+                try {
+                    SyncBackend.pushAdminAccounts(url, oldAdminPinHash, current)
+                } catch (e: Exception) {
+                    showError("Saved locally, server sync failed: ${e.message}")
+                    return@launch
+                }
+            }
+            _ui.update { cur ->
+                cur.copy(
+                    localAccounts = current,
+                    profiles = current.map { PublicProfile.fromAccount(it) },
+                    activePinHash = if (userId == active.id) newHash else cur.activePinHash,
+                    activeProfile = if (userId == active.id) cur.activeProfile?.copy(usingDefaultPin = false) else cur.activeProfile
+                )
+            }
+            showInfo("PIN updated")
+        }
+    }
+
+    fun adminDeleteUser(userId: String) {
+        val active = _ui.value.activeProfile ?: return
+        if (!active.isAdmin || userId == ADMIN_USER_ID) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = store.loadAccounts().filterNot { it.id == userId }
+            persistAndPushAdminAccounts(current, "User deleted")
+        }
+    }
+
+    fun adminPushUsersToServer() {
+        val active = _ui.value.activeProfile ?: return
+        if (!active.isAdmin) return
+        viewModelScope.launch(Dispatchers.IO) {
+            persistAndPushAdminAccounts(store.loadAccounts(), "Users pushed to cloud server")
+        }
+    }
+
+    private fun persistAndPushAdminAccounts(accounts: List<AccountProfile>, successMsg: String) {
+        store.saveAccounts(accounts)
+        val url = _ui.value.syncServerUrl
+        if (url.isNotBlank()) {
+            try {
+                SyncBackend.pushAdminAccounts(url, _ui.value.activePinHash, accounts)
+            } catch (e: Exception) {
+                showError("Saved locally, cloud push failed: ${e.message}")
+                _ui.update { it.copy(localAccounts = accounts, profiles = accounts.map { a -> PublicProfile.fromAccount(a) }) }
+                return
+            }
+        }
+        val activeId = _ui.value.activeProfile?.id
+        _ui.update { cur ->
+            val pubs = accounts.map { PublicProfile.fromAccount(it) }
+            cur.copy(
+                localAccounts = accounts,
+                profiles = pubs,
+                activeProfile = pubs.firstOrNull { it.id == activeId } ?: cur.activeProfile
+            )
+        }
+        showInfo(successMsg)
+    }
+
+    // --- Offline Local Subtitle File Translator ---
+    fun translateLocalSubtitleUri(uri: Uri, originalName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(translatorBusy = true, translatorResultPath = null) }
+            try {
+                val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not open subtitle file")
+                val rawText = SubtitleEngine.decodeSubtitleBytes(bytes)
+                val ext = originalName.substringAfterLast('.', "").lowercase().takeIf { it in setOf("srt", "vtt", "ass") }
+                    ?: SubtitleEngine.detectSubFormat(rawText, originalName)
+                val translated = SubtitleEngine.translateSubtitleContent(rawText, ext, "ar")
+                val stem = originalName.substringBeforeLast('.').ifBlank { "subtitle" }
+                val outDir = File(store.downloadsDir, "Translated-Subtitles").apply { mkdirs() }
+                val outFile = File(outDir, "$stem.ar.$ext")
+                store.writeAtomic(outFile, translated)
+                _ui.update { it.copy(translatorBusy = false, translatorResultPath = outFile.absolutePath) }
+                showInfo("Saved Arabic subtitle: ${outFile.name}")
+            } catch (e: Exception) {
+                _ui.update { it.copy(translatorBusy = false) }
+                showError("Translation failed: ${e.message}")
+            }
+        }
+    }
+}

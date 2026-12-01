@@ -9,3 +9,12 @@ windows/bundle/bin/*.exe
 windows/bundle/bin/*.dll
 .DS_Store
 Thumbs.db
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.jks
+android/*.keystore
+android/*.apk
+android/.idea/
+android/*.iml

@@ -1,0 +1,643 @@
+package com.anigui.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.anigui.app.data.AnimeSearchResult
+import com.anigui.app.data.DownloadJob
+import com.anigui.app.data.DownloadStatus
+import com.anigui.app.data.FranchiseEntry
+import com.anigui.app.data.SavedDownload
+import com.anigui.app.state.UiState
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DetailsScreen(
+    ui: UiState,
+    activeJobs: List<DownloadJob>,
+    savedDownloads: List<SavedDownload>,
+    onBack: () -> Unit,
+    onSelectFranchise: (FranchiseEntry) -> Unit,
+    onPlayEpisode: (AnimeSearchResult, String) -> Unit,
+    onDownloadEpisodes: (AnimeSearchResult, List<String>) -> Unit,
+    onSetStatusList: (AnimeSearchResult, String?) -> Unit,
+    onToggleCollection: (AnimeSearchResult, String) -> Unit,
+    onResolveRange: (String, List<String>) -> List<String>
+) {
+    val s = LocalStrings.current
+    val anime = ui.detailsAnime
+    if (anime == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AniColors.BgCanvas),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(s.noResults, color = AniColors.TextSecondary)
+        }
+        return
+    }
+
+    val historyEntry = ui.history.firstOrNull { it.anilistId == anime.anilistId }
+    val episodes = ui.detailsEpisodes
+    val activeStatus = ui.library.statusListFor(anime.anilistId)
+    val activeColIds = ui.library.collectionsFor(anime.anilistId).map { it.id }.toSet()
+
+    // Determine primary CTA episode (Resume / Play Next / Play Ep 1)
+    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, s) {
+        when {
+            historyEntry?.resume != null -> historyEntry.epNo to "${s.resumeEp} ${historyEntry.epNo} (${historyEntry.resume.posStr})"
+            historyEntry != null && episodes.isNotEmpty() -> {
+                val idx = episodes.indexOf(historyEntry.epNo)
+                val next = if (idx >= 0 && idx < episodes.lastIndex) episodes[idx + 1] else historyEntry.epNo
+                next to "${s.playNext} (${s.episodeShort} $next)"
+            }
+            episodes.isNotEmpty() -> episodes.first() to "${s.playEp} ${episodes.first()}"
+            else -> "1" to "${s.playEp} 1"
+        }
+    }
+    val latestEp = episodes.lastOrNull()
+
+    var showFranchiseMenu by remember(anime.anilistId) { mutableStateOf(false) }
+    var expandSynopsis by remember(anime.anilistId) { mutableStateOf(false) }
+    var showBatchDrawer by remember(anime.anilistId) { mutableStateOf(false) }
+    var batchSpec by remember(anime.anilistId) { mutableStateOf("") }
+    var selectMode by remember(anime.anilistId) { mutableStateOf(false) }
+    var selectedEps by remember(anime.anilistId) { mutableStateOf<Set<String>>(emptySet()) }
+    var epFilter by remember(anime.anilistId) { mutableStateOf("") }
+    var pageIndex by remember(anime.anilistId, episodes.size) {
+        val lastIdx = historyEntry?.let { episodes.indexOf(it.epNo) }?.takeIf { it >= 0 } ?: 0
+        mutableIntStateOf(lastIdx / 100)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AniColors.BgCanvas)
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Top Back & Format Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onBack)
+                    .padding(end = 8.dp, top = 4.dp, bottom = 4.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = AniColors.TextPrimary)
+                Spacer(Modifier.width(6.dp))
+                Text(s.back, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+            }
+            if (anime.format.isNotBlank()) {
+                StatusPill(anime.format, AniColors.Accent)
+            }
+        }
+
+        // Cinematic Hero Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(AniColors.HeroBg, RoundedCornerShape(12.dp))
+                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                PosterCard(
+                    coverUrl = anime.coverUrl,
+                    title = anime.title,
+                    bottomProgress = historyEntry?.resume?.fraction(),
+                    modifier = Modifier.width(114.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                    if (anime.romajiTitle.isNotBlank() && !anime.romajiTitle.equals(anime.title, ignoreCase = true)) {
+                        Text(anime.romajiTitle, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        anime.averageScore?.let {
+                            Text("$it${s.matchScore}", color = AniColors.NetflixGreen, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        }
+                        anime.seasonYear?.let { Text("$it", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
+                        if (anime.format.isNotBlank()) Text(anime.format, color = AniColors.TextSecondary, fontSize = 12.5.sp)
+                        val count = episodes.size.takeIf { it > 0 } ?: anime.episodesCount
+                        count?.let { Text("$it ${s.episodes}", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
+                    }
+                    if (anime.genres.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            anime.genres.take(5).forEach { g ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(AniColors.BgElevated)
+                                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(g, color = AniColors.TextSecondary, fontSize = 10.5.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Chronological Franchise Season / Movie Selector
+            if (ui.detailsFranchise.size > 1) {
+                val curIdx = ui.detailsFranchise.indexOfFirst { it.anilistId == anime.anilistId }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AniColors.BgElevated)
+                        .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(10.dp))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showFranchiseMenu = !showFranchiseMenu }
+                            .padding(11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${s.seasonsMovies} (${if (curIdx >= 0) "${curIdx + 1}/${ui.detailsFranchise.size}" else ui.detailsFranchise.size})",
+                                color = AniColors.AccentHover,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                "${s.currentlyViewing}: ${anime.title}",
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            if (showFranchiseMenu) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            null,
+                            tint = AniColors.TextPrimary
+                        )
+                    }
+                    if (showFranchiseMenu) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ui.detailsFranchise.forEachIndexed { idx, entry ->
+                                val isCur = entry.anilistId == anime.anilistId
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isCur) AniColors.AccentSubtle else AniColors.BgSurface)
+                                        .border(1.dp, if (isCur) AniColors.Accent else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            showFranchiseMenu = false
+                                            if (!isCur) onSelectFranchise(entry)
+                                        }
+                                        .padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text("${idx + 1}.", color = AniColors.TextMuted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(entry.title, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val m = listOfNotNull(
+                                            entry.format.takeIf { it.isNotBlank() },
+                                            entry.seasonYear?.toString(),
+                                            entry.episodesCount?.let { "$it ${s.episodeShort}" }
+                                        ).joinToString(" · ")
+                                        Text(m, color = AniColors.TextSecondary, fontSize = 11.sp)
+                                    }
+                                    if (isCur) StatusPill(s.viewing, AniColors.Accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Primary CTA Bar
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onPlayEpisode(anime, primaryEp) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(primaryLabel, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { onDownloadEpisodes(anime, listOf(primaryEp)) }
+                ) {
+                    Icon(Icons.Default.Download, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp))
+                }
+            }
+            if (latestEp != null && latestEp != primaryEp) {
+                OutlinedButton(
+                    onClick = { onPlayEpisode(anime, latestEp) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("${s.latest} (${s.episodeShort} $latestEp)", color = AniColors.TextPrimary)
+                }
+            }
+
+            // Expandable Synopsis
+            if (anime.description.isNotBlank()) {
+                val long = anime.description.length > 260
+                val shown = if (!long || expandSynopsis) anime.description else anime.description.take(260) + "..."
+                Text(shown, color = AniColors.TextSecondary, fontSize = 13.sp, lineHeight = 19.sp)
+                if (long) {
+                    Text(
+                        if (expandSynopsis) s.showLess else s.readMore,
+                        color = AniColors.AccentHover,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.clickable { expandSynopsis = !expandSynopsis }
+                    )
+                }
+            }
+
+            // Status Lists Shelf (mutually exclusive)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(s.statusList, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (sl in ui.library.statusLists) {
+                        val active = activeStatus?.id == sl.id
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) AniColors.NetflixRed else AniColors.BgElevated)
+                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .clickable { onSetStatusList(anime, if (active) null else sl.id) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(sl.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            // Collections Shelf (multi-select)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(s.collections, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (col in ui.library.collections) {
+                        val active = col.id in activeColIds
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) AniColors.BadgeArabic.copy(alpha = 0.25f) else AniColors.BgElevated)
+                                .border(1.dp, if (active) AniColors.BadgeArabic else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .clickable { onToggleCollection(anime, col.id) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                col.name,
+                                color = if (active) AniColors.BadgeArabic else AniColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Episodes Section
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(AniColors.SectionBg, RoundedCornerShape(12.dp))
+                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(s.episodes, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                    StatusPill("${episodes.size}", AniColors.Accent)
+                }
+                if (ui.detailsLoadingEpisodes) {
+                    CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            // Action toolbar: Batch/Range, Download Season, Select Multiple
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(onClick = { showBatchDrawer = !showBatchDrawer }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text(s.batchRange, color = AniColors.TextPrimary, fontSize = 12.sp)
+                }
+                if (episodes.isNotEmpty()) {
+                    OutlinedButton(onClick = { onDownloadEpisodes(anime, episodes) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                        Text(s.downloadSeason, color = AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            selectMode = !selectMode
+                            if (!selectMode) selectedEps = emptySet()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(s.selectMultiple, color = if (selectMode) AniColors.AccentHover else AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // Collapsible Batch / Range Drawer
+            if (showBatchDrawer) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AniColors.BgSurface, RoundedCornerShape(8.dp))
+                        .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = batchSpec,
+                        onValueChange = { batchSpec = it },
+                        placeholder = { Text(s.rangeHint, color = AniColors.TextMuted) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val resolved = onResolveRange(batchSpec, episodes)
+                                if (resolved.isNotEmpty()) onPlayEpisode(anime, resolved.first())
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(s.playRange, fontSize = 12.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                val resolved = onResolveRange(batchSpec, episodes)
+                                if (resolved.isNotEmpty()) onDownloadEpisodes(anime, resolved)
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(s.downloadRange, color = AniColors.TextPrimary, fontSize = 12.sp) }
+                    }
+                }
+            }
+
+            // Multi-select Download Bar
+            if (selectMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AniColors.AccentSubtle, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            s.selectAll,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { selectedEps = episodes.toSet() }
+                        )
+                        Text(
+                            s.clear,
+                            color = AniColors.TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { selectedEps = emptySet() }
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val list = episodes.filter { it in selectedEps }
+                            if (list.isNotEmpty()) {
+                                onDownloadEpisodes(anime, list)
+                                selectMode = false
+                                selectedEps = emptySet()
+                            }
+                        },
+                        enabled = selectedEps.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("${s.downloadSelected} (${selectedEps.size})", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // Filter Ep #
+            if (episodes.size > 12) {
+                OutlinedTextField(
+                    value = epFilter,
+                    onValueChange = { epFilter = it },
+                    placeholder = { Text(s.filterEpHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = aniTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // Pagination tabs for >100 episodes
+            val filteredEps = if (epFilter.isBlank()) episodes else episodes.filter { it.contains(epFilter.trim(), ignoreCase = true) }
+            val pageCount = ((filteredEps.size - 1) / 100) + 1
+            val safePage = pageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            if (pageCount > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (p in 0 until pageCount) {
+                        val start = p * 100 + 1
+                        val end = minOf((p + 1) * 100, filteredEps.size)
+                        val active = p == safePage
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) AniColors.NetflixRed else AniColors.BgElevated)
+                                .clickable { pageIndex = p }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text("$start–$end", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            val pageSlice = filteredEps.drop(safePage * 100).take(100)
+            val epRows = pageSlice.chunked(3)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (row in epRows) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (ep in row) {
+                            val isSaved = savedDownloads.any { it.anilistId == anime.anilistId && it.episode == ep }
+                            val isDownloading = activeJobs.any {
+                                it.anilistId == anime.anilistId && it.episode == ep &&
+                                    (it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued)
+                            }
+                            val isResumed = historyEntry?.epNo == ep && historyEntry.resume != null
+                            val isSelected = ep in selectedEps
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(64.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSelected) AniColors.AccentSubtle else AniColors.TileBg)
+                                    .border(
+                                        1.dp,
+                                        when {
+                                            isSelected -> AniColors.Accent
+                                            isSaved -> AniColors.BadgeArabic.copy(alpha = 0.55f)
+                                            else -> AniColors.BorderSubtle
+                                        },
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        if (selectMode) {
+                                            selectedEps = if (isSelected) selectedEps - ep else selectedEps + ep
+                                        } else {
+                                            onPlayEpisode(anime, ep)
+                                        }
+                                    }
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("${s.episodeShort} $ep", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        if (!selectMode) {
+                                            Icon(
+                                                if (isSaved) Icons.Default.CheckCircle else Icons.Default.Download,
+                                                contentDescription = null,
+                                                tint = if (isSaved) AniColors.BadgeArabic else AniColors.TextMuted,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .clickable { if (!isSaved) onDownloadEpisodes(anime, listOf(ep)) }
+                                            )
+                                        }
+                                    }
+                                    val sub = when {
+                                        isSelected -> "✓"
+                                        isDownloading -> s.downloading
+                                        isSaved -> s.offlineReady
+                                        isResumed -> historyEntry!!.resume!!.posStr
+                                        else -> s.play
+                                    }
+                                    Text(
+                                        sub,
+                                        color = when {
+                                            isSaved -> AniColors.BadgeArabic
+                                            isDownloading -> AniColors.AccentHover
+                                            isResumed -> AniColors.BadgeWarn
+                                            else -> AniColors.TextSecondary
+                                        },
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isResumed) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth()
+                                            .height(3.dp)
+                                            .background(AniColors.TrackBg)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(historyEntry!!.resume!!.fraction().coerceIn(0.05f, 1f))
+                                                .height(3.dp)
+                                                .background(AniColors.NetflixRed)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}

@@ -1,0 +1,846 @@
+package com.anigui.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+const val DEFAULT_SYNC_SERVER_URL = "https://ani-gui-sync.anisuda.workers.dev"
+const val DEFAULT_MIRURO_BASE = "https://miruro.cx"
+const val ADMIN_USER_ID = "keera"
+const val ADMIN_USER_NAME = "Keera"
+const val DEFAULT_ADMIN_PIN = "0000"
+const val PROFILE_SYNC_SCHEMA_V2 = 2
+const val THIRTY_DAYS_SECS = 2_592_000L
+const val ONE_WEEK_SECS = 604_800L
+
+enum class WatchMode(val wire: String) {
+    Sub("Sub"),
+    Dub("Dub");
+
+    companion object {
+        fun fromWire(v: String?): WatchMode =
+            if (v.equals("Dub", ignoreCase = true)) Dub else Sub
+    }
+}
+
+enum class AppLanguage(val wire: String) {
+    English("English"),
+    Arabic("Arabic");
+
+    companion object {
+        fun fromWire(v: String?): AppLanguage =
+            if (v.equals("Arabic", ignoreCase = true) || v.equals("ar", ignoreCase = true)) Arabic else English
+    }
+}
+
+enum class NavTab {
+    Home,
+    Search,
+    Details,
+    Lists,
+    Collections,
+    Downloads,
+    Schedule,
+    Users,
+    Settings,
+    NowPlaying
+}
+
+enum class DiscoveryCategory(val key: String) {
+    Latest("latest"),
+    Trending("trending"),
+    TopRated("topRated")
+}
+
+data class BuiltinAvatar(val id: String, val label: String, val assetPath: String)
+
+val BUILTIN_AVATARS = listOf(
+    BuiltinAvatar("crimson_blade", "Crimson Blade", "avatars/crimson_blade.jpg"),
+    BuiltinAvatar("cyber_runner", "Cyber Runner", "avatars/cyber_runner.jpg"),
+    BuiltinAvatar("kitsune_mask", "Kitsune", "avatars/kitsune_mask.jpg"),
+    BuiltinAvatar("cozy_neko", "Cozy Neko", "avatars/cozy_neko.jpg"),
+    BuiltinAvatar("moonlight_mage", "Moon Mage", "avatars/moonlight_mage.jpg"),
+    BuiltinAvatar("storm_ronin", "Storm Ronin", "avatars/storm_ronin.jpg"),
+    BuiltinAvatar("shadow_shinobi", "Shinobi", "avatars/shadow_shinobi.jpg"),
+    BuiltinAvatar("starlight_rose", "Starlight", "avatars/starlight_rose.jpg"),
+)
+
+data class AppSettings(
+    val miruroBase: String = DEFAULT_MIRURO_BASE,
+    val mode: WatchMode = WatchMode.Sub,
+    val quality: String = "best",
+    val exactMatch: Boolean = false,
+    val skipIntro: Boolean = false,
+    val autoSubSync: Boolean = true,
+    val defaultSubDelaySecs: Double = 0.0,
+    val language: AppLanguage = AppLanguage.English,
+    val subFontSizeSp: Float = 20f
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("miruro_base", miruroBase)
+        put("mode", mode.wire)
+        put("quality", quality)
+        put("exact_match", exactMatch)
+        put("skip_intro", skipIntro)
+        put("auto_sub_sync", autoSubSync)
+        put("default_sub_delay_secs", defaultSubDelaySecs)
+        put("language", language.wire)
+        put("sub_font_size_sp", subFontSizeSp.toDouble())
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): AppSettings = AppSettings(
+            miruroBase = o.optString("miruro_base", DEFAULT_MIRURO_BASE).ifBlank { DEFAULT_MIRURO_BASE },
+            mode = WatchMode.fromWire(o.optString("mode", "Sub")),
+            quality = o.optString("quality", "best").ifBlank { "best" },
+            exactMatch = o.optBoolean("exact_match", false),
+            skipIntro = o.optBoolean("skip_intro", false),
+            autoSubSync = o.optBoolean("auto_sub_sync", true),
+            defaultSubDelaySecs = o.optDouble("default_sub_delay_secs", 0.0),
+            language = AppLanguage.fromWire(o.optString("language", "English")),
+            subFontSizeSp = o.optDouble("sub_font_size_sp", 20.0).toFloat().coerceIn(14f, 34f)
+        )
+    }
+}
+
+data class AccountProfile(
+    val id: String,
+    val name: String,
+    val isAdmin: Boolean,
+    val pinHash: String,
+    val usingDefaultPin: Boolean = false,
+    val avatar: String? = null,
+    val updatedAt: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("is_admin", isAdmin || id == ADMIN_USER_ID)
+        put("pin_hash", pinHash)
+        put("using_default_pin", usingDefaultPin)
+        if (avatar != null) put("avatar", avatar) else put("avatar", JSONObject.NULL)
+        put("updated_at", updatedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): AccountProfile = AccountProfile(
+            id = o.optString("id", ""),
+            name = o.optString("name", o.optString("id", "")),
+            isAdmin = o.optBoolean("is_admin", false) || o.optString("id") == ADMIN_USER_ID,
+            pinHash = o.optString("pin_hash", ""),
+            usingDefaultPin = o.optBoolean("using_default_pin", false),
+            avatar = if (o.isNull("avatar")) null else o.optString("avatar").ifBlank { null },
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+    }
+}
+
+data class PublicProfile(
+    val id: String,
+    val name: String,
+    val isAdmin: Boolean,
+    val usingDefaultPin: Boolean = false,
+    val avatar: String? = null,
+    val updatedAt: Long = 0L
+) {
+    companion object {
+        fun fromJson(o: JSONObject): PublicProfile = PublicProfile(
+            id = o.optString("id", ""),
+            name = o.optString("name", o.optString("id", "")),
+            isAdmin = o.optBoolean("is_admin", false) || o.optString("id") == ADMIN_USER_ID,
+            usingDefaultPin = o.optBoolean("using_default_pin", false),
+            avatar = if (o.isNull("avatar")) null else o.optString("avatar").ifBlank { null },
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+
+        fun fromAccount(a: AccountProfile): PublicProfile = PublicProfile(
+            id = a.id,
+            name = a.name,
+            isAdmin = a.isAdmin || a.id == ADMIN_USER_ID,
+            usingDefaultPin = a.usingDefaultPin,
+            avatar = a.avatar,
+            updatedAt = a.updatedAt
+        )
+    }
+}
+
+data class ProfileSyncBundle(
+    val profileId: String,
+    val schemaVersion: Int = PROFILE_SYNC_SCHEMA_V2,
+    val rev: Long = 0L,
+    val updatedAt: Long = 0L,
+    val libraryJson: String? = null,
+    val aniHsts: String? = null,
+    val cwHiddenJson: String? = null,
+    val resumeFiles: Map<String, String> = emptyMap(),
+    val resumeTombstones: Map<String, Long> = emptyMap()
+) {
+    fun hasAnyData(): Boolean {
+        if (!aniHsts.isNullOrBlank()) return true
+        if (resumeFiles.isNotEmpty() || resumeTombstones.isNotEmpty()) return true
+        if (!cwHiddenJson.isNullOrBlank() && cwHiddenJson.trim() != "{}") return true
+        if (!libraryJson.isNullOrBlank()) {
+            val lib = LibraryState.fromJsonString(libraryJson)
+            if (lib.catalog.isNotEmpty() ||
+                lib.statusLists.any { it.items.isNotEmpty() || !it.isDefault } ||
+                lib.collections.any { it.items.isNotEmpty() || it.id !in DEFAULT_COLLECTION_IDS } ||
+                lib.statusTombstones.isNotEmpty() ||
+                lib.deletedListIds.isNotEmpty() ||
+                lib.deletedCollectionIds.isNotEmpty() ||
+                lib.collectionRemovals.isNotEmpty()
+            ) return true
+        }
+        return false
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("profile_id", profileId)
+        put("schema_version", schemaVersion)
+        put("rev", rev)
+        put("updated_at", updatedAt)
+        put("library_json", libraryJson ?: JSONObject.NULL)
+        put("ani_hsts", aniHsts ?: JSONObject.NULL)
+        put("cw_hidden_json", cwHiddenJson ?: JSONObject.NULL)
+        val rf = JSONObject()
+        resumeFiles.forEach { (k, v) -> rf.put(k, v) }
+        put("resume_files", rf)
+        val rt = JSONObject()
+        resumeTombstones.forEach { (k, v) -> rt.put(k, v) }
+        put("resume_tombstones", rt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): ProfileSyncBundle {
+            val rf = mutableMapOf<String, String>()
+            o.optJSONObject("resume_files")?.let { obj ->
+                obj.keys().forEach { k -> rf[k] = obj.optString(k, "") }
+            }
+            val rt = mutableMapOf<String, Long>()
+            o.optJSONObject("resume_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> rt[k] = obj.optLong(k, 0L) }
+            }
+            return ProfileSyncBundle(
+                profileId = o.optString("profile_id", ""),
+                schemaVersion = o.optInt("schema_version", 1),
+                rev = o.optLong("rev", 0L),
+                updatedAt = o.optLong("updated_at", 0L),
+                libraryJson = if (o.isNull("library_json")) null else o.optString("library_json"),
+                aniHsts = if (o.isNull("ani_hsts")) null else o.optString("ani_hsts"),
+                cwHiddenJson = if (o.isNull("cw_hidden_json")) null else o.optString("cw_hidden_json"),
+                resumeFiles = rf,
+                resumeTombstones = rt
+            )
+        }
+    }
+}
+
+data class ProfileSyncSnapshot(
+    val rev: Long = 0L,
+    val knownResumeFiles: Map<String, Long> = emptyMap(),
+    val resumeTombstones: Map<String, Long> = emptyMap()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("rev", rev)
+        put("known_resume_files", JSONObject().apply { knownResumeFiles.forEach { (k, v) -> put(k, v) } })
+        put("resume_tombstones", JSONObject().apply { resumeTombstones.forEach { (k, v) -> put(k, v) } })
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): ProfileSyncSnapshot {
+            val kr = mutableMapOf<String, Long>()
+            o.optJSONObject("known_resume_files")?.let { obj ->
+                obj.keys().forEach { k -> kr[k] = obj.optLong(k, 0L) }
+            }
+            val rt = mutableMapOf<String, Long>()
+            o.optJSONObject("resume_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> rt[k] = obj.optLong(k, 0L) }
+            }
+            return ProfileSyncSnapshot(
+                rev = o.optLong("rev", 0L),
+                knownResumeFiles = kr,
+                resumeTombstones = rt
+            )
+        }
+    }
+}
+
+data class AnimeSearchResult(
+    val animeId: String,
+    val anilistId: String,
+    val miruroId: String = "",
+    val malId: String = "",
+    val title: String,
+    val englishTitle: String = "",
+    val romajiTitle: String = "",
+    val format: String = "",
+    val coverUrl: String? = null,
+    val bannerUrl: String? = null,
+    val averageScore: Int? = null,
+    val episodesCount: Int? = null,
+    val seasonYear: Int? = null,
+    val genres: List<String> = emptyList(),
+    val description: String = ""
+) {
+    fun mergeWith(other: AnimeSearchResult): AnimeSearchResult = AnimeSearchResult(
+        animeId = if (other.miruroId.isNotBlank() && miruroId.isBlank()) other.animeId else animeId.ifBlank { other.animeId },
+        anilistId = anilistId.ifBlank { other.anilistId },
+        miruroId = miruroId.ifBlank { other.miruroId },
+        malId = malId.ifBlank { other.malId },
+        title = title.ifBlank { other.title },
+        englishTitle = englishTitle.ifBlank { other.englishTitle },
+        romajiTitle = romajiTitle.ifBlank { other.romajiTitle },
+        format = format.ifBlank { other.format },
+        coverUrl = coverUrl?.ifBlank { null } ?: other.coverUrl?.ifBlank { null },
+        bannerUrl = bannerUrl?.ifBlank { null } ?: other.bannerUrl?.ifBlank { null },
+        averageScore = averageScore ?: other.averageScore,
+        episodesCount = episodesCount ?: other.episodesCount,
+        seasonYear = seasonYear ?: other.seasonYear,
+        genres = genres.ifEmpty { other.genres },
+        description = description.ifBlank { other.description }
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("anime_id", animeId)
+        put("anilist_id", anilistId)
+        put("miruro_id", miruroId)
+        put("mal_id", malId)
+        put("title", title)
+        put("english_title", englishTitle)
+        put("romaji_title", romajiTitle)
+        put("format", format)
+        put("cover_url", coverUrl ?: JSONObject.NULL)
+        put("banner_url", bannerUrl ?: JSONObject.NULL)
+        put("average_score", averageScore ?: JSONObject.NULL)
+        put("episodes_count", episodesCount ?: JSONObject.NULL)
+        put("season_year", seasonYear ?: JSONObject.NULL)
+        put("genres", JSONArray(genres))
+        put("description", description)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): AnimeSearchResult {
+            val gArr = o.optJSONArray("genres")
+            val genres = mutableListOf<String>()
+            if (gArr != null) {
+                for (i in 0 until gArr.length()) {
+                    val s = gArr.optString(i, "")
+                    if (s.isNotBlank()) genres.add(s)
+                }
+            }
+            val alId = o.optString("anilist_id", "").removePrefix("al:")
+            val mId = o.optString("miruro_id", "")
+            val mal = o.optString("mal_id", "")
+            val rawId = o.optString("anime_id", "").ifBlank { "$alId:$mId:$mal" }
+            return AnimeSearchResult(
+                animeId = rawId,
+                anilistId = alId.ifBlank { extractAnilistId(rawId) },
+                miruroId = mId.ifBlank { extractMiruroShowId(rawId) },
+                malId = mal.ifBlank { extractMalId(rawId) },
+                title = o.optString("title", ""),
+                englishTitle = o.optString("english_title", ""),
+                romajiTitle = o.optString("romaji_title", ""),
+                format = o.optString("format", ""),
+                coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
+                bannerUrl = if (o.isNull("banner_url")) null else o.optString("banner_url").ifBlank { null },
+                averageScore = if (o.isNull("average_score")) null else o.optInt("average_score"),
+                episodesCount = if (o.isNull("episodes_count")) null else o.optInt("episodes_count"),
+                seasonYear = if (o.isNull("season_year")) null else o.optInt("season_year"),
+                genres = genres,
+                description = o.optString("description", "")
+            )
+        }
+    }
+}
+
+sealed class RawSubtitleRef {
+    data object None : RawSubtitleRef()
+    data class NativeArabic(val url: String) : RawSubtitleRef()
+    data class AutoTranslateEnglish(val url: String) : RawSubtitleRef()
+}
+
+sealed class ResolvedSubtitle {
+    data object None : ResolvedSubtitle()
+    data class RemoteNativeArabic(val url: String) : ResolvedSubtitle()
+    data class LocalExternalArabic(val path: String, val provider: String = "External", val syncNote: String = "") : ResolvedSubtitle()
+    data class LocalAutoTranslatedArabic(val path: String) : ResolvedSubtitle()
+}
+
+data class StreamCandidate(
+    val quality: String,
+    val server: String,
+    val videoUrl: String,
+    val audioUrl: String = "",
+    val referer: String = "",
+    val origin: String = "",
+    val isHls: Boolean = false,
+    val subtitle: RawSubtitleRef = RawSubtitleRef.None,
+    val skipTimes: String = ""
+) {
+    fun qualityRank(): Int {
+        val m = Regex("""(\d+)p""", RegexOption.IGNORE_CASE).find(quality)
+        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+}
+
+data class ResumeInfo(
+    val posSecs: Double,
+    val durationSecs: Double,
+    val savedAt: Long,
+    val posStr: String
+) {
+    fun fraction(): Float =
+        if (durationSecs > 0.0) (posSecs / durationSecs).toFloat().coerceIn(0f, 1f) else 0f
+
+    fun remainingMinutes(): Int =
+        if (durationSecs > posSecs) ((durationSecs - posSecs) / 60.0).toInt().coerceAtLeast(1) else 0
+}
+
+data class WatchHistoryEntry(
+    val epNo: String,
+    val anilistId: String,
+    val title: String,
+    val timestamp: Long,
+    val resume: ResumeInfo? = null
+)
+
+data class HiddenCwEntry(
+    val epNo: String,
+    val historyTimestamp: Long
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("ep_no", epNo)
+        put("history_timestamp", historyTimestamp)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): HiddenCwEntry = HiddenCwEntry(
+            epNo = o.optString("ep_no", ""),
+            historyTimestamp = o.optLong("history_timestamp", 0L)
+        )
+    }
+}
+
+val DEFAULT_STATUS_LIST_IDS = setOf("watching", "completed", "plan_to_watch")
+val DEFAULT_COLLECTION_IDS = setOf("favorites", "best_animation", "peak_action")
+
+data class StatusList(
+    val id: String,
+    val name: String,
+    val isDefault: Boolean = false,
+    val items: List<String> = emptyList(),
+    val updatedAt: Long = 0L,
+    val itemUpdatedAt: Map<String, Long> = emptyMap()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("is_default", isDefault)
+        put("items", JSONArray(items))
+        put("updated_at", updatedAt)
+        put("item_updated_at", JSONObject().apply { itemUpdatedAt.forEach { (k, v) -> put(k, v) } })
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): StatusList {
+            val items = mutableListOf<String>()
+            o.optJSONArray("items")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "")
+                    if (s.isNotBlank()) items.add(s)
+                }
+            }
+            val iua = mutableMapOf<String, Long>()
+            o.optJSONObject("item_updated_at")?.let { obj ->
+                obj.keys().forEach { k -> iua[k] = obj.optLong(k, 0L) }
+            }
+            val id = o.optString("id", "")
+            return StatusList(
+                id = id,
+                name = o.optString("name", id),
+                isDefault = o.optBoolean("is_default", id in DEFAULT_STATUS_LIST_IDS),
+                items = items,
+                updatedAt = o.optLong("updated_at", 0L),
+                itemUpdatedAt = iua
+            )
+        }
+    }
+}
+
+data class AnimeCollection(
+    val id: String,
+    val name: String,
+    val items: List<String> = emptyList(),
+    val updatedAt: Long = 0L,
+    val itemUpdatedAt: Map<String, Long> = emptyMap()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("items", JSONArray(items))
+        put("updated_at", updatedAt)
+        put("item_updated_at", JSONObject().apply { itemUpdatedAt.forEach { (k, v) -> put(k, v) } })
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): AnimeCollection {
+            val items = mutableListOf<String>()
+            o.optJSONArray("items")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "")
+                    if (s.isNotBlank()) items.add(s)
+                }
+            }
+            val iua = mutableMapOf<String, Long>()
+            o.optJSONObject("item_updated_at")?.let { obj ->
+                obj.keys().forEach { k -> iua[k] = obj.optLong(k, 0L) }
+            }
+            val id = o.optString("id", "")
+            return AnimeCollection(
+                id = id,
+                name = o.optString("name", id),
+                items = items,
+                updatedAt = o.optLong("updated_at", 0L),
+                itemUpdatedAt = iua
+            )
+        }
+    }
+}
+
+data class LibraryState(
+    val version: Int = 1,
+    val statusLists: List<StatusList> = defaultStatusLists(),
+    val collections: List<AnimeCollection> = defaultCollections(),
+    val catalog: Map<String, AnimeSearchResult> = emptyMap(),
+    val statusTombstones: Map<String, Long> = emptyMap(),
+    val deletedListIds: Map<String, Long> = emptyMap(),
+    val collectionRemovals: Map<String, Map<String, Long>> = emptyMap(),
+    val deletedCollectionIds: Map<String, Long> = emptyMap()
+) {
+    fun ensureDefaults(): LibraryState {
+        val existingSl = statusLists.associateBy { it.id }.toMutableMap()
+        for (def in defaultStatusLists()) {
+            if (!existingSl.containsKey(def.id)) existingSl[def.id] = def
+        }
+        val orderedSl = buildList {
+            for (def in defaultStatusLists()) existingSl.remove(def.id)?.let { add(it.copy(isDefault = true)) }
+            addAll(existingSl.values)
+        }
+        val existingCols = collections.associateBy { it.id }.toMutableMap()
+        if (collections.isEmpty() && deletedCollectionIds.isEmpty()) {
+            for (def in defaultCollections()) existingCols[def.id] = def
+        }
+        return copy(statusLists = orderedSl, collections = existingCols.values.toList())
+    }
+
+    fun statusListFor(anilistId: String): StatusList? =
+        statusLists.firstOrNull { anilistId in it.items }
+
+    fun collectionsFor(anilistId: String): List<AnimeCollection> =
+        collections.filter { anilistId in it.items }
+
+    fun toJsonString(): String {
+        val o = JSONObject()
+        o.put("version", version)
+        o.put("status_lists", JSONArray().apply { statusLists.forEach { put(it.toJson()) } })
+        o.put("collections", JSONArray().apply { collections.forEach { put(it.toJson()) } })
+        o.put("catalog", JSONObject().apply { catalog.forEach { (k, v) -> put(k, v.toJson()) } })
+        o.put("status_tombstones", JSONObject().apply { statusTombstones.forEach { (k, v) -> put(k, v) } })
+        o.put("deleted_list_ids", JSONObject().apply { deletedListIds.forEach { (k, v) -> put(k, v) } })
+        o.put("collection_removals", JSONObject().apply {
+            collectionRemovals.forEach { (cid, map) ->
+                put(cid, JSONObject().apply { map.forEach { (k, v) -> put(k, v) } })
+            }
+        })
+        o.put("deleted_collection_ids", JSONObject().apply { deletedCollectionIds.forEach { (k, v) -> put(k, v) } })
+        return o.toString(2)
+    }
+
+    companion object {
+        fun defaultStatusLists(): List<StatusList> = listOf(
+            StatusList("watching", "Watching (أشاهدها)", isDefault = true),
+            StatusList("completed", "Completed (شاهدتها)", isDefault = true),
+            StatusList("plan_to_watch", "Plan to Watch (سأشاهدها)", isDefault = true)
+        )
+
+        fun defaultCollections(): List<AnimeCollection> = listOf(
+            AnimeCollection("favorites", "Favorites"),
+            AnimeCollection("best_animation", "Best Animation"),
+            AnimeCollection("peak_action", "Peak Action")
+        )
+
+        fun fromJsonString(raw: String?): LibraryState {
+            if (raw.isNullOrBlank()) return LibraryState()
+            return try {
+                val o = JSONObject(raw)
+                val sls = mutableListOf<StatusList>()
+                o.optJSONArray("status_lists")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { sls.add(StatusList.fromJson(it)) }
+                }
+                val cols = mutableListOf<AnimeCollection>()
+                o.optJSONArray("collections")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { cols.add(AnimeCollection.fromJson(it)) }
+                }
+                val cat = mutableMapOf<String, AnimeSearchResult>()
+                o.optJSONObject("catalog")?.let { obj ->
+                    obj.keys().forEach { k -> obj.optJSONObject(k)?.let { cat[k] = AnimeSearchResult.fromJson(it) } }
+                }
+                val st = mutableMapOf<String, Long>()
+                o.optJSONObject("status_tombstones")?.let { obj ->
+                    obj.keys().forEach { k -> st[k] = obj.optLong(k, 0L) }
+                }
+                val dl = mutableMapOf<String, Long>()
+                o.optJSONObject("deleted_list_ids")?.let { obj ->
+                    obj.keys().forEach { k -> dl[k] = obj.optLong(k, 0L) }
+                }
+                val cr = mutableMapOf<String, Map<String, Long>>()
+                o.optJSONObject("collection_removals")?.let { obj ->
+                    obj.keys().forEach { cid ->
+                        val inner = mutableMapOf<String, Long>()
+                        obj.optJSONObject(cid)?.let { m -> m.keys().forEach { k -> inner[k] = m.optLong(k, 0L) } }
+                        cr[cid] = inner
+                    }
+                }
+                val dc = mutableMapOf<String, Long>()
+                o.optJSONObject("deleted_collection_ids")?.let { obj ->
+                    obj.keys().forEach { k -> dc[k] = obj.optLong(k, 0L) }
+                }
+                LibraryState(
+                    version = o.optInt("version", 1),
+                    statusLists = sls,
+                    collections = cols,
+                    catalog = cat,
+                    statusTombstones = st,
+                    deletedListIds = dl,
+                    collectionRemovals = cr,
+                    deletedCollectionIds = dc
+                ).ensureDefaults()
+            } catch (_: Exception) {
+                LibraryState()
+            }
+        }
+    }
+}
+
+data class FranchiseEntry(
+    val anilistId: String,
+    val title: String,
+    val englishTitle: String = "",
+    val romajiTitle: String = "",
+    val format: String = "",
+    val seasonYear: Int? = null,
+    val startMonth: Int = 99,
+    val startDay: Int = 99,
+    val episodesCount: Int? = null,
+    val coverUrl: String? = null,
+    val averageScore: Int? = null,
+    val relationType: String = ""
+)
+
+data class DiscoveryFeed(
+    val latest: List<AnimeSearchResult> = emptyList(),
+    val trending: List<AnimeSearchResult> = emptyList(),
+    val topRated: List<AnimeSearchResult> = emptyList()
+)
+
+data class LatestEpisodeAlert(
+    val anilistId: String,
+    val anime: AnimeSearchResult,
+    val latestEp: String,
+    val totalEpisodes: Int,
+    val watchedEp: String?,
+    val hasNew: Boolean,
+    val airedAtUnix: Long
+)
+
+data class ScheduleEntry(
+    val title: String,
+    val romaji: String = "",
+    val status: String = "",
+    val route: String = "",
+    val nextSubEp: String = "",
+    val nextSubTime: String = "",
+    val nextDubEp: String = "",
+    val nextDubTime: String = ""
+)
+
+data class SkipSegment(
+    val kind: String, // "op", "ed", "recap"
+    val startSecs: Double,
+    val endSecs: Double
+)
+
+data class TimedCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
+)
+
+enum class DownloadStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed
+}
+
+data class DownloadJob(
+    val id: Long,
+    val animeId: String,
+    val anilistId: String,
+    val malId: String,
+    val title: String,
+    val format: String,
+    val episode: String,
+    val quality: String,
+    val mode: WatchMode,
+    val status: DownloadStatus = DownloadStatus.Queued,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Double = 0.0,
+    val error: String? = null,
+    val candidate: StreamCandidate? = null
+) {
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+}
+
+data class EpisodeSidecarMeta(
+    val animeId: String,
+    val anilistId: String,
+    val malId: String,
+    val title: String,
+    val seasonName: String,
+    val episode: String,
+    val skipTimes: String = "",
+    val durationSecs: Double = 0.0
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("anime_id", animeId)
+        put("anilist_id", anilistId)
+        put("mal_id", malId)
+        put("title", title)
+        put("season_name", seasonName)
+        put("episode", episode)
+        put("skip_times", skipTimes)
+        put("duration_secs", durationSecs)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): EpisodeSidecarMeta = EpisodeSidecarMeta(
+            animeId = o.optString("anime_id", ""),
+            anilistId = o.optString("anilist_id", ""),
+            malId = o.optString("mal_id", ""),
+            title = o.optString("title", ""),
+            seasonName = o.optString("season_name", "Season 1"),
+            episode = o.optString("episode", "1"),
+            skipTimes = o.optString("skip_times", ""),
+            durationSecs = o.optDouble("duration_secs", 0.0)
+        )
+    }
+}
+
+data class SavedDownload(
+    val id: String,
+    val animeId: String,
+    val anilistId: String,
+    val malId: String,
+    val title: String,
+    val seasonName: String,
+    val episode: String,
+    val videoPath: String,
+    val audioPath: String? = null,
+    val subtitlePath: String? = null,
+    val sidecarPath: String? = null,
+    val fileSizeBytes: Long = 0L,
+    val skipTimes: String = "",
+    val durationSecs: Double = 0.0,
+    val coverUrl: String? = null
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("anime_id", animeId)
+        put("anilist_id", anilistId)
+        put("mal_id", malId)
+        put("title", title)
+        put("season_name", seasonName)
+        put("episode", episode)
+        put("video_path", videoPath)
+        put("audio_path", audioPath ?: JSONObject.NULL)
+        put("subtitle_path", subtitlePath ?: JSONObject.NULL)
+        put("sidecar_path", sidecarPath ?: JSONObject.NULL)
+        put("file_size_bytes", fileSizeBytes)
+        put("skip_times", skipTimes)
+        put("duration_secs", durationSecs)
+        put("cover_url", coverUrl ?: JSONObject.NULL)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): SavedDownload = SavedDownload(
+            id = o.optString("id", ""),
+            animeId = o.optString("anime_id", ""),
+            anilistId = o.optString("anilist_id", ""),
+            malId = o.optString("mal_id", ""),
+            title = o.optString("title", ""),
+            seasonName = o.optString("season_name", "Season 1"),
+            episode = o.optString("episode", "1"),
+            videoPath = o.optString("video_path", ""),
+            audioPath = if (o.isNull("audio_path")) null else o.optString("audio_path").ifBlank { null },
+            subtitlePath = if (o.isNull("subtitle_path")) null else o.optString("subtitle_path").ifBlank { null },
+            sidecarPath = if (o.isNull("sidecar_path")) null else o.optString("sidecar_path").ifBlank { null },
+            fileSizeBytes = o.optLong("file_size_bytes", 0L),
+            skipTimes = o.optString("skip_times", ""),
+            durationSecs = o.optDouble("duration_secs", 0.0),
+            coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null }
+        )
+    }
+}
+
+data class PlaybackSession(
+    val anime: AnimeSearchResult,
+    val episode: String,
+    val allEpisodes: List<String>,
+    val mode: WatchMode,
+    val candidates: List<StreamCandidate>,
+    val selectedIndex: Int = 0,
+    val resolvedSubtitle: ResolvedSubtitle = ResolvedSubtitle.None,
+    val subtitleCues: List<TimedCue> = emptyList(),
+    val subtitleLoading: Boolean = false,
+    val skipSegments: List<SkipSegment> = emptyList(),
+    val isOffline: Boolean = false,
+    val initialSeekMs: Long = 0L,
+    val subDelayMs: Long = 0L,
+    val captionsVisible: Boolean = true,
+    val playbackSpeed: Float = 1.0f,
+    val debugReport: String = ""
+) {
+    val activeCandidate: StreamCandidate?
+        get() = candidates.getOrNull(selectedIndex) ?: candidates.firstOrNull()
+}
+
+fun extractAnilistId(animeId: String): String =
+    animeId.removePrefix("al:").substringBefore(':').trim()
+
+fun extractMiruroShowId(animeId: String): String {
+    val parts = animeId.split(':')
+    return if (parts.size >= 2) parts[1].trim() else ""
+}
+
+fun extractMalId(animeId: String): String {
+    val parts = animeId.split(':')
+    return if (parts.size >= 3) parts.last().trim() else ""
+}
+
+fun formatTimeMmSs(secs: Double): String {
+    val total = secs.toLong().coerceAtLeast(0L)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) "%.2f GB".format(mb / 1024.0) else "%.1f MB".format(mb)
+}
+
+fun nowUnix(): Long = System.currentTimeMillis() / 1000L

@@ -78,7 +78,13 @@ class DownloadManager(private val store: Store) {
         return if (cleaned.uppercase() in reserved) "${cleaned}_" else cleaned
     }
 
-    fun resolveAnimeFolderAndSeason(title: String, format: String): Pair<String, String> {
+    fun resolveAnimeFolderAndSeason(title: String, format: String, epNo: String = ""): Pair<String, String> {
+        if (format.equals("MOVIE", ignoreCase = true)) {
+            return sanitizePathComponent(title) to "Movies"
+        }
+        CinemaClient.parseSeasonEpisodeToken(epNo)?.first?.let { s ->
+            return sanitizePathComponent(title) to "Season $s"
+        }
         val patterns = listOf(
             Regex("""(?i)\b(Season\s+\d+(?:\s+Part\s+\d+)?)\b"""),
             Regex("""(?i)\b(\d+(?:st|nd|rd|th)\s+Season(?:\s+Part\s+\d+)?)\b"""),
@@ -319,9 +325,9 @@ class DownloadManager(private val store: Store) {
                         if (ctrl.shouldStop(genId)) return@withPermit
                         updateJob(jobId) { it.copy(status = DownloadStatus.Downloading, error = null) }
 
-                        // Resolve miruro_id if needed
+                        // Resolve miruro_id if needed (anime only)
                         var resolvedAnime = anime
-                        if (resolvedAnime.miruroId.isBlank()) {
+                        if (!resolvedAnime.isCinema() && resolvedAnime.miruroId.isBlank()) {
                             val results = MiruroClient.search(settings.miruroBase, anime.title, false)
                             val match = results.firstOrNull { it.anilistId == anime.anilistId } ?: results.firstOrNull()
                                 ?: throw IOException("Anime not found on Miruro")
@@ -335,18 +341,22 @@ class DownloadManager(private val store: Store) {
                         }
                         val stage = stagingDir(jobId).apply { mkdirs() }
                         val stem = formatEpisodeStem(epNo)
-                        val (animeFolder, seasonFolder) = resolveAnimeFolderAndSeason(resolvedAnime.title, resolvedAnime.format)
+                        val (animeFolder, seasonFolder) = resolveAnimeFolderAndSeason(resolvedAnime.title, resolvedAnime.format, epNo)
                         val targetDir = File(File(dlRoot, animeFolder), seasonFolder).apply { mkdirs() }
 
-                        // Build ordered candidate list: explicit/saved first, plus Miruro fallbacks on failure
+                        // Build ordered candidate list: explicit/saved first, plus Miruro/Cinema fallbacks on failure
                         val orderedCandidates = mutableListOf<StreamCandidate>()
                         val allCandidates = mutableListOf<StreamCandidate>()
                         if (explicitCandidate != null) {
                             orderedCandidates.add(explicitCandidate)
                             allCandidates.add(explicitCandidate)
                         } else {
-                            val (cands, _) = MiruroClient.fetchStreams(settings.miruroBase, resolvedAnime.miruroId, epNo, settings.mode)
-                            if (cands.isEmpty()) throw IOException("No streams found for Episode $epNo")
+                            val cands = if (resolvedAnime.isCinema()) {
+                                CinemaClient.fetchStreams(resolvedAnime, epNo)
+                            } else {
+                                MiruroClient.fetchStreams(settings.miruroBase, resolvedAnime.miruroId, epNo, settings.mode).first
+                            }
+                            if (cands.isEmpty()) throw IOException("No streams found for $epNo")
                             allCandidates.addAll(cands)
                             val primaryIdx = MiruroClient.selectQualityIndex(cands, qualityPref)
                             orderedCandidates.add(cands[primaryIdx])
@@ -373,7 +383,15 @@ class DownloadManager(private val store: Store) {
                             val subDeferred = async {
                                 runCatching {
                                     val resolvedSub = SubtitleEngine.resolveFull(
-                                        store, resolvedAnime.title, epNo, settings.mode, candidate, candPool, settings
+                                        store,
+                                        resolvedAnime.title,
+                                        epNo,
+                                        settings.mode,
+                                        candidate,
+                                        candPool,
+                                        settings,
+                                        mediaKind = resolvedAnime.inferredMediaKind(),
+                                        imdbId = CinemaClient.extractImdbId(resolvedAnime)
                                     )
                                     stageCompanionSubtitle(resolvedSub, stage, stem, candidate)
                                 }.getOrNull()

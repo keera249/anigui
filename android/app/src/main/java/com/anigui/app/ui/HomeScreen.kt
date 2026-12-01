@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,6 +56,8 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.LatestEpisodeAlert
+import com.anigui.app.data.MediaFilter
+import com.anigui.app.data.MediaKind
 import com.anigui.app.data.WatchHistoryEntry
 import com.anigui.app.data.nowUnix
 import com.anigui.app.state.UiState
@@ -62,6 +65,7 @@ import com.anigui.app.state.UiState
 @Composable
 fun HomeScreen(
     ui: UiState,
+    onSelectMediaFilter: (MediaFilter) -> Unit,
     onRefresh: () -> Unit,
     onClearHistory: () -> Unit,
     onBrowseAnime: () -> Unit,
@@ -73,7 +77,14 @@ fun HomeScreen(
     onPlayLatest: (LatestEpisodeAlert) -> Unit
 ) {
     val s = LocalStrings.current
-    val cwItems = ui.visibleContinueWatching
+    val cwItems = ui.visibleContinueWatching.filter { entry ->
+        val kind = when {
+            entry.anilistId.startsWith("mv_") -> MediaKind.Movie
+            entry.anilistId.startsWith("tv_") -> MediaKind.Series
+            else -> ui.library.catalog[entry.anilistId]?.inferredMediaKind() ?: MediaKind.Anime
+        }
+        ui.mediaFilter.matches(kind)
+    }
 
     Column(
         modifier = Modifier
@@ -83,6 +94,35 @@ fun HomeScreen(
             .padding(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            for (f in MediaFilter.entries) {
+                val selected = ui.mediaFilter == f
+                val lbl = when (f) {
+                    MediaFilter.All -> s.mediaAll
+                    MediaFilter.Anime -> s.mediaAnime
+                    MediaFilter.Movie -> s.mediaMovies
+                    MediaFilter.Series -> s.mediaSeries
+                }
+                Text(
+                    lbl,
+                    color = if (selected) Color.White else AniColors.TextSecondary,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (selected) AniColors.NetflixRed else AniColors.BgSurface)
+                        .border(1.dp, if (selected) AniColors.NetflixRedHover else AniColors.BorderSubtle, RoundedCornerShape(16.dp))
+                        .clickable { onSelectMediaFilter(f) }
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
         // Section 1: Continue Watching
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -135,8 +175,27 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(cwItems, key = { "${it.anilistId}_${it.epNo}" }) { entry ->
-                        val cat = ui.library.catalog[entry.anilistId]
-                            ?: AnimeSearchResult("${entry.anilistId}::", entry.anilistId, title = entry.title)
+                        val cat = ui.library.catalog[entry.anilistId] ?: run {
+                            val k = when {
+                                entry.anilistId.startsWith("mv_") -> MediaKind.Movie
+                                entry.anilistId.startsWith("tv_") -> MediaKind.Series
+                                else -> MediaKind.Anime
+                            }
+                            val imdb = entry.anilistId.removePrefix("mv_").removePrefix("tv_")
+                                .takeIf { it != entry.anilistId && it.startsWith("tt") }
+                            AnimeSearchResult(
+                                animeId = if (k.isCinema()) entry.anilistId else "${entry.anilistId}::",
+                                anilistId = entry.anilistId,
+                                title = entry.title,
+                                format = when (k) {
+                                    MediaKind.Movie -> "MOVIE"
+                                    MediaKind.Series -> "SERIES"
+                                    else -> ""
+                                },
+                                mediaKind = k,
+                                imdbId = imdb
+                            )
+                        }
                         ContinueWatchingCard(
                             entry = entry,
                             anime = cat,
@@ -349,13 +408,20 @@ private fun ContinueWatchingCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val isMovie = anime.isMovie() || entry.anilistId.startsWith("mv_")
+            val isSeries = anime.isSeries() || entry.anilistId.startsWith("tv_")
+            val epTag = when {
+                isMovie -> s.fullMovie
+                isSeries -> entry.epNo
+                else -> "${s.episodeShort} ${entry.epNo}"
+            }
             val sub = if (entry.resume != null) {
                 val posLabel = entry.resume.cleanPosStr()
                 val remMins = entry.resume.remainingMinutes()
                 val remLabel = if (remMins > 0) "$remMins${s.leftMin}" else null
-                listOfNotNull("${s.episodeShort} ${entry.epNo}", posLabel, remLabel).joinToString(" · ")
+                listOfNotNull(epTag, posLabel, remLabel).joinToString(" · ")
             } else {
-                "${s.episodeShort} ${entry.epNo} · ${s.playNext}"
+                "$epTag · ${s.playNext}"
             }
             Text(sub, color = AniColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

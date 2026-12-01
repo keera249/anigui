@@ -201,7 +201,9 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                         });
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            let ep_badge = if rtl {
+                            let ep_badge = if session.anime.is_movie() {
+                                t(lang, "details.full_movie")
+                            } else if rtl {
                                 ui_text(
                                     lang,
                                     &format!("الحلقة {}", ltr_iso(&session.episode)),

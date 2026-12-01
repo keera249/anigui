@@ -2,12 +2,29 @@ use crate::arabic_text::shape_for_egui;
 use crate::i18n::{
     AppLanguage, icon_label, localize_list_name, ltr_iso, t, t_raw, ui_text,
 };
-use crate::models::{AnimeSearchResult, DiscoveryCategory};
+use crate::models::{AnimeSearchResult, DiscoveryCategory, MediaFilter, MediaKind};
 use crate::posters::draw_poster_2_3;
 use crate::theme;
 use crate::ui::AniGuiApp;
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular as icons;
+
+fn media_kind_label(lang: AppLanguage, kind: MediaKind) -> String {
+    match kind {
+        MediaKind::Anime => t(lang, "media.anime"),
+        MediaKind::Movie => t(lang, "media.movies"),
+        MediaKind::Series => t(lang, "media.series"),
+    }
+}
+
+fn media_filter_label(lang: AppLanguage, filter: MediaFilter) -> String {
+    match filter {
+        MediaFilter::All => t(lang, "media.all"),
+        MediaFilter::Anime => t(lang, "media.anime"),
+        MediaFilter::Movie => t(lang, "media.movies"),
+        MediaFilter::Series => t(lang, "media.series"),
+    }
+}
 
 fn category_kicker_title(lang: AppLanguage, category: DiscoveryCategory) -> (String, String) {
     match category {
@@ -87,11 +104,17 @@ fn render_discovery_card(
                 if let Some(yr) = item.season_year {
                     meta_parts.push(yr.to_string());
                 }
-                if let Some(eps) = item.total_episodes {
-                    meta_parts.push(format!("{eps} ep{}", if eps == 1 { "" } else { "s" }));
+                if !item.is_movie() {
+                    if let Some(eps) = item.total_episodes {
+                        meta_parts.push(format!("{eps} ep{}", if eps == 1 { "" } else { "s" }));
+                    }
                 }
                 if meta_parts.is_empty() {
-                    meta_parts.push(format!("AL #{}", item.anilist_id));
+                    if let Some(ref imdb) = item.imdb_id {
+                        meta_parts.push(imdb.clone());
+                    } else {
+                        meta_parts.push(format!("AL #{}", item.anilist_id));
+                    }
                 }
                 ui.label(
                     RichText::new(meta_parts.join(" · "))
@@ -313,10 +336,11 @@ fn render_expanded_category(
     }
     ui.add_space(12.0);
 
-    let is_loading = app.discovery_category_loading == Some(category);
+    let kind = app.discover_kind;
+    let is_loading = app.discovery_category_loading == Some((kind, category));
     let has_more = app
         .discovery_category_has_more
-        .get(&category)
+        .get(&(kind, category))
         .copied()
         .unwrap_or(false);
     let cat_err = app.discovery_category_error.clone();
@@ -400,14 +424,19 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let show_discovery = query_trimmed.is_empty() && app.search_results.is_empty();
 
     if show_discovery {
-        if app.discovery_feed.is_none() && !app.discovery_loading && app.discovery_error.is_none() {
+        let kind = app.discover_kind;
+        let has_feed = app.discovery_feeds.contains_key(&kind);
+        let is_loading = app.discovery_loading_kinds.contains(&kind);
+        let feed_err = app.discovery_errors.get(&kind).cloned();
+
+        if !has_feed && !is_loading && feed_err.is_none() {
             app.ensure_discovery_loaded(ctx.clone(), false);
         }
 
         if let Some(cat) = app.discovery_expanded_category {
             let items = app
-                .discovery_feed
-                .as_ref()
+                .discovery_feeds
+                .get(&kind)
                 .map(|f| f.items(cat).to_vec())
                 .unwrap_or_default();
             render_expanded_category(app, ui, ctx, cat, &items);
@@ -433,9 +462,38 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             },
         );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for k in [MediaKind::Anime, MediaKind::Movie, MediaKind::Series] {
+                let selected = app.discover_kind == k;
+                let btn = egui::Button::new(
+                    RichText::new(media_kind_label(lang, k))
+                        .size(13.0)
+                        .strong()
+                        .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                )
+                .fill(if selected { theme::ACCENT } else { theme::BG_SURFACE })
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected { theme::ACCENT_HOVER } else { theme::BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::new(82.0, 30.0));
+                if ui.add(btn).clicked() && !selected {
+                    app.discover_kind = k;
+                    app.media_filter = match k {
+                        MediaKind::Anime => MediaFilter::Anime,
+                        MediaKind::Movie => MediaFilter::Movie,
+                        MediaKind::Series => MediaFilter::Series,
+                    };
+                    app.discovery_expanded_category = None;
+                    app.ensure_discovery_loaded(ctx.clone(), false);
+                }
+            }
+        });
         ui.add_space(12.0);
 
-        if app.discovery_loading && app.discovery_feed.is_none() {
+        if is_loading && !has_feed {
             theme::surface_card().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -448,8 +506,8 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             return;
         }
 
-        if let Some(err) = app.discovery_error.clone() {
-            if app.discovery_feed.is_none() {
+        if let Some(err) = feed_err {
+            if !has_feed {
                 egui::Frame::NONE
                     .fill(theme::BG_SURFACE)
                     .corner_radius(CornerRadius::same(8))
@@ -470,9 +528,9 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         }
 
-        if let Some(feed) = app.discovery_feed.clone() {
+        if let Some(feed) = app.discovery_feeds.get(&kind).cloned() {
             egui::ScrollArea::vertical()
-                .id_salt("search_discovery_vscroll")
+                .id_salt(("search_discovery_vscroll", kind))
                 .show(ui, |ui| {
                     render_discovery_row(
                         app,
@@ -503,6 +561,13 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
 
+    let filtered_results: Vec<AnimeSearchResult> = app
+        .search_results
+        .iter()
+        .filter(|item| app.media_filter.matches(item.inferred_media_kind()))
+        .cloned()
+        .collect();
+
     theme::header_row_dir(
         ui,
         rtl,
@@ -513,7 +578,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 &t(lang, "search.results_kicker"),
                 &ui_text(
                     lang,
-                    &format!("{} ({})", t_raw(lang, "search.results_title"), app.search_results.len()),
+                    &format!("{} ({})", t_raw(lang, "search.results_matching"), filtered_results.len()),
                 ),
             );
         },
@@ -527,9 +592,34 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         },
     );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for f in MediaFilter::all() {
+            let selected = app.media_filter == *f;
+            let btn = egui::Button::new(
+                RichText::new(media_filter_label(lang, *f))
+                    .size(12.5)
+                    .strong()
+                    .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+            )
+            .fill(if selected { theme::ACCENT } else { theme::BG_SURFACE })
+            .stroke(Stroke::new(
+                1.0,
+                if selected { theme::ACCENT_HOVER } else { theme::BORDER_SUBTLE },
+            ))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(Vec2::new(72.0, 28.0));
+            if ui.add(btn).clicked() && !selected {
+                app.media_filter = *f;
+                if !query_trimmed.is_empty() {
+                    app.trigger_search(ctx.clone());
+                }
+            }
+        }
+    });
     ui.add_space(10.0);
 
-    if app.search_results.is_empty() {
+    if app.search_results.is_empty() && app.busy_message.is_some() {
         theme::surface_card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -542,7 +632,17 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
 
-    let results = app.search_results.clone();
+    if filtered_results.is_empty() {
+        theme::surface_card().show(ui, |ui| {
+            ui.label(
+                RichText::new(t(lang, "search.no_results"))
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+        return;
+    }
+
+    let results = filtered_results;
     let avail_w = ui.available_width().max(200.0);
     let (cols, card_w) = theme::responsive_grid_metrics(avail_w, 136.0, 178.0, 22.0, 14.0);
 

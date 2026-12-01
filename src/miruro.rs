@@ -185,6 +185,9 @@ pub fn parse_miruro_search_html(page: &str) -> Vec<AnimeSearchResult> {
                 season_year: None,
                 genres: Vec::new(),
                 description: None,
+                media_kind: crate::models::MediaKind::Anime,
+                imdb_id: None,
+                tmdb_id: None,
             });
         }
     }

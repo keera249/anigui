@@ -55,9 +55,86 @@ impl PlayerKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MediaKind {
+    #[default]
+    Anime,
+    Movie,
+    Series,
+}
+
+impl MediaKind {
+    pub fn is_movie(self) -> bool {
+        matches!(self, MediaKind::Movie)
+    }
+
+    pub fn is_series(self) -> bool {
+        matches!(self, MediaKind::Series)
+    }
+
+    pub fn is_anime(self) -> bool {
+        matches!(self, MediaKind::Anime)
+    }
+
+    pub fn is_cinema(self) -> bool {
+        !matches!(self, MediaKind::Anime)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaKind::Anime => "Anime",
+            MediaKind::Movie => "Movies",
+            MediaKind::Series => "Series",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Anime,
+    Movie,
+    Series,
+}
+
+impl MediaFilter {
+    pub fn matches(self, kind: MediaKind) -> bool {
+        match self {
+            MediaFilter::All => true,
+            MediaFilter::Anime => kind == MediaKind::Anime,
+            MediaFilter::Movie => kind == MediaKind::Movie,
+            MediaFilter::Series => kind == MediaKind::Series,
+        }
+    }
+
+    pub fn all() -> &'static [MediaFilter] {
+        &[
+            MediaFilter::All,
+            MediaFilter::Anime,
+            MediaFilter::Movie,
+            MediaFilter::Series,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesEpisodeMeta {
+    pub season: u32,
+    pub episode: u32,
+    pub token: String,
+    pub title: String,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub released: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimeSearchResult {
-    /// Canonical ani-cli identifier: `<anilist_id>:<miruro_id>:<mal_id>`
+    /// Canonical identifier: `<anilist_id>:<miruro_id>:<mal_id>` for anime, or `mv_<imdb>` / `tv_<imdb>` for movies/series
     pub anime_id: String,
     pub anilist_id: String,
     pub miruro_id: String,
@@ -83,6 +160,39 @@ pub struct AnimeSearchResult {
     pub genres: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub media_kind: MediaKind,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<String>,
+}
+
+impl AnimeSearchResult {
+    pub fn inferred_media_kind(&self) -> MediaKind {
+        if self.media_kind != MediaKind::Anime {
+            return self.media_kind;
+        }
+        if self.anilist_id.starts_with("mv_") {
+            MediaKind::Movie
+        } else if self.anilist_id.starts_with("tv_") {
+            MediaKind::Series
+        } else {
+            MediaKind::Anime
+        }
+    }
+
+    pub fn is_movie(&self) -> bool {
+        self.inferred_media_kind() == MediaKind::Movie
+    }
+
+    pub fn is_series(&self) -> bool {
+        self.inferred_media_kind() == MediaKind::Series
+    }
+
+    pub fn is_cinema(&self) -> bool {
+        self.inferred_media_kind().is_cinema()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +398,9 @@ impl FranchiseEntry {
             season_year: self.season_year,
             genres: self.genres.clone(),
             description: self.description.clone(),
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         }
     }
 }

@@ -584,10 +584,15 @@ fn render_episode_tile(
     } else {
         theme::TEXT_PRIMARY
     };
+    let ep_heading = if anime.is_series() {
+        ep.to_string()
+    } else {
+        format!("EP {ep}")
+    };
     painter.text(
         Pos2::new(rect.left() + 10.0, rect.top() + 18.0),
         Align2::LEFT_CENTER,
-        format!("EP {ep}"),
+        ep_heading,
         FontId::proportional(13.5),
         ep_color,
     );
@@ -854,14 +859,16 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 if let Some(ref fmt) = anime.format {
                                     meta_parts.push(fmt.clone());
                                 }
-                                let ep_count = if !app.episodes.is_empty() {
-                                    Some(app.episodes.len() as u32)
-                                } else {
-                                    anime.total_episodes
-                                };
-                                if let Some(eps) = ep_count {
-                                    let unit = t_raw(lang, "details.episodes_unit");
-                                    meta_parts.push(ui_text(lang, &format!("{eps} {unit}")));
+                                if !anime.is_movie() {
+                                    let ep_count = if !app.episodes.is_empty() {
+                                        Some(app.episodes.len() as u32)
+                                    } else {
+                                        anime.total_episodes
+                                    };
+                                    if let Some(eps) = ep_count {
+                                        let unit = t_raw(lang, "details.episodes_unit");
+                                        meta_parts.push(ui_text(lang, &format!("{eps} {unit}")));
+                                    }
                                 }
                                 if !meta_parts.is_empty() {
                                     ui.label(
@@ -896,11 +903,83 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 });
                             }
 
-                            // Chronological Seasons & Movies Selector
-                            render_franchise_selector(app, ui, ctx, &anime);
+                            // Chronological Seasons & Movies Selector (Anime franchise)
+                            if !anime.is_cinema() {
+                                render_franchise_selector(app, ui, ctx, &anime);
+                            }
 
                             // Primary Netflix Play / Resume CTA Bar
-                            if !app.episodes.is_empty() {
+                            if anime.is_movie() {
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                                    let resume_pos = last_hist
+                                        .as_ref()
+                                        .and_then(|h| h.resume.as_ref())
+                                        .map(|r| r.pos_str.clone());
+                                    let cta_label = if let Some(ref pos) = resume_pos {
+                                        ui_text(
+                                            lang,
+                                            &format!(
+                                                "{} {} ({})",
+                                                icons::PLAY,
+                                                t_raw(lang, "details.resume_movie"),
+                                                ltr_iso(pos)
+                                            ),
+                                        )
+                                    } else {
+                                        ui_text(
+                                            lang,
+                                            &format!("{}  {}", icons::PLAY, t_raw(lang, "details.play_movie")),
+                                        )
+                                    };
+                                    let play_cta = egui::Button::new(
+                                        RichText::new(cta_label)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(14, 14, 18)),
+                                    )
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(156.0, 36.0));
+                                    if ui.add(play_cta).clicked() {
+                                        app.range_spec = "1".to_string();
+                                        app.trigger_play_episode(
+                                            anime.clone(),
+                                            "1".to_string(),
+                                            vec!["1".to_string()],
+                                            false,
+                                            ctx.clone(),
+                                        );
+                                    }
+
+                                    let dl_lbl = ui_text(
+                                        lang,
+                                        &format!(
+                                            "{}  {}",
+                                            icons::DOWNLOAD_SIMPLE,
+                                            t_raw(lang, "details.download_movie")
+                                        ),
+                                    );
+                                    let dl_btn = egui::Button::new(
+                                        RichText::new(dl_lbl)
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(220, 222, 232)),
+                                    )
+                                    .fill(Color32::from_rgb(28, 30, 40))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(54, 56, 70)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(0.0, 36.0));
+                                    if ui.add(dl_btn).clicked() {
+                                        app.open_download_quality_prompt(
+                                            anime.clone(),
+                                            vec!["1".to_string()],
+                                            ctx.clone(),
+                                        );
+                                    }
+                                });
+                            } else if !app.episodes.is_empty() {
                                 ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
@@ -1206,7 +1285,42 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 });
 
+            if anime.is_movie() {
+                return;
+            }
+
             ui.add_space(16.0);
+
+            // Series Season Switcher (when multiple seasons exist)
+            let series_meta = app
+                .series_episodes_cache
+                .get(&anime.anilist_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut seasons: Vec<u32> = Vec::new();
+            for ep_tok in &app.episodes {
+                if let Some((s, _)) = crate::cinema::parse_season_episode_token(ep_tok) {
+                    if !seasons.contains(&s) {
+                        seasons.push(s);
+                    }
+                }
+            }
+            seasons.sort_unstable();
+            if anime.is_series() && !seasons.is_empty() && !seasons.contains(&app.selected_series_season) {
+                app.selected_series_season = seasons[0];
+            }
+            let active_season_eps: Vec<String> = if anime.is_series() && !seasons.is_empty() {
+                app.episodes
+                    .iter()
+                    .filter(|e| {
+                        crate::cinema::parse_season_episode_token(e)
+                            .is_some_and(|(s, _)| s == app.selected_series_season)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                app.episodes.clone()
+            };
 
             // Episodes Section
             let batch_open_id = ui.make_persistent_id(("det_batch_open", &anime.anilist_id));
@@ -1273,7 +1387,11 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     )))
                                     .clicked()
                                 {
-                                    let all_eps = app.episodes.clone();
+                                    let all_eps = if anime.is_series() && !active_season_eps.is_empty() {
+                                        active_season_eps.clone()
+                                    } else {
+                                        app.episodes.clone()
+                                    };
                                     app.open_download_quality_prompt(
                                         anime.clone(),
                                         all_eps,
@@ -1441,6 +1559,43 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             });
                     }
 
+                    if anime.is_series() && seasons.len() > 1 {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for s in &seasons {
+                                let selected = app.selected_series_season == *s;
+                                let lbl = ui_text(
+                                    lang,
+                                    &format!("{} {}", t_raw(lang, "details.season"), s),
+                                );
+                                let btn = if selected {
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(NETFLIX_RED)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(14))
+                                } else {
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(12.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .fill(Color32::from_rgb(26, 28, 36))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 50, 64)))
+                                    .corner_radius(CornerRadius::same(14))
+                                };
+                                if ui.add(btn).clicked() {
+                                    app.selected_series_season = *s;
+                                }
+                            }
+                        });
+                    }
+
                     ui.add_space(12.0);
 
                     if app.episodes.is_empty() {
@@ -1461,8 +1616,13 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             }
                         });
                     } else {
-                        let filter = app.episode_filter.trim().to_string();
-                        let eps = app.episodes.clone();
+                        let filter = app.episode_filter.trim().to_ascii_lowercase();
+                        let full_eps = app.episodes.clone();
+                        let eps = if anime.is_series() && !active_season_eps.is_empty() {
+                            active_season_eps
+                        } else {
+                            full_eps.clone()
+                        };
                         let page_size = 100usize;
                         let page_id = ui.make_persistent_id(("det_ep_page", &anime.anilist_id));
 
@@ -1518,7 +1678,18 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             .iter()
                             .enumerate()
                             .map(|(offset, ep)| (slice_start + offset, ep))
-                            .filter(|(_, ep)| filter.is_empty() || ep.contains(&filter))
+                            .filter(|(_, ep)| {
+                                if filter.is_empty() {
+                                    return true;
+                                }
+                                if ep.to_ascii_lowercase().contains(&filter) {
+                                    return true;
+                                }
+                                series_meta
+                                    .iter()
+                                    .find(|m| m.token == **ep)
+                                    .is_some_and(|m| m.title.to_ascii_lowercase().contains(&filter))
+                            })
                             .collect();
 
                         if visible_eps.is_empty() {
@@ -1546,7 +1717,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             ui,
                                             ctx,
                                             &anime,
-                                            &eps,
+                                            &full_eps,
                                             ep,
                                             ep_idx,
                                             last_hist.as_ref(),

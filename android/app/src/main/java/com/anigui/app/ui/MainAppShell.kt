@@ -383,7 +383,12 @@ fun AniGuiRoot(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(sess.anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${strings.episodeShort} ${sess.episode}", color = AniColors.AccentHover, fontSize = 11.sp)
+                                        val miniEpLabel = when {
+                                            sess.anime.isMovie() -> strings.fullMovie
+                                            sess.anime.isSeries() -> sess.episode
+                                            else -> "${strings.episodeShort} ${sess.episode}"
+                                        }
+                                        Text(miniEpLabel, color = AniColors.AccentHover, fontSize = 11.sp)
                                     }
                                     IconButton(onClick = { vm.switchSessionEpisode(-1) }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Default.SkipPrevious, null, tint = AniColors.TextPrimary)
@@ -479,6 +484,7 @@ fun AniGuiRoot(
                     when (ui.currentTab) {
                         NavTab.Home -> HomeScreen(
                             ui = ui,
+                            onSelectMediaFilter = { vm.setMediaFilter(it) },
                             onRefresh = { vm.refreshHome() },
                             onClearHistory = { vm.clearAllContinueWatching() },
                             onBrowseAnime = { vm.navigate(NavTab.Search) },
@@ -491,6 +497,8 @@ fun AniGuiRoot(
                         )
                         NavTab.Search -> SearchDiscoverScreen(
                             ui = ui,
+                            onSelectDiscoverKind = { vm.setDiscoverKind(it) },
+                            onSelectMediaFilter = { vm.setMediaFilter(it) },
                             onRefreshDiscover = { vm.refreshDiscoveryFeed() },
                             onOpenCategory = { vm.openDiscoveryCategory(it) },
                             onCloseCategory = { vm.closeExpandedDiscovery() },
@@ -503,6 +511,7 @@ fun AniGuiRoot(
                             savedDownloads = savedDownloads,
                             onBack = { vm.navigateBackOneStep() },
                             onSelectFranchise = { vm.openFranchiseEntry(it) },
+                            onSelectSeriesSeason = { vm.setSelectedSeriesSeason(it) },
                             onPlayEpisode = { a, ep -> vm.playEpisode(a, ep, ui.detailsEpisodes) },
                             onDownloadEpisodes = { a, eps -> vm.openDownloadQualityModal(a, eps) },
                             onSetStatusList = { a, lid -> vm.setStatusList(a, lid) },
@@ -535,8 +544,28 @@ fun AniGuiRoot(
                             onCancel = { vm.downloadManager.cancel(it) },
                             onPlayOffline = { vm.playOfflineDownload(it) },
                             onOpenDetails = { saved ->
+                                val kind = when {
+                                    saved.anilistId.startsWith("mv_") -> com.anigui.app.data.MediaKind.Movie
+                                    saved.anilistId.startsWith("tv_") -> com.anigui.app.data.MediaKind.Series
+                                    else -> com.anigui.app.data.MediaKind.Anime
+                                }
+                                val imdb = saved.anilistId.removePrefix("mv_").removePrefix("tv_")
+                                    .takeIf { it != saved.anilistId && it.startsWith("tt") }
                                 val cat = ui.library.catalog[saved.anilistId]
-                                    ?: AnimeSearchResult(saved.animeId.ifBlank { "${saved.anilistId}::${saved.malId}" }, saved.anilistId, malId = saved.malId, title = saved.title, coverUrl = saved.coverUrl)
+                                    ?: AnimeSearchResult(
+                                        animeId = saved.animeId.ifBlank { "${saved.anilistId}::${saved.malId}" },
+                                        anilistId = saved.anilistId,
+                                        malId = saved.malId,
+                                        title = saved.title,
+                                        format = when (kind) {
+                                            com.anigui.app.data.MediaKind.Movie -> "MOVIE"
+                                            com.anigui.app.data.MediaKind.Series -> "SERIES"
+                                            else -> ""
+                                        },
+                                        coverUrl = saved.coverUrl,
+                                        mediaKind = kind,
+                                        imdbId = imdb
+                                    )
                                 vm.openAnimeDetails(cat, NavTab.Downloads)
                             },
                             onDeleteSaved = { vm.downloadManager.deleteSavedDownload(it) },

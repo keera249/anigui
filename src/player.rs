@@ -1,7 +1,7 @@
 use crate::downloads::{
     EpisodeSidecarMeta, SavedDownload, active_staging_root, cleanup_staging_dir,
-    episode_download_dir, find_companion_subtitle, format_episode_filename_stem,
-    resolve_anime_folder_and_season, sanitize_filename, write_episode_sidecar,
+    episode_download_dir_for_ep, find_companion_subtitle, format_episode_filename_stem,
+    resolve_anime_folder_and_season_for_ep, sanitize_filename, write_episode_sidecar,
 };
 use crate::history::{hist_dir, resume_dir, update_history};
 use crate::http::{hide_console_on_windows, http_get_bytes, http_get_text, which_binary};
@@ -2621,8 +2621,8 @@ pub fn download_episode_with_progress(
 
     let gen_id = control.current_generation();
     let dl_dir = Path::new(&settings.download_dir);
-    let (_, season_name) = resolve_anime_folder_and_season(anime);
-    let target_dir = episode_download_dir(dl_dir, anime);
+    let (_, season_name) = resolve_anime_folder_and_season_for_ep(anime, ep_no);
+    let target_dir = episode_download_dir_for_ep(dl_dir, anime, ep_no);
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| DownloadFailure::Error(format!("Failed creating download dir: {e}")))?;
     std::fs::create_dir_all(&control.part_dir)
@@ -2784,6 +2784,9 @@ mod tests {
             season_year: None,
             genres: Vec::new(),
             description: None,
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let cand = StreamCandidate {
             quality: "1080p".to_string(),
@@ -2928,6 +2931,9 @@ mod tests {
             season_year: None,
             genres: Vec::new(),
             description: None,
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let cand = StreamCandidate {
             quality: "1080p".to_string(),
@@ -3097,6 +3103,9 @@ mod tests {
             season_year: None,
             genres: Vec::new(),
             description: None,
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let cand = StreamCandidate {
             quality: "1080p".to_string(),

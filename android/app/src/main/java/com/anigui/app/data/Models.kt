@@ -51,6 +51,48 @@ enum class DiscoveryCategory(val key: String) {
     TopRated("topRated")
 }
 
+enum class MediaKind(val wire: String) {
+    Anime("Anime"),
+    Movie("Movie"),
+    Series("Series");
+
+    fun isMovie(): Boolean = this == Movie
+    fun isSeries(): Boolean = this == Series
+    fun isCinema(): Boolean = this != Anime
+
+    companion object {
+        fun fromWire(v: String?): MediaKind = when {
+            v.equals("Movie", ignoreCase = true) -> Movie
+            v.equals("Series", ignoreCase = true) -> Series
+            else -> Anime
+        }
+    }
+}
+
+enum class MediaFilter {
+    All,
+    Anime,
+    Movie,
+    Series;
+
+    fun matches(kind: MediaKind): Boolean = when (this) {
+        All -> true
+        Anime -> kind == MediaKind.Anime
+        Movie -> kind == MediaKind.Movie
+        Series -> kind == MediaKind.Series
+    }
+}
+
+data class SeriesEpisodeMeta(
+    val season: Int,
+    val episode: Int,
+    val token: String,
+    val title: String,
+    val overview: String = "",
+    val released: String = "",
+    val thumbnail: String? = null
+)
+
 data class BuiltinAvatar(val id: String, val label: String, val assetPath: String)
 
 val BUILTIN_AVATARS = listOf(
@@ -300,8 +342,22 @@ data class AnimeSearchResult(
     val episodesCount: Int? = null,
     val seasonYear: Int? = null,
     val genres: List<String> = emptyList(),
-    val description: String = ""
+    val description: String = "",
+    val mediaKind: MediaKind = MediaKind.Anime,
+    val imdbId: String? = null,
+    val tmdbId: String? = null
 ) {
+    fun inferredMediaKind(): MediaKind = when {
+        mediaKind != MediaKind.Anime -> mediaKind
+        anilistId.startsWith("mv_") -> MediaKind.Movie
+        anilistId.startsWith("tv_") -> MediaKind.Series
+        else -> MediaKind.Anime
+    }
+
+    fun isMovie(): Boolean = inferredMediaKind() == MediaKind.Movie
+    fun isSeries(): Boolean = inferredMediaKind() == MediaKind.Series
+    fun isCinema(): Boolean = inferredMediaKind().isCinema()
+
     /** Medium-resolution thumbnail URL optimized for fast list/grid/autocomplete rendering. */
     fun thumbnailUrl(): String? = mediumCoverUrl?.ifBlank { null } ?: coverUrl?.ifBlank { null }
 
@@ -321,7 +377,10 @@ data class AnimeSearchResult(
         episodesCount = episodesCount ?: other.episodesCount,
         seasonYear = seasonYear ?: other.seasonYear,
         genres = genres.ifEmpty { other.genres },
-        description = description.ifBlank { other.description }
+        description = description.ifBlank { other.description },
+        mediaKind = if (mediaKind != MediaKind.Anime) mediaKind else other.mediaKind,
+        imdbId = imdbId?.ifBlank { null } ?: other.imdbId?.ifBlank { null },
+        tmdbId = tmdbId?.ifBlank { null } ?: other.tmdbId?.ifBlank { null }
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -341,6 +400,9 @@ data class AnimeSearchResult(
         put("season_year", seasonYear ?: JSONObject.NULL)
         put("genres", JSONArray(genres))
         put("description", description)
+        put("media_kind", mediaKind.wire)
+        put("imdb_id", imdbId ?: JSONObject.NULL)
+        put("tmdb_id", tmdbId ?: JSONObject.NULL)
     }
 
     companion object {
@@ -357,9 +419,18 @@ data class AnimeSearchResult(
             val mId = o.optString("miruro_id", "")
             val mal = o.optString("mal_id", "")
             val rawId = o.optString("anime_id", "").ifBlank { "$alId:$mId:$mal" }
+            val resolvedAl = alId.ifBlank { extractAnilistId(rawId) }
+            val parsedKind = MediaKind.fromWire(
+                if (o.isNull("media_kind")) null else o.optString("media_kind", "")
+            ).let { k ->
+                if (k != MediaKind.Anime) k
+                else if (resolvedAl.startsWith("mv_")) MediaKind.Movie
+                else if (resolvedAl.startsWith("tv_")) MediaKind.Series
+                else MediaKind.Anime
+            }
             return AnimeSearchResult(
                 animeId = rawId,
-                anilistId = alId.ifBlank { extractAnilistId(rawId) },
+                anilistId = resolvedAl,
                 miruroId = mId.ifBlank { extractMiruroShowId(rawId) },
                 malId = mal.ifBlank { extractMalId(rawId) },
                 title = o.optString("title", ""),
@@ -373,7 +444,10 @@ data class AnimeSearchResult(
                 episodesCount = if (o.isNull("episodes_count")) null else o.optInt("episodes_count"),
                 seasonYear = if (o.isNull("season_year")) null else o.optInt("season_year"),
                 genres = genres,
-                description = o.optString("description", "")
+                description = o.optString("description", ""),
+                mediaKind = parsedKind,
+                imdbId = if (o.isNull("imdb_id")) null else o.optString("imdb_id").ifBlank { null },
+                tmdbId = if (o.isNull("tmdb_id")) null else o.optString("tmdb_id").ifBlank { null }
             )
         }
     }

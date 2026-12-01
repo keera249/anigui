@@ -245,7 +245,16 @@ data class AppStrings(
     val episodeStarted: String,
     val selectMode: String,
     val deleteSelectedCount: String,
-    val clearSelection: String
+    val clearSelection: String,
+    val mediaAll: String,
+    val mediaAnime: String,
+    val mediaMovies: String,
+    val mediaSeries: String,
+    val playMovie: String,
+    val resumeMovie: String,
+    val downloadMovie: String,
+    val fullMovie: String,
+    val seasonLabel: String
 )
 
 val EnglishStrings = AppStrings(
@@ -280,7 +289,7 @@ val EnglishStrings = AppStrings(
     profile = "Profile",
     switchUser = "Log Out",
     syncNow = "Sync",
-    searchPlaceholder = "Search anime...",
+    searchPlaceholder = "Search anime, movies, or series...",
     continueWatching = "Continue Watching",
     refresh = "Refresh",
     clearHistory = "Clear History",
@@ -310,7 +319,7 @@ val EnglishStrings = AppStrings(
     loadMore = "Load More",
     openDetails = "Open Details",
     searchResults = "Search Results",
-    noResults = "No anime found.",
+    noResults = "No matching titles found.",
     matchScore = "% Match",
     episodes = "Episodes",
     episodeShort = "Ep",
@@ -477,7 +486,16 @@ val EnglishStrings = AppStrings(
     episodeStarted = "Episode Started",
     selectMode = "Select",
     deleteSelectedCount = "Delete Selected",
-    clearSelection = "Clear"
+    clearSelection = "Clear",
+    mediaAll = "All",
+    mediaAnime = "Anime",
+    mediaMovies = "Movies",
+    mediaSeries = "Series",
+    playMovie = "Play Movie",
+    resumeMovie = "Resume Movie",
+    downloadMovie = "Download Movie",
+    fullMovie = "Full Movie",
+    seasonLabel = "Season"
 )
 
 val ArabicStrings = AppStrings(
@@ -512,7 +530,7 @@ val ArabicStrings = AppStrings(
     profile = "ملفي الشخصي",
     switchUser = "تسجيل الخروج",
     syncNow = "مزامنة",
-    searchPlaceholder = "ابحث عن أنمي...",
+    searchPlaceholder = "ابحث عن أنمي، أفلام، أو مسلسلات...",
     continueWatching = "متابعة المشاهدة",
     refresh = "تحديث",
     clearHistory = "مسح السجل",
@@ -709,7 +727,16 @@ val ArabicStrings = AppStrings(
     episodeStarted = "بدأت الحلقة",
     selectMode = "تحديد",
     deleteSelectedCount = "حذف المحدد",
-    clearSelection = "إلغاء التحديد"
+    clearSelection = "إلغاء التحديد",
+    mediaAll = "الكل",
+    mediaAnime = "أنمي",
+    mediaMovies = "أفلام",
+    mediaSeries = "مسلسلات",
+    playMovie = "تشغيل الفيلم",
+    resumeMovie = "استكمال الفيلم",
+    downloadMovie = "تنزيل الفيلم",
+    fullMovie = "الفيلم الكامل",
+    seasonLabel = "الموسم"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

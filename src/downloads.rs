@@ -185,6 +185,29 @@ pub fn episode_download_dir(dl_dir: &Path, anime: &AnimeSearchResult) -> PathBuf
     dl_dir.join(anime_folder).join(season_folder)
 }
 
+pub fn resolve_anime_folder_and_season_for_ep(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+) -> (String, String) {
+    let (base, default_season) = resolve_anime_folder_and_season(anime);
+    if anime.is_movie() {
+        return (base, "Movies".to_string());
+    }
+    if let Some((season, _)) = crate::cinema::parse_season_episode_token(ep_no) {
+        return (base, format!("Season {season}"));
+    }
+    (base, default_season)
+}
+
+pub fn episode_download_dir_for_ep(
+    dl_dir: &Path,
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+) -> PathBuf {
+    let (anime_folder, season_folder) = resolve_anime_folder_and_season_for_ep(anime, ep_no);
+    dl_dir.join(anime_folder).join(season_folder)
+}
+
 pub fn sidecar_meta_path(video_path: &Path) -> PathBuf {
     let stem = video_path
         .file_stem()
@@ -661,6 +684,9 @@ mod tests {
                 season_year: Some(2024),
                 genres: vec![],
                 description: None,
+                media_kind: crate::models::MediaKind::Anime,
+                imdb_id: None,
+                tmdb_id: None,
             },
         );
 
@@ -720,6 +746,9 @@ mod tests {
             season_year: Some(2017),
             genres: vec![],
             description: None,
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let ep_dir = episode_download_dir(&dl_dir, &aot_s2);
         assert_eq!(ep_dir, dl_dir.join("Attack on Titan").join("Season 2"));

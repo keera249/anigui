@@ -77,11 +77,14 @@ data class UiState(
     val removeCwTarget: WatchHistoryEntry? = null,
 
     // Search & Discover
+    val mediaFilter: MediaFilter = MediaFilter.All,
+    val discoverKind: MediaKind = MediaKind.Anime,
     val searchQuery: String = "",
     val autocompleteResults: List<AnimeSearchResult> = emptyList(),
     val showAutocomplete: Boolean = false,
     val searchResults: List<AnimeSearchResult> = emptyList(),
     val discoveryFeed: DiscoveryFeed = DiscoveryFeed(),
+    val discoveryFeeds: Map<MediaKind, DiscoveryFeed> = emptyMap(),
     val expandedDiscovery: DiscoveryCategory? = null,
     val expandedDiscoveryItems: List<AnimeSearchResult> = emptyList(),
     val expandedDiscoveryPage: Int = 1,
@@ -90,6 +93,8 @@ data class UiState(
     // Details
     val detailsAnime: AnimeSearchResult? = null,
     val detailsEpisodes: List<String> = emptyList(),
+    val detailsSeriesEpisodes: List<SeriesEpisodeMeta> = emptyList(),
+    val selectedSeriesSeason: Int = 1,
     val detailsLoadingEpisodes: Boolean = false,
     val detailsFranchise: List<FranchiseEntry> = emptyList(),
     val detailsLoadingFranchise: Boolean = false,
@@ -128,7 +133,8 @@ data class UiState(
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
             val hidden = cwHidden[entry.anilistId]
-            !(hidden != null && entry.resume == null && entry.timestamp <= hidden.historyTimestamp)
+            val isFinishedMovie = entry.anilistId.startsWith("mv_") && entry.resume == null
+            !isFinishedMovie && !(hidden != null && entry.resume == null && entry.timestamp <= hidden.historyTimestamp)
         }
 }
 
@@ -897,13 +903,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.value.history.forEach { trackedIds.add(it.anilistId) }
             lib.statusLists.firstOrNull { it.id == "watching" }?.items?.forEach { trackedIds.add(it) }
             lib.collections.forEach { col -> col.items.forEach { trackedIds.add(it) } }
-            if (trackedIds.isEmpty()) {
+            val animeTrackedIds = trackedIds.filter { !it.startsWith("mv_") && !it.startsWith("tv_") }
+            if (animeTrackedIds.isEmpty()) {
                 _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
                 return@launch
             }
             _ui.update { it.copy(checkingLatest = true) }
             try {
-                val airing = ExternalApis.fetchLatestAiringTimes(trackedIds.toList())
+                val airing = ExternalApis.fetchLatestAiringTimes(animeTrackedIds)
                 val now = nowUnix()
                 val recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= ONE_WEEK_SECS }.keys.toList()
                 if (recentIds.isEmpty()) {
@@ -954,6 +961,88 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setMediaFilter(filter: MediaFilter) {
+        _ui.update { it.copy(mediaFilter = filter) }
+        val q = _ui.value.searchQuery.trim()
+        if (q.isNotBlank() && _ui.value.currentTab == NavTab.Search) {
+            executeSearch(q)
+        }
+    }
+
+    fun setDiscoverKind(kind: MediaKind) {
+        val nextFilter = when (kind) {
+            MediaKind.Anime -> MediaFilter.Anime
+            MediaKind.Movie -> MediaFilter.Movie
+            MediaKind.Series -> MediaFilter.Series
+        }
+        val cached = _ui.value.discoveryFeeds[kind]
+        _ui.update {
+            it.copy(
+                discoverKind = kind,
+                mediaFilter = nextFilter,
+                expandedDiscovery = null,
+                discoveryFeed = cached ?: DiscoveryFeed()
+            )
+        }
+        if (cached == null || cached.trending.isEmpty()) {
+            refreshDiscoveryFeed(kind)
+        }
+    }
+
+    fun setSelectedSeriesSeason(season: Int) {
+        _ui.update { it.copy(selectedSeriesSeason = season) }
+    }
+
+    private suspend fun unifiedSearch(
+        q: String,
+        exactMatch: Boolean,
+        filter: MediaFilter,
+        limitPerSource: Int? = null
+    ): List<AnimeSearchResult> = coroutineScope {
+        val wantAnime = filter == MediaFilter.All || filter == MediaFilter.Anime
+        val wantCinema = filter == MediaFilter.All || filter == MediaFilter.Movie || filter == MediaFilter.Series
+        val miruroBase = _ui.value.settings.miruroBase
+
+        val animeDef = if (wantAnime) {
+            async {
+                runCatching {
+                    var list = MiruroClient.search(miruroBase, q, exactMatch)
+                    if (limitPerSource != null) list = list.take(limitPerSource)
+                    val meta = ExternalApis.fetchAnilistMetadataBatch(list.map { it.anilistId })
+                    list.map { item -> meta[item.anilistId]?.let { item.mergeWith(it) } ?: item }
+                }.getOrDefault(emptyList())
+            }
+        } else null
+
+        val cinemaDef = if (wantCinema) {
+            async {
+                val cf = when (filter) {
+                    MediaFilter.Movie -> MediaFilter.Movie
+                    MediaFilter.Series -> MediaFilter.Series
+                    else -> MediaFilter.All
+                }
+                runCatching {
+                    val list = CinemaClient.search(q, cf)
+                    if (limitPerSource != null) list.take(limitPerSource) else list
+                }.getOrDefault(emptyList())
+            }
+        } else null
+
+        val aList = animeDef?.await().orEmpty()
+        val cList = cinemaDef?.await().orEmpty()
+        if (filter == MediaFilter.Anime) return@coroutineScope aList
+        if (filter == MediaFilter.Movie || filter == MediaFilter.Series) return@coroutineScope cList
+
+        val out = mutableListOf<AnimeSearchResult>()
+        val seen = mutableSetOf<String>()
+        val maxLen = maxOf(aList.size, cList.size)
+        for (i in 0 until maxLen) {
+            cList.getOrNull(i)?.let { if (seen.add(it.anilistId)) out.add(it) }
+            aList.getOrNull(i)?.let { if (seen.add(it.anilistId)) out.add(it) }
+        }
+        out
+    }
+
     // --- Search, Autocomplete & Discovery ---
     fun onSearchQueryChanged(q: String) {
         _ui.update { it.copy(searchQuery = q) }
@@ -969,11 +1058,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         autocompleteJob = viewModelScope.launch(Dispatchers.IO) {
             delay(320L)
             val res = runCatching {
-                val list = MiruroClient.search(_ui.value.settings.miruroBase, q.trim(), false).take(6)
-                val meta = ExternalApis.fetchAnilistMetadataBatch(list.map { it.anilistId })
-                list.map { item -> meta[item.anilistId]?.let { item.mergeWith(it) } ?: item }
+                unifiedSearch(q.trim(), exactMatch = false, filter = _ui.value.mediaFilter, limitPerSource = 5).take(8)
             }.getOrDefault(emptyList())
-            prefetchPosters(res, maxItems = 6)
+            prefetchPosters(res, maxItems = 8)
             _ui.update { cur ->
                 val allowShow = res.isNotEmpty() && (cur.currentTab == NavTab.Home || cur.currentTab == NavTab.Search)
                 cur.copy(autocompleteResults = if (allowShow) res else emptyList(), showAutocomplete = allowShow)
@@ -994,9 +1081,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(busyMessage = "Searching \"$q\"...", navBackStack = pushTabOntoBackStack(it, NavTab.Search), currentTab = NavTab.Search) }
             try {
-                val raw = MiruroClient.search(_ui.value.settings.miruroBase, q, _ui.value.settings.exactMatch)
-                val meta = ExternalApis.fetchAnilistMetadataBatch(raw.map { it.anilistId })
-                val enriched = raw.map { r -> meta[r.anilistId]?.let { r.mergeWith(it) } ?: r }
+                val enriched = unifiedSearch(q, _ui.value.settings.exactMatch, _ui.value.mediaFilter)
                 prefetchPosters(enriched, maxItems = 30)
                 _ui.update { it.copy(searchResults = enriched, busyMessage = null) }
             } catch (e: Exception) {
@@ -1006,16 +1091,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun refreshDiscoveryFeed() {
+    fun refreshDiscoveryFeed(kindOverride: MediaKind? = null) {
+        val kind = kindOverride ?: _ui.value.discoverKind
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(busyMessage = "Loading Discover...") }
-            val feed = runCatching { ExternalApis.fetchDiscoveryFeed() }.getOrDefault(DiscoveryFeed())
+            val feed = runCatching {
+                when (kind) {
+                    MediaKind.Anime -> ExternalApis.fetchDiscoveryFeed()
+                    MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryFeed(kind)
+                }
+            }.getOrDefault(DiscoveryFeed())
             prefetchPosters(feed.latest + feed.trending + feed.topRated, maxItems = 30)
-            _ui.update { it.copy(discoveryFeed = feed, busyMessage = null) }
+            _ui.update { cur ->
+                val nextFeeds = cur.discoveryFeeds + (kind to feed)
+                cur.copy(
+                    discoveryFeeds = nextFeeds,
+                    discoveryFeed = if (cur.discoverKind == kind) feed else cur.discoveryFeed,
+                    busyMessage = null
+                )
+            }
         }
     }
 
     fun openDiscoveryCategory(cat: DiscoveryCategory) {
+        val kind = _ui.value.discoverKind
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update {
                 it.copy(
@@ -1025,8 +1124,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     busyMessage = "Loading category..."
                 )
             }
-            val (items, hasMore) = runCatching { ExternalApis.fetchDiscoveryCategoryPage(cat, 1, 24) }
-                .getOrDefault(emptyList<AnimeSearchResult>() to false)
+            val (items, hasMore) = runCatching {
+                when (kind) {
+                    MediaKind.Anime -> ExternalApis.fetchDiscoveryCategoryPage(cat, 1, 24)
+                    MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryCategoryPage(kind, cat, 1)
+                }
+            }.getOrDefault(emptyList<AnimeSearchResult>() to false)
             prefetchPosters(items, maxItems = 24)
             _ui.update {
                 it.copy(
@@ -1041,11 +1144,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadMoreDiscoveryCategory() {
         val cat = _ui.value.expandedDiscovery ?: return
+        val kind = _ui.value.discoverKind
         val nextPage = _ui.value.expandedDiscoveryPage + 1
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(busyMessage = "Loading page $nextPage...") }
-            val (items, hasMore) = runCatching { ExternalApis.fetchDiscoveryCategoryPage(cat, nextPage, 24) }
-                .getOrDefault(emptyList<AnimeSearchResult>() to false)
+            val (items, hasMore) = runCatching {
+                when (kind) {
+                    MediaKind.Anime -> ExternalApis.fetchDiscoveryCategoryPage(cat, nextPage, 24)
+                    MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryCategoryPage(kind, cat, nextPage)
+                }
+            }.getOrDefault(emptyList<AnimeSearchResult>() to false)
             _ui.update { cur ->
                 val seen = cur.expandedDiscoveryItems.map { it.anilistId }.toHashSet()
                 val appended = cur.expandedDiscoveryItems + items.filter { seen.add(it.anilistId) }
@@ -1066,20 +1174,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val safeReturn = if (returnTab == NavTab.Details || returnTab == NavTab.NowPlaying) _ui.value.detailsReturnTab else returnTab
         val cached = _ui.value.library.catalog[anime.anilistId]
         val initial = if (cached != null) anime.mergeWith(cached) else anime
+        val isCinema = initial.isCinema()
         _ui.update {
             it.copy(
                 detailsAnime = initial,
                 detailsReturnTab = safeReturn,
-                detailsEpisodes = emptyList(),
-                detailsLoadingEpisodes = true,
+                detailsEpisodes = if (initial.isMovie()) listOf("1") else emptyList(),
+                detailsSeriesEpisodes = emptyList(),
+                selectedSeriesSeason = 1,
+                detailsLoadingEpisodes = !initial.isMovie() || initial.tmdbId.isNullOrBlank(),
                 detailsFranchise = emptyList(),
-                detailsLoadingFranchise = true,
+                detailsLoadingFranchise = !isCinema,
                 showAutocomplete = false,
                 navBackStack = pushTabOntoBackStack(it, NavTab.Details),
                 currentTab = NavTab.Details
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
+            if (isCinema) {
+                val imdb = CinemaClient.extractImdbId(initial)
+                val fetched = if (imdb != null) {
+                    runCatching { CinemaClient.fetchMeta(imdb, initial.inferredMediaKind()) }.getOrNull()
+                } else null
+                val enriched = fetched?.first?.let { initial.mergeWith(it).copy(tmdbId = it.tmdbId ?: initial.tmdbId) } ?: initial
+                upsertCatalog(enriched)
+                val seriesEps = fetched?.second.orEmpty()
+                val eps = if (enriched.isMovie()) {
+                    listOf("1")
+                } else if (seriesEps.isNotEmpty()) {
+                    seriesEps.map { it.token }
+                } else {
+                    downloadManager.savedDownloads.value
+                        .filter { it.anilistId == enriched.anilistId || it.title.equals(enriched.title, ignoreCase = true) }
+                        .map { it.episode }
+                }
+                val defaultSeason = seriesEps.firstOrNull()?.season ?: 1
+                _ui.update { cur ->
+                    if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                        cur.copy(
+                            detailsAnime = enriched,
+                            detailsEpisodes = eps,
+                            detailsSeriesEpisodes = seriesEps,
+                            selectedSeriesSeason = defaultSeason,
+                            detailsLoadingEpisodes = false,
+                            detailsLoadingFranchise = false
+                        )
+                    } else cur
+                }
+                return@launch
+            }
+
             // 1. Metadata + Miruro ID + Episodes
             launch {
                 var enriched = initial
@@ -1318,23 +1462,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return out.toList()
     }
 
+    private fun placeholderFromId(id: String, title: String): AnimeSearchResult {
+        val kind = when {
+            id.startsWith("mv_") -> MediaKind.Movie
+            id.startsWith("tv_") -> MediaKind.Series
+            else -> MediaKind.Anime
+        }
+        val imdb = id.removePrefix("mv_").removePrefix("tv_").takeIf { it != id && it.startsWith("tt") }
+        return AnimeSearchResult(
+            animeId = if (kind.isCinema()) id else "$id::",
+            anilistId = id,
+            title = title,
+            format = when (kind) {
+                MediaKind.Movie -> "MOVIE"
+                MediaKind.Series -> "SERIES"
+                MediaKind.Anime -> ""
+            },
+            mediaKind = kind,
+            imdbId = imdb
+        )
+    }
+
     // --- Playback (Online + Offline + Fast Subtitle + Background Hot-Attach + AniSkip) ---
     fun playContinueWatching(entry: WatchHistoryEntry) {
         val anime = _ui.value.library.catalog[entry.anilistId]
-            ?: AnimeSearchResult("${entry.anilistId}::", entry.anilistId, title = entry.title)
+            ?: placeholderFromId(entry.anilistId, entry.title)
         if (entry.resume != null) {
             playEpisode(anime, entry.epNo)
+        } else if (anime.isMovie()) {
+            playEpisode(anime, "1", listOf("1"))
         } else {
             // Finished this ep -> open next episode if available
             viewModelScope.launch(Dispatchers.IO) {
                 var resolved = anime
-                if (resolved.miruroId.isBlank()) {
-                    val found = runCatching { MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false) }.getOrNull()
-                    found?.firstOrNull { it.anilistId == entry.anilistId }?.let { resolved = resolved.mergeWith(it) }
+                val eps = if (resolved.isSeries()) {
+                    val imdb = CinemaClient.extractImdbId(resolved)
+                    val meta = if (imdb != null) runCatching { CinemaClient.fetchMeta(imdb, MediaKind.Series) }.getOrNull() else null
+                    if (meta != null) resolved = resolved.mergeWith(meta.first)
+                    meta?.second?.map { it.token }.orEmpty()
+                } else {
+                    if (resolved.miruroId.isBlank()) {
+                        val found = runCatching { MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false) }.getOrNull()
+                        found?.firstOrNull { it.anilistId == entry.anilistId }?.let { resolved = resolved.mergeWith(it) }
+                    }
+                    if (resolved.miruroId.isNotBlank()) {
+                        runCatching { MiruroClient.fetchEpisodes(_ui.value.settings.miruroBase, resolved.miruroId) }.getOrDefault(emptyList())
+                    } else emptyList()
                 }
-                val eps = if (resolved.miruroId.isNotBlank()) {
-                    runCatching { MiruroClient.fetchEpisodes(_ui.value.settings.miruroBase, resolved.miruroId) }.getOrDefault(emptyList())
-                } else emptyList()
                 val idx = eps.indexOf(entry.epNo)
                 val nextEp = if (idx >= 0 && idx < eps.lastIndex) eps[idx + 1] else entry.epNo
                 playEpisode(resolved, nextEp, eps)
@@ -1344,7 +1518,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playOfflineDownload(saved: SavedDownload) {
         val anime = _ui.value.library.catalog[saved.anilistId]
-            ?: AnimeSearchResult(saved.animeId.ifBlank { "${saved.anilistId}::${saved.malId}" }, saved.anilistId, malId = saved.malId, title = saved.title, coverUrl = saved.coverUrl)
+            ?: placeholderFromId(saved.anilistId, saved.title).copy(
+                animeId = saved.animeId.ifBlank { saved.anilistId },
+                malId = saved.malId,
+                coverUrl = saved.coverUrl
+            )
         val prof = _ui.value.activeProfile
         val resume = prof?.let { store.loadResumeFor(it.id, anime.anilistId, saved.episode) }
         val cand = StreamCandidate(
@@ -1398,23 +1576,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prof = _ui.value.activeProfile
 
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(busyMessage = "Loading ${anime.title} Ep $epNo...") }
+            _ui.update { it.copy(busyMessage = if (anime.isMovie()) "Loading ${anime.title}..." else "Loading ${anime.title} Ep $epNo...") }
             try {
                 var resolved = anime
-                if (resolved.miruroId.isBlank()) {
-                    val found = MiruroClient.search(settings.miruroBase, resolved.title, false)
-                    val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
-                        ?: throw IllegalStateException("Show not found on Miruro")
-                    resolved = resolved.mergeWith(match)
-                }
-                upsertCatalog(resolved)
+                val allEps: List<String>
+                val candidates: List<StreamCandidate>
+                val skipStr: String
 
-                val allEps = knownEpisodes.ifEmpty {
-                    _ui.value.detailsEpisodes.takeIf { _ui.value.detailsAnime?.anilistId == resolved.anilistId && it.isNotEmpty() }
-                        ?: runCatching { MiruroClient.fetchEpisodes(settings.miruroBase, resolved.miruroId) }.getOrDefault(listOf(epNo))
+                if (resolved.isCinema()) {
+                    var fetchedSeriesEps: List<String> = emptyList()
+                    if (resolved.tmdbId.isNullOrBlank()) {
+                        val imdb = CinemaClient.extractImdbId(resolved)
+                        val meta = if (imdb != null) runCatching { CinemaClient.fetchMeta(imdb, resolved.inferredMediaKind()) }.getOrNull() else null
+                        if (meta != null) {
+                            resolved = resolved.mergeWith(meta.first)
+                            fetchedSeriesEps = meta.second.map { it.token }
+                        }
+                    }
+                    upsertCatalog(resolved)
+                    allEps = knownEpisodes.ifEmpty {
+                        if (resolved.isMovie()) listOf("1")
+                        else _ui.value.detailsEpisodes.takeIf { _ui.value.detailsAnime?.anilistId == resolved.anilistId && it.isNotEmpty() }
+                            ?: fetchedSeriesEps.ifEmpty {
+                                val imdb = CinemaClient.extractImdbId(resolved)
+                                val meta = if (imdb != null) runCatching { CinemaClient.fetchMeta(imdb, MediaKind.Series) }.getOrNull() else null
+                                meta?.second?.map { it.token }?.ifEmpty { listOf(epNo) } ?: listOf(epNo)
+                            }
+                    }
+                    candidates = CinemaClient.fetchStreams(resolved, epNo)
+                    skipStr = ""
+                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for ${resolved.title} ($epNo)")
+                } else {
+                    if (resolved.miruroId.isBlank()) {
+                        val found = MiruroClient.search(settings.miruroBase, resolved.title, false)
+                        val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
+                            ?: throw IllegalStateException("Show not found on Miruro")
+                        resolved = resolved.mergeWith(match)
+                    }
+                    upsertCatalog(resolved)
+
+                    allEps = knownEpisodes.ifEmpty {
+                        _ui.value.detailsEpisodes.takeIf { _ui.value.detailsAnime?.anilistId == resolved.anilistId && it.isNotEmpty() }
+                            ?: runCatching { MiruroClient.fetchEpisodes(settings.miruroBase, resolved.miruroId) }.getOrDefault(listOf(epNo))
+                    }
+                    val fetched = MiruroClient.fetchStreams(settings.miruroBase, resolved.miruroId, epNo, settings.mode)
+                    candidates = fetched.first
+                    skipStr = fetched.second
+                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for Episode $epNo")
                 }
-                val (candidates, skipStr) = MiruroClient.fetchStreams(settings.miruroBase, resolved.miruroId, epNo, settings.mode)
-                if (candidates.isEmpty()) throw IllegalStateException("No streams found for Episode $epNo")
 
                 val chosenIdx = MiruroClient.selectQualityIndex(candidates, settings.quality)
                 val chosen = candidates[chosenIdx]
@@ -1427,7 +1636,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 val resume = prof?.let { store.loadResumeFor(it.id, resolved.anilistId, epNo) }
-                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, settings.mode, chosen, settings)
+                val mediaKind = resolved.inferredMediaKind()
+                val imdbId = CinemaClient.extractImdbId(resolved)
+                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, settings.mode, chosen, settings, mediaKind)
                 val initialCues = SubtitleEngine.loadCuesForResolved(fastSub, chosen.referer, chosen.origin)
                 val initialSkips = MiruroClient.parseSkipSegments(skipStr)
 
@@ -1474,7 +1685,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Background full Arabic subtitle fetch/auto-sync/GTX translation & hot-attach!
                 if (needsBg) {
                     subtitleBgJob = launch {
-                        val fullSub = SubtitleEngine.resolveFull(store, resolved.title, epNo, settings.mode, chosen, candidates, settings)
+                        val fullSub = SubtitleEngine.resolveFull(store, resolved.title, epNo, settings.mode, chosen, candidates, settings, mediaKind, imdbId)
                         val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
                         _ui.update { cur ->
                             val s = cur.activeSession ?: return@update cur
@@ -1497,7 +1708,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(activeSession = s.copy(selectedIndex = index, subtitleLoading = true)) }
         subtitleBgJob?.cancel()
         subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
-            val fullSub = SubtitleEngine.resolveFull(store, s.anime.title, s.episode, s.mode, cand, s.candidates, _ui.value.settings)
+            val fullSub = SubtitleEngine.resolveFull(
+                store,
+                s.anime.title,
+                s.episode,
+                s.mode,
+                cand,
+                s.candidates,
+                _ui.value.settings,
+                s.anime.inferredMediaKind(),
+                CinemaClient.extractImdbId(s.anime)
+            )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             _ui.update { cur ->
                 val active = cur.activeSession ?: return@update cur
@@ -1606,14 +1827,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 var resolved = anime
-                if (resolved.miruroId.isBlank()) {
-                    val found = MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false)
-                    val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
-                        ?: throw IllegalStateException("Show not found on Miruro")
-                    resolved = resolved.mergeWith(match)
-                }
                 val probeEp = episodes.first()
-                val (cands, _) = MiruroClient.fetchStreams(_ui.value.settings.miruroBase, resolved.miruroId, probeEp, _ui.value.settings.mode)
+                val cands = if (resolved.isCinema()) {
+                    CinemaClient.fetchStreams(resolved, probeEp)
+                } else {
+                    if (resolved.miruroId.isBlank()) {
+                        val found = MiruroClient.search(_ui.value.settings.miruroBase, resolved.title, false)
+                        val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
+                            ?: throw IllegalStateException("Show not found on Miruro")
+                        resolved = resolved.mergeWith(match)
+                    }
+                    MiruroClient.fetchStreams(_ui.value.settings.miruroBase, resolved.miruroId, probeEp, _ui.value.settings.mode).first
+                }
                 val defIdx = MiruroClient.selectQualityIndex(cands, _ui.value.settings.quality)
                 _ui.update { cur ->
                     val m = cur.downloadModal ?: return@update cur
@@ -1688,7 +1913,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resumeOrRetryDownload(job: DownloadJob) {
         val anime = _ui.value.library.catalog[job.anilistId]
-            ?: AnimeSearchResult(job.animeId, job.anilistId, malId = job.malId, title = job.title, format = job.format)
+            ?: placeholderFromId(job.anilistId, job.title).copy(
+                animeId = job.animeId.ifBlank { job.anilistId },
+                malId = job.malId,
+                format = job.format
+            )
         downloadManager.resume(job.id, anime, _ui.value.settings)
     }
 

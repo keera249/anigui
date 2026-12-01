@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AnimeSearchResult
+import com.anigui.app.data.CinemaClient
 import com.anigui.app.data.DownloadJob
 import com.anigui.app.data.DownloadStatus
 import com.anigui.app.data.FranchiseEntry
@@ -65,6 +66,7 @@ fun DetailsScreen(
     savedDownloads: List<SavedDownload>,
     onBack: () -> Unit,
     onSelectFranchise: (FranchiseEntry) -> Unit,
+    onSelectSeriesSeason: (Int) -> Unit,
     onPlayEpisode: (AnimeSearchResult, String) -> Unit,
     onDownloadEpisodes: (AnimeSearchResult, List<String>) -> Unit,
     onSetStatusList: (AnimeSearchResult, String?) -> Unit,
@@ -90,24 +92,39 @@ fun DetailsScreen(
     val activeStatus = ui.library.statusListFor(anime.anilistId)
     val activeColIds = ui.library.collectionsFor(anime.anilistId).map { it.id }.toSet()
 
-    // Determine primary CTA episode (Resume / Play Next / Play Ep 1)
-    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, s) {
+    // Determine primary CTA episode (Resume / Play Next / Play Ep 1 / Play Movie)
+    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, anime.anilistId, s) {
         val cleanPos = historyEntry?.resume?.cleanPosStr()
-        when {
-            historyEntry?.resume != null -> {
+        if (anime.isMovie()) {
+            val lbl = if (historyEntry?.resume != null) {
                 val suffix = if (cleanPos != null) " ($cleanPos)" else ""
-                historyEntry.epNo to "${s.resumeEp} ${historyEntry.epNo}$suffix"
+                "${s.resumeMovie}$suffix"
+            } else s.playMovie
+            "1" to lbl
+        } else {
+            when {
+                historyEntry?.resume != null -> {
+                    val suffix = if (cleanPos != null) " ($cleanPos)" else ""
+                    val tag = if (anime.isSeries()) historyEntry.epNo else "${s.resumeEp} ${historyEntry.epNo}"
+                    val lbl = if (anime.isSeries()) "${s.play} $tag$suffix" else "$tag$suffix"
+                    historyEntry.epNo to lbl
+                }
+                historyEntry != null && episodes.isNotEmpty() -> {
+                    val idx = episodes.indexOf(historyEntry.epNo)
+                    val next = if (idx >= 0 && idx < episodes.lastIndex) episodes[idx + 1] else historyEntry.epNo
+                    val tag = if (anime.isSeries()) next else "${s.episodeShort} $next"
+                    next to "${s.playNext} ($tag)"
+                }
+                episodes.isNotEmpty() -> {
+                    val first = episodes.first()
+                    val lbl = if (anime.isSeries()) "${s.play} $first" else "${s.playEp} $first"
+                    first to lbl
+                }
+                else -> "1" to "${s.playEp} 1"
             }
-            historyEntry != null && episodes.isNotEmpty() -> {
-                val idx = episodes.indexOf(historyEntry.epNo)
-                val next = if (idx >= 0 && idx < episodes.lastIndex) episodes[idx + 1] else historyEntry.epNo
-                next to "${s.playNext} (${s.episodeShort} $next)"
-            }
-            episodes.isNotEmpty() -> episodes.first() to "${s.playEp} ${episodes.first()}"
-            else -> "1" to "${s.playEp} 1"
         }
     }
-    val latestEp = episodes.lastOrNull()
+    val latestEp = if (anime.isMovie()) null else episodes.lastOrNull()
 
     var showFranchiseMenu by remember(anime.anilistId) { mutableStateOf(false) }
     var expandSynopsis by remember(anime.anilistId) { mutableStateOf(false) }
@@ -178,8 +195,10 @@ fun DetailsScreen(
                         }
                         anime.seasonYear?.let { Text("$it", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
                         if (anime.format.isNotBlank()) Text(anime.format, color = AniColors.TextSecondary, fontSize = 12.5.sp)
-                        val count = episodes.size.takeIf { it > 0 } ?: anime.episodesCount
-                        count?.let { Text("$it ${s.episodes}", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
+                        if (!anime.isMovie()) {
+                            val count = episodes.size.takeIf { it > 0 } ?: anime.episodesCount
+                            count?.let { Text("$it ${s.episodes}", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
+                        }
                     }
                     if (anime.genres.isNotEmpty()) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -368,6 +387,24 @@ fun DetailsScreen(
             }
         }
 
+        if (anime.isMovie()) {
+            Spacer(Modifier.height(16.dp))
+            return
+        }
+
+        val seasons = remember(episodes) {
+            episodes.mapNotNull { CinemaClient.parseSeasonEpisodeToken(it)?.first }.distinct().sorted()
+        }
+        val activeSeasonEps = remember(episodes, seasons, ui.selectedSeriesSeason, anime.anilistId) {
+            if (anime.isSeries() && seasons.isNotEmpty()) {
+                val targetS = if (ui.selectedSeriesSeason in seasons) ui.selectedSeriesSeason else seasons.first()
+                episodes.filter { CinemaClient.parseSeasonEpisodeToken(it)?.first == targetS }
+            } else episodes
+        }
+        val epTitleMap = remember(ui.detailsSeriesEpisodes) {
+            ui.detailsSeriesEpisodes.associate { it.token to it.title }
+        }
+
         // Episodes Section
         Column(
             modifier = Modifier
@@ -384,10 +421,35 @@ fun DetailsScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(s.episodes, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
-                    StatusPill("${episodes.size}", AniColors.Accent)
+                    StatusPill("${activeSeasonEps.size}", AniColors.Accent)
                 }
                 if (ui.detailsLoadingEpisodes) {
                     CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            if (anime.isSeries() && seasons.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (seasonNum in seasons) {
+                        val active = ui.selectedSeriesSeason == seasonNum
+                        Text(
+                            "${s.seasonLabel} $seasonNum",
+                            color = Color.White,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) AniColors.NetflixRed else AniColors.BgElevated)
+                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .clickable { onSelectSeriesSeason(seasonNum) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
 
@@ -401,8 +463,8 @@ fun DetailsScreen(
                 OutlinedButton(onClick = { showBatchDrawer = !showBatchDrawer }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                     Text(s.batchRange, color = AniColors.TextPrimary, fontSize = 12.sp)
                 }
-                if (episodes.isNotEmpty()) {
-                    OutlinedButton(onClick = { onDownloadEpisodes(anime, episodes) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                if (activeSeasonEps.isNotEmpty()) {
+                    OutlinedButton(onClick = { onDownloadEpisodes(anime, activeSeasonEps) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                         Text(s.downloadSeason, color = AniColors.TextPrimary, fontSize = 12.sp)
                     }
                     OutlinedButton(
@@ -512,7 +574,10 @@ fun DetailsScreen(
             }
 
             // Pagination tabs for >100 episodes
-            val filteredEps = if (epFilter.isBlank()) episodes else episodes.filter { it.contains(epFilter.trim(), ignoreCase = true) }
+            val filteredEps = if (epFilter.isBlank()) activeSeasonEps else activeSeasonEps.filter { tok ->
+                tok.contains(epFilter.trim(), ignoreCase = true) ||
+                    (epTitleMap[tok]?.contains(epFilter.trim(), ignoreCase = true) == true)
+            }
             val pageCount = ((filteredEps.size - 1) / 100) + 1
             val safePage = pageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
             if (pageCount > 1) {
@@ -587,7 +652,8 @@ fun DetailsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("${s.episodeShort} $ep", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        val epTitleText = if (anime.isSeries()) ep else "${s.episodeShort} $ep"
+                                        Text(epTitleText, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         if (!selectMode) {
                                             Icon(
                                                 if (isSaved) Icons.Default.CheckCircle else Icons.Default.Download,
@@ -604,7 +670,7 @@ fun DetailsScreen(
                                         isDownloading -> s.downloading
                                         isSaved -> s.offlineReady
                                         isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
-                                        else -> s.play
+                                        else -> epTitleMap[ep]?.takeIf { it.isNotBlank() } ?: s.play
                                     }
                                     Text(
                                         sub,

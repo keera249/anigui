@@ -249,6 +249,15 @@ impl LibraryState {
                 if anime.description.is_some() {
                     existing.description = anime.description.clone();
                 }
+                if anime.media_kind != crate::models::MediaKind::Anime {
+                    existing.media_kind = anime.media_kind;
+                }
+                if anime.imdb_id.is_some() {
+                    existing.imdb_id = anime.imdb_id.clone();
+                }
+                if anime.tmdb_id.is_some() {
+                    existing.tmdb_id = anime.tmdb_id.clone();
+                }
             }
             None => {
                 let mut stored = anime.clone();
@@ -845,6 +854,9 @@ mod tests {
             season_year: Some(1999),
             genres: vec!["Action".to_string()],
             description: Some("Pirates".to_string()),
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         });
         lib.set_status_list("21", LIST_WATCHING).unwrap();
         let col_id = lib.create_collection("Long Running").unwrap();

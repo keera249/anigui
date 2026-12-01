@@ -902,8 +902,13 @@ fun NowPlayingScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val headerEpTag = when {
+                                session.anime.isMovie() -> s.fullMovie
+                                session.anime.isSeries() -> session.episode
+                                else -> "${s.episodeShort} ${session.episode}"
+                            }
                             Text(
-                                "${s.episodeShort} ${session.episode} · ${candidate?.quality ?: ""} ${if (session.isOffline) "· ${s.offlineReady}" else ""}",
+                                "$headerEpTag · ${candidate?.quality ?: ""} ${if (session.isOffline) "· ${s.offlineReady}" else ""}",
                                 color = Color(0xFFCBD5E1),
                                 fontSize = 11.sp,
                                 maxLines = 1
@@ -1314,7 +1319,12 @@ fun NowPlayingScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    StatusPill("${s.episodeShort} ${session.episode}", Color(0xFF0EA5E9))
+                    val cardEpTag = when {
+                        session.anime.isMovie() -> s.fullMovie
+                        session.anime.isSeries() -> session.episode
+                        else -> "${s.episodeShort} ${session.episode}"
+                    }
+                    StatusPill(cardEpTag, Color(0xFF0EA5E9))
                     StatusPill(session.mode.wire.uppercase(), AniColors.BgElevated, AniColors.TextPrimary)
                     if (candidate != null) StatusPill(candidate.quality, AniColors.BgElevated, AniColors.TextPrimary)
                     val (subLabel, subColor) = when (val rs = session.resolvedSubtitle) {

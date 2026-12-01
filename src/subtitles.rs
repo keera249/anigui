@@ -1,5 +1,8 @@
 use crate::http::{http_get_bytes, http_post_form, http_post_json};
-use crate::models::{AppSettings, RawSubtitleRef, ResolvedSubtitle, StreamCandidate, WatchMode};
+use crate::models::{
+    AnimeSearchResult, AppSettings, MediaKind, RawSubtitleRef, ResolvedSubtitle, StreamCandidate,
+    WatchMode,
+};
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
@@ -81,6 +84,45 @@ pub fn resolve_cached_or_native_subtitle_fast(
     candidates: &[StreamCandidate],
     settings: &AppSettings,
 ) -> (ResolvedSubtitle, bool) {
+    resolve_cached_or_native_subtitle_fast_inner(
+        anime_title,
+        ep_no,
+        MediaKind::Anime,
+        mode,
+        chosen_idx,
+        candidates,
+        settings,
+    )
+}
+
+pub fn resolve_media_cached_or_native_subtitle_fast(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    mode: WatchMode,
+    chosen_idx: usize,
+    candidates: &[StreamCandidate],
+    settings: &AppSettings,
+) -> (ResolvedSubtitle, bool) {
+    resolve_cached_or_native_subtitle_fast_inner(
+        &anime.title,
+        ep_no,
+        anime.inferred_media_kind(),
+        mode,
+        chosen_idx,
+        candidates,
+        settings,
+    )
+}
+
+fn resolve_cached_or_native_subtitle_fast_inner(
+    anime_title: &str,
+    ep_no: &str,
+    media_kind: MediaKind,
+    mode: WatchMode,
+    chosen_idx: usize,
+    candidates: &[StreamCandidate],
+    settings: &AppSettings,
+) -> (ResolvedSubtitle, bool) {
     let Some(candidate) = candidates.get(chosen_idx) else {
         return (ResolvedSubtitle::None, false);
     };
@@ -99,7 +141,9 @@ pub fn resolve_cached_or_native_subtitle_fast(
     let cache_dir = subtitles_cache_dir();
     let keys = SubtitleProviderKeys::load_merged(settings);
 
-    if let Some((ext_path, provider)) = cached_external_sub_path(anime_title, ep_no, &cache_dir) {
+    if let Some((ext_path, provider)) =
+        cached_external_sub_path(anime_title, ep_no, media_kind, &cache_dir)
+    {
         if !settings.auto_sub_sync {
             return (
                 ResolvedSubtitle::LocalExternalArabic {
@@ -150,11 +194,20 @@ pub fn resolve_cached_or_native_subtitle_fast(
     (ResolvedSubtitle::None, has_ext_providers)
 }
 
-fn external_sub_stem(anime_title: &str, ep_no: &str) -> String {
-    let (clean_title, season) = parse_title_season(anime_title);
-    let season_str = season
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "None".to_string());
+fn external_sub_stem(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
+    let (clean_title, title_season) = parse_title_season(anime_title);
+    let season_str = match media_kind {
+        MediaKind::Movie => "Movie".to_string(),
+        MediaKind::Series => {
+            let s = crate::cinema::parse_season_episode_token(ep_no)
+                .map(|(s, _)| s)
+                .or(title_season);
+            s.map(|n| n.to_string()).unwrap_or_else(|| "None".to_string())
+        }
+        MediaKind::Anime => title_season
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "None".to_string()),
+    };
     format!(
         "ext_{}",
         &sha256_hex(format!("{clean_title}|{season_str}|{ep_no}").as_bytes())[..24]
@@ -164,9 +217,10 @@ fn external_sub_stem(anime_title: &str, ep_no: &str) -> String {
 fn cached_external_sub_path(
     anime_title: &str,
     ep_no: &str,
+    media_kind: MediaKind,
     cache_dir: &Path,
 ) -> Option<(PathBuf, String)> {
-    let stem = external_sub_stem(anime_title, ep_no);
+    let stem = external_sub_stem(anime_title, ep_no, media_kind);
     for ext in ["ass", "srt", "vtt"] {
         let cached = cache_dir.join(format!("{stem}.{ext}"));
         if cached.is_file() && cached.metadata().map(|m| m.len() > 0).unwrap_or(false) {
@@ -228,6 +282,49 @@ pub fn resolve_episode_subtitle_with_candidates(
     candidates: &[StreamCandidate],
     settings: &AppSettings,
 ) -> ResolvedSubtitle {
+    resolve_subtitle_inner(
+        anime_title,
+        ep_no,
+        MediaKind::Anime,
+        None,
+        mode,
+        chosen_idx,
+        candidates,
+        settings,
+    )
+}
+
+pub fn resolve_media_subtitle_with_candidates(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    mode: WatchMode,
+    chosen_idx: usize,
+    candidates: &[StreamCandidate],
+    settings: &AppSettings,
+) -> ResolvedSubtitle {
+    let imdb = crate::cinema::extract_imdb_id_from_result(anime);
+    resolve_subtitle_inner(
+        &anime.title,
+        ep_no,
+        anime.inferred_media_kind(),
+        imdb.as_deref(),
+        mode,
+        chosen_idx,
+        candidates,
+        settings,
+    )
+}
+
+fn resolve_subtitle_inner(
+    anime_title: &str,
+    ep_no: &str,
+    media_kind: MediaKind,
+    imdb_id: Option<&str>,
+    mode: WatchMode,
+    chosen_idx: usize,
+    candidates: &[StreamCandidate],
+    settings: &AppSettings,
+) -> ResolvedSubtitle {
     let Some(candidate) = candidates.get(chosen_idx) else {
         return ResolvedSubtitle::None;
     };
@@ -244,7 +341,8 @@ pub fn resolve_episode_subtitle_with_candidates(
 
     let cache_dir = subtitles_cache_dir();
     let keys = SubtitleProviderKeys::load_merged(settings);
-    if let Ok(Some((path, provider))) = fetch_external_sub_ar(anime_title, ep_no, &cache_dir, &keys)
+    if let Ok(Some((path, provider))) =
+        fetch_external_sub_ar_for_media(anime_title, ep_no, media_kind, imdb_id, &cache_dir, &keys)
     {
         let (final_path, sync_note) = if settings.auto_sub_sync {
             maybe_auto_sync_external(&path, candidate, candidates, &cache_dir)
@@ -438,6 +536,9 @@ pub fn parse_title_season(title: &str) -> (String, Option<u32>) {
 }
 
 pub fn parse_episode_int(ep_no: &str) -> Option<u32> {
+    if let Some((_, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        return Some(e);
+    }
     static RE_EP_INT: OnceLock<Regex> = OnceLock::new();
     let re = RE_EP_INT.get_or_init(|| Regex::new(r"^\s*(\d+)").unwrap());
     re.captures(ep_no)?.get(1)?.as_str().parse::<u32>().ok()
@@ -652,15 +753,34 @@ pub fn fetch_external_sub_ar(
     cache_dir: &Path,
     keys: &SubtitleProviderKeys,
 ) -> Result<Option<(PathBuf, String)>> {
-    let (clean_title, season) = parse_title_season(anime_title);
-    let ep_int = parse_episode_int(ep_no);
-    let season_str = season
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "None".to_string());
-    let stem = format!(
-        "ext_{}",
-        &sha256_hex(format!("{clean_title}|{season_str}|{ep_no}").as_bytes())[..24]
-    );
+    fetch_external_sub_ar_for_media(
+        anime_title,
+        ep_no,
+        MediaKind::Anime,
+        None,
+        cache_dir,
+        keys,
+    )
+}
+
+pub fn fetch_external_sub_ar_for_media(
+    anime_title: &str,
+    ep_no: &str,
+    media_kind: MediaKind,
+    imdb_id: Option<&str>,
+    cache_dir: &Path,
+    keys: &SubtitleProviderKeys,
+) -> Result<Option<(PathBuf, String)>> {
+    let (clean_title, title_season) = parse_title_season(anime_title);
+    let is_movie = media_kind == MediaKind::Movie;
+    let (season, ep_int) = if is_movie {
+        (None, None)
+    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        (Some(s), Some(e))
+    } else {
+        (title_season, parse_episode_int(ep_no))
+    };
+    let stem = external_sub_stem(anime_title, ep_no, media_kind);
 
     for ext in ["ass", "srt", "vtt"] {
         let cached = cache_dir.join(format!("{stem}.{ext}"));
@@ -674,7 +794,8 @@ pub fn fetch_external_sub_ar(
     }
 
     if !keys.subdl_api_key.is_empty() {
-        if let Ok(Some((ext, text))) = fetch_subdl(&clean_title, season, ep_int, &keys.subdl_api_key)
+        if let Ok(Some((ext, text))) =
+            fetch_subdl(&clean_title, season, ep_int, is_movie, imdb_id, &keys.subdl_api_key)
         {
             let saved = save_subtitle_atomic(cache_dir, &stem, &ext, &text)?;
             return Ok(Some((saved, "SubDL".to_string())));
@@ -735,45 +856,75 @@ fn fetch_subdl(
     title: &str,
     season: Option<u32>,
     ep_int: Option<u32>,
+    is_movie: bool,
+    imdb_id: Option<&str>,
     api_key: &str,
 ) -> Result<Option<(String, String)>> {
-    let build_url = |with_season: bool, include_tv: bool| -> String {
-        let mut q = format!(
-            "https://api.subdl.com/api/v1/subtitles?api_key={}&film_name={}&languages=AR&subs_per_page=20",
-            url_enc(api_key),
-            url_enc(title)
-        );
-        if include_tv {
+    let build_url = |with_season: bool, include_tv: bool, use_imdb: bool| -> String {
+        let mut q = if use_imdb && imdb_id.is_some_and(|s| !s.is_empty()) {
+            format!(
+                "https://api.subdl.com/api/v1/subtitles?api_key={}&imdb_id={}&languages=AR&subs_per_page=20",
+                url_enc(api_key),
+                url_enc(imdb_id.unwrap_or_default())
+            )
+        } else {
+            format!(
+                "https://api.subdl.com/api/v1/subtitles?api_key={}&film_name={}&languages=AR&subs_per_page=20",
+                url_enc(api_key),
+                url_enc(title)
+            )
+        };
+        if is_movie {
+            q.push_str("&type=movie");
+        } else if include_tv {
             q.push_str("&type=tv");
         }
-        if with_season {
+        if !is_movie && with_season {
             if let Some(s) = season {
                 q.push_str(&format!("&season_number={s}"));
             }
         }
-        if let Some(ep) = ep_int {
-            q.push_str(&format!("&episode_number={ep}"));
+        if !is_movie {
+            if let Some(ep) = ep_int {
+                q.push_str(&format!("&episode_number={ep}"));
+            }
         }
         q
     };
 
-    let mut data: serde_json::Value =
-        serde_json::from_slice(&http_get_bytes(&build_url(true, true), &[], 12)?)?;
+    let use_imdb = imdb_id.is_some_and(|s| !s.is_empty());
+    let mut data: serde_json::Value = serde_json::from_slice(&http_get_bytes(
+        &build_url(!is_movie, !is_movie, use_imdb),
+        &[],
+        12,
+    )?)?;
     let mut subs = data
         .get("subtitles")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    if subs.is_empty() && season.is_some() {
-        data = serde_json::from_slice(&http_get_bytes(&build_url(false, true), &[], 12)?)?;
+    if subs.is_empty() && use_imdb {
+        data = serde_json::from_slice(&http_get_bytes(
+            &build_url(!is_movie, !is_movie, false),
+            &[],
+            12,
+        )?)?;
         subs = data
             .get("subtitles")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
     }
-    if subs.is_empty() && season.is_none() {
-        data = serde_json::from_slice(&http_get_bytes(&build_url(false, false), &[], 12)?)?;
+    if subs.is_empty() && !is_movie && season.is_some() {
+        data = serde_json::from_slice(&http_get_bytes(&build_url(false, true, false), &[], 12)?)?;
+        subs = data
+            .get("subtitles")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+    }
+    if subs.is_empty() && !is_movie && season.is_none() {
+        data = serde_json::from_slice(&http_get_bytes(&build_url(false, false, false), &[], 12)?)?;
         subs = data
             .get("subtitles")
             .and_then(|v| v.as_array())

@@ -2,6 +2,7 @@
 
 mod accounts;
 mod arabic_text;
+mod cinema;
 mod downloads;
 mod history;
 mod http;
@@ -218,20 +219,71 @@ fn main() -> anyhow::Result<()> {
             println!("skip_times={}", saved.skip_times);
             return Ok(());
         }
-        let candidates = miruro_media(anime_id, ep_no, mode, &settings.miruro_base).map_err(|e| {
-            anyhow::anyhow!("Episode {ep_no} is not downloaded for offline playback ({e})")
-        })?;
+        let is_cinema = al_id.starts_with("mv_") || al_id.starts_with("tv_");
+        let (candidates, sub) = if is_cinema {
+            let kind = if al_id.starts_with("mv_") {
+                crate::models::MediaKind::Movie
+            } else {
+                crate::models::MediaKind::Series
+            };
+            let imdb = al_id
+                .strip_prefix("mv_")
+                .or_else(|| al_id.strip_prefix("tv_"))
+                .filter(|s| s.starts_with("tt"))
+                .map(str::to_string);
+            let placeholder = crate::models::AnimeSearchResult {
+                anime_id: anime_id.to_string(),
+                anilist_id: al_id.to_string(),
+                miruro_id: String::new(),
+                mal_id: String::new(),
+                title: anime_title.to_string(),
+                english_title: Some(anime_title.to_string()),
+                romaji_title: None,
+                format: None,
+                cover_url: None,
+                banner_url: None,
+                score: None,
+                total_episodes: None,
+                season_year: None,
+                genres: Vec::new(),
+                description: None,
+                media_kind: kind,
+                imdb_id: imdb,
+                tmdb_id: None,
+            };
+            let cands = crate::cinema::fetch_cinema_streams(&placeholder, ep_no).map_err(|e| {
+                anyhow::anyhow!("Episode {ep_no} is not downloaded for offline playback ({e})")
+            })?;
+            let idx = select_quality_index(&cands, quality)
+                .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
+            let sub = crate::subtitles::resolve_media_subtitle_with_candidates(
+                &placeholder,
+                ep_no,
+                mode,
+                idx,
+                &cands,
+                &settings,
+            );
+            (cands, sub)
+        } else {
+            let cands = miruro_media(anime_id, ep_no, mode, &settings.miruro_base).map_err(|e| {
+                anyhow::anyhow!("Episode {ep_no} is not downloaded for offline playback ({e})")
+            })?;
+            let idx = select_quality_index(&cands, quality)
+                .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
+            let sub = resolve_episode_subtitle_with_candidates(
+                anime_title,
+                ep_no,
+                mode,
+                idx,
+                &cands,
+                &settings,
+            );
+            (cands, sub)
+        };
         let idx = select_quality_index(&candidates, quality)
             .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
         let chosen = &candidates[idx];
-        let sub = resolve_episode_subtitle_with_candidates(
-            anime_title,
-            ep_no,
-            mode,
-            idx,
-            &candidates,
-            &settings,
-        );
         let _ = update_history(anime_id, ep_no, anime_title);
         println!("video_link={}", chosen.video_url);
         println!("audio_link={}", chosen.audio_url);

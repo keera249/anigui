@@ -1,6 +1,6 @@
-# Ani-GUI Android (`v1.0.2`)
+# E-MA (Ani-GUI Android `v1.0.4`)
 
-Native Android port of **Ani-GUI** built from scratch with **Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, OkHttp, and Coil**, connected to the existing Ani-GUI Cloudflare Workers + KV cloud sync backend.
+Native Android port of **E-MA** built from scratch with **Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, OkHttp, and Coil**, connected to the existing Cloudflare Workers + KV cloud sync backend.
 
 ## Features
 - **Cloud Sync & Multi-User Profiles**: Exact schema v2 bidirectional sync with desktop Linux/Windows Ani-GUI (`https://ani-gui-sync.anisuda.workers.dev`), 4-digit PIN authentication, 8 built-in anime avatars + gallery upload, and Keera Admin panel.

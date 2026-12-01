@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -35,17 +36,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.DiscoveryCategory
+import com.anigui.app.data.MediaFilter
+import com.anigui.app.data.MediaKind
 import com.anigui.app.state.UiState
 
 @Composable
 fun SearchDiscoverScreen(
     ui: UiState,
+    onSelectDiscoverKind: (MediaKind) -> Unit,
+    onSelectMediaFilter: (MediaFilter) -> Unit,
     onRefreshDiscover: () -> Unit,
     onOpenCategory: (DiscoveryCategory) -> Unit,
     onCloseCategory: () -> Unit,
@@ -115,6 +121,7 @@ fun SearchDiscoverScreen(
 
     // Search Results Mode
     if (ui.searchResults.isNotEmpty() || ui.searchQuery.isNotBlank()) {
+        val filteredResults = ui.searchResults.filter { ui.mediaFilter.matches(it.inferredMediaKind()) }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -127,9 +134,38 @@ fun SearchDiscoverScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("${s.searchResults} (${ui.searchResults.size})", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text("${s.searchResults} (${filteredResults.size})", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             }
-            if (ui.searchResults.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (f in MediaFilter.entries) {
+                    val selected = ui.mediaFilter == f
+                    val lbl = when (f) {
+                        MediaFilter.All -> s.mediaAll
+                        MediaFilter.Anime -> s.mediaAnime
+                        MediaFilter.Movie -> s.mediaMovies
+                        MediaFilter.Series -> s.mediaSeries
+                    }
+                    Text(
+                        lbl,
+                        color = if (selected) Color.White else AniColors.TextSecondary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (selected) AniColors.Accent else AniColors.BgSurface)
+                            .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(16.dp))
+                            .clickable { onSelectMediaFilter(f) }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            if (filteredResults.isEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -147,7 +183,7 @@ fun SearchDiscoverScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(ui.searchResults, key = { it.animeId }) { anime ->
+                    items(filteredResults, key = { it.animeId }) { anime ->
                         AnimePosterTile(
                             anime = anime,
                             statusName = ui.library.statusListFor(anime.anilistId)?.name,
@@ -181,6 +217,34 @@ fun SearchDiscoverScreen(
             Text(s.search, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 21.sp)
             IconButton(onClick = onRefreshDiscover) {
                 Icon(Icons.Default.Refresh, null, tint = AniColors.TextSecondary)
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            for (k in MediaKind.entries) {
+                val selected = ui.discoverKind == k
+                val lbl = when (k) {
+                    MediaKind.Anime -> s.mediaAnime
+                    MediaKind.Movie -> s.mediaMovies
+                    MediaKind.Series -> s.mediaSeries
+                }
+                Text(
+                    lbl,
+                    color = if (selected) Color.White else AniColors.TextSecondary,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (selected) AniColors.Accent else AniColors.BgSurface)
+                        .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(16.dp))
+                        .clickable { onSelectDiscoverKind(k) }
+                        .padding(horizontal = 16.dp, vertical = 7.dp)
+                )
             }
         }
 
@@ -294,7 +358,7 @@ fun AnimePosterTile(
         val meta = listOfNotNull(
             anime.format.takeIf { it.isNotBlank() },
             anime.seasonYear?.toString(),
-            anime.episodesCount?.let { "$it ${s.episodeShort}" }
+            if (!anime.isMovie()) anime.episodesCount?.let { "$it ${s.episodeShort}" } else null
         ).joinToString(" · ")
         if (meta.isNotBlank()) {
             Text(meta, color = AniColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

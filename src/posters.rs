@@ -208,6 +208,9 @@ fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
         season_year: meta.season_year,
         genres: meta.genres,
         description: meta.description,
+        media_kind: crate::models::MediaKind::Anime,
+        imdb_id: None,
+        tmdb_id: None,
     }
 }
 
@@ -793,7 +796,7 @@ pub fn load_or_fetch_poster_bytes(anilist_id: &str, url: Option<&str>) -> Option
         }
     }
 
-    let safe_url = url.and_then(safe_anilist_image_url)?;
+    let safe_url = url.and_then(crate::cinema::safe_cinema_image_url)?;
     let bytes = http_get_bytes(&safe_url, &[], 12).ok()?;
     if bytes.is_empty() {
         return None;

@@ -8,6 +8,10 @@ use crate::accounts::{
     set_active_profile_id, sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
+use crate::cinema::{
+    cinemeta_discovery_category_page, cinemeta_discovery_feed, cinemeta_fetch_meta,
+    cinemeta_search, extract_imdb_id_from_result, fetch_cinema_streams,
+};
 use crate::downloads::{
     SavedDownload, active_staging_root, cleanup_staging_dir, find_saved_episode, format_file_size,
     load_and_scan_saved_downloads, remove_saved_download, sanitize_filename, upsert_saved_download,
@@ -27,8 +31,9 @@ use crate::miruro::{
 };
 use crate::models::{
     AnimeSearchResult, AppSettings, DiscoveryCategory, DiscoveryFeed, FranchiseEntry,
-    HistoryEntry, LatestEpisodeAlert, NextEpisodeCountdown, PlaybackSession, PlayerKind,
-    ResolvedSubtitle, StreamCandidate, default_download_dir, legacy_plain_download_dir,
+    HistoryEntry, LatestEpisodeAlert, MediaFilter, MediaKind, NextEpisodeCountdown,
+    PlaybackSession, PlayerKind, ResolvedSubtitle, SeriesEpisodeMeta, StreamCandidate, WatchMode,
+    default_download_dir, legacy_plain_download_dir,
 };
 use crate::player::{
     DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
@@ -43,7 +48,7 @@ use crate::posters::{
     load_or_fetch_poster_bytes, merge_metadata_into_anime,
 };
 use crate::subtitles::{
-    resolve_cached_or_native_subtitle_fast, resolve_episode_subtitle_with_candidates,
+    resolve_media_cached_or_native_subtitle_fast, resolve_media_subtitle_with_candidates,
     shift_subtitle_file, translate_subtitle_file,
 };
 use crate::theme;
@@ -125,6 +130,7 @@ enum WorkerEvent {
     EpisodesLoaded {
         anime: AnimeSearchResult,
         episodes: Result<Vec<String>, String>,
+        series_meta: Vec<SeriesEpisodeMeta>,
         open_details: bool,
     },
     PlaybackPrepared {
@@ -183,9 +189,11 @@ enum WorkerEvent {
         alerts: Vec<LatestEpisodeAlert>,
     },
     DiscoveryLoaded {
+        kind: MediaKind,
         feed: Result<DiscoveryFeed, String>,
     },
     DiscoveryCategoryPageLoaded {
+        kind: MediaKind,
         category: DiscoveryCategory,
         page: u32,
         result: Result<(Vec<AnimeSearchResult>, bool), String>,
@@ -271,6 +279,8 @@ pub struct AniGuiApp {
     pub pending_remove_history: Option<(String, String)>,
 
     // Search & Autocomplete & Discovery
+    pub media_filter: MediaFilter,
+    pub discover_kind: MediaKind,
     pub search_query: String,
     pub search_input_error: bool,
     pub search_results: Vec<AnimeSearchResult>,
@@ -279,18 +289,20 @@ pub struct AniGuiApp {
     last_autocomplete_edit: Option<(String, Instant)>,
     last_autocomplete_sent: String,
     search_box_rect: Option<egui::Rect>,
-    pub discovery_feed: Option<DiscoveryFeed>,
-    pub discovery_loading: bool,
-    pub discovery_error: Option<String>,
+    pub discovery_feeds: HashMap<MediaKind, DiscoveryFeed>,
+    pub discovery_loading_kinds: HashSet<MediaKind>,
+    pub discovery_errors: HashMap<MediaKind, String>,
     pub discovery_expanded_category: Option<DiscoveryCategory>,
-    pub discovery_category_pages: HashMap<DiscoveryCategory, u32>,
-    pub discovery_category_has_more: HashMap<DiscoveryCategory, bool>,
-    pub discovery_category_loading: Option<DiscoveryCategory>,
+    pub discovery_category_pages: HashMap<(MediaKind, DiscoveryCategory), u32>,
+    pub discovery_category_has_more: HashMap<(MediaKind, DiscoveryCategory), bool>,
+    pub discovery_category_loading: Option<(MediaKind, DiscoveryCategory)>,
     pub discovery_category_error: Option<String>,
 
     // Details & Episodes & Franchise
     pub selected_anime: Option<AnimeSearchResult>,
     pub episodes: Vec<String>,
+    pub series_episodes_cache: HashMap<String, Vec<SeriesEpisodeMeta>>,
+    pub selected_series_season: u32,
     pub episode_filter: String,
     pub range_spec: String,
     pending_auto_episode: Option<String>,
@@ -432,6 +444,8 @@ impl AniGuiApp {
             watching_alerts: Vec::new(),
             watching_feed_loading: false,
             pending_remove_history: None,
+            media_filter: MediaFilter::All,
+            discover_kind: MediaKind::Anime,
             search_query: startup.initial_query.clone().unwrap_or_default(),
             search_input_error: false,
             search_results: Vec::new(),
@@ -440,9 +454,9 @@ impl AniGuiApp {
             last_autocomplete_edit: None,
             last_autocomplete_sent: String::new(),
             search_box_rect: None,
-            discovery_feed: None,
-            discovery_loading: false,
-            discovery_error: None,
+            discovery_feeds: HashMap::new(),
+            discovery_loading_kinds: HashSet::new(),
+            discovery_errors: HashMap::new(),
             discovery_expanded_category: None,
             discovery_category_pages: HashMap::new(),
             discovery_category_has_more: HashMap::new(),
@@ -450,6 +464,8 @@ impl AniGuiApp {
             discovery_category_error: None,
             selected_anime: None,
             episodes: Vec::new(),
+            series_episodes_cache: HashMap::new(),
+            selected_series_season: 1,
             episode_filter: String::new(),
             range_spec: startup.initial_episode.clone().unwrap_or_default(),
             pending_auto_episode: startup.initial_episode,
@@ -1202,7 +1218,10 @@ impl AniGuiApp {
     pub fn continue_watching_entries(&self) -> Vec<HistoryEntry> {
         self.history
             .iter()
-            .filter(|entry| !is_entry_hidden_from_cw(entry, &self.cw_hidden))
+            .filter(|entry| {
+                !is_entry_hidden_from_cw(entry, &self.cw_hidden)
+                    && !(entry.anilist_id.starts_with("mv_") && entry.resume.is_none())
+            })
             .cloned()
             .collect()
     }
@@ -1225,8 +1244,19 @@ impl AniGuiApp {
             if is_entry_hidden_from_cw(entry, &self.cw_hidden) {
                 continue;
             }
+            let playing = self.is_entry_currently_playing(entry);
+            if entry.anilist_id.starts_with("mv_") {
+                let movie_eps = ["1".to_string()];
+                if should_auto_hide_finished_entry(entry, &movie_eps, now, playing) {
+                    to_hide.push((
+                        entry.anilist_id.clone(),
+                        entry.ep_no.clone(),
+                        entry.timestamp,
+                    ));
+                }
+                continue;
+            }
             if let Some(eps) = self.episode_lists_cache.get(&entry.anilist_id) {
-                let playing = self.is_entry_currently_playing(entry);
                 if should_auto_hide_finished_entry(entry, eps, now, playing) {
                     to_hide.push((
                         entry.anilist_id.clone(),
@@ -1277,6 +1307,35 @@ impl AniGuiApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             for (al, mut anime) in missing {
+                if anime.is_movie() {
+                    let _ = tx.send(WorkerEvent::HistoryEpisodesChecked {
+                        anilist_id: al,
+                        anime: None,
+                        episodes: Ok(vec!["1".to_string()]),
+                    });
+                    ctx.request_repaint();
+                    continue;
+                }
+                if anime.is_series() {
+                    let (resolved_anime, episodes) = if let Some(imdb) = extract_imdb_id_from_result(&anime) {
+                        match cinemeta_fetch_meta(&imdb, MediaKind::Series) {
+                            Ok((meta_item, seps)) => {
+                                let tokens: Vec<String> = seps.into_iter().map(|e| e.token).collect();
+                                (Some(meta_item), Ok(tokens))
+                            }
+                            Err(e) => (None, Err(e.to_string())),
+                        }
+                    } else {
+                        (None, Err("Missing IMDb ID".to_string()))
+                    };
+                    let _ = tx.send(WorkerEvent::HistoryEpisodesChecked {
+                        anilist_id: al,
+                        anime: resolved_anime,
+                        episodes,
+                    });
+                    ctx.request_repaint();
+                    continue;
+                }
                 let mut resolved_anime = None;
                 if anime.miruro_id.is_empty() {
                     if let Ok(list) = miruro_search(&anime.title, false, &base) {
@@ -1511,6 +1570,18 @@ impl AniGuiApp {
         if let Some(found) = self.library.get_anime(al) {
             return found.clone();
         }
+        let media_kind = if al.starts_with("mv_") {
+            MediaKind::Movie
+        } else if al.starts_with("tv_") {
+            MediaKind::Series
+        } else {
+            MediaKind::Anime
+        };
+        let imdb_id = al
+            .strip_prefix("mv_")
+            .or_else(|| al.strip_prefix("tv_"))
+            .filter(|s| s.starts_with("tt"))
+            .map(str::to_string);
         let hist_title = self
             .history
             .iter()
@@ -1518,21 +1589,36 @@ impl AniGuiApp {
             .map(|h| h.title.clone())
             .unwrap_or_else(|| format!("AniList #{al}"));
         AnimeSearchResult {
-            anime_id: format!("{al}::"),
+            anime_id: if media_kind.is_cinema() {
+                al.to_string()
+            } else {
+                format!("{al}::")
+            },
             anilist_id: al.to_string(),
             miruro_id: String::new(),
             mal_id: String::new(),
             title: hist_title,
             english_title: None,
             romaji_title: None,
-            format: None,
+            format: match media_kind {
+                MediaKind::Movie => Some("MOVIE".to_string()),
+                MediaKind::Series => Some("SERIES".to_string()),
+                MediaKind::Anime => None,
+            },
             cover_url: None,
             banner_url: None,
             score: None,
-            total_episodes: None,
+            total_episodes: if media_kind == MediaKind::Movie {
+                Some(1)
+            } else {
+                None
+            },
             season_year: None,
             genres: Vec::new(),
             description: None,
+            media_kind,
+            imdb_id,
+            tmdb_id: None,
         }
     }
 
@@ -1629,17 +1715,18 @@ impl AniGuiApp {
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
             self.search_input_error = true;
-            self.set_status("Enter an anime title to search.", true);
+            self.set_status("Enter a title to search.", true);
             return;
         }
         self.search_input_error = false;
         self.tab = NavTab::Search;
-        self.busy_message = Some(format!("Searching Miruro for '{q}'..."));
+        self.busy_message = Some(format!("Searching for '{q}'..."));
         let exact = self.settings.exact_match;
         let base = self.settings.miruro_base.clone();
+        let filter = self.media_filter;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = miruro_search(&q, exact, &base).map_err(|e| e.to_string());
+            let res = unified_search(&q, exact, &base, filter);
             let _ = tx.send(WorkerEvent::SearchResults {
                 query: q,
                 results: res,
@@ -1664,11 +1751,12 @@ impl AniGuiApp {
         }
         self.last_autocomplete_sent = trimmed.clone();
         let base = self.settings.miruro_base.clone();
+        let filter = self.media_filter;
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            if let Ok(mut list) = miruro_search(&trimmed, false, &base) {
-                list.truncate(6);
+            if let Ok(mut list) = unified_search(&trimmed, false, &base, filter) {
+                list.truncate(8);
                 let _ = tx.send(WorkerEvent::AutocompleteResults {
                     query: trimmed,
                     results: list,
@@ -1704,6 +1792,15 @@ impl AniGuiApp {
             if anime.total_episodes.is_none() {
                 anime.total_episodes = cached.total_episodes;
             }
+            if anime.imdb_id.is_none() {
+                anime.imdb_id = cached.imdb_id.clone();
+            }
+            if anime.tmdb_id.is_none() {
+                anime.tmdb_id = cached.tmdb_id.clone();
+            }
+            if anime.media_kind == MediaKind::Anime && cached.media_kind != MediaKind::Anime {
+                anime.media_kind = cached.media_kind;
+            }
             if anime.miruro_id.is_empty() && !cached.miruro_id.is_empty() {
                 anime.miruro_id = cached.miruro_id.clone();
                 anime.anime_id = cached.anime_id.clone();
@@ -1716,7 +1813,9 @@ impl AniGuiApp {
         self.selected_anime = Some(anime.clone());
         self.tab = NavTab::Details;
         self.request_missing_posters(&ctx);
-        self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+        if !anime.is_cinema() {
+            self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+        }
 
         if let Some(eps) = preloaded_episodes {
             self.episodes = eps;
@@ -1726,37 +1825,55 @@ impl AniGuiApp {
     }
 
     pub fn ensure_discovery_loaded(&mut self, ctx: egui::Context, force: bool) {
-        if !force && (self.discovery_feed.is_some() || self.discovery_loading) {
+        let kind = self.discover_kind;
+        if !force
+            && (self.discovery_feeds.contains_key(&kind)
+                || self.discovery_loading_kinds.contains(&kind))
+        {
             return;
         }
         if force {
-            self.discovery_category_pages.clear();
-            self.discovery_category_has_more.clear();
+            self.discovery_category_pages.retain(|(k, _), _| *k != kind);
+            self.discovery_category_has_more
+                .retain(|(k, _), _| *k != kind);
             self.discovery_category_error = None;
         }
-        self.discovery_loading = true;
-        self.discovery_error = None;
+        self.discovery_loading_kinds.insert(kind);
+        self.discovery_errors.remove(&kind);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let feed = fetch_anilist_discovery_feed();
-            let _ = tx.send(WorkerEvent::DiscoveryLoaded { feed });
+            let feed = match kind {
+                MediaKind::Anime => fetch_anilist_discovery_feed(),
+                MediaKind::Movie | MediaKind::Series => {
+                    cinemeta_discovery_feed(kind).map_err(|e| e.to_string())
+                }
+            };
+            let _ = tx.send(WorkerEvent::DiscoveryLoaded { kind, feed });
             ctx.request_repaint();
         });
     }
 
     pub fn open_discovery_category(&mut self, category: DiscoveryCategory, ctx: egui::Context) {
+        let kind = self.discover_kind;
         self.discovery_expanded_category = Some(category);
         self.discovery_category_error = None;
-        if self.discovery_category_pages.get(&category).copied().unwrap_or(0) == 0 {
+        if self
+            .discovery_category_pages
+            .get(&(kind, category))
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
             self.load_more_discovery_category(category, ctx);
         }
     }
 
     pub fn refresh_discovery_category(&mut self, category: DiscoveryCategory, ctx: egui::Context) {
-        self.discovery_category_pages.remove(&category);
-        self.discovery_category_has_more.remove(&category);
+        let kind = self.discover_kind;
+        self.discovery_category_pages.remove(&(kind, category));
+        self.discovery_category_has_more.remove(&(kind, category));
         self.discovery_category_error = None;
-        if let Some(ref mut feed) = self.discovery_feed {
+        if let Some(feed) = self.discovery_feeds.get_mut(&kind) {
             feed.items_mut(category).clear();
         }
         self.load_more_discovery_category(category, ctx);
@@ -1770,13 +1887,30 @@ impl AniGuiApp {
         if self.discovery_category_loading.is_some() {
             return;
         }
-        let next_page = self.discovery_category_pages.get(&category).copied().unwrap_or(0) + 1;
-        self.discovery_category_loading = Some(category);
+        let kind = self.discover_kind;
+        let next_page = self
+            .discovery_category_pages
+            .get(&(kind, category))
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        self.discovery_category_loading = Some((kind, category));
         self.discovery_category_error = None;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = fetch_anilist_discovery_category_page(category, next_page, 50);
+            let result = match kind {
+                MediaKind::Anime => fetch_anilist_discovery_category_page(category, next_page, 50),
+                MediaKind::Movie | MediaKind::Series => {
+                    cinemeta_discovery_category_page(kind, category, next_page as usize)
+                        .map(|items| {
+                            let has_more = items.len() >= 20;
+                            (items, has_more)
+                        })
+                        .map_err(|e| e.to_string())
+                }
+            };
             let _ = tx.send(WorkerEvent::DiscoveryCategoryPageLoaded {
+                kind,
                 category,
                 page: next_page,
                 result,
@@ -1883,12 +2017,56 @@ impl AniGuiApp {
     pub fn trigger_load_episodes(&mut self, anime: AnimeSearchResult, ctx: egui::Context) {
         self.selected_anime = Some(anime.clone());
         self.episodes.clear();
-        self.busy_message = Some(format!("Loading episodes for {}...", anime.title));
+        let kind = anime.inferred_media_kind();
+        if kind == MediaKind::Movie {
+            let has_tmdb = anime.tmdb_id.as_ref().is_some_and(|s| !s.is_empty());
+            if has_tmdb {
+                self.episodes = vec!["1".to_string()];
+                self.episode_lists_cache
+                    .insert(anime.anilist_id.clone(), self.episodes.clone());
+                return;
+            }
+        }
+        self.busy_message = Some(format!("Loading {}...", anime.title));
         let local_saved = self.local_saved_for_anime(&anime.anilist_id, &anime.title);
         let local_eps = Self::sorted_local_episodes(&local_saved);
         let base = self.settings.miruro_base.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
+            if kind.is_cinema() {
+                let mut resolved = anime.clone();
+                let mut series_meta = Vec::new();
+                if let Some(imdb) = extract_imdb_id_from_result(&anime) {
+                    if let Ok((mut meta_item, seps)) = cinemeta_fetch_meta(&imdb, kind) {
+                        if meta_item.cover_url.is_none() {
+                            meta_item.cover_url = resolved.cover_url.clone();
+                        }
+                        if meta_item.description.is_none() {
+                            meta_item.description = resolved.description.clone();
+                        }
+                        resolved = meta_item;
+                        series_meta = seps;
+                    }
+                }
+                let final_res = if kind == MediaKind::Movie {
+                    Ok(vec!["1".to_string()])
+                } else if !series_meta.is_empty() {
+                    Ok(series_meta.iter().map(|e| e.token.clone()).collect())
+                } else if !local_eps.is_empty() {
+                    Ok(local_eps)
+                } else {
+                    Err(format!("Could not load episodes for '{}'", resolved.title))
+                };
+                let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                    anime: resolved,
+                    episodes: final_res,
+                    series_meta,
+                    open_details: true,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
             let (resolved, res) = if anime.miruro_id.is_empty() {
                 match resolve_miruro_anime_by_anilist_id(&anime, &base) {
                     Ok(resolved) => {
@@ -1909,6 +2087,7 @@ impl AniGuiApp {
             let _ = tx.send(WorkerEvent::EpisodesLoaded {
                 anime: resolved,
                 episodes: final_res,
+                series_meta: Vec::new(),
                 open_details: true,
             });
             ctx.request_repaint();
@@ -1942,43 +2121,55 @@ impl AniGuiApp {
 
         self.busy_message = Some(format!("Resolving '{}'...", entry.title));
         let lib_anime = self.library.get_anime(&entry.anilist_id).cloned();
-        let cached_anime = lib_anime.clone().filter(|a| !a.miruro_id.is_empty());
-        let fallback_anime = lib_anime.unwrap_or_else(|| AnimeSearchResult {
-            anime_id: format!("{}::", entry.anilist_id),
-            anilist_id: entry.anilist_id.clone(),
-            miruro_id: String::new(),
-            mal_id: String::new(),
-            title: entry.title.clone(),
-            english_title: Some(entry.title.clone()),
-            romaji_title: None,
-            format: None,
-            cover_url: None,
-            banner_url: None,
-            score: None,
-            total_episodes: None,
-            season_year: None,
-            genres: Vec::new(),
-            description: None,
-        });
+        let placeholder = self.resolve_or_placeholder_anime(&entry.anilist_id);
+        let fallback_anime = lib_anime.clone().unwrap_or(placeholder);
+        let cached_anime = lib_anime.filter(|a| !a.miruro_id.is_empty() || a.is_cinema());
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let matched = match cached_anime {
-                Some(a) => Some(a),
-                None => miruro_search(&entry.title, false, &settings.miruro_base)
-                    .ok()
-                    .and_then(|search| {
-                        search
-                            .iter()
-                            .find(|a| extract_anilist_id(&a.anime_id) == entry.anilist_id)
-                            .cloned()
-                            .or_else(|| search.into_iter().next())
-                    }),
+            let (matched, online_eps, series_meta) = if fallback_anime.is_movie() {
+                let mut m = cached_anime.unwrap_or_else(|| fallback_anime.clone());
+                if m.tmdb_id.is_none() {
+                    if let Some(imdb) = extract_imdb_id_from_result(&m) {
+                        if let Ok((meta_item, _)) = cinemeta_fetch_meta(&imdb, MediaKind::Movie) {
+                            m = meta_item;
+                        }
+                    }
+                }
+                (Some(m), Some(vec!["1".to_string()]), Vec::new())
+            } else if fallback_anime.is_series() {
+                let m = cached_anime.unwrap_or_else(|| fallback_anime.clone());
+                let mut meta_out = m.clone();
+                let mut eps_opt = None;
+                let mut seps_vec = Vec::new();
+                if let Some(imdb) = extract_imdb_id_from_result(&m) {
+                    if let Ok((meta_item, seps)) = cinemeta_fetch_meta(&imdb, MediaKind::Series) {
+                        meta_out = meta_item;
+                        if !seps.is_empty() {
+                            eps_opt = Some(seps.iter().map(|e| e.token.clone()).collect());
+                        }
+                        seps_vec = seps;
+                    }
+                }
+                (Some(meta_out), eps_opt, seps_vec)
+            } else {
+                let matched = match cached_anime {
+                    Some(a) => Some(a),
+                    None => miruro_search(&entry.title, false, &settings.miruro_base)
+                        .ok()
+                        .and_then(|search| {
+                            search
+                                .iter()
+                                .find(|a| extract_anilist_id(&a.anime_id) == entry.anilist_id)
+                                .cloned()
+                                .or_else(|| search.into_iter().next())
+                        }),
+                };
+                let online_eps = matched
+                    .as_ref()
+                    .and_then(|a| miruro_episodes(&a.anime_id, &settings.miruro_base).ok());
+                (matched, online_eps, Vec::new())
             };
-
-            let online_eps = matched
-                .as_ref()
-                .and_then(|a| miruro_episodes(&a.anime_id, &settings.miruro_base).ok());
             let anime = matched.unwrap_or(fallback_anime);
 
             if browse_only {
@@ -1990,6 +2181,7 @@ impl AniGuiApp {
                 let _ = tx.send(WorkerEvent::EpisodesLoaded {
                     anime,
                     episodes: eps_res,
+                    series_meta,
                     open_details: true,
                 });
                 ctx.request_repaint();
@@ -2013,6 +2205,7 @@ impl AniGuiApp {
                             } else {
                                 Ok(eps_for_nav)
                             },
+                            series_meta,
                             open_details: true,
                         });
                         ctx.request_repaint();
@@ -2034,7 +2227,7 @@ impl AniGuiApp {
                 return;
             }
 
-            if anime.miruro_id.is_empty() || online_eps.is_none() {
+            if (!anime.is_cinema() && anime.miruro_id.is_empty()) || online_eps.is_none() {
                 let _ = tx.send(WorkerEvent::PlaybackPrepared {
                     result: Err(format!(
                         "Offline: {} Episode {} is not downloaded yet.",
@@ -2181,6 +2374,20 @@ impl AniGuiApp {
                 season_year: None,
                 genres: Vec::new(),
                 description: None,
+                media_kind: if saved.anilist_id.starts_with("mv_") {
+                    MediaKind::Movie
+                } else if saved.anilist_id.starts_with("tv_") {
+                    MediaKind::Series
+                } else {
+                    MediaKind::Anime
+                },
+                imdb_id: saved
+                    .anilist_id
+                    .strip_prefix("mv_")
+                    .or_else(|| saved.anilist_id.strip_prefix("tv_"))
+                    .filter(|s| s.starts_with("tt"))
+                    .map(str::to_string),
+                tmdb_id: None,
             });
 
         let has_full_episodes = episodes_override.is_some();
@@ -2324,6 +2531,20 @@ impl AniGuiApp {
                 season_year: None,
                 genres: Vec::new(),
                 description: None,
+                media_kind: if saved.anilist_id.starts_with("mv_") {
+                    MediaKind::Movie
+                } else if saved.anilist_id.starts_with("tv_") {
+                    MediaKind::Series
+                } else {
+                    MediaKind::Anime
+                },
+                imdb_id: saved
+                    .anilist_id
+                    .strip_prefix("mv_")
+                    .or_else(|| saved.anilist_id.strip_prefix("tv_"))
+                    .filter(|s| s.starts_with("tt"))
+                    .map(str::to_string),
+                tmdb_id: None,
             };
             let preloaded = (!local_eps.is_empty() && saved.anilist_id.is_empty()).then_some(local_eps);
             self.open_anime_details(fallback, preloaded, ctx);
@@ -2430,8 +2651,7 @@ impl AniGuiApp {
         let mode = self.settings.mode;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = miruro_media(&anime.anime_id, &first_ep, mode, &miruro_base)
-                .map_err(|e| e.to_string());
+            let res = fetch_media_streams(&anime, &first_ep, mode, &miruro_base);
             let _ = tx.send(WorkerEvent::DownloadQualitiesProbed {
                 anime_id: anime.anime_id,
                 first_episode: first_ep,
@@ -2668,8 +2888,8 @@ impl AniGuiApp {
                             item.control.reset_progress();
                         }
                         let cand = &cands[idx];
-                        let sub = resolve_episode_subtitle_with_candidates(
-                            &item.anime.title,
+                        let sub = resolve_media_subtitle_with_candidates(
+                            &item.anime,
                             &item.episode,
                             settings.mode,
                             idx,
@@ -2716,15 +2936,15 @@ impl AniGuiApp {
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
                 }
 
-                let list = match miruro_media(
-                    &item.anime.anime_id,
+                let list = match fetch_media_streams(
+                    &item.anime,
                     &item.episode,
                     settings.mode,
                     &settings.miruro_base,
                 ) {
                     Ok(l) => l,
                     Err(e) => {
-                        return Err(first_err.unwrap_or_else(|| DownloadFailure::Error(e.to_string())));
+                        return Err(first_err.unwrap_or_else(|| DownloadFailure::Error(e)));
                     }
                 };
 
@@ -2806,8 +3026,8 @@ impl AniGuiApp {
             session.selected_index = new_idx;
             session.manual_sub_shift_ms = 0;
             let cand = session.candidates[new_idx].clone();
-            session.resolved_subtitle = resolve_episode_subtitle_with_candidates(
-                &session.anime.title,
+            session.resolved_subtitle = resolve_media_subtitle_with_candidates(
+                &session.anime,
                 &session.episode,
                 session.mode,
                 new_idx,
@@ -3290,11 +3510,19 @@ impl AniGuiApp {
                 WorkerEvent::EpisodesLoaded {
                     anime,
                     episodes,
+                    series_meta,
                     open_details,
                 } => {
                     self.busy_message = None;
                     self.library.upsert_anime(&anime);
                     let _ = self.library.save();
+                    if !series_meta.is_empty() {
+                        if let Some(first_season) = series_meta.first().map(|m| m.season) {
+                            self.selected_series_season = first_season;
+                        }
+                        self.series_episodes_cache
+                            .insert(anime.anilist_id.clone(), series_meta);
+                    }
                     match episodes {
                         Ok(eps) => {
                             self.episode_lists_cache
@@ -3302,7 +3530,9 @@ impl AniGuiApp {
                             self.reconcile_continue_watching();
                             self.selected_anime = Some(anime.clone());
                             self.episodes = eps.clone();
-                            self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+                            if !anime.is_cinema() {
+                                self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+                            }
                             if open_details {
                                 self.tab = NavTab::Details;
                             }
@@ -3313,10 +3543,12 @@ impl AniGuiApp {
                                     ctx.clone(),
                                 );
                             } else {
-                                self.set_status(
-                                    format!("Loaded {} episodes for {}", eps.len(), anime.title),
-                                    false,
-                                );
+                                let msg = if anime.is_movie() {
+                                    format!("Ready to play {}", anime.title)
+                                } else {
+                                    format!("Loaded {} episodes for {}", eps.len(), anime.title)
+                                };
+                                self.set_status(msg, false);
                             }
                             self.request_missing_posters(ctx);
                         }
@@ -3629,6 +3861,9 @@ impl AniGuiApp {
                                 season_year: None,
                                 genres: Vec::new(),
                                 description: None,
+                                media_kind: MediaKind::Anime,
+                                imdb_id: None,
+                                tmdb_id: None,
                             };
                             merge_metadata_into_anime(&mut entry, &meta);
                             self.library.upsert_anime(&entry);
@@ -3694,8 +3929,8 @@ impl AniGuiApp {
                     self.reconcile_continue_watching();
                     self.request_missing_posters(ctx);
                 }
-                WorkerEvent::DiscoveryLoaded { feed } => {
-                    self.discovery_loading = false;
+                WorkerEvent::DiscoveryLoaded { kind, feed } => {
+                    self.discovery_loading_kinds.remove(&kind);
                     match feed {
                         Ok(f) => {
                             let all_items: Vec<AnimeSearchResult> = f
@@ -3706,26 +3941,27 @@ impl AniGuiApp {
                                 .cloned()
                                 .collect();
                             self.ingest_discovery_items(ctx, all_items.iter());
-                            self.discovery_feed = Some(f);
-                            self.discovery_error = None;
+                            self.discovery_feeds.insert(kind, f);
+                            self.discovery_errors.remove(&kind);
                         }
                         Err(err) => {
-                            self.discovery_error = Some(err);
+                            self.discovery_errors.insert(kind, err);
                         }
                     }
                 }
                 WorkerEvent::DiscoveryCategoryPageLoaded {
+                    kind,
                     category,
                     page,
                     result,
                 } => {
-                    if self.discovery_category_loading == Some(category) {
+                    if self.discovery_category_loading == Some((kind, category)) {
                         self.discovery_category_loading = None;
                     }
                     match result {
                         Ok((items, has_more)) => {
                             self.ingest_discovery_items(ctx, items.iter());
-                            let feed = self.discovery_feed.get_or_insert_with(DiscoveryFeed::default);
+                            let feed = self.discovery_feeds.entry(kind).or_default();
                             let dest = feed.items_mut(category);
                             let mut seen_ids: HashSet<String> =
                                 dest.iter().map(|i| i.anilist_id.clone()).collect();
@@ -3734,8 +3970,9 @@ impl AniGuiApp {
                                     dest.push(item);
                                 }
                             }
-                            self.discovery_category_pages.insert(category, page);
-                            self.discovery_category_has_more.insert(category, has_more);
+                            self.discovery_category_pages.insert((kind, category), page);
+                            self.discovery_category_has_more
+                                .insert((kind, category), has_more);
                             self.discovery_category_error = None;
                         }
                         Err(err) => {
@@ -4843,7 +5080,9 @@ impl AniGuiApp {
                                 )
                                 .truncate(),
                             );
-                            let ep_label = if lang == crate::i18n::AppLanguage::Arabic {
+                            let ep_label = if session.anime.is_movie() {
+                                t(lang, "details.full_movie")
+                            } else if lang == crate::i18n::AppLanguage::Arabic {
                                 ui_text(lang, &format!("الحلقة {}", ltr_iso(&session.episode)))
                             } else {
                                 format!("Episode {}", session.episode)
@@ -5357,6 +5596,90 @@ impl AniGuiApp {
     }
 }
 
+fn unified_search(
+    query: &str,
+    exact_match: bool,
+    miruro_base: &str,
+    filter: MediaFilter,
+) -> Result<Vec<AnimeSearchResult>, String> {
+    let want_anime = matches!(filter, MediaFilter::All | MediaFilter::Anime);
+    let want_cinema = matches!(filter, MediaFilter::All | MediaFilter::Movie | MediaFilter::Series);
+
+    let (anime_res, cinema_res) = std::thread::scope(|s| {
+        let ha = want_anime.then(|| s.spawn(|| miruro_search(query, exact_match, miruro_base)));
+        let hc = want_cinema.then(|| {
+            let c_filter = match filter {
+                MediaFilter::Movie => MediaFilter::Movie,
+                MediaFilter::Series => MediaFilter::Series,
+                _ => MediaFilter::All,
+            };
+            s.spawn(move || cinemeta_search(query, c_filter))
+        });
+        let a = ha.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())));
+        let c = hc.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())));
+        (a, c)
+    });
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let (a_list, a_err) = match anime_res {
+        Some(Ok(v)) => (v, None),
+        Some(Err(e)) => (Vec::new(), Some(e.to_string())),
+        None => (Vec::new(), None),
+    };
+    let (c_list, c_err) = match cinema_res {
+        Some(Ok(v)) => (v, None),
+        Some(Err(e)) => (Vec::new(), Some(e.to_string())),
+        None => (Vec::new(), None),
+    };
+
+    if filter == MediaFilter::Anime {
+        if let Some(e) = a_err {
+            if a_list.is_empty() {
+                return Err(e);
+            }
+        }
+        return Ok(a_list);
+    }
+    if matches!(filter, MediaFilter::Movie | MediaFilter::Series) {
+        if let Some(e) = c_err {
+            if c_list.is_empty() {
+                return Err(e);
+            }
+        }
+        return Ok(c_list);
+    }
+
+    // Interleave anime and cinema results when All is active
+    let max_len = a_list.len().max(c_list.len());
+    for i in 0..max_len {
+        if let Some(item) = c_list.get(i) {
+            if seen.insert(item.anilist_id.clone()) {
+                out.push(item.clone());
+            }
+        }
+        if let Some(item) = a_list.get(i) {
+            if seen.insert(item.anilist_id.clone()) {
+                out.push(item.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn fetch_media_streams(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    mode: WatchMode,
+    miruro_base: &str,
+) -> Result<Vec<StreamCandidate>, String> {
+    if anime.is_cinema() {
+        fetch_cinema_streams(anime, ep_no).map_err(|e| e.to_string())
+    } else {
+        miruro_media(&anime.anime_id, ep_no, mode, miruro_base).map_err(|e| e.to_string())
+    }
+}
+
 fn prepare_and_launch_single(
     anime: &AnimeSearchResult,
     ep_no: &str,
@@ -5365,13 +5688,7 @@ fn prepare_and_launch_single(
     wait_for_exit: bool,
     async_sub_hook: Option<(&Sender<WorkerEvent>, &egui::Context)>,
 ) -> Result<(PlaybackSession, bool), String> {
-    let candidates = miruro_media(
-        &anime.anime_id,
-        ep_no,
-        settings.mode,
-        &settings.miruro_base,
-    )
-    .map_err(|e| e.to_string())?;
+    let candidates = fetch_media_streams(anime, ep_no, settings.mode, &settings.miruro_base)?;
 
     let selected_index = select_quality_index(&candidates, &settings.quality)
         .ok_or_else(|| "Episode is released, but no valid sources!".to_string())?;
@@ -5380,8 +5697,8 @@ fn prepare_and_launch_single(
     let can_hot_attach_sub =
         async_sub_hook.is_some() && !wait_for_exit && settings.player == PlayerKind::Mpv;
     let (resolved_subtitle, needs_async_sub) = if can_hot_attach_sub {
-        resolve_cached_or_native_subtitle_fast(
-            &anime.title,
+        resolve_media_cached_or_native_subtitle_fast(
+            anime,
             ep_no,
             settings.mode,
             selected_index,
@@ -5390,8 +5707,8 @@ fn prepare_and_launch_single(
         )
     } else {
         (
-            resolve_episode_subtitle_with_candidates(
-                &anime.title,
+            resolve_media_subtitle_with_candidates(
+                anime,
                 ep_no,
                 settings.mode,
                 selected_index,
@@ -5423,8 +5740,8 @@ fn prepare_and_launch_single(
             let cands_c = candidates.clone();
             let settings_c = settings.clone();
             thread::spawn(move || {
-                let full_sub = resolve_episode_subtitle_with_candidates(
-                    &anime_c.title,
+                let full_sub = resolve_media_subtitle_with_candidates(
+                    &anime_c,
                     &ep_c,
                     settings_c.mode,
                     selected_index,
@@ -5768,6 +6085,9 @@ mod tests {
             season_year: Some(2025),
             genres: vec!["Action".to_string()],
             description: Some("Desc".to_string()),
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let variants = miruro_search_query_variants(&anime);
         assert_eq!(
@@ -5799,6 +6119,9 @@ mod tests {
             season_year: None,
             genres: Vec::new(),
             description: None,
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
         let active = vec![
             DownloadItem {
@@ -6010,6 +6333,9 @@ mod tests {
             season_year: Some(2024),
             genres: vec!["Action".to_string(), "Fantasy".to_string()],
             description: Some("Test anime description for UI verification.".to_string()),
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
         };
 
         let (tx, rx) = unbounded();
@@ -6076,6 +6402,8 @@ mod tests {
             watching_alerts: Vec::new(),
             watching_feed_loading: false,
             pending_remove_history: None,
+            media_filter: MediaFilter::All,
+            discover_kind: MediaKind::Anime,
             search_query: String::new(),
             search_input_error: false,
             search_results: Vec::new(),
@@ -6084,13 +6412,16 @@ mod tests {
             last_autocomplete_edit: None,
             last_autocomplete_sent: String::new(),
             search_box_rect: None,
-            discovery_feed: Some(DiscoveryFeed {
-                latest_releases: vec![anime.clone()],
-                trending: vec![anime.clone()],
-                top_rated: vec![anime.clone()],
-            }),
-            discovery_loading: false,
-            discovery_error: None,
+            discovery_feeds: HashMap::from([(
+                MediaKind::Anime,
+                DiscoveryFeed {
+                    latest_releases: vec![anime.clone()],
+                    trending: vec![anime.clone()],
+                    top_rated: vec![anime.clone()],
+                },
+            )]),
+            discovery_loading_kinds: HashSet::new(),
+            discovery_errors: HashMap::new(),
             discovery_expanded_category: None,
             discovery_category_pages: HashMap::new(),
             discovery_category_has_more: HashMap::new(),
@@ -6098,6 +6429,8 @@ mod tests {
             discovery_category_error: None,
             selected_anime: Some(anime.clone()),
             episodes: vec!["1".to_string(), "2".to_string()],
+            series_episodes_cache: HashMap::new(),
+            selected_series_season: 1,
             episode_filter: String::new(),
             range_spec: String::new(),
             pending_auto_episode: None,

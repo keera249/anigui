@@ -272,11 +272,20 @@ fn render_netflix_cw_card(
         .galley(title_clip.min, title_galley, Color32::WHITE);
 
     let lang = app.lang();
+    let is_movie = entry.anilist_id.starts_with("mv_");
+    let is_series = entry.anilist_id.starts_with("tv_");
+    let ep_tag = if is_movie {
+        t_raw(lang, "details.full_movie").to_string()
+    } else if is_series {
+        entry.ep_no.clone()
+    } else {
+        format!("Ep {}", entry.ep_no)
+    };
     let sub_text = if let Some(ref r) = entry.resume {
         let base_meta = if r.pos_str.trim().is_empty() {
-            format!("Ep {}", entry.ep_no)
+            ep_tag.clone()
         } else {
-            format!("Ep {} · {}", entry.ep_no, r.pos_str.trim())
+            format!("{ep_tag} · {}", r.pos_str.trim())
         };
         match format_remaining_short(lang, r) {
             Some(rem) => ui_text(
@@ -288,10 +297,10 @@ fn render_netflix_cw_card(
     } else if lang == AppLanguage::Arabic {
         ui_text(
             lang,
-            &format!("{} · {}", ltr_iso(&format!("Ep {}", entry.ep_no)), t_raw(lang, "home.play_next")),
+            &format!("{} · {}", ltr_iso(&ep_tag), t_raw(lang, "home.play_next")),
         )
     } else {
-        format!("Ep {} · {}", entry.ep_no, t_raw(lang, "home.play_next"))
+        format!("{ep_tag} · {}", t_raw(lang, "home.play_next"))
     };
     let sub_galley = painter.layout(
         sub_text,
@@ -390,8 +399,50 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             let cw_last_x_id = ui.make_persistent_id("cw_netflix_last_x");
             let cw_pending_x_id = ui.make_persistent_id("cw_netflix_pending_x");
 
+            ui.horizontal_wrapped(|ui| {
+                for f in crate::models::MediaFilter::all() {
+                    let selected = app.media_filter == *f;
+                    let lbl = match f {
+                        crate::models::MediaFilter::All => t(lang, "media.all"),
+                        crate::models::MediaFilter::Anime => t(lang, "media.anime"),
+                        crate::models::MediaFilter::Movie => t(lang, "media.movies"),
+                        crate::models::MediaFilter::Series => t(lang, "media.series"),
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .size(12.5)
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                    )
+                    .fill(if selected { NETFLIX_RED } else { theme::BG_SURFACE })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected { NETFLIX_RED } else { theme::BORDER_SUBTLE },
+                    ))
+                    .corner_radius(CornerRadius::same(16))
+                    .min_size(Vec2::new(68.0, 28.0));
+                    if ui.add(btn).clicked() {
+                        app.media_filter = *f;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
             // Section 1: Netflix-inspired Continue Watching
-            let cw_entries = app.continue_watching_entries();
+            let cw_entries: Vec<_> = app
+                .continue_watching_entries()
+                .into_iter()
+                .filter(|e| {
+                    let k = if e.anilist_id.starts_with("mv_") {
+                        crate::models::MediaKind::Movie
+                    } else if e.anilist_id.starts_with("tv_") {
+                        crate::models::MediaKind::Series
+                    } else {
+                        crate::models::MediaKind::Anime
+                    };
+                    app.media_filter.matches(k)
+                })
+                .collect();
             let cw_len = cw_entries.len();
             let home_avail_w = ui.available_width().max(200.0);
             let cw_btn_layout = if rtl {

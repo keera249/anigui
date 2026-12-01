@@ -18,7 +18,10 @@ object ExternalApis {
             val uri = URI(url)
             val host = uri.host?.lowercase() ?: return null
             if (uri.scheme.equals("https", ignoreCase = true) &&
-                (host == "anilist.co" || host.endsWith(".anilist.co"))
+                (host == "anilist.co" || host.endsWith(".anilist.co") ||
+                    host == "images.metahub.space" || host == "live.metahub.space" ||
+                    host == "images.strem.io" || host == "image.tmdb.org" ||
+                    host == "m.media-amazon.com")
             ) url else null
         } catch (_: Exception) {
             null

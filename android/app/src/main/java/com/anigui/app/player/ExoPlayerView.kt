@@ -1,11 +1,13 @@
 package com.anigui.app.player
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
-import android.graphics.Typeface
+import android.media.AudioManager
 import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -13,6 +15,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,19 +23,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ClosedCaptionDisabled
 import androidx.compose.material.icons.filled.ContentCopy
@@ -41,11 +50,16 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Hd
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,6 +73,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,13 +84,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -98,6 +110,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.anigui.app.data.AppSettings
 import com.anigui.app.data.HttpClient
 import com.anigui.app.data.PlaybackSession
 import com.anigui.app.data.RawSubtitleRef
@@ -106,16 +119,33 @@ import com.anigui.app.data.formatTimeMmSs
 import com.anigui.app.ui.AniColors
 import com.anigui.app.ui.LocalStrings
 import com.anigui.app.ui.StatusPill
+import com.anigui.app.ui.SubtitleOverlayText
+import com.anigui.app.ui.SubtitleSettingsBody
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
+
+private enum class PlayerSheet {
+    Subtitles,
+    Speed,
+    Sources
+}
+
+private enum class DragGestureMode {
+    None,
+    Brightness,
+    Volume,
+    Seek
+}
 
 @OptIn(UnstableApi::class)
 @Composable
 fun NowPlayingScreen(
     session: PlaybackSession,
-    subFontSizeSp: Float,
+    settings: AppSettings,
     isFullscreen: Boolean,
+    onUpdateSettings: (AppSettings) -> Unit,
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit,
     onPrevEpisode: () -> Unit,
@@ -131,16 +161,14 @@ fun NowPlayingScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
     val s = LocalStrings.current
     val clipboard = LocalClipboardManager.current
     val uiScope = rememberCoroutineScope()
 
     val candidate = session.activeCandidate
-    val arabicSubTypeface = remember(context) {
-        runCatching {
-            Typeface.createFromAsset(context.assets, "fonts/NotoNaskhArabic-Bold.ttf")
-        }.getOrDefault(Typeface.DEFAULT_BOLD)
-    }
 
     // Build ExoPlayer instance keyed by active stream URL + episode
     val exoPlayer = remember(candidate?.videoUrl, candidate?.audioUrl, session.episode) {
@@ -154,11 +182,42 @@ fun NowPlayingScreen(
     var positionMs by remember { mutableLongStateOf(session.initialSeekMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var showControls by remember { mutableStateOf(true) }
+    var isLocked by remember { mutableStateOf(false) }
+    var showUnlockButton by remember { mutableStateOf(false) }
+    var showRemainingTime by remember { mutableStateOf(false) }
+    var resizeModeIdx by remember { mutableIntStateOf(0) } // 0=FIT, 1=ZOOM, 2=FILL
     var isHolding2x by remember { mutableStateOf(false) }
-    var seekFeedback by remember { mutableStateOf<String?>(null) }
+    var isDraggingGesture by remember { mutableStateOf(false) }
+    var centerBadge by remember { mutableStateOf<String?>(null) }
+    var activeSheet by remember { mutableStateOf<PlayerSheet?>(null) }
     var showSourceDrawer by remember { mutableStateOf(false) }
     var showDebug by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
+
+    // MX Player gesture HUD states
+    var brightnessHud by remember { mutableStateOf<Float?>(null) }
+    var volumeHud by remember { mutableStateOf<Float?>(null) }
+    var seekDragTargetMs by remember { mutableStateOf<Long?>(null) }
+    var seekDragDeltaMs by remember { mutableLongStateOf(0L) }
+
+    val resizeModes = listOf(
+        AspectRatioFrameLayout.RESIZE_MODE_FIT to s.aspectFit,
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM to s.aspectZoom,
+        AspectRatioFrameLayout.RESIZE_MODE_FILL to s.aspectStretch
+    )
+    val currentResizeMode = resizeModes[resizeModeIdx % resizeModes.size].first
+
+    // Handle Android Back button inside player (close active sheet / unlock first)
+    BackHandler(enabled = activeSheet != null || isLocked) {
+        when {
+            activeSheet != null -> activeSheet = null
+            isLocked -> {
+                isLocked = false
+                showUnlockButton = false
+                showControls = true
+            }
+        }
+    }
 
     // Configure media source when candidate changes
     LaunchedEffect(exoPlayer, candidate?.videoUrl, candidate?.audioUrl) {
@@ -206,7 +265,7 @@ fun NowPlayingScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
     }
 
-    // Listener + periodic resume save + 50ms cue sync ticker
+    // Listener + periodic resume save
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -274,18 +333,26 @@ fun NowPlayingScreen(
         }
     }
 
-    // Auto-hide player controls after 4s while playing
-    LaunchedEffect(showControls, isPlaying) {
-        if (showControls && isPlaying) {
-            delay(4000L)
+    // Auto-hide MX player controls after 3.5s while playing (only when no sheet is open)
+    LaunchedEffect(showControls, isPlaying, activeSheet, isDraggingGesture) {
+        if (showControls && isPlaying && activeSheet == null && !isDraggingGesture) {
+            delay(3500L)
             showControls = false
         }
     }
 
-    LaunchedEffect(seekFeedback) {
-        if (seekFeedback != null) {
-            delay(800L)
-            seekFeedback = null
+    // Auto-hide lock unlock button
+    LaunchedEffect(showUnlockButton, isLocked) {
+        if (showUnlockButton && isLocked) {
+            delay(2800L)
+            showUnlockButton = false
+        }
+    }
+
+    LaunchedEffect(centerBadge) {
+        if (centerBadge != null) {
+            delay(900L)
+            centerBadge = null
         }
     }
 
@@ -308,33 +375,144 @@ fun NowPlayingScreen(
             .joinToString("\n") { it.text }
     }
 
-    // Video Viewport Composable
+    // MX Player-Inspired Video Viewport
     @Composable
-    fun VideoViewport(modifier: Modifier) {
+    fun MxVideoViewport(modifier: Modifier) {
         Box(
             modifier = modifier
                 .background(Color.Black)
-                .pointerInput(Unit) {
+                .pointerInput(isLocked, activeSheet) {
                     detectTapGestures(
-                        onTap = { showControls = !showControls },
+                        onTap = {
+                            if (activeSheet != null) {
+                                activeSheet = null
+                            } else if (isLocked) {
+                                showUnlockButton = !showUnlockButton
+                            } else {
+                                showControls = !showControls
+                            }
+                        },
                         onDoubleTap = { offset ->
+                            if (isLocked || activeSheet != null) return@detectTapGestures
                             val isRight = offset.x > size.width / 2f
                             val delta = if (isRight) 10_000L else -10_000L
                             val target = (exoPlayer.currentPosition + delta).coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
                             exoPlayer.seekTo(target)
-                            seekFeedback = if (isRight) "+10s" else "-10s"
+                            centerBadge = if (isRight) "+10s ⏩" else "⏪ -10s"
                         },
                         onPress = {
+                            if (isLocked || activeSheet != null) return@detectTapGestures
                             var activated = false
                             val holdWatcher = uiScope.launch {
-                                delay(280L)
-                                activated = true
-                                isHolding2x = true
-                                if (!exoPlayer.isPlaying) exoPlayer.play()
+                                delay(320L)
+                                if (!isDraggingGesture) {
+                                    activated = true
+                                    isHolding2x = true
+                                    if (!exoPlayer.isPlaying) exoPlayer.play()
+                                }
                             }
                             tryAwaitRelease()
                             holdWatcher.cancel()
                             if (activated) isHolding2x = false
+                        }
+                    )
+                }
+                .pointerInput(isLocked, activeSheet, durationMs) {
+                    var mode = DragGestureMode.None
+                    var startX = 0f
+                    var accumX = 0f
+                    var accumY = 0f
+                    var initialBrightness = 0.5f
+                    var initialVolumeFrac = 0.5f
+                    var initialSeekMs = 0L
+
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            if (isLocked || activeSheet != null) return@detectDragGestures
+                            isDraggingGesture = true
+                            isHolding2x = false
+                            mode = DragGestureMode.None
+                            startX = offset.x
+                            accumX = 0f
+                            accumY = 0f
+                            initialBrightness = activity?.window?.attributes?.screenBrightness?.let {
+                                if (it < 0f) 0.5f else it.coerceIn(0.05f, 1f)
+                            } ?: 0.5f
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
+                            initialVolumeFrac = curVol.toFloat() / maxVol.toFloat()
+                            initialSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        },
+                        onDragEnd = {
+                            if (mode == DragGestureMode.Seek && seekDragTargetMs != null) {
+                                exoPlayer.seekTo(seekDragTargetMs!!)
+                            }
+                            mode = DragGestureMode.None
+                            isDraggingGesture = false
+                            brightnessHud = null
+                            volumeHud = null
+                            seekDragTargetMs = null
+                            seekDragDeltaMs = 0L
+                        },
+                        onDragCancel = {
+                            mode = DragGestureMode.None
+                            isDraggingGesture = false
+                            brightnessHud = null
+                            volumeHud = null
+                            seekDragTargetMs = null
+                            seekDragDeltaMs = 0L
+                        },
+                        onDrag = { change, dragAmount ->
+                            if (isLocked || activeSheet != null) return@detectDragGestures
+                            accumX += dragAmount.x
+                            accumY += dragAmount.y
+
+                            if (mode == DragGestureMode.None) {
+                                if (abs(accumX) < 16f && abs(accumY) < 16f) return@detectDragGestures
+                                mode = if (abs(accumX) > abs(accumY) * 1.15f) {
+                                    DragGestureMode.Seek
+                                } else if (startX < size.width / 2f) {
+                                    DragGestureMode.Brightness
+                                } else {
+                                    DragGestureMode.Volume
+                                }
+                            }
+
+                            change.consume()
+                            val h = size.height.coerceAtLeast(240).toFloat()
+                            val w = size.width.coerceAtLeast(320).toFloat()
+
+                            when (mode) {
+                                DragGestureMode.Brightness -> {
+                                    val next = (initialBrightness - (accumY / (h * 0.72f))).coerceIn(0.02f, 1f)
+                                    brightnessHud = next
+                                    activity?.window?.let { win ->
+                                        val lp = win.attributes
+                                        lp.screenBrightness = next
+                                        win.attributes = lp
+                                    }
+                                }
+                                DragGestureMode.Volume -> {
+                                    val next = (initialVolumeFrac - (accumY / (h * 0.72f))).coerceIn(0f, 1f)
+                                    volumeHud = next
+                                    audioManager?.let { am ->
+                                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                        val targetVol = (next * maxVol).toInt().coerceIn(0, maxVol)
+                                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                    }
+                                }
+                                DragGestureMode.Seek -> {
+                                    val dur = exoPlayer.duration.coerceAtLeast(0L)
+                                    if (dur > 0L) {
+                                        // Full width drag ~= 90s fine scrub (MX Player feel)
+                                        val deltaMs = ((accumX / w) * 90_000f).toLong()
+                                        val target = (initialSeekMs + deltaMs).coerceIn(0L, dur)
+                                        seekDragDeltaMs = target - initialSeekMs
+                                        seekDragTargetMs = target
+                                    }
+                                }
+                                DragGestureMode.None -> Unit
+                            }
                         }
                     )
                 }
@@ -343,7 +521,7 @@ fun NowPlayingScreen(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        resizeMode = currentResizeMode
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -351,36 +529,80 @@ fun NowPlayingScreen(
                         player = exoPlayer
                     }
                 },
-                update = { pv -> if (pv.player !== exoPlayer) pv.player = exoPlayer },
+                update = { pv ->
+                    if (pv.player !== exoPlayer) pv.player = exoPlayer
+                    if (pv.resizeMode != currentResizeMode) pv.resizeMode = currentResizeMode
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Custom Arabic Subtitle Overlay (instant live delay, NotoNaskhArabic Bold, crisp outline/shadow)
+            // Backgroundless (by default) Arabic Subtitle Overlay with crisp black stroke/outline
             if (activeCueText.isNotBlank()) {
+                val baseMargin = settings.subBottomMarginDp.coerceIn(8f, 96f)
+                val bottomPad = if (showControls && !isLocked) (baseMargin + 72f).dp else baseMargin.dp
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(
-                            horizontal = 20.dp,
-                            vertical = if (showControls) 64.dp else 18.dp
-                        )
-                        .background(Color(0x99000000), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                        .padding(start = 18.dp, end = 18.dp, bottom = bottomPad)
+                ) {
+                    SubtitleOverlayText(
+                        text = activeCueText,
+                        settings = settings
+                    )
+                }
+            }
+
+            // MX Player Brightness Vertical HUD (appears on right side during left-side vertical drag)
+            brightnessHud?.let { level ->
+                MxVerticalMeterHud(
+                    icon = Icons.Default.Brightness6,
+                    fraction = level,
+                    label = "${(level * 100).toInt()}%",
+                    accent = Color(0xFFFBBF24),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 24.dp)
+                )
+            }
+
+            // MX Player Volume Vertical HUD (appears on left side during right-side vertical drag)
+            volumeHud?.let { level ->
+                MxVerticalMeterHud(
+                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                    fraction = level,
+                    label = "${(level * 100).toInt()}%",
+                    accent = Color(0xFF38BDF8),
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 24.dp)
+                )
+            }
+
+            // MX Player Horizontal Scrubbing Seek HUD
+            seekDragTargetMs?.let { targetMs ->
+                val deltaSec = seekDragDeltaMs / 1000
+                val deltaSign = if (deltaSec >= 0) "+" else "-"
+                val deltaAbs = abs(deltaSec)
+                val deltaFormatted = "%s%02d:%02d".format(deltaSign, deltaAbs / 60, deltaAbs % 60)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(Color(0xCC090B10), RoundedCornerShape(14.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 22.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = activeCueText,
+                        formatTimeMmSs(targetMs / 1000.0),
                         color = Color.White,
-                        fontSize = subFontSizeSp.sp,
-                        fontFamily = FontFamily(arabicSubTypeface),
-                        textAlign = TextAlign.Center,
-                        lineHeight = (subFontSizeSp * 1.35f).sp,
-                        style = TextStyle(
-                            shadow = Shadow(
-                                color = Color.Black,
-                                offset = Offset(2f, 2f),
-                                blurRadius = 4f
-                            )
-                        )
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 24.sp
+                    )
+                    Text(
+                        "[$deltaFormatted]",
+                        color = Color(0xFF38BDF8),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
                     )
                 }
             }
@@ -398,22 +620,24 @@ fun NowPlayingScreen(
                 }
             }
 
-            // Double-tap seek feedback
-            if (seekFeedback != null) {
+            // Double-tap / Aspect-ratio feedback badge
+            centerBadge?.let { badge ->
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .background(Color(0xAA0B0D12), RoundedCornerShape(24.dp))
-                        .padding(horizontal = 18.dp, vertical = 8.dp)
+                        .background(Color(0xC8090B10), RoundedCornerShape(24.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
+                        .padding(horizontal = 20.dp, vertical = 9.dp)
                 ) {
-                    Text(seekFeedback!!, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(badge, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
             }
 
             // Buffering spinner
             if (isBuffering) {
                 CircularProgressIndicator(
-                    color = AniColors.Accent,
+                    color = Color(0xFF38BDF8),
+                    strokeWidth = 3.dp,
                     modifier = Modifier
                         .align(Alignment.Center)
                         .size(44.dp)
@@ -425,8 +649,8 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .background(AniColors.BgSurface.copy(alpha = 0.92f), RoundedCornerShape(10.dp))
-                        .border(1.dp, AniColors.Accent, RoundedCornerShape(10.dp))
+                        .background(AniColors.BgSurface.copy(alpha = 0.94f), RoundedCornerShape(12.dp))
+                        .border(1.dp, AniColors.Accent, RoundedCornerShape(12.dp))
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -437,16 +661,16 @@ fun NowPlayingScreen(
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .background(AniColors.Accent)
-                            .clickable { showSourceDrawer = true }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                            .clickable { activeSheet = PlayerSheet.Sources }
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
                     )
                 }
             }
 
             // Floating Skip Intro / Recap / Outro / Next Episode Pill
-            if (activeSkip != null || nearEnd) {
+            if (!isLocked && (activeSkip != null || nearEnd)) {
                 val (pillLabel, pillAction) = when {
                     activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
                     activeSkip?.kind == "recap" -> s.skipRecap to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
@@ -457,20 +681,48 @@ fun NowPlayingScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 16.dp, bottom = if (showControls) 68.dp else 20.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(AniColors.Accent)
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+                        .padding(end = 16.dp, bottom = if (showControls) 84.dp else 22.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xE60EA5E9))
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
                         .clickable { pillAction() }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(pillLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
 
-            // Controls Overlay
+            // MX Player Screen-Lock Floating Unlock Button
             AnimatedVisibility(
-                visible = showControls,
+                visible = isLocked && showUnlockButton,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(16.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color(0xCC090B10))
+                        .border(1.dp, Color(0xFF38BDF8), RoundedCornerShape(24.dp))
+                        .clickable {
+                            isLocked = false
+                            showUnlockButton = false
+                            showControls = true
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.LockOpen, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
+                    Text(s.screenLocked, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // MX Player-Inspired Controls Overlay
+            AnimatedVisibility(
+                visible = showControls && !isLocked && activeSheet == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.fillMaxSize()
@@ -480,11 +732,14 @@ fun NowPlayingScreen(
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color(0xB8000000), Color.Transparent, Color(0xCC000000))
+                                0.0f to Color(0xC8000000),
+                                0.25f to Color.Transparent,
+                                0.72f to Color.Transparent,
+                                1.0f to Color(0xD9000000)
                             )
                         )
                 ) {
-                    // Top bar
+                    // MX Top Bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -500,68 +755,68 @@ fun NowPlayingScreen(
                                 session.anime.title,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
+                                fontSize = if (isFullscreen) 15.sp else 13.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 "${s.episodeShort} ${session.episode} · ${candidate?.quality ?: ""} ${if (session.isOffline) "· ${s.offlineReady}" else ""}",
-                                color = AniColors.TextSecondary,
+                                color = Color(0xFFCBD5E1),
                                 fontSize = 11.sp,
                                 maxLines = 1
                             )
                         }
-                        // Speed pill
-                        Text(
-                            "${session.playbackSpeed}×",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(AniColors.BgElevated.copy(alpha = 0.85f))
-                                .clickable {
-                                    val speeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
-                                    val next = speeds[(speeds.indexOf(session.playbackSpeed) + 1) % speeds.size]
-                                    onSetSpeed(next)
-                                }
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
-                        )
+                        // MX Quick Top-Right Pills: Speed, HD Sources, CC Subtitle Settings, Download
+                        MxTopPill(label = "${session.playbackSpeed}×") {
+                            activeSheet = PlayerSheet.Speed
+                        }
                         Spacer(Modifier.width(4.dp))
-                        IconButton(onClick = onToggleCaptions) {
+                        if (!session.isOffline && session.candidates.isNotEmpty()) {
+                            IconButton(onClick = { activeSheet = PlayerSheet.Sources }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Default.Hd, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                            }
+                        }
+                        IconButton(onClick = { activeSheet = PlayerSheet.Subtitles }, modifier = Modifier.size(36.dp)) {
                             Icon(
                                 if (session.captionsVisible) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionDisabled,
                                 contentDescription = null,
-                                tint = if (session.captionsVisible) AniColors.BadgeArabic else AniColors.TextSecondary
+                                tint = if (session.captionsVisible) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        IconButton(onClick = onToggleFullscreen) {
-                            Icon(
-                                if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                contentDescription = null,
-                                tint = Color.White
-                            )
+                        if (!session.isOffline) {
+                            IconButton(onClick = onDownloadCurrent, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
 
-                    // Center transport controls
+                    // MX Center Transport Row (Prev, -10s, Big Play/Pause, +10s, Next)
                     Row(
                         modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (hasPrev) {
+                            IconButton(onClick = onPrevEpisode, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                            }
+                                centerBadge = "⏪ -10s"
+                            },
+                            modifier = Modifier.size(44.dp)
                         ) {
                             Icon(Icons.Default.FastRewind, null, tint = Color.White, modifier = Modifier.size(32.dp))
                         }
                         Box(
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(if (isFullscreen) 64.dp else 56.dp)
                                 .clip(CircleShape)
-                                .background(AniColors.Accent)
+                                .background(Color(0xCC0EA5E9))
+                                .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
                                 .clickable {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 },
@@ -571,19 +826,26 @@ fun NowPlayingScreen(
                                 if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.size(if (isFullscreen) 38.dp else 34.dp)
                             )
                         }
                         IconButton(
                             onClick = {
                                 exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L).coerceAtMost(exoPlayer.duration.coerceAtLeast(0L)))
-                            }
+                                centerBadge = "+10s ⏩"
+                            },
+                            modifier = Modifier.size(44.dp)
                         ) {
                             Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
                         }
+                        if (hasNext) {
+                            IconButton(onClick = onNextEpisode, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                            }
+                        }
                     }
 
-                    // Bottom seek bar
+                    // MX Bottom Bar: Time + Seekbar + Bottom Utility Row (Lock, Subtitles, Aspect Ratio, Rotate/Fullscreen)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -594,51 +856,229 @@ fun NowPlayingScreen(
                         var dragFrac by remember { mutableFloatStateOf(0f) }
                         val frac = if (dragging) dragFrac else if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
-                        Slider(
-                            value = frac,
-                            onValueChange = {
-                                dragging = true
-                                dragFrac = it
-                            },
-                            onValueChangeFinished = {
-                                dragging = false
-                                if (durationMs > 0L) exoPlayer.seekTo((dragFrac * durationMs).toLong())
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = AniColors.NetflixRed,
-                                activeTrackColor = AniColors.NetflixRed,
-                                inactiveTrackColor = AniColors.TrackBg
-                            ),
-                            modifier = Modifier.height(26.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                formatTimeMmSs(if (dragging) dragFrac * durSecs else posSecs),
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Slider(
+                                value = frac,
+                                onValueChange = {
+                                    dragging = true
+                                    dragFrac = it
+                                },
+                                onValueChangeFinished = {
+                                    dragging = false
+                                    if (durationMs > 0L) exoPlayer.seekTo((dragFrac * durationMs).toLong())
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(0xFF38BDF8),
+                                    activeTrackColor = Color(0xFF0EA5E9),
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(24.dp)
+                            )
+                            val rightTime = if (showRemainingTime && durSecs > posSecs) {
+                                "-${formatTimeMmSs(durSecs - posSecs)}"
+                            } else {
+                                formatTimeMmSs(durSecs)
+                            }
+                            Text(
+                                rightTime,
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { showRemainingTime = !showRemainingTime }
+                            )
+                        }
+
+                        // MX Bottom Tool Strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                // Lock screen button (signature MX Player bottom-left button)
+                                IconButton(
+                                    onClick = {
+                                        isLocked = true
+                                        showControls = false
+                                        showUnlockButton = true
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
+                                }
+                                // Quick Subtitle Settings pill
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.White.copy(alpha = 0.14f))
+                                        .clickable { activeSheet = PlayerSheet.Subtitles }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.Subtitles, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(15.dp))
+                                    Text(s.subtitleSettings, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                // Aspect Ratio / Zoom toggle (MX Player bottom-right)
+                                IconButton(
+                                    onClick = {
+                                        resizeModeIdx = (resizeModeIdx + 1) % resizeModes.size
+                                        centerBadge = resizeModes[resizeModeIdx].second
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.AspectRatio, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                                // Rotate / Fullscreen toggle
+                                IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+                                    Icon(
+                                        if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // In-Player Modal Overlays (MX-style side/center panels that work in BOTH Fullscreen & Portrait!)
+            activeSheet?.let { sheet ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x99000000))
+                        .clickable { activeSheet = null },
+                    contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(12.dp)
+                            .widthIn(max = if (isFullscreen) 380.dp else 360.dp)
+                            .fillMaxWidth(if (isFullscreen) 0.56f else 0.94f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xF0111622))
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                            .clickable(enabled = false) {}
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                "${formatTimeMmSs(posSecs)} / ${formatTimeMmSs(durSecs)}",
-                                color = Color.White,
-                                fontSize = 11.sp
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (hasPrev) {
-                                    Text(
-                                        "◀ ${s.prevEp}",
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.clickable { onPrevEpisode() }
-                                    )
+                            val title = when (sheet) {
+                                PlayerSheet.Subtitles -> s.subtitleSettings
+                                PlayerSheet.Speed -> s.playbackSpeed
+                                PlayerSheet.Sources -> s.changeSourceQuality
+                            }
+                            Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            IconButton(onClick = { activeSheet = null }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(18.dp))
+                            }
+                        }
+
+                        when (sheet) {
+                            PlayerSheet.Subtitles -> {
+                                SubtitleSettingsBody(
+                                    settings = settings,
+                                    onUpdateSettings = onUpdateSettings,
+                                    showCaptionToggle = true,
+                                    captionsVisible = session.captionsVisible,
+                                    onToggleCaptions = onToggleCaptions,
+                                    showLiveSync = true,
+                                    subDelayMs = session.subDelayMs,
+                                    onAdjustSubDelay = onAdjustSubDelay,
+                                    onResetSubDelay = onResetSubDelay
+                                )
+                            }
+                            PlayerSheet.Speed -> {
+                                val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    speeds.chunked(4).forEach { rowSpeeds ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            rowSpeeds.forEach { spd ->
+                                                val selected = abs(session.playbackSpeed - spd) < 0.01f
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(if (selected) Color(0xFF0EA5E9) else AniColors.BgElevated)
+                                                        .border(1.dp, if (selected) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                                        .clickable {
+                                                            onSetSpeed(spd)
+                                                            activeSheet = null
+                                                        }
+                                                        .padding(vertical = 10.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text("${spd}×", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                if (hasNext) {
-                                    Text(
-                                        "${s.nextEp} ▶",
-                                        color = AniColors.AccentHover,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.clickable { onNextEpisode() }
-                                    )
+                            }
+                            PlayerSheet.Sources -> {
+                                session.candidates.forEachIndexed { idx, cand ->
+                                    val isActive = idx == session.selectedIndex
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isActive) Color(0x330EA5E9) else AniColors.BgElevated)
+                                            .border(1.dp, if (isActive) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                onSelectCandidate(idx)
+                                                activeSheet = null
+                                            }
+                                            .padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("${cand.quality} · ${cand.server}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 3.dp)) {
+                                                val (st, sc) = when (cand.subtitle) {
+                                                    is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
+                                                    is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
+                                                    RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
+                                                }
+                                                StatusPill(st, sc)
+                                                if (cand.isHls) StatusPill("HLS", AniColors.BgCanvas, AniColors.TextSecondary)
+                                            }
+                                        }
+                                        Text(
+                                            if (isActive) s.active else s.switchPlay,
+                                            color = if (isActive) AniColors.BadgeArabic else Color(0xFF38BDF8),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -649,18 +1089,18 @@ fun NowPlayingScreen(
     }
 
     if (isFullscreen) {
-        VideoViewport(modifier = Modifier.fillMaxSize())
+        MxVideoViewport(modifier = Modifier.fillMaxSize())
         return
     }
 
-    // Portrait / Standard Now Playing Screen (Player + Full Ani-GUI Controls, Live Caption Sync, Source Switcher & Debug)
+    // Portrait / Standard Now Playing Screen (MX-Inspired Video Viewport + Session Info, Subtitle Settings, Sources & Debug)
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(AniColors.BgCanvas)
             .verticalScroll(rememberScrollState())
     ) {
-        VideoViewport(
+        MxVideoViewport(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
@@ -676,17 +1116,34 @@ fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(session.anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        session.anime.title,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.5.sp,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Fullscreen, null, tint = Color(0xFF38BDF8))
+                    }
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    StatusPill("${s.episodeShort} ${session.episode}", AniColors.Accent)
+                    StatusPill("${s.episodeShort} ${session.episode}", Color(0xFF0EA5E9))
                     StatusPill(session.mode.wire.uppercase(), AniColors.BgElevated, AniColors.TextPrimary)
                     if (candidate != null) StatusPill(candidate.quality, AniColors.BgElevated, AniColors.TextPrimary)
                     val (subLabel, subColor) = when (val rs = session.resolvedSubtitle) {
@@ -713,6 +1170,9 @@ fun NowPlayingScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    ActionChip(s.subtitleSettings, Icons.Default.Subtitles, modifier = Modifier.weight(1f)) {
+                        activeSheet = PlayerSheet.Subtitles
+                    }
                     ActionChip(s.download, Icons.Default.Download, modifier = Modifier.weight(1f), onClick = onDownloadCurrent)
                     ActionChip(s.episodes, Icons.Default.Tune, modifier = Modifier.weight(1f), onClick = onOpenDetails)
                 }
@@ -722,8 +1182,8 @@ fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -757,8 +1217,8 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                        .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -823,8 +1283,8 @@ fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
                     .padding(12.dp)
             ) {
                 Row(
@@ -874,6 +1334,60 @@ fun NowPlayingScreen(
 }
 
 @Composable
+private fun MxTopPill(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.16f))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun MxVerticalMeterHud(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    fraction: Float,
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .width(44.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color(0xCC090B10))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
+            .padding(vertical = 10.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+        Box(
+            modifier = Modifier
+                .width(6.dp)
+                .height(92.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Color.White.copy(alpha = 0.22f)),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(fraction.coerceIn(0f, 1f))
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(accent)
+            )
+        }
+        Text(label, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+@Composable
 private fun ActionChip(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -887,16 +1401,16 @@ private fun ActionChip(
             .background(if (enabled) AniColors.BgElevated else AniColors.BgCanvas)
             .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, null, tint = if (enabled) AniColors.TextPrimary else AniColors.TextMuted, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(5.dp))
+        Icon(icon, null, tint = if (enabled) AniColors.TextPrimary else AniColors.TextMuted, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(4.dp))
         Text(
             label,
             color = if (enabled) AniColors.TextPrimary else AniColors.TextMuted,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -909,15 +1423,15 @@ private fun SmallSyncBtn(label: String, modifier: Modifier = Modifier, highlight
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(if (highlight) AniColors.AccentSubtle else AniColors.BgElevated)
-            .border(1.dp, if (highlight) AniColors.Accent else AniColors.BorderSubtle, RoundedCornerShape(6.dp))
+            .background(if (highlight) Color(0x330EA5E9) else AniColors.BgElevated)
+            .border(1.dp, if (highlight) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (highlight) AniColors.AccentHover else AniColors.TextPrimary,
+            color = if (highlight) Color(0xFF38BDF8) else AniColors.TextPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
         )

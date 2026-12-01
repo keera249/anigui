@@ -464,6 +464,11 @@ fun SettingsScreen(
                 onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
                 onChangeOwnPin = onChangeOwnPin
             )
+            SubtitleSettingsCard(
+                settings = ui.settings,
+                onUpdateSettings = onSaveSettings
+            )
+            Spacer(Modifier.height(16.dp))
             return
         }
 
@@ -546,21 +551,21 @@ fun SettingsScreen(
                 )
             }
 
-            // Arabic Subtitle Font Size
-            Text("${s.subtitleFontSize}: ${draft.subFontSizeSp.toInt()}sp", color = AniColors.TextSecondary, fontSize = 13.sp)
-            Slider(
-                value = draft.subFontSizeSp,
-                onValueChange = { draft = draft.copy(subFontSizeSp = it) },
-                valueRange = 14f..32f,
-                colors = SliderDefaults.colors(thumbColor = AniColors.Accent, activeTrackColor = AniColors.Accent)
-            )
-
             Button(
                 onClick = { onSaveSettings(draft) },
                 colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.saveSettings) }
         }
+
+        // Subtitle Appearance Settings (no background by default, customizable)
+        SubtitleSettingsCard(
+            settings = ui.settings,
+            onUpdateSettings = { updated ->
+                draft = updated
+                onSaveSettings(updated)
+            }
+        )
 
         // Cloud Sync Server Section (Admin Settings only)
         Column(

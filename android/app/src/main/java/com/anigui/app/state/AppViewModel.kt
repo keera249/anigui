@@ -52,6 +52,7 @@ data class UiState(
     // Settings & Navigation
     val settings: AppSettings = AppSettings(),
     val currentTab: NavTab = NavTab.Home,
+    val navBackStack: List<NavTab> = emptyList(),
     val detailsReturnTab: NavTab = NavTab.Home,
     val isPlayerFullscreen: Boolean = false,
 
@@ -137,6 +138,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Toast & Busy helpers ---
     fun dismissToast() = _ui.update { it.copy(infoToast = null, errorToast = null) }
+    fun showToastInfo(msg: String) = showInfo(msg)
     private fun showInfo(msg: String) = _ui.update { it.copy(infoToast = msg, errorToast = null) }
     private fun showError(msg: String) = _ui.update { it.copy(errorToast = msg, infoToast = null) }
 
@@ -304,6 +306,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeProfile = profile,
                     activePinHash = pinHash,
                     currentTab = NavTab.Home,
+                    navBackStack = emptyList(),
                     library = lib,
                     history = hist,
                     cwHidden = hidden,
@@ -334,6 +337,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 activeSession = null,
                 isPlayerFullscreen = false,
                 currentTab = NavTab.Home,
+                navBackStack = emptyList(),
                 latestEpisodes = emptyList()
             )
         }
@@ -390,17 +394,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Navigation ---
+    private fun pushTabOntoBackStack(cur: UiState, target: NavTab): List<NavTab> {
+        if (target == cur.currentTab) return cur.navBackStack
+        val next = if (cur.navBackStack.lastOrNull() == cur.currentTab) {
+            cur.navBackStack
+        } else {
+            cur.navBackStack + cur.currentTab
+        }
+        return if (next.size > 20) next.takeLast(20) else next
+    }
+
     fun navigate(tab: NavTab) {
-        _ui.update {
-            it.copy(
+        _ui.update { cur ->
+            cur.copy(
+                navBackStack = pushTabOntoBackStack(cur, tab),
                 currentTab = tab,
                 showAutocomplete = false,
-                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else it.isPlayerFullscreen
+                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen
             )
         }
         if (tab == NavTab.Search && _ui.value.discoveryFeed.trending.isEmpty() && _ui.value.searchResults.isEmpty()) {
             refreshDiscoveryFeed()
         }
+    }
+
+    /**
+     * Navigates back exactly one step (dismisses active modals/overlays, exits fullscreen,
+     * steps out of expanded discovery or search results, or pops the previous screen).
+     * Returns true if handled, or false if already at the root screen.
+     */
+    fun navigateBackOneStep(): Boolean {
+        val cur = _ui.value
+        if (cur.activeProfile == null) {
+            if (cur.selectedLoginProfile != null) {
+                selectProfileForPin(null)
+                return true
+            }
+            return false
+        }
+        if (cur.downloadModal != null) {
+            closeDownloadModal()
+            return true
+        }
+        if (cur.removeCwTarget != null) {
+            requestRemoveCw(null)
+            return true
+        }
+        if (cur.showAutocomplete) {
+            hideAutocomplete()
+            return true
+        }
+        if (cur.currentTab == NavTab.NowPlaying && cur.isPlayerFullscreen) {
+            setPlayerFullscreen(false)
+            return true
+        }
+        if (cur.currentTab == NavTab.Search && cur.expandedDiscovery != null) {
+            closeExpandedDiscovery()
+            return true
+        }
+        if (cur.currentTab == NavTab.Search && cur.searchResults.isNotEmpty()) {
+            _ui.update { it.copy(searchResults = emptyList(), searchQuery = "") }
+            return true
+        }
+        if (cur.navBackStack.isNotEmpty()) {
+            val remaining = cur.navBackStack.toMutableList()
+            while (remaining.isNotEmpty()) {
+                val prev = remaining.removeAt(remaining.lastIndex)
+                if (prev == cur.currentTab) continue
+                if (prev == NavTab.Details && cur.detailsAnime == null) continue
+                if (prev == NavTab.NowPlaying && cur.activeSession == null) continue
+                _ui.update {
+                    it.copy(
+                        currentTab = prev,
+                        navBackStack = remaining,
+                        isPlayerFullscreen = false,
+                        showAutocomplete = false
+                    )
+                }
+                return true
+            }
+        }
+        if (cur.currentTab != NavTab.Home) {
+            _ui.update {
+                it.copy(
+                    currentTab = NavTab.Home,
+                    navBackStack = emptyList(),
+                    isPlayerFullscreen = false,
+                    showAutocomplete = false
+                )
+            }
+            return true
+        }
+        return false
     }
 
     fun setPlayerFullscreen(fs: Boolean) {
@@ -565,12 +650,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = (queryOverride ?: _ui.value.searchQuery).trim()
         _ui.update { it.copy(showAutocomplete = false, expandedDiscovery = null) }
         if (q.isBlank()) {
-            _ui.update { it.copy(searchResults = emptyList(), currentTab = NavTab.Search) }
+            _ui.update { it.copy(searchResults = emptyList(), navBackStack = pushTabOntoBackStack(it, NavTab.Search), currentTab = NavTab.Search) }
             refreshDiscoveryFeed()
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(busyMessage = "Searching \"$q\"...", currentTab = NavTab.Search) }
+            _ui.update { it.copy(busyMessage = "Searching \"$q\"...", navBackStack = pushTabOntoBackStack(it, NavTab.Search), currentTab = NavTab.Search) }
             try {
                 val raw = MiruroClient.search(_ui.value.settings.miruroBase, q, _ui.value.settings.exactMatch)
                 val meta = ExternalApis.fetchAnilistMetadataBatch(raw.map { it.anilistId })
@@ -650,6 +735,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 detailsFranchise = emptyList(),
                 detailsLoadingFranchise = true,
                 showAutocomplete = false,
+                navBackStack = pushTabOntoBackStack(it, NavTab.Details),
                 currentTab = NavTab.Details
             )
         }
@@ -955,7 +1041,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                 subDelayMs = if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
             )
-            _ui.update { it.copy(activeSession = session, currentTab = NavTab.NowPlaying) }
+            _ui.update { it.copy(activeSession = session, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
         }
     }
 
@@ -1020,7 +1106,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                     subDelayMs = if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
                 )
-                _ui.update { it.copy(activeSession = session, currentTab = NavTab.NowPlaying, busyMessage = null) }
+                _ui.update { it.copy(activeSession = session, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
 
                 // Background AniSkip v2 enrichment
                 if (resolved.malId.isNotBlank()) {

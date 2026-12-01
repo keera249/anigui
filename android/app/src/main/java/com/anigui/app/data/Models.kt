@@ -73,7 +73,13 @@ data class AppSettings(
     val autoSubSync: Boolean = true,
     val defaultSubDelaySecs: Double = 0.0,
     val language: AppLanguage = AppLanguage.English,
-    val subFontSizeSp: Float = 20f
+    val subFontSizeSp: Float = 20f,
+    val subBackgroundEnabled: Boolean = false,
+    val subBackgroundAlpha: Float = 0.55f,
+    val subTextColor: String = "white",
+    val subOutlineEnabled: Boolean = true,
+    val subBold: Boolean = true,
+    val subBottomMarginDp: Float = 20f
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("miruro_base", miruroBase)
@@ -85,6 +91,12 @@ data class AppSettings(
         put("default_sub_delay_secs", defaultSubDelaySecs)
         put("language", language.wire)
         put("sub_font_size_sp", subFontSizeSp.toDouble())
+        put("sub_background_enabled", subBackgroundEnabled)
+        put("sub_background_alpha", subBackgroundAlpha.toDouble())
+        put("sub_text_color", subTextColor)
+        put("sub_outline_enabled", subOutlineEnabled)
+        put("sub_bold", subBold)
+        put("sub_bottom_margin_dp", subBottomMarginDp.toDouble())
     }
 
     companion object {
@@ -97,7 +109,13 @@ data class AppSettings(
             autoSubSync = o.optBoolean("auto_sub_sync", true),
             defaultSubDelaySecs = o.optDouble("default_sub_delay_secs", 0.0),
             language = AppLanguage.fromWire(o.optString("language", "English")),
-            subFontSizeSp = o.optDouble("sub_font_size_sp", 20.0).toFloat().coerceIn(14f, 34f)
+            subFontSizeSp = o.optDouble("sub_font_size_sp", 20.0).toFloat().coerceIn(14f, 36f),
+            subBackgroundEnabled = o.optBoolean("sub_background_enabled", false),
+            subBackgroundAlpha = o.optDouble("sub_background_alpha", 0.55).toFloat().coerceIn(0.15f, 0.95f),
+            subTextColor = o.optString("sub_text_color", "white").ifBlank { "white" },
+            subOutlineEnabled = o.optBoolean("sub_outline_enabled", true),
+            subBold = o.optBoolean("sub_bold", true),
+            subBottomMarginDp = o.optDouble("sub_bottom_margin_dp", 20.0).toFloat().coerceIn(8f, 96f)
         )
     }
 }

@@ -189,7 +189,27 @@ data class AppStrings(
     val offlineSubTranslator: String,
     val pickSubtitleFile: String,
     val translateToArabic: String,
-    val dismiss: String
+    val dismiss: String,
+    // Subtitle Settings & MX Player UI
+    val subtitleSettings: String,
+    val subtitlesEnabled: String,
+    val subtitleBackground: String,
+    val subtitleBgOpacity: String,
+    val subtitleTextColor: String,
+    val subtitleOutline: String,
+    val subtitleBold: String,
+    val subtitlePosition: String,
+    val subtitlePreviewSample: String,
+    val resetSubtitleDefaults: String,
+    val screenLocked: String,
+    val tapToUnlock: String,
+    val aspectFit: String,
+    val aspectZoom: String,
+    val aspectStretch: String,
+    val brightness: String,
+    val volume: String,
+    val playbackSpeed: String,
+    val pressBackAgainToExit: String
 )
 
 val EnglishStrings = AppStrings(
@@ -368,7 +388,26 @@ val EnglishStrings = AppStrings(
     offlineSubTranslator = "Offline Tool — Translate Local Subtitle File",
     pickSubtitleFile = "Pick .srt / .vtt / .ass File",
     translateToArabic = "Translate File to Arabic",
-    dismiss = "Dismiss"
+    dismiss = "Dismiss",
+    subtitleSettings = "Subtitle Settings",
+    subtitlesEnabled = "Show Subtitles",
+    subtitleBackground = "Subtitle Background Box",
+    subtitleBgOpacity = "Background Opacity",
+    subtitleTextColor = "Text Color",
+    subtitleOutline = "Black Text Outline",
+    subtitleBold = "Bold Text",
+    subtitlePosition = "Bottom Position",
+    subtitlePreviewSample = "مرحباً بك في Ani-GUI — معاينة الترجمة",
+    resetSubtitleDefaults = "Reset Defaults",
+    screenLocked = "Screen Locked",
+    tapToUnlock = "Tap lock icon to unlock",
+    aspectFit = "Fit",
+    aspectZoom = "Crop / Zoom",
+    aspectStretch = "Stretch",
+    brightness = "Brightness",
+    volume = "Volume",
+    playbackSpeed = "Playback Speed",
+    pressBackAgainToExit = "Press back again to exit"
 )
 
 val ArabicStrings = AppStrings(
@@ -547,7 +586,26 @@ val ArabicStrings = AppStrings(
     offlineSubTranslator = "أداة أوفلاين — ترجمة ملف ترجمة محلي",
     pickSubtitleFile = "اختر ملف .srt / .vtt / .ass",
     translateToArabic = "ترجمة الملف إلى العربية",
-    dismiss = "إغلاق"
+    dismiss = "إغلاق",
+    subtitleSettings = "إعدادات الترجمة",
+    subtitlesEnabled = "إظهار الترجمة",
+    subtitleBackground = "خلفية للترجمة",
+    subtitleBgOpacity = "شفافية الخلفية",
+    subtitleTextColor = "لون النص",
+    subtitleOutline = "تحديد أسود للنص",
+    subtitleBold = "خط عريض",
+    subtitlePosition = "موضع الترجمة السفلي",
+    subtitlePreviewSample = "مرحباً بك في Ani-GUI — معاينة الترجمة",
+    resetSubtitleDefaults = "استعادة الافتراضي",
+    screenLocked = "الشاشة مقفلة",
+    tapToUnlock = "اضغط على أيقونة القفل للفتح",
+    aspectFit = "ملائمة",
+    aspectZoom = "ملء / تكبير",
+    aspectStretch = "تمديد",
+    brightness = "السطوع",
+    volume = "الصوت",
+    playbackSpeed = "سرعة التشغيل",
+    pressBackAgainToExit = "اضغط رجوع مرة أخرى للخروج"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

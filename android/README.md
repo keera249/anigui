@@ -1,4 +1,4 @@
-# Ani-GUI Android (`v1.0.0`)
+# Ani-GUI Android (`v1.0.1`)
 
 Native Android port of **Ani-GUI** built from scratch with **Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, OkHttp, and Coil**, connected to the existing Ani-GUI Cloudflare Workers + KV cloud sync backend.
 

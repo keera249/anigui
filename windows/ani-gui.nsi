@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "Ani-GUI"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.0.1"
 !define APP_EXE "ani-gui.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ani-GUI"
 

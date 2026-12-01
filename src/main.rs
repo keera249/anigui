@@ -17,10 +17,13 @@ mod theme;
 mod ui;
 mod views;
 
+use crate::downloads::{find_companion_subtitle, find_saved_episode, load_and_scan_saved_downloads};
 use crate::history::{clear_all_history, update_history};
 use crate::miruro::{
-    extract_mal_id, fetch_next_episode_countdown, miruro_media, select_quality_index,
+    extract_anilist_id, extract_mal_id, fetch_next_episode_countdown, miruro_media,
+    select_quality_index,
 };
+use std::collections::HashMap;
 use crate::models::{AppSettings, PlayerKind, VERSION_NUMBER, WatchMode};
 use crate::mpv_config::ensure_managed_mpv_config;
 use crate::player::fetch_aniskip_raw_json;
@@ -184,7 +187,39 @@ fn main() -> anyhow::Result<()> {
         } else {
             WatchMode::Sub
         };
-        let candidates = miruro_media(anime_id, ep_no, mode, &settings.miruro_base)?;
+        let al_id = extract_anilist_id(anime_id);
+        let saved_list = load_and_scan_saved_downloads(
+            std::path::Path::new(&settings.download_dir),
+            &HashMap::new(),
+        );
+        if let Some(saved) = find_saved_episode(&saved_list, al_id, anime_title, ep_no) {
+            let sub_link = saved
+                .subtitle_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .cloned()
+                .or_else(|| find_companion_subtitle(&saved.video_path))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mal = if !saved.mal_id.is_empty() {
+                saved.mal_id.as_str()
+            } else {
+                extract_mal_id(anime_id)
+            };
+            let _ = update_history(anime_id, ep_no, anime_title);
+            println!("video_link={}", saved.video_path.display());
+            println!("audio_link=");
+            println!("sub_link={sub_link}");
+            println!("refr=");
+            println!("origin=");
+            println!("hls=0");
+            println!("mal_id={mal}");
+            println!("skip_times={}", saved.skip_times);
+            return Ok(());
+        }
+        let candidates = miruro_media(anime_id, ep_no, mode, &settings.miruro_base).map_err(|e| {
+            anyhow::anyhow!("Episode {ep_no} is not downloaded for offline playback ({e})")
+        })?;
         let idx = select_quality_index(&candidates, quality)
             .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
         let chosen = &candidates[idx];

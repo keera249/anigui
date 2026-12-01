@@ -3,7 +3,7 @@ use crate::downloads::{format_file_size, open_folder_in_file_manager};
 use crate::history::{next_episode_after, prev_episode_before};
 use crate::i18n::{AppLanguage, icon_label, ltr_iso, t, t_raw, ui_text, ui_wrapped};
 use crate::models::{PlayerKind, RawSubtitleRef, ResolvedSubtitle, WatchMode};
-use crate::player::{format_debug_report, launch_playback};
+use crate::player::{effective_offline_player, format_debug_report, launch_playback};
 use crate::posters::draw_poster_2_3;
 use crate::subtitles::subtitles_cache_dir;
 use crate::theme;
@@ -200,13 +200,18 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                 )
                                 .clicked()
                             {
+                                let mut replay_settings = app.settings.clone();
+                                if cand.server == "Saved on Device" {
+                                    replay_settings.player =
+                                        effective_offline_player(replay_settings.player);
+                                }
                                 if let Err(e) = launch_playback(
                                     &session.anime,
                                     &session.episode,
                                     &session.episodes,
                                     cand,
                                     &session.resolved_subtitle,
-                                    &app.settings,
+                                    &replay_settings,
                                     false,
                                 ) {
                                     app.set_status(format!("Replay failed: {e}"), true);

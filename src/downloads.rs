@@ -1,12 +1,14 @@
 use crate::history::state_home_dir;
 use crate::models::AnimeSearchResult;
 use anyhow::Result;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedDownload {
     pub anime_id: String,
     pub anilist_id: String,
@@ -19,6 +21,34 @@ pub struct SavedDownload {
     pub downloaded_at: u64,
     #[serde(default)]
     pub file_size_bytes: u64,
+    #[serde(default)]
+    pub season_name: String,
+    #[serde(default)]
+    pub skip_times: String,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub mal_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EpisodeSidecarMeta {
+    #[serde(default)]
+    pub anime_id: String,
+    #[serde(default)]
+    pub anilist_id: String,
+    #[serde(default)]
+    pub mal_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub season_name: String,
+    #[serde(default)]
+    pub episode: String,
+    #[serde(default)]
+    pub skip_times: String,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -27,16 +57,155 @@ struct SavedDownloadsManifest {
     items: Vec<SavedDownload>,
 }
 
-pub fn sanitize_filename(raw: &str) -> String {
-    raw.chars()
+pub fn sanitize_path_component(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
                 '_'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        return "Unknown".to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("{trimmed}_")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
+    sanitize_path_component(raw)
+}
+
+pub fn resolve_anime_folder_and_season(anime: &AnimeSearchResult) -> (String, String) {
+    static RE_SEASON_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_ORDINAL_SEASON: OnceLock<Regex> = OnceLock::new();
+    static RE_FINAL_SEASON: OnceLock<Regex> = OnceLock::new();
+
+    let re_season_num = RE_SEASON_NUM.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)(?:[:\s-]+)(Season\s+\d+(?:\s*Part\s*\d+)?)(?:\s*[:\-]\s*(.+))?$")
+            .unwrap()
+    });
+    let re_ordinal_season = RE_ORDINAL_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)\s+(\d+)(?:st|nd|rd|th)\s+Season(?:\s*[:\-]\s*(.+))?$").unwrap()
+    });
+    let re_final_season = RE_FINAL_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)(?:[:\s-]+)(The\s+Final\s+Season(?:\s*Part\s*\d+)?)(?:\s*[:\-]\s*(.+))?$")
+            .unwrap()
+    });
+
+    let raw_title = anime.title.trim();
+    let (base_title, season_raw) = if let Some(cap) = re_season_num.captures(raw_title) {
+        let base = cap[1].trim();
+        let season = match cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty()) {
+            Some(sub) => format!("{} - {sub}", cap[2].trim()),
+            None => cap[2].trim().to_string(),
+        };
+        (base.to_string(), season)
+    } else if let Some(cap) = re_ordinal_season.captures(raw_title) {
+        let base = cap[1].trim();
+        let num = &cap[2];
+        let season = match cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty()) {
+            Some(sub) => format!("Season {num} - {sub}"),
+            None => format!("Season {num}"),
+        };
+        (base.to_string(), season)
+    } else if let Some(cap) = re_final_season.captures(raw_title) {
+        let base = cap[1].trim();
+        let season = match cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty()) {
+            Some(sub) => format!("{} - {sub}", cap[2].trim()),
+            None => cap[2].trim().to_string(),
+        };
+        (base.to_string(), season)
+    } else {
+        let default_season = match anime.format.as_deref().unwrap_or("") {
+            "MOVIE" => "Movies",
+            "OVA" => "OVAs",
+            "SPECIAL" => "Specials",
+            _ => "Season 1",
+        };
+        (raw_title.to_string(), default_season.to_string())
+    };
+
+    (
+        sanitize_path_component(&base_title),
+        sanitize_path_component(&season_raw),
+    )
+}
+
+pub fn format_episode_filename_stem(ep_no: &str) -> String {
+    let trimmed = ep_no.trim();
+    if let Ok(n) = trimmed.parse::<u32>() {
+        format!("Episode {n:02}")
+    } else if let Some((int_part, frac_part)) = trimmed.split_once('.') {
+        if let Ok(n) = int_part.parse::<u32>() {
+            return format!("Episode {n:02}.{frac_part}");
+        }
+        format!("Episode {}", sanitize_path_component(trimmed))
+    } else {
+        format!("Episode {}", sanitize_path_component(trimmed))
+    }
+}
+
+pub fn episode_download_dir(dl_dir: &Path, anime: &AnimeSearchResult) -> PathBuf {
+    let (anime_folder, season_folder) = resolve_anime_folder_and_season(anime);
+    dl_dir.join(anime_folder).join(season_folder)
+}
+
+pub fn sidecar_meta_path(video_path: &Path) -> PathBuf {
+    let stem = video_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "episode".to_string());
+    video_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}.ani.json"))
+}
+
+pub fn write_episode_sidecar(video_path: &Path, meta: &EpisodeSidecarMeta) {
+    let path = sidecar_meta_path(video_path);
+    if let Ok(json) = serde_json::to_string_pretty(meta) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn read_episode_sidecar(video_path: &Path) -> Option<EpisodeSidecarMeta> {
+    let raw = std::fs::read_to_string(sidecar_meta_path(video_path)).ok()?;
+    serde_json::from_str::<EpisodeSidecarMeta>(&raw).ok()
 }
 
 pub fn downloads_manifest_path() -> PathBuf {
@@ -75,6 +244,21 @@ pub fn cleanup_staging_dir(part_dir: &Path) {
     }
 }
 
+pub fn normalize_episode_token(ep: &str) -> String {
+    let t = ep.trim();
+    if let Ok(n) = t.parse::<u32>() {
+        n.to_string()
+    } else if let Some((int_part, frac)) = t.split_once('.') {
+        if let Ok(n) = int_part.parse::<u32>() {
+            format!("{n}.{frac}")
+        } else {
+            t.to_string()
+        }
+    } else {
+        t.to_string()
+    }
+}
+
 pub fn parse_downloaded_filename(file_name: &str) -> Option<(String, String)> {
     let lower = file_name.to_ascii_lowercase();
     if lower.contains(".part") || lower.contains(".ytdl") || lower.contains(".tmp") {
@@ -85,11 +269,60 @@ pub fn parse_downloaded_filename(file_name: &str) -> Option<(String, String)> {
         .find_map(|ext| lower.strip_suffix(&format!(".{ext}")).map(|s| &file_name[..s.len()]))?;
     let (title_part, ep_part) = stem.rsplit_once(" Episode ")?;
     let title = title_part.trim();
-    let episode = ep_part.trim();
+    let episode = normalize_episode_token(ep_part);
     if title.is_empty() || episode.is_empty() {
         return None;
     }
-    Some((title.to_string(), episode.to_string()))
+    Some((title.to_string(), episode))
+}
+
+fn parse_structured_episode_filename(file_name: &str) -> Option<String> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains(".part") || lower.contains(".ytdl") || lower.contains(".tmp") {
+        return None;
+    }
+    let stem = ["mp4", "mkv", "webm", "m4v"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(&format!(".{ext}")).map(|s| &file_name[..s.len()]))?;
+    let rest = stem
+        .strip_prefix("Episode ")
+        .or_else(|| stem.strip_prefix("Episode_"))
+        .or_else(|| stem.strip_prefix("episode "))
+        .or_else(|| stem.strip_prefix("episode_"))?;
+    let ep = normalize_episode_token(rest);
+    if ep.is_empty() { None } else { Some(ep) }
+}
+
+fn is_video_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains(".part") || lower.contains(".ytdl") || lower.contains(".tmp") {
+        return false;
+    }
+    ["mp4", "mkv", "webm", "m4v"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+fn collect_video_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".ani-part" || name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_video_files(&path, depth + 1, out);
+        } else if path.is_file() && is_video_filename(&name_str) {
+            out.push(path);
+        }
+    }
 }
 
 fn file_mtime_unix(path: &Path) -> u64 {
@@ -147,46 +380,129 @@ pub fn load_and_scan_saved_downloads_at(
         if item.downloaded_at == 0 {
             item.downloaded_at = file_mtime_unix(&item.video_path);
         }
+        if let Some(sidecar) = read_episode_sidecar(&item.video_path) {
+            if item.anime_id.is_empty() && !sidecar.anime_id.is_empty() {
+                item.anime_id = sidecar.anime_id;
+            }
+            if item.anilist_id.is_empty() && !sidecar.anilist_id.is_empty() {
+                item.anilist_id = sidecar.anilist_id;
+            }
+            if item.mal_id.is_empty() && !sidecar.mal_id.is_empty() {
+                item.mal_id = sidecar.mal_id;
+            }
+            if item.season_name.is_empty() && !sidecar.season_name.is_empty() {
+                item.season_name = sidecar.season_name;
+            }
+            if item.skip_times.is_empty() && !sidecar.skip_times.is_empty() {
+                item.skip_times = sidecar.skip_times;
+            }
+            if item.duration_secs.is_none() {
+                item.duration_secs = sidecar.duration_secs;
+            }
+        }
         out.push(item);
     }
 
-    if let Ok(entries) = std::fs::read_dir(dl_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || seen_paths.contains(&path) {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some((raw_title, episode)) = parse_downloaded_filename(fname) else {
-                continue;
-            };
-
-            let matched_anime = catalog.values().find(|a| {
-                sanitize_filename(&a.title).eq_ignore_ascii_case(&raw_title)
-                    || a.english_title
-                        .as_deref()
-                        .is_some_and(|e| sanitize_filename(e).eq_ignore_ascii_case(&raw_title))
-            });
-
-            let (anime_id, anilist_id, title) = match matched_anime {
-                Some(a) => (a.anime_id.clone(), a.anilist_id.clone(), a.title.clone()),
-                None => (String::new(), String::new(), raw_title),
-            };
-
-            seen_paths.insert(path.clone());
-            out.push(SavedDownload {
-                anime_id,
-                anilist_id,
-                title,
-                episode,
-                subtitle_path: find_companion_subtitle(&path),
-                downloaded_at: file_mtime_unix(&path),
-                file_size_bytes: file_size(&path),
-                video_path: path,
-            });
+    let mut discovered_files = Vec::new();
+    collect_video_files(dl_dir, 0, &mut discovered_files);
+    for path in discovered_files {
+        if seen_paths.contains(&path) {
+            continue;
         }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        let sidecar = read_episode_sidecar(&path);
+        let rel_components: Vec<String> = path
+            .strip_prefix(dl_dir)
+            .ok()
+            .map(|rel| {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (raw_title, raw_season, episode) = if let Some(ref sc) = sidecar
+            && !sc.title.is_empty()
+            && !sc.episode.is_empty()
+        {
+            (
+                sc.title.clone(),
+                sc.season_name.clone(),
+                normalize_episode_token(&sc.episode),
+            )
+        } else if let Some((t, ep)) = parse_downloaded_filename(fname) {
+            (t, String::new(), ep)
+        } else if let Some(ep) = parse_structured_episode_filename(fname)
+            && rel_components.len() >= 2
+        {
+            if rel_components.len() >= 3 {
+                (rel_components[0].clone(), rel_components[1].clone(), ep)
+            } else {
+                (rel_components[0].clone(), String::new(), ep)
+            }
+        } else {
+            continue;
+        };
+
+        let matched_anime = sidecar
+            .as_ref()
+            .and_then(|sc| {
+                (!sc.anilist_id.is_empty())
+                    .then(|| catalog.get(&sc.anilist_id))
+                    .flatten()
+            })
+            .or_else(|| {
+                catalog.values().find(|a| {
+                    sanitize_filename(&a.title).eq_ignore_ascii_case(&raw_title)
+                        || resolve_anime_folder_and_season(a).0.eq_ignore_ascii_case(&raw_title)
+                        || a.english_title
+                            .as_deref()
+                            .is_some_and(|e| sanitize_filename(e).eq_ignore_ascii_case(&raw_title))
+                })
+            });
+
+        let (anime_id, anilist_id, mal_id, title) = match (&sidecar, matched_anime) {
+            (Some(sc), _) if !sc.anilist_id.is_empty() => (
+                if !sc.anime_id.is_empty() {
+                    sc.anime_id.clone()
+                } else {
+                    matched_anime.map(|a| a.anime_id.clone()).unwrap_or_default()
+                },
+                sc.anilist_id.clone(),
+                sc.mal_id.clone(),
+                if !sc.title.is_empty() {
+                    sc.title.clone()
+                } else {
+                    raw_title
+                },
+            ),
+            (_, Some(a)) => (
+                a.anime_id.clone(),
+                a.anilist_id.clone(),
+                a.mal_id.clone(),
+                a.title.clone(),
+            ),
+            _ => (String::new(), String::new(), String::new(), raw_title),
+        };
+
+        seen_paths.insert(path.clone());
+        out.push(SavedDownload {
+            anime_id,
+            anilist_id,
+            title,
+            episode,
+            subtitle_path: find_companion_subtitle(&path),
+            downloaded_at: file_mtime_unix(&path),
+            file_size_bytes: file_size(&path),
+            season_name: raw_season,
+            skip_times: sidecar.as_ref().map(|s| s.skip_times.clone()).unwrap_or_default(),
+            duration_secs: sidecar.as_ref().and_then(|s| s.duration_secs),
+            mal_id,
+            video_path: path,
+        });
     }
 
     out.sort_by(|a, b| {
@@ -233,6 +549,10 @@ pub fn remove_saved_download(items: &mut Vec<SavedDownload>, video_path: &Path) 
             let _ = std::fs::remove_file(sub);
         }
     }
+    let sidecar = sidecar_meta_path(video_path);
+    if sidecar.is_file() {
+        let _ = std::fs::remove_file(sidecar);
+    }
     if video_path.is_file() {
         std::fs::remove_file(video_path)?;
     }
@@ -248,8 +568,9 @@ pub fn find_saved_episode<'a>(
     ep_no: &str,
 ) -> Option<&'a SavedDownload> {
     let safe_title = sanitize_filename(title);
+    let target_ep = normalize_episode_token(ep_no);
     items.iter().find(|item| {
-        if item.episode != ep_no || !item.video_path.is_file() {
+        if normalize_episode_token(&item.episode) != target_ep || !item.video_path.is_file() {
             return false;
         }
         (!anilist_id.is_empty() && item.anilist_id == anilist_id)
@@ -363,6 +684,75 @@ mod tests {
         std::fs::write(dl_dir.join("Solo Leveling Episode 5.mp4.part"), b"partial").unwrap();
         let items_with_parts = load_and_scan_saved_downloads_at(&manifest, &dl_dir, &catalog);
         assert!(items_with_parts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn organizes_anime_season_episode_folders_and_scans_nested_sidecar_metadata() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ani_gui_nested_dl_test_{nanos}"));
+        let dl_dir = tmp.join("downloads");
+        let manifest = tmp.join("downloads.json");
+
+        assert_eq!(sanitize_path_component("Re:Zero / Part? 1..."), "Re_Zero _ Part_ 1");
+        assert_eq!(sanitize_path_component("CON"), "CON_");
+        assert_eq!(format_episode_filename_stem("1"), "Episode 01");
+        assert_eq!(format_episode_filename_stem("12"), "Episode 12");
+        assert_eq!(format_episode_filename_stem("12.5"), "Episode 12.5");
+
+        let aot_s2 = AnimeSearchResult {
+            anime_id: "20958:aot2:25777".to_string(),
+            anilist_id: "20958".to_string(),
+            miruro_id: "aot2".to_string(),
+            mal_id: "25777".to_string(),
+            title: "Attack on Titan Season 2".to_string(),
+            english_title: Some("Attack on Titan Season 2".to_string()),
+            romaji_title: None,
+            format: Some("TV".to_string()),
+            cover_url: None,
+            banner_url: None,
+            score: Some(86),
+            total_episodes: Some(12),
+            season_year: Some(2017),
+            genres: vec![],
+            description: None,
+        };
+        let ep_dir = episode_download_dir(&dl_dir, &aot_s2);
+        assert_eq!(ep_dir, dl_dir.join("Attack on Titan").join("Season 2"));
+        std::fs::create_dir_all(&ep_dir).unwrap();
+
+        let video = ep_dir.join(format!("{}.mp4", format_episode_filename_stem("1")));
+        let sub = ep_dir.join(format!("{}.ass", format_episode_filename_stem("1")));
+        std::fs::write(&video, b"mp4 data").unwrap();
+        std::fs::write(&sub, b"[Events]\nDialogue: line").unwrap();
+        write_episode_sidecar(
+            &video,
+            &EpisodeSidecarMeta {
+                anime_id: aot_s2.anime_id.clone(),
+                anilist_id: aot_s2.anilist_id.clone(),
+                mal_id: aot_s2.mal_id.clone(),
+                title: aot_s2.title.clone(),
+                season_name: "Season 2".to_string(),
+                episode: "1".to_string(),
+                skip_times: "op:90.0-180.0,ed:1320.0-1410.0".to_string(),
+                duration_secs: Some(1440.0),
+            },
+        );
+
+        let catalog = HashMap::new();
+        let items = load_and_scan_saved_downloads_at(&manifest, &dl_dir, &catalog);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].anilist_id, "20958");
+        assert_eq!(items[0].season_name, "Season 2");
+        assert_eq!(items[0].episode, "1");
+        assert_eq!(items[0].skip_times, "op:90.0-180.0,ed:1320.0-1410.0");
+        assert_eq!(items[0].duration_secs, Some(1440.0));
+        assert_eq!(items[0].subtitle_path.as_ref(), Some(&sub));
+        assert!(find_saved_episode(&items, "20958", "Attack on Titan Season 2", "01").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

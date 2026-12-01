@@ -1,10 +1,11 @@
 use crate::downloads::{
-    SavedDownload, active_staging_root, cleanup_staging_dir, find_companion_subtitle,
-    sanitize_filename,
+    EpisodeSidecarMeta, SavedDownload, active_staging_root, cleanup_staging_dir,
+    episode_download_dir, find_companion_subtitle, format_episode_filename_stem,
+    resolve_anime_folder_and_season, sanitize_filename, write_episode_sidecar,
 };
 use crate::history::{hist_dir, resume_dir, update_history};
 use crate::http::{hide_console_on_windows, http_get_bytes, http_get_text, which_binary};
-use crate::miruro::{extract_anilist_id, extract_mal_id};
+use crate::miruro::{extract_anilist_id, extract_mal_id, resolve_m3u8_url};
 use crate::models::{
     AnimeSearchResult, AppSettings, DEFAULT_USER_AGENT, PlayerKind, RawSubtitleRef,
     ResolvedSubtitle, StreamCandidate,
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -602,6 +603,9 @@ fn append_mpv_args(
 pub struct DownloadArtifact {
     pub video_path: PathBuf,
     pub subtitle_path: Option<PathBuf>,
+    pub season_name: String,
+    pub skip_times: String,
+    pub duration_secs: Option<f64>,
 }
 
 pub fn build_local_playback_candidate_and_sub(
@@ -635,7 +639,7 @@ pub fn build_local_playback_candidate_and_sub(
         is_hls: false,
         audio_url: String::new(),
         subtitle: raw_sub,
-        skip_times: String::new(),
+        skip_times: saved.skip_times.clone(),
     };
     (cand, resolved_sub)
 }
@@ -717,6 +721,23 @@ impl DownloadControl {
         }
     }
 
+    pub fn set_total_if_missing(&self, total: u64) {
+        if total == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.progress.lock() {
+            if g.total_bytes.is_none_or(|t| t == 0) {
+                g.total_bytes = Some(total);
+            }
+        }
+    }
+
+    pub fn reset_progress(&self) {
+        if let Ok(mut g) = self.progress.lock() {
+            *g = DownloadProgressSnapshot::default();
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         self.pause_requested.load(Ordering::SeqCst)
     }
@@ -777,6 +798,71 @@ fn move_file_verified(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sleep_interruptible(control: &DownloadControl, dur: Duration) -> bool {
+    let step = Duration::from_millis(150);
+    let mut waited = Duration::ZERO;
+    while waited < dur {
+        if control.is_cancelled() || control.is_paused() {
+            return false;
+        }
+        let chunk = step.min(dur - waited);
+        std::thread::sleep(chunk);
+        waited += chunk;
+    }
+    !control.is_cancelled() && !control.is_paused()
+}
+
+fn resolve_download_skip_times(candidate: &StreamCandidate, mal_id: &str, ep_no: &str) -> String {
+    let mut parts: Vec<String> = candidate
+        .skip_times
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let has_op = parts.iter().any(|p| {
+        let low = p.to_ascii_lowercase();
+        low.starts_with("op:") || low.starts_with("intro:") || low.starts_with("opening:")
+    });
+    let has_ed = parts.iter().any(|p| {
+        let low = p.to_ascii_lowercase();
+        low.starts_with("ed:") || low.starts_with("outro:") || low.starts_with("ending:")
+    });
+    if (!has_op || !has_ed) && !mal_id.is_empty() {
+        if let Ok(raw) = fetch_aniskip_raw_json(mal_id, ep_no) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(results) = json.get("results").and_then(|v| v.as_array()) {
+                    for item in results {
+                        let stype = item
+                            .get("skipType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let tag = match stype {
+                            "op" | "mixed-op" if !has_op => "op",
+                            "ed" | "mixed-ed" if !has_ed => "ed",
+                            "recap" => "recap",
+                            _ => continue,
+                        };
+                        let Some(iv) = item.get("interval") else {
+                            continue;
+                        };
+                        let (Some(s), Some(e)) = (
+                            iv.get("startTime").and_then(|v| v.as_f64()),
+                            iv.get("endTime").and_then(|v| v.as_f64()),
+                        ) else {
+                            continue;
+                        };
+                        if e > s {
+                            parts.push(format!("{tag}:{s:.2}-{e:.2}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parts.join(",")
+}
+
 fn stage_subtitle_in(
     part_dir: &Path,
     safe_name: &str,
@@ -808,24 +894,29 @@ fn stage_subtitle_in(
             if !candidate.origin.is_empty() {
                 hdrs.push(("Origin", candidate.origin.as_str()));
             }
-            if let Ok(bytes) = http_get_bytes(url, &hdrs, 15) {
-                let text = crate::subtitles::decode_subtitle_bytes(&bytes);
-                let ext = if text.contains("[Events]") && text.contains("Dialogue:") {
-                    "ass"
-                } else if text.trim_start().starts_with("WEBVTT") {
-                    "vtt"
-                } else if text.contains("-->") {
-                    "srt"
-                } else if url.to_ascii_lowercase().contains(".ass") {
-                    "ass"
-                } else if url.to_ascii_lowercase().contains(".srt") {
-                    "srt"
-                } else {
-                    "vtt"
-                };
-                let dest = part_dir.join(format!("{safe_name}.{ext}"));
-                if std::fs::write(&dest, bytes).is_ok() {
-                    return Some(dest);
+            for attempt in 0..3u32 {
+                if let Ok(bytes) = http_get_bytes(url, &hdrs, 15) {
+                    let text = crate::subtitles::decode_subtitle_bytes(&bytes);
+                    let ext = if text.contains("[Events]") && text.contains("Dialogue:") {
+                        "ass"
+                    } else if text.trim_start().starts_with("WEBVTT") {
+                        "vtt"
+                    } else if text.contains("-->") {
+                        "srt"
+                    } else if url.to_ascii_lowercase().contains(".ass") {
+                        "ass"
+                    } else if url.to_ascii_lowercase().contains(".srt") {
+                        "srt"
+                    } else {
+                        "vtt"
+                    };
+                    let dest = part_dir.join(format!("{safe_name}.{ext}"));
+                    if std::fs::write(&dest, bytes).is_ok() {
+                        return Some(dest);
+                    }
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(400 * (1 << attempt)));
                 }
             }
             None
@@ -838,30 +929,52 @@ fn finalize_staged_download(
     part_dir: &Path,
     staged_video: &Path,
     staged_sub: Option<&Path>,
-    dl_dir: &Path,
-    safe_name: &str,
+    target_dir: &Path,
+    safe_stem: &str,
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    season_name: String,
+    skip_times: String,
+    duration_secs: Option<f64>,
 ) -> Result<DownloadArtifact> {
     let meta = std::fs::metadata(staged_video)
         .with_context(|| format!("Staged download missing at {}", staged_video.display()))?;
     if meta.len() == 0 {
         bail!("Downloaded video file is empty (0 bytes)");
     }
-    let out_mp4 = dl_dir.join(format!("{safe_name}.mp4"));
+    let out_mp4 = target_dir.join(format!("{safe_stem}.mp4"));
     move_file_verified(staged_video, &out_mp4)?;
 
     let mut final_sub = None;
     if let Some(sub_src) = staged_sub.filter(|p| p.is_file()) {
         let ext = sub_src.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
-        let dest_sub = dl_dir.join(format!("{safe_name}.{ext}"));
+        let dest_sub = target_dir.join(format!("{safe_stem}.{ext}"));
         if move_file_verified(sub_src, &dest_sub).is_ok() {
             final_sub = Some(dest_sub);
         }
     }
+    let resolved_sub_path = final_sub.or_else(|| find_companion_subtitle(&out_mp4));
+    write_episode_sidecar(
+        &out_mp4,
+        &EpisodeSidecarMeta {
+            anime_id: anime.anime_id.clone(),
+            anilist_id: anime.anilist_id.clone(),
+            mal_id: extract_mal_id(&anime.anime_id).to_string(),
+            title: anime.title.clone(),
+            season_name: season_name.clone(),
+            episode: ep_no.to_string(),
+            skip_times: skip_times.clone(),
+            duration_secs,
+        },
+    );
     cleanup_staging_dir(part_dir);
 
     Ok(DownloadArtifact {
-        subtitle_path: final_sub.or_else(|| find_companion_subtitle(&out_mp4)),
         video_path: out_mp4,
+        subtitle_path: resolved_sub_path,
+        season_name,
+        skip_times,
+        duration_secs,
     })
 }
 
@@ -870,149 +983,451 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
-fn download_direct_mp4_resumable(
+fn apply_stream_headers(
+    mut req: ureq::Request,
     candidate: &StreamCandidate,
-    part_mp4: &Path,
-    control: &DownloadControl,
-) -> std::result::Result<(), DownloadFailure> {
-    let mut existing_bytes = std::fs::metadata(part_mp4).map(|m| m.len()).unwrap_or(0);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(20))
-        .user_agent(DEFAULT_USER_AGENT)
-        .build();
-
-    let mut req = agent.get(&candidate.video_url);
+) -> ureq::Request {
+    req = req
+        .set("Connection", "keep-alive")
+        .set("Accept-Encoding", "identity");
     if !candidate.referer.is_empty() {
         req = req.set("Referer", &candidate.referer);
     }
     if !candidate.origin.is_empty() {
         req = req.set("Origin", &candidate.origin);
     }
-    if existing_bytes > 0 {
-        req = req.set("Range", &format!("bytes={existing_bytes}-"));
-    }
+    req
+}
 
-    let resp = match req.call() {
-        Ok(r) => r,
-        Err(ureq::Error::Status(416, _)) if existing_bytes > 0 => {
-            // Range unsatisfied (either complete or file changed) -> restart from 0
-            existing_bytes = 0;
-            let _ = std::fs::remove_file(part_mp4);
-            let mut retry_req = agent.get(&candidate.video_url);
-            if !candidate.referer.is_empty() {
-                retry_req = retry_req.set("Referer", &candidate.referer);
-            }
-            if !candidate.origin.is_empty() {
-                retry_req = retry_req.set("Origin", &candidate.origin);
-            }
-            retry_req
-                .call()
-                .map_err(|e| DownloadFailure::Error(format!("Direct HTTP failed: {e}")))?
+fn probe_content_length_head(agent: &ureq::Agent, url: &str, candidate: &StreamCandidate) -> Option<u64> {
+    if let Ok(resp) = apply_stream_headers(agent.head(url), candidate).call() {
+        if let Some(len) = resp
+            .header("Content-Length")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&len| len > 0)
+        {
+            return Some(len);
         }
-        Err(e) => return Err(DownloadFailure::Error(format!("Direct HTTP failed: {e}"))),
-    };
-
-    let status = resp.status();
-    if status == 200 && existing_bytes > 0 {
-        // Server ignored Range and sent from byte 0
-        existing_bytes = 0;
     }
-
-    let content_type = resp.header("Content-Type").unwrap_or("").to_ascii_lowercase();
-    if content_type.contains("text/html") || content_type.contains("mpegurl") {
-        return Err(DownloadFailure::Error("Stream is not direct video".to_string()));
-    }
-
-    let total_bytes = if status == 206 {
+    // Fallback: some CDNs block HEAD or omit Content-Length on HEAD; probe 1 byte with Range
+    let resp = apply_stream_headers(agent.get(url), candidate)
+        .set("Range", "bytes=0-0")
+        .call()
+        .ok()?;
+    if resp.status() == 206 {
         resp.header("Content-Range")
             .and_then(parse_content_range_total)
-            .or_else(|| {
-                resp.header("Content-Length")
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|rem| existing_bytes + rem)
-            })
+            .filter(|&len| len > 0)
     } else {
         resp.header("Content-Length")
             .and_then(|s| s.trim().parse::<u64>().ok())
-    };
+            .filter(|&len| len > 0)
+    }
+}
 
-    if existing_bytes > 0 && total_bytes == Some(existing_bytes) {
-        control.set_progress(existing_bytes, total_bytes, 0.0);
-        return Ok(());
+fn fetch_resolved_hls_playlist(
+    agent: &ureq::Agent,
+    playlist_url: &str,
+    candidate: &StreamCandidate,
+    depth: u8,
+) -> Option<(String, String)> {
+    if depth > 2 {
+        return None;
+    }
+    let text = apply_stream_headers(agent.get(playlist_url), candidate)
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    if !text.contains("#EXTM3U") {
+        return None;
     }
 
-    let mut file = if existing_bytes > 0 && status == 206 {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(part_mp4)
-            .map_err(|e| DownloadFailure::Error(format!("Failed opening part file: {e}")))?
+    // Master playlist (#EXT-X-STREAM-INF): follow highest-bandwidth variant sub-playlist
+    if text.contains("#EXT-X-STREAM-INF") {
+        let mut best_bw: u64 = 0;
+        let mut best_variant: Option<String> = None;
+        let mut expect_bw: Option<u64> = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("#EXT-X-STREAM-INF") {
+                let bw = line
+                    .split("BANDWIDTH=")
+                    .nth(1)
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                expect_bw = Some(bw);
+            } else if !line.starts_with('#') {
+                let bw = expect_bw.take().unwrap_or(0);
+                if best_variant.is_none() || bw > best_bw {
+                    best_bw = bw;
+                    best_variant = Some(resolve_m3u8_url(line, playlist_url));
+                }
+            }
+        }
+        if let Some(variant_url) = best_variant {
+            return fetch_resolved_hls_playlist(agent, &variant_url, candidate, depth + 1);
+        }
+        return None;
+    }
+
+    Some((playlist_url.to_string(), text))
+}
+
+fn parse_hls_playlist_total_bytes(
+    agent: &ureq::Agent,
+    playlist_url: &str,
+    candidate: &StreamCandidate,
+) -> Option<u64> {
+    let (resolved_url, text) = fetch_resolved_hls_playlist(agent, playlist_url, candidate, 0)?;
+
+    let mut byterange_total = 0u64;
+    let mut has_byterange = false;
+    let mut segment_urls: Vec<String> = Vec::new();
+    let mut init_url: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            let len_str = rest.split('@').next().unwrap_or("").trim();
+            if let Ok(len) = len_str.parse::<u64>() {
+                byterange_total += len;
+                has_byterange = true;
+            }
+        } else if line.starts_with("#EXT-X-MAP:") {
+            if let Some(after) = line.split("URI=\"").nth(1) {
+                if let Some(uri) = after.split('"').next() {
+                    init_url = Some(resolve_m3u8_url(uri, &resolved_url));
+                }
+            }
+        } else if !line.starts_with('#') {
+            segment_urls.push(resolve_m3u8_url(line, &resolved_url));
+        }
+    }
+
+    if has_byterange && byterange_total > 0 {
+        return Some(byterange_total);
+    }
+    if segment_urls.is_empty() {
+        return None;
+    }
+
+    let init_bytes = init_url
+        .as_deref()
+        .and_then(|u| probe_content_length_head(agent, u, candidate))
+        .unwrap_or(0);
+
+    let total_segs = segment_urls.len();
+    if total_segs <= 12 {
+        let mut sum = init_bytes;
+        let mut ok_count = 0usize;
+        for seg in &segment_urls {
+            if let Some(len) = probe_content_length_head(agent, seg, candidate) {
+                sum += len;
+                ok_count += 1;
+            }
+        }
+        if ok_count > 0 {
+            let avg = (sum - init_bytes) / ok_count as u64;
+            return Some(init_bytes + avg * total_segs as u64);
+        }
+        return None;
+    }
+
+    let sample_indices = [0, total_segs / 3, (2 * total_segs) / 3, total_segs - 1];
+    let mut sample_sum = 0u64;
+    let mut sample_cnt = 0u64;
+    for idx in sample_indices {
+        if let Some(len) = probe_content_length_head(agent, &segment_urls[idx], candidate) {
+            sample_sum += len;
+            sample_cnt += 1;
+        }
+    }
+    if sample_cnt > 0 {
+        let est = init_bytes + ((sample_sum as f64 / sample_cnt as f64) * total_segs as f64).round() as u64;
+        (est > 0).then_some(est)
     } else {
-        std::fs::File::create(part_mp4)
-            .map_err(|e| DownloadFailure::Error(format!("Failed creating part file: {e}")))?
+        None
+    }
+}
+
+fn estimate_hls_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(8)
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(4))
+        .user_agent(DEFAULT_USER_AGENT)
+        .build();
+    let video_est = parse_hls_playlist_total_bytes(&agent, &candidate.video_url, candidate)?;
+    let audio_est = if !candidate.audio_url.is_empty() {
+        parse_hls_playlist_total_bytes(&agent, &candidate.audio_url, candidate).unwrap_or(0)
+    } else {
+        0
     };
+    Some(video_est + audio_est)
+}
 
-    let mut downloaded = existing_bytes;
-    control.set_progress(downloaded, total_bytes, 0.0);
+pub fn estimate_candidate_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
+    if candidate.video_url.is_empty() {
+        return None;
+    }
+    if candidate.is_hls {
+        return estimate_hls_total_bytes(candidate);
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(8)
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(4))
+        .user_agent(DEFAULT_USER_AGENT)
+        .build();
+    let video_bytes = probe_content_length_head(&agent, &candidate.video_url, candidate)?;
+    let audio_bytes = if !candidate.audio_url.is_empty() {
+        probe_content_length_head(&agent, &candidate.audio_url, candidate).unwrap_or(0)
+    } else {
+        0
+    };
+    Some(video_bytes + audio_bytes)
+}
 
-    let mut reader = resp.into_reader();
-    let mut buf = [0u8; 65_536];
-    let mut win_start = Instant::now();
-    let mut win_bytes = 0u64;
-    let mut smoothed_speed = 0.0_f64;
+fn spawn_hls_size_probe(
+    candidate: &StreamCandidate,
+    control: &Arc<DownloadControl>,
+    has_measured_total: &Arc<AtomicBool>,
+) {
+    let cand_c = candidate.clone();
+    let ctl_c = Arc::clone(control);
+    let flag_c = Arc::clone(has_measured_total);
+    std::thread::spawn(move || {
+        if ctl_c.is_cancelled() || ctl_c.is_paused() {
+            return;
+        }
+        if let Some(hls_est) = estimate_hls_total_bytes(&cand_c) {
+            if !ctl_c.is_cancelled() && !ctl_c.is_paused() && hls_est > 0 {
+                flag_c.store(true, Ordering::Release);
+                ctl_c.set_total_if_missing(hls_est);
+            }
+        }
+    });
+}
 
-    loop {
+fn download_direct_mp4_resumable(
+    candidate: &StreamCandidate,
+    part_mp4: &Path,
+    control: &DownloadControl,
+) -> std::result::Result<(), DownloadFailure> {
+    const MAX_RETRIES: u32 = 5;
+    const STALL_TIMEOUT_SECS: u64 = 15;
+
+    let agent = ureq::AgentBuilder::new()
+        .redirects(8)
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(STALL_TIMEOUT_SECS))
+        .user_agent(DEFAULT_USER_AGENT)
+        .build();
+
+    let mut known_total: Option<u64> = None;
+    let mut last_err = String::from("Direct HTTP failed");
+
+    for attempt in 0..=MAX_RETRIES {
         if control.is_cancelled() {
-            drop(file);
             cleanup_staging_dir(&control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
         if control.is_paused() {
-            let _ = file.flush();
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
 
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                file.write_all(&buf[..n])
-                    .map_err(|e| DownloadFailure::Error(format!("Disk write error: {e}")))?;
-                downloaded += n as u64;
-                win_bytes += n as u64;
-                let dt = win_start.elapsed().as_secs_f64();
-                if dt >= 0.25 {
-                    let inst_speed = win_bytes as f64 / dt;
-                    smoothed_speed = if smoothed_speed <= 1.0 {
-                        inst_speed
-                    } else {
-                        smoothed_speed * 0.65 + inst_speed * 0.35
-                    };
-                    control.set_progress(downloaded, total_bytes, smoothed_speed);
-                    win_start = Instant::now();
-                    win_bytes = 0;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
+        if attempt > 0 {
+            let backoff = Duration::from_secs(1u64 << (attempt - 1).min(4));
+            if !sleep_interruptible(control, backoff) {
                 if control.is_cancelled() {
-                    drop(file);
                     cleanup_staging_dir(&control.part_dir);
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
                 }
-                if control.is_paused() {
-                    let _ = file.flush();
-                    return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
-                }
-                return Err(DownloadFailure::Error(format!("Stream read error: {e}")));
+                return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
             }
+        }
+
+        let mut existing_bytes = std::fs::metadata(part_mp4).map(|m| m.len()).unwrap_or(0);
+        if let Some(tot) = known_total
+            && existing_bytes >= tot
+            && tot > 0
+        {
+            control.set_progress(existing_bytes, Some(tot), 0.0);
+            return Ok(());
+        }
+
+        let mut req = apply_stream_headers(agent.get(&candidate.video_url), candidate);
+        if existing_bytes > 0 {
+            req = req.set("Range", &format!("bytes={existing_bytes}-"));
+        }
+
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) if existing_bytes > 0 => {
+                // Range unsatisfied (either already complete or file changed) -> verify via HEAD or restart
+                if let Some(tot) = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate))
+                    && existing_bytes == tot
+                {
+                    control.set_progress(existing_bytes, Some(tot), 0.0);
+                    return Ok(());
+                }
+                existing_bytes = 0;
+                let _ = std::fs::remove_file(part_mp4);
+                match apply_stream_headers(agent.get(&candidate.video_url), candidate).call() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("Direct HTTP failed: {e}");
+                        continue;
+                    }
+                }
+            }
+            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410) => {
+                return Err(DownloadFailure::Error(format!("Direct HTTP status {code}")));
+            }
+            Err(e) => {
+                last_err = format!("Direct HTTP failed: {e}");
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status == 200 && existing_bytes > 0 {
+            existing_bytes = 0;
+        }
+
+        let content_type = resp.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+        if content_type.contains("text/html") || content_type.contains("mpegurl") {
+            return Err(DownloadFailure::Error("Stream is not direct video".to_string()));
+        }
+
+        let mut total_bytes = if status == 206 {
+            resp.header("Content-Range")
+                .and_then(parse_content_range_total)
+                .or_else(|| {
+                    resp.header("Content-Length")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|rem| existing_bytes + rem)
+                })
+        } else {
+            resp.header("Content-Length")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        if total_bytes.is_none() {
+            total_bytes = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate));
+        }
+        if total_bytes.is_some() {
+            known_total = total_bytes;
+        }
+
+        if existing_bytes > 0 && total_bytes == Some(existing_bytes) {
+            control.set_progress(existing_bytes, total_bytes, 0.0);
+            return Ok(());
+        }
+
+        let mut file = match if existing_bytes > 0 && status == 206 {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part_mp4)
+        } else {
+            std::fs::File::create(part_mp4)
+        } {
+            Ok(f) => f,
+            Err(e) => return Err(DownloadFailure::Error(format!("Failed opening part file: {e}"))),
+        };
+
+        let mut downloaded = existing_bytes;
+        control.set_progress(downloaded, total_bytes, 0.0);
+
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 262_144];
+        let mut win_start = Instant::now();
+        let mut win_bytes = 0u64;
+        let mut smoothed_speed = 0.0_f64;
+        let mut last_data_at = Instant::now();
+        let mut need_retry = false;
+
+        loop {
+            if control.is_cancelled() {
+                drop(file);
+                cleanup_staging_dir(&control.part_dir);
+                return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+            }
+            if control.is_paused() {
+                let _ = file.flush();
+                return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+            }
+
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if let Some(tot) = total_bytes
+                        && downloaded < tot
+                    {
+                        last_err = format!("Stream dropped early at {downloaded}/{tot} bytes");
+                        need_retry = true;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    last_data_at = Instant::now();
+                    file.write_all(&buf[..n])
+                        .map_err(|e| DownloadFailure::Error(format!("Disk write error: {e}")))?;
+                    downloaded += n as u64;
+                    win_bytes += n as u64;
+                    let dt = win_start.elapsed().as_secs_f64();
+                    if dt >= 0.25 {
+                        let inst_speed = win_bytes as f64 / dt;
+                        smoothed_speed = if smoothed_speed <= 1.0 {
+                            inst_speed
+                        } else {
+                            smoothed_speed * 0.65 + inst_speed * 0.35
+                        };
+                        control.set_progress(downloaded, total_bytes, smoothed_speed);
+                        win_start = Instant::now();
+                        win_bytes = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if last_data_at.elapsed() >= Duration::from_secs(STALL_TIMEOUT_SECS) {
+                        last_err = "Stream stalled (15s watchdog)".to_string();
+                        need_retry = true;
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    if control.is_cancelled() {
+                        drop(file);
+                        cleanup_staging_dir(&control.part_dir);
+                        return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+                    }
+                    if control.is_paused() {
+                        let _ = file.flush();
+                        return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+                    }
+                    last_err = format!("Stream read error: {e}");
+                    need_retry = true;
+                    break;
+                }
+            }
+        }
+
+        let _ = file.flush();
+        if !need_retry {
+            control.set_progress(downloaded, total_bytes.or(Some(downloaded)), 0.0);
+            return Ok(());
         }
     }
 
-    file.flush()
-        .map_err(|e| DownloadFailure::Error(format!("Flush failed: {e}")))?;
-    control.set_progress(downloaded, total_bytes.or(Some(downloaded)), 0.0);
-    Ok(())
+    Err(DownloadFailure::Error(last_err))
 }
 
 fn parse_opt_f64(tok: &str) -> Option<f64> {
@@ -1084,6 +1499,977 @@ fn estimate_ffmpeg_total_bytes(
     (est > 0).then_some(est)
 }
 
+fn probe_video_duration_secs(video_path: &Path) -> Option<f64> {
+    let ffprobe = which_binary("ffprobe")?;
+    let mut cmd = Command::new(ffprobe);
+    hide_console_on_windows(&mut cmd);
+    let out = cmd
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(video_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|&d| d > 0.0)
+}
+
+struct DownloadJobContext<'a> {
+    anime: &'a AnimeSearchResult,
+    ep_no: &'a str,
+    candidate: &'a StreamCandidate,
+    staged_sub: Option<&'a Path>,
+    target_dir: &'a Path,
+    safe_stem: &'a str,
+    season_name: &'a str,
+    mal_id: &'a str,
+    settings: &'a AppSettings,
+    control: &'a Arc<DownloadControl>,
+    has_measured_total: &'a Arc<AtomicBool>,
+}
+
+fn finish_staged_download_job(
+    ctx: &DownloadJobContext<'_>,
+    staged_video: &Path,
+    known_duration_secs: Option<f64>,
+) -> std::result::Result<DownloadArtifact, DownloadFailure> {
+    if let Ok(meta) = std::fs::metadata(staged_video) {
+        let len = meta.len();
+        if len > 0 {
+            ctx.control.set_progress(len, Some(len), 0.0);
+        }
+    }
+    let cached_skip_times = resolve_download_skip_times(ctx.candidate, ctx.mal_id, ctx.ep_no);
+    let dur_secs = known_duration_secs.or_else(|| probe_video_duration_secs(staged_video));
+    finalize_staged_download(
+        &ctx.control.part_dir,
+        staged_video,
+        ctx.staged_sub,
+        ctx.target_dir,
+        ctx.safe_stem,
+        ctx.anime,
+        ctx.ep_no,
+        ctx.season_name.to_string(),
+        cached_skip_times,
+        dur_secs,
+    )
+    .map_err(|e| DownloadFailure::Error(e.to_string()))
+}
+
+fn build_ffmpeg_download_args(
+    candidate: &StreamCandidate,
+    out_mp4: &Path,
+    extra_flags: &str,
+) -> Vec<String> {
+    let mut args = vec!["-y".to_string()];
+    let origin_hdr = if candidate.origin.is_empty() {
+        String::new()
+    } else {
+        format!("Origin: {}\r\n", candidate.origin)
+    };
+    let append_net_flags = |list: &mut Vec<String>| {
+        if candidate.is_hls {
+            list.extend(["-extension_picky".to_string(), "0".to_string()]);
+        }
+        // NOTE: Do NOT enable `-reconnect_at_eof 1` here — HLS playlists and chunked
+        // CDN segments often end at HTTP EOF without Content-Length, causing FFmpeg
+        // to loop reconnects until Input/output error.
+        list.extend([
+            "-user_agent".to_string(),
+            DEFAULT_USER_AGENT.to_string(),
+            "-rw_timeout".to_string(),
+            "15000000".to_string(),
+            "-reconnect".to_string(),
+            "1".to_string(),
+            "-reconnect_streamed".to_string(),
+            "1".to_string(),
+            "-reconnect_delay_max".to_string(),
+            "8".to_string(),
+        ]);
+        if !candidate.referer.is_empty() {
+            list.extend(["-referer".to_string(), candidate.referer.clone()]);
+        }
+        if !origin_hdr.is_empty() {
+            list.extend(["-headers".to_string(), origin_hdr.clone()]);
+        }
+    };
+    append_net_flags(&mut args);
+    args.extend([
+        "-loglevel".to_string(),
+        "info".to_string(),
+        "-nostats".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-i".to_string(),
+        candidate.video_url.clone(),
+    ]);
+    if !candidate.audio_url.is_empty() {
+        append_net_flags(&mut args);
+        args.extend(["-i".to_string(), candidate.audio_url.clone()]);
+    }
+    args.extend([
+        "-c".to_string(),
+        "copy".to_string(),
+        "-f".to_string(),
+        "mp4".to_string(),
+        out_mp4.to_string_lossy().into_owned(),
+    ]);
+    for ef in extra_flags.split_whitespace() {
+        args.push(ef.to_string());
+    }
+    args
+}
+
+fn download_via_ytdlp(
+    ctx: &DownloadJobContext<'_>,
+    ytdlp_path: &Path,
+    ffmpeg_bin: Option<&Path>,
+) -> std::result::Result<DownloadArtifact, DownloadFailure> {
+    let staged_mp4 = ctx.control.part_dir.join(format!("{}.mp4", ctx.safe_stem));
+    let tmp_sub_dir = ctx.control.part_dir.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp_sub_dir);
+    let mut last_err = String::from("yt-dlp failed");
+
+    for attempt in 0..4u32 {
+        if ctx.control.is_cancelled() {
+            cleanup_staging_dir(&ctx.control.part_dir);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+        }
+        if ctx.control.is_paused() {
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+        }
+        if attempt > 0 {
+            let backoff = Duration::from_secs(1u64 << (attempt - 1).min(3));
+            if !sleep_interruptible(ctx.control, backoff) {
+                if ctx.control.is_cancelled() {
+                    cleanup_staging_dir(&ctx.control.part_dir);
+                    return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+                }
+                return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+            }
+        }
+
+        let mut cmd = Command::new(ytdlp_path);
+        hide_console_on_windows(&mut cmd);
+        if let Some(ff) = ffmpeg_bin {
+            if let Some(ff_dir) = ff.parent() {
+                cmd.arg("--ffmpeg-location").arg(ff_dir);
+            }
+        }
+        cmd.arg("--user-agent").arg(DEFAULT_USER_AGENT);
+        if !ctx.candidate.referer.is_empty() {
+            cmd.arg("--referer").arg(&ctx.candidate.referer);
+        }
+        if !ctx.candidate.origin.is_empty() {
+            cmd.arg("--add-header")
+                .arg(format!("Origin: {}", ctx.candidate.origin));
+        }
+        cmd.arg(&ctx.candidate.video_url)
+            .args([
+                "--continue",
+                "--part",
+                "--newline",
+                "--progress",
+                "--progress-template",
+                "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+                "--socket-timeout",
+                "15",
+                "--retries",
+                "4",
+                "--fragment-retries",
+                "4",
+                "--retry-sleep",
+                "http:exp=1:12",
+                "--retry-sleep",
+                "fragment:exp=1:12",
+                "--no-skip-unavailable-fragments",
+                "-N",
+                "16",
+                "-P",
+            ])
+            .arg(&ctx.control.part_dir)
+            .arg("-P")
+            .arg(format!("temp:{}", tmp_sub_dir.display()))
+            .arg("-o")
+            .arg(format!("{}.mp4", ctx.safe_stem));
+        for ef in ctx.settings.player_extra_flags.split_whitespace() {
+            cmd.arg(ef);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DownloadFailure::Error(format!("Failed running yt-dlp: {e}")))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        ctx.control.set_child(Some(child));
+
+        let err_msg = Arc::new(Mutex::new(String::new()));
+        let err_msg_c = Arc::clone(&err_msg);
+        let err_handle = stderr.map(|err_pipe| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let t = line.trim();
+                    if t.starts_with("ERROR:") {
+                        if let Ok(mut g) = err_msg_c.lock() {
+                            *g = t.to_string();
+                        }
+                    }
+                }
+            })
+        });
+
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if ctx.control.is_cancelled() || ctx.control.is_paused() {
+                    break;
+                }
+                if let Some((dl, tot, spd)) = parse_ytdlp_progress_line(&line) {
+                    let pass_tot = if ctx.has_measured_total.load(Ordering::Acquire) {
+                        tot.filter(|&t| t >= dl && dl > 0)
+                            .and_then(|_| None) // keep measured HLS total unless exceeded
+                    } else {
+                        tot
+                    };
+                    ctx.control.set_progress(dl, pass_tot, spd);
+                    if let Some(cur_t) = ctx.control.snapshot().total_bytes {
+                        if dl > cur_t {
+                            ctx.control.set_progress(dl, Some(dl), spd);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+        let status = {
+            let mut guard = ctx.control.child_process.lock().unwrap();
+            if let Some(mut ch) = guard.take() {
+                ch.wait().ok()
+            } else {
+                None
+            }
+        };
+
+        if ctx.control.is_cancelled() {
+            cleanup_staging_dir(&ctx.control.part_dir);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+        }
+        if ctx.control.is_paused() {
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+        }
+        if status.is_some_and(|s| s.success()) && staged_mp4.is_file() {
+            return finish_staged_download_job(ctx, &staged_mp4, None);
+        }
+
+        let captured = err_msg.lock().map(|g| g.clone()).unwrap_or_default();
+        if !captured.is_empty() {
+            last_err = captured.clone();
+            if captured.contains("HTTP Error 403")
+                || captured.contains("HTTP Error 404")
+                || captured.contains("HTTP Error 410")
+            {
+                break;
+            }
+        } else if let Some(code) = status.and_then(|s| s.code()) {
+            last_err = format!("yt-dlp exited with status {code}");
+        }
+    }
+
+    Err(DownloadFailure::Error(last_err))
+}
+
+fn download_via_ffmpeg(
+    ctx: &DownloadJobContext<'_>,
+    ffmpeg_path: &Path,
+) -> std::result::Result<DownloadArtifact, DownloadFailure> {
+    let part_mp4 = ctx.control.part_dir.join(format!("{}.mp4.part", ctx.safe_stem));
+    let mut last_err = String::from("ffmpeg download failed");
+
+    for attempt in 0..5u32 {
+        if ctx.control.is_cancelled() {
+            cleanup_staging_dir(&ctx.control.part_dir);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+        }
+        if ctx.control.is_paused() {
+            let _ = std::fs::remove_file(&part_mp4);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+        }
+        if attempt > 0 {
+            let backoff = Duration::from_secs(1u64 << (attempt - 1).min(3));
+            if !sleep_interruptible(ctx.control, backoff) {
+                if ctx.control.is_cancelled() {
+                    cleanup_staging_dir(&ctx.control.part_dir);
+                    return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+                }
+                let _ = std::fs::remove_file(&part_mp4);
+                return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+            }
+        }
+        let _ = std::fs::remove_file(&part_mp4);
+
+        let mut cmd = Command::new(ffmpeg_path);
+        hide_console_on_windows(&mut cmd);
+        cmd.args(build_ffmpeg_download_args(
+            ctx.candidate,
+            &part_mp4,
+            &ctx.settings.player_extra_flags,
+        ));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DownloadFailure::Error(format!("Failed running ffmpeg: {e}")))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        ctx.control.set_child(Some(child));
+
+        let duration_us = Arc::new(AtomicU64::new(0));
+        let duration_us_err = Arc::clone(&duration_us);
+        let err_tail = Arc::new(Mutex::new(String::new()));
+        let err_tail_c = Arc::clone(&err_tail);
+        let err_handle = stderr.map(|err_pipe| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(dur) = parse_ffmpeg_duration_us(&line) {
+                        duration_us_err.fetch_max(dur, Ordering::Relaxed);
+                    }
+                    let t = line.trim();
+                    if t.contains("Error")
+                        || t.contains("HTTP error")
+                        || t.contains("403 Forbidden")
+                        || t.contains("404 Not Found")
+                        || t.contains("Invalid")
+                    {
+                        if let Ok(mut g) = err_tail_c.lock() {
+                            *g = t.to_string();
+                        }
+                    }
+                }
+            })
+        });
+
+        let mut prev_bytes = 0u64;
+        let mut prev_t = Instant::now();
+        let mut smoothed_speed = 0.0_f64;
+        let mut last_sz: Option<u64> = None;
+        let mut last_out_time_us: u64 = 0;
+
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if ctx.control.is_cancelled() || ctx.control.is_paused() {
+                    break;
+                }
+                let trimmed = line.trim();
+                if let Some(val) = trimmed.strip_prefix("total_size=") {
+                    if let Ok(sz) = val.trim().parse::<u64>()
+                        && sz > 0
+                    {
+                        last_sz = Some(sz);
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("out_time_us=") {
+                    if let Ok(us) = val.trim().parse::<u64>() {
+                        last_out_time_us = us;
+                    }
+                } else if trimmed.starts_with("progress=") {
+                    let disk_sz = std::fs::metadata(&part_mp4).ok().map(|m| m.len()).unwrap_or(0);
+                    let sz = last_sz.unwrap_or(0).max(disk_sz);
+                    if sz > 0 || trimmed == "progress=end" {
+                        let dt = prev_t.elapsed().as_secs_f64();
+                        if dt >= 0.25 || trimmed == "progress=end" {
+                            let inst = if dt > 0.0 {
+                                sz.saturating_sub(prev_bytes) as f64 / dt
+                            } else {
+                                0.0
+                            };
+                            smoothed_speed = if smoothed_speed <= 1.0 {
+                                inst
+                            } else {
+                                smoothed_speed * 0.65 + inst * 0.35
+                            };
+                            prev_bytes = sz;
+                            prev_t = Instant::now();
+                            let dur = duration_us.load(Ordering::Relaxed);
+                            let measured = ctx.has_measured_total.load(Ordering::Acquire);
+                            let cur_tot = ctx.control.snapshot().total_bytes;
+                            let est_total = if measured {
+                                if cur_tot.is_some_and(|t| sz > t) {
+                                    Some(sz)
+                                } else {
+                                    None
+                                }
+                            } else if last_out_time_us >= 5_000_000 {
+                                estimate_ffmpeg_total_bytes(sz, last_out_time_us, dur)
+                            } else {
+                                None
+                            };
+                            ctx.control.set_progress(sz, est_total, smoothed_speed);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+
+        let status = {
+            let mut guard = ctx.control.child_process.lock().unwrap();
+            if let Some(mut ch) = guard.take() {
+                ch.wait().ok()
+            } else {
+                None
+            }
+        };
+
+        if ctx.control.is_cancelled() {
+            cleanup_staging_dir(&ctx.control.part_dir);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+        }
+        if ctx.control.is_paused() {
+            let _ = std::fs::remove_file(&part_mp4);
+            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+        }
+        if status.is_some_and(|s| s.success()) && part_mp4.is_file() {
+            let dur_secs = match duration_us.load(Ordering::Relaxed) {
+                0 => None,
+                us => Some(us as f64 / 1_000_000.0),
+            };
+            return finish_staged_download_job(ctx, &part_mp4, dur_secs);
+        }
+
+        let tail = err_tail.lock().map(|g| g.clone()).unwrap_or_default();
+        last_err = match (status.and_then(|s| s.code()), tail.is_empty()) {
+            (Some(code), false) => format!("ffmpeg ({code}): {tail}"),
+            (Some(code), true) => format!("ffmpeg exited with status {code}"),
+            (None, false) => format!("ffmpeg: {tail}"),
+            (None, true) => "ffmpeg terminated".to_string(),
+        };
+        if tail.contains("403 Forbidden") || tail.contains("404 Not Found") {
+            break;
+        }
+    }
+
+    Err(DownloadFailure::Error(last_err))
+}
+
+fn parse_simple_hls_segments(playlist_url: &str, text: &str) -> Option<Vec<String>> {
+    if !text.contains("#EXT-X-ENDLIST") {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if line.starts_with("#EXT-X-KEY:") && !line.contains("METHOD=NONE") {
+                return None;
+            }
+            if line.starts_with("#EXT-X-MAP:")
+                || line.starts_with("#EXT-X-BYTERANGE:")
+                || line.starts_with("#EXT-X-DISCONTINUITY")
+            {
+                return None;
+            }
+            continue;
+        }
+        segments.push(resolve_m3u8_url(line, playlist_url));
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+enum SegmentDownloadError {
+    Stopped(DownloadStopReason),
+    Fatal(String),
+    Retryable(String),
+}
+
+fn download_hls_segment_to_file<F>(
+    agent: &ureq::Agent,
+    url: &str,
+    candidate: &StreamCandidate,
+    dest_path: &Path,
+    control: &Arc<DownloadControl>,
+    live_bytes: &Arc<AtomicU64>,
+    on_chunk: &F,
+) -> std::result::Result<u64, SegmentDownloadError>
+where
+    F: Fn(u64),
+{
+    let tmp_path = dest_path.with_extension("ts.part");
+    let mut last_err = String::from("Segment HTTP failed");
+
+    for attempt in 0..4u32 {
+        if control.is_cancelled() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(SegmentDownloadError::Stopped(DownloadStopReason::Cancelled));
+        }
+        if control.is_paused() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(SegmentDownloadError::Stopped(DownloadStopReason::Paused));
+        }
+        if attempt > 0 {
+            let backoff = Duration::from_millis(400 * (1u64 << (attempt - 1).min(3)));
+            if !sleep_interruptible(control, backoff) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(SegmentDownloadError::Stopped(if control.is_cancelled() {
+                    DownloadStopReason::Cancelled
+                } else {
+                    DownloadStopReason::Paused
+                }));
+            }
+        }
+
+        let resp = match apply_stream_headers(agent.get(url), candidate).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410) => {
+                return Err(SegmentDownloadError::Fatal(format!("Segment HTTP {code}")));
+            }
+            Err(e) => {
+                last_err = format!("Segment request error: {e}");
+                continue;
+            }
+        };
+
+        let expected_len = resp
+            .header("Content-Length")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0);
+
+        let mut file = match std::fs::File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => return Err(SegmentDownloadError::Fatal(format!("Segment create error: {e}"))),
+        };
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 65_536];
+        let mut written: u64 = 0;
+        let mut seg_failed = false;
+
+        loop {
+            if control.is_cancelled() || control.is_paused() {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                live_bytes.fetch_sub(written, Ordering::Relaxed);
+                return Err(SegmentDownloadError::Stopped(if control.is_cancelled() {
+                    DownloadStopReason::Cancelled
+                } else {
+                    DownloadStopReason::Paused
+                }));
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        live_bytes.fetch_sub(written, Ordering::Relaxed);
+                        return Err(SegmentDownloadError::Fatal(format!("Disk write error: {e}")));
+                    }
+                    let n_u64 = n as u64;
+                    written += n_u64;
+                    let total_dl = live_bytes.fetch_add(n_u64, Ordering::Relaxed) + n_u64;
+                    on_chunk(total_dl);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    last_err = format!("Segment read error: {e}");
+                    seg_failed = true;
+                    break;
+                }
+            }
+        }
+        drop(file);
+
+        let size_ok = !seg_failed && written > 0 && expected_len.is_none_or(|exp| written == exp);
+        if size_ok && std::fs::rename(&tmp_path, dest_path).is_ok() {
+            return Ok(written);
+        }
+
+        let _ = std::fs::remove_file(&tmp_path);
+        live_bytes.fetch_sub(written, Ordering::Relaxed);
+        if !seg_failed && written == 0 {
+            last_err = "Empty HLS segment".to_string();
+        } else if !seg_failed {
+            last_err = "Truncated HLS segment".to_string();
+        }
+    }
+
+    Err(SegmentDownloadError::Retryable(last_err))
+}
+
+fn concat_segment_files_streaming(paths: &[PathBuf], out_path: &Path) -> Result<()> {
+    let mut out = std::io::BufWriter::with_capacity(262_144, std::fs::File::create(out_path)?);
+    let mut buf = vec![0u8; 262_144];
+    for p in paths {
+        let mut f = std::fs::File::open(p)?;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+        }
+        drop(f);
+        let _ = std::fs::remove_file(p);
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn is_raw_streamable_segment(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 4];
+    let Ok(n) = f.read(&mut hdr) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    // MPEG-TS (0x47), ADTS AAC (0xFF 0xFx), or ID3-tagged audio stream
+    hdr[0] == 0x47
+        || (n >= 2 && hdr[0] == 0xFF && (hdr[1] & 0xF0) == 0xF0)
+        || (n >= 3 && &hdr[..3] == b"ID3")
+}
+
+enum ParallelHlsOutcome {
+    Finished(DownloadArtifact),
+    Stopped(DownloadStopReason),
+    Fallback(Option<String>),
+}
+
+fn download_via_hls_parallel(
+    ctx: &DownloadJobContext<'_>,
+    ffmpeg_path: &Path,
+) -> ParallelHlsOutcome {
+    const PARALLEL_WORKERS: usize = 10;
+
+    let agent = Arc::new(
+        ureq::AgentBuilder::new()
+            .redirects(8)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .user_agent(DEFAULT_USER_AGENT)
+            .build(),
+    );
+
+    let Some((v_resolved_url, v_text)) =
+        fetch_resolved_hls_playlist(&agent, &ctx.candidate.video_url, ctx.candidate, 0)
+    else {
+        return ParallelHlsOutcome::Fallback(None);
+    };
+    let Some(v_urls) = parse_simple_hls_segments(&v_resolved_url, &v_text) else {
+        return ParallelHlsOutcome::Fallback(None);
+    };
+
+    let a_urls = if !ctx.candidate.audio_url.is_empty() {
+        let Some((a_resolved_url, a_text)) =
+            fetch_resolved_hls_playlist(&agent, &ctx.candidate.audio_url, ctx.candidate, 0)
+        else {
+            return ParallelHlsOutcome::Fallback(None);
+        };
+        let Some(urls) = parse_simple_hls_segments(&a_resolved_url, &a_text) else {
+            return ParallelHlsOutcome::Fallback(None);
+        };
+        urls
+    } else {
+        Vec::new()
+    };
+
+    let segs_dir = ctx.control.part_dir.join("hls_segs");
+    if let Err(e) = std::fs::create_dir_all(&segs_dir) {
+        return ParallelHlsOutcome::Fallback(Some(format!("Staging error: {e}")));
+    }
+
+    let mut v_paths = Vec::with_capacity(v_urls.len());
+    let mut a_paths = Vec::with_capacity(a_urls.len());
+    let mut pending_jobs: Vec<(String, PathBuf)> = Vec::new();
+    let mut already_bytes: u64 = 0;
+    let mut already_count: usize = 0;
+
+    for (idx, url) in v_urls.into_iter().enumerate() {
+        let path = segs_dir.join(format!("v_{idx:05}.ts"));
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 0
+        {
+            already_bytes += meta.len();
+            already_count += 1;
+        } else {
+            pending_jobs.push((url, path.clone()));
+        }
+        v_paths.push(path);
+    }
+    for (idx, url) in a_urls.into_iter().enumerate() {
+        let path = segs_dir.join(format!("a_{idx:05}.ts"));
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 0
+        {
+            already_bytes += meta.len();
+            already_count += 1;
+        } else {
+            pending_jobs.push((url, path.clone()));
+        }
+        a_paths.push(path);
+    }
+
+    let total_segments = v_paths.len() + a_paths.len();
+    let live_bytes = Arc::new(AtomicU64::new(already_bytes));
+    let done_segs = Arc::new(AtomicUsize::new(already_count));
+    let speed_state = Arc::new(Mutex::new((Instant::now(), already_bytes, 0.0_f64)));
+
+    if already_bytes > 0 {
+        let est = if already_count >= 4 {
+            Some(((already_bytes as f64 / already_count as f64) * total_segments as f64).round() as u64)
+        } else {
+            None
+        };
+        ctx.control.set_progress(already_bytes, est, 0.0);
+    }
+
+    let report_progress = Arc::new({
+        let control = Arc::clone(ctx.control);
+        let speed_state = Arc::clone(&speed_state);
+        let done_segs = Arc::clone(&done_segs);
+        let has_measured = Arc::clone(ctx.has_measured_total);
+        move |cur_bytes: u64, force: bool| {
+            let Ok(mut st) = speed_state.try_lock() else {
+                return;
+            };
+            let dt = st.0.elapsed().as_secs_f64();
+            if dt >= 0.20 || force {
+                let inst = if dt > 0.0 {
+                    cur_bytes.saturating_sub(st.1) as f64 / dt
+                } else {
+                    0.0
+                };
+                st.2 = if st.2 <= 1.0 {
+                    inst
+                } else {
+                    st.2 * 0.65 + inst * 0.35
+                };
+                st.0 = Instant::now();
+                st.1 = cur_bytes;
+                let spd = st.2;
+                drop(st);
+
+                let measured = has_measured.load(Ordering::Acquire);
+                let cur_tot = control.snapshot().total_bytes;
+                let done = done_segs.load(Ordering::Relaxed);
+                let tot_opt = if measured {
+                    cur_tot.filter(|&t| cur_bytes > t).map(|_| cur_bytes)
+                } else if done >= 4 {
+                    Some(
+                        ((cur_bytes as f64 / done as f64) * total_segments as f64)
+                            .round()
+                            .max(cur_bytes as f64) as u64,
+                    )
+                } else {
+                    None
+                };
+                control.set_progress(cur_bytes, tot_opt, spd);
+            }
+        }
+    });
+
+    if !pending_jobs.is_empty() {
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let fatal_stop: Arc<Mutex<Option<SegmentDownloadError>>> = Arc::new(Mutex::new(None));
+        let jobs = Arc::new(pending_jobs);
+        let workers = PARALLEL_WORKERS.min(jobs.len());
+
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let agent = Arc::clone(&agent);
+            let jobs = Arc::clone(&jobs);
+            let next_idx = Arc::clone(&next_idx);
+            let stop_flag = Arc::clone(&stop_flag);
+            let fatal_stop = Arc::clone(&fatal_stop);
+            let cand = ctx.candidate.clone();
+            let control = Arc::clone(ctx.control);
+            let live_bytes = Arc::clone(&live_bytes);
+            let done_segs = Arc::clone(&done_segs);
+            let report = Arc::clone(&report_progress);
+
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    if stop_flag.load(Ordering::Acquire)
+                        || control.is_cancelled()
+                        || control.is_paused()
+                    {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let (ref url, ref path) = jobs[idx];
+                    let chunk_cb = |bytes_now: u64| report(bytes_now, false);
+                    match download_hls_segment_to_file(
+                        &agent,
+                        url,
+                        &cand,
+                        path,
+                        &control,
+                        &live_bytes,
+                        &chunk_cb,
+                    ) {
+                        Ok(_) => {
+                            done_segs.fetch_add(1, Ordering::Relaxed);
+                            let now_b = live_bytes.load(Ordering::Relaxed);
+                            report(now_b, false);
+                        }
+                        Err(e) => {
+                            stop_flag.store(true, Ordering::Release);
+                            if let Ok(mut g) = fatal_stop.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+
+        if let Some(err) = fatal_stop.lock().ok().and_then(|mut g| g.take()) {
+            return match err {
+                SegmentDownloadError::Stopped(reason) => {
+                    if reason == DownloadStopReason::Cancelled {
+                        cleanup_staging_dir(&ctx.control.part_dir);
+                    }
+                    ParallelHlsOutcome::Stopped(reason)
+                }
+                SegmentDownloadError::Fatal(msg) | SegmentDownloadError::Retryable(msg) => {
+                    ParallelHlsOutcome::Fallback(Some(msg))
+                }
+            };
+        }
+    }
+
+    if ctx.control.is_cancelled() {
+        cleanup_staging_dir(&ctx.control.part_dir);
+        return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
+    }
+    if ctx.control.is_paused() {
+        return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
+    }
+
+    let final_dl = live_bytes.load(Ordering::Relaxed);
+    ctx.control.set_progress(final_dl, Some(final_dl), 0.0);
+
+    // Check segment format (MPEG-TS / ADTS) before fast streaming concatenation + local remux
+    if !v_paths.first().is_some_and(|p| is_raw_streamable_segment(p))
+        || (!a_paths.is_empty() && !a_paths.first().is_some_and(|p| is_raw_streamable_segment(p)))
+    {
+        return ParallelHlsOutcome::Fallback(Some(
+            "Unsupported segment container for fast mux".to_string(),
+        ));
+    }
+
+    let v_all = ctx.control.part_dir.join(format!("{}_v.ts", ctx.safe_stem));
+    if let Err(e) = concat_segment_files_streaming(&v_paths, &v_all) {
+        return ParallelHlsOutcome::Fallback(Some(format!("Concat video error: {e}")));
+    }
+    let a_all_opt = if !a_paths.is_empty() {
+        let a_all = ctx.control.part_dir.join(format!("{}_a.ts", ctx.safe_stem));
+        if let Err(e) = concat_segment_files_streaming(&a_paths, &a_all) {
+            return ParallelHlsOutcome::Fallback(Some(format!("Concat audio error: {e}")));
+        }
+        Some(a_all)
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&segs_dir);
+
+    let part_mp4 = ctx
+        .control
+        .part_dir
+        .join(format!("{}.mp4.part", ctx.safe_stem));
+    let mut cmd = Command::new(ffmpeg_path);
+    hide_console_on_windows(&mut cmd);
+    cmd.arg("-y").arg("-i").arg(&v_all);
+    if let Some(ref a_all) = a_all_opt {
+        cmd.arg("-i").arg(a_all);
+    }
+    cmd.args(["-c", "copy", "-f", "mp4"])
+        .arg(&part_mp4)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ParallelHlsOutcome::Fallback(Some(format!("Failed running ffmpeg mux: {e}"))),
+    };
+    ctx.control.set_child(Some(child));
+    let out_status = {
+        let mut guard = ctx.control.child_process.lock().unwrap();
+        guard.take().and_then(|ch| ch.wait_with_output().ok())
+    };
+    let _ = std::fs::remove_file(&v_all);
+    if let Some(ref a_all) = a_all_opt {
+        let _ = std::fs::remove_file(a_all);
+    }
+
+    if ctx.control.is_cancelled() {
+        cleanup_staging_dir(&ctx.control.part_dir);
+        return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
+    }
+    if ctx.control.is_paused() {
+        let _ = std::fs::remove_file(&part_mp4);
+        return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
+    }
+
+    if out_status.as_ref().is_some_and(|o| o.status.success()) && part_mp4.is_file() {
+        match finish_staged_download_job(ctx, &part_mp4, None) {
+            Ok(art) => ParallelHlsOutcome::Finished(art),
+            Err(DownloadFailure::Stopped(reason)) => ParallelHlsOutcome::Stopped(reason),
+            Err(DownloadFailure::Error(msg)) => ParallelHlsOutcome::Fallback(Some(msg)),
+        }
+    } else {
+        let err_s = out_status
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .unwrap_or_default();
+        ParallelHlsOutcome::Fallback(Some(if err_s.is_empty() {
+            "Local ffmpeg mux failed".to_string()
+        } else {
+            err_s.lines().last().unwrap_or("Local ffmpeg mux failed").to_string()
+        }))
+    }
+}
+
 pub fn download_episode_with_progress(
     anime: &AnimeSearchResult,
     ep_no: &str,
@@ -1101,295 +2487,120 @@ pub fn download_episode_with_progress(
     }
 
     let dl_dir = Path::new(&settings.download_dir);
-    std::fs::create_dir_all(dl_dir)
+    let (_, season_name) = resolve_anime_folder_and_season(anime);
+    let target_dir = episode_download_dir(dl_dir, anime);
+    std::fs::create_dir_all(&target_dir)
         .map_err(|e| DownloadFailure::Error(format!("Failed creating download dir: {e}")))?;
     std::fs::create_dir_all(&control.part_dir)
         .map_err(|e| DownloadFailure::Error(format!("Failed creating staging dir: {e}")))?;
 
-    let safe_name = sanitize_filename(&format!("{} Episode {}", anime.title, ep_no));
-    let staged_sub = stage_subtitle_in(&control.part_dir, &safe_name, candidate, resolved_sub);
+    let safe_stem = format_episode_filename_stem(ep_no);
+    let staged_sub = stage_subtitle_in(&control.part_dir, &safe_stem, candidate, resolved_sub);
+    let mal_id = extract_mal_id(&anime.anime_id);
+    let has_measured_total = Arc::new(AtomicBool::new(false));
+    let mut errors: Vec<String> = Vec::new();
 
-    // 1. Direct MP4 stream: pure-Rust chunked HTTP download with exact byte Range pause/resume
+    let job_ctx = DownloadJobContext {
+        anime,
+        ep_no,
+        candidate,
+        staged_sub: staged_sub.as_deref(),
+        target_dir: &target_dir,
+        safe_stem: &safe_stem,
+        season_name: &season_name,
+        mal_id,
+        settings,
+        control,
+        has_measured_total: &has_measured_total,
+    };
+
+    // 1. Direct MP4 stream: pure-Rust chunked HTTP download with exact byte Range pause/resume + stall watchdog
     if !candidate.is_hls && candidate.audio_url.is_empty() {
-        let part_mp4 = control.part_dir.join(format!("{safe_name}.mp4.part"));
+        let part_mp4 = control.part_dir.join(format!("{safe_stem}.mp4.part"));
         match download_direct_mp4_resumable(candidate, &part_mp4, control) {
             Ok(()) => {
-                return finalize_staged_download(
-                    &control.part_dir,
-                    &part_mp4,
-                    staged_sub.as_deref(),
-                    dl_dir,
-                    &safe_name,
-                )
-                .map_err(|e| DownloadFailure::Error(e.to_string()));
+                return finish_staged_download_job(&job_ctx, &part_mp4, None);
             }
             Err(DownloadFailure::Stopped(reason)) => return Err(DownloadFailure::Stopped(reason)),
-            Err(DownloadFailure::Error(_)) => {
-                // Fall through to yt-dlp / ffmpeg if CDN blocks ureq TLS fingerprint
+            Err(DownloadFailure::Error(e)) => {
+                // Fall through to ffmpeg / yt-dlp if CDN blocks ureq TLS fingerprint
+                errors.push(e);
             }
         }
+    }
+
+    if candidate.is_hls {
+        spawn_hls_size_probe(candidate, control, &has_measured_total);
     }
 
     let ytdlp_bin = which_binary("yt-dlp");
     let ffmpeg_bin = which_binary("ffmpeg");
 
-    // 2. HLS / single-stream via yt-dlp staged inside part_dir with live progress + `-c` resume
-    if (candidate.audio_url.is_empty() || ffmpeg_bin.is_none())
-        && let Some(ref ytdlp_path) = ytdlp_bin
-    {
-        let staged_mp4 = control.part_dir.join(format!("{safe_name}.mp4"));
-        let tmp_sub_dir = control.part_dir.join("tmp");
-        let _ = std::fs::create_dir_all(&tmp_sub_dir);
-
-        let mut cmd = Command::new(ytdlp_path);
-        hide_console_on_windows(&mut cmd);
-        if let Some(ref ff) = ffmpeg_bin {
-            if let Some(ff_dir) = ff.parent() {
-                cmd.arg("--ffmpeg-location").arg(ff_dir);
-            }
-        }
-        if !candidate.referer.is_empty() {
-            cmd.arg("--referer").arg(&candidate.referer);
-        }
-        if !candidate.origin.is_empty() {
-            cmd.arg("--add-header")
-                .arg(format!("Origin: {}", candidate.origin));
-        }
-        cmd.arg(&candidate.video_url)
-            .args([
-                "--continue",
-                "--part",
-                "--newline",
-                "--progress",
-                "--progress-template",
-                "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
-                "--no-skip-unavailable-fragments",
-                "--fragment-retries",
-                "infinite",
-                "-N",
-                "16",
-                "-P",
-            ])
-            .arg(&control.part_dir)
-            .arg("-P")
-            .arg(format!("temp:{}", tmp_sub_dir.display()))
-            .arg("-o")
-            .arg(format!("{safe_name}.mp4"));
-        for ef in settings.player_extra_flags.split_whitespace() {
-            cmd.arg(ef);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| DownloadFailure::Error(format!("Failed running yt-dlp: {e}")))?;
-        let stdout = child.stdout.take();
-        control.set_child(Some(child));
-
-        if let Some(out) = stdout {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if control.is_cancelled() || control.is_paused() {
-                    break;
+    // 2. For HLS streams: try 10-connection parallel Rust downloader + fast local ffmpeg mux first
+    //    (saturates Wi-Fi and supports exact Pause/Resume per segment), falling back cleanly to
+    //    streaming ffmpeg / yt-dlp for encrypted (#EXT-X-KEY), fMP4 (#EXT-X-MAP), or edge streams.
+    if candidate.is_hls || !candidate.audio_url.is_empty() {
+        if candidate.is_hls
+            && let Some(ref ff_path) = ffmpeg_bin
+        {
+            match download_via_hls_parallel(&job_ctx, ff_path) {
+                ParallelHlsOutcome::Finished(art) => return Ok(art),
+                ParallelHlsOutcome::Stopped(reason) => {
+                    return Err(DownloadFailure::Stopped(reason));
                 }
-                if let Some((dl, tot, spd)) = parse_ytdlp_progress_line(&line) {
-                    control.set_progress(dl, tot, spd);
+                ParallelHlsOutcome::Fallback(Some(msg)) => errors.push(msg),
+                ParallelHlsOutcome::Fallback(None) => {}
+            }
+        }
+        if let Some(ref ff_path) = ffmpeg_bin {
+            match download_via_ffmpeg(&job_ctx, ff_path) {
+                Ok(art) => return Ok(art),
+                Err(DownloadFailure::Stopped(reason)) => {
+                    return Err(DownloadFailure::Stopped(reason));
                 }
+                Err(DownloadFailure::Error(e)) => errors.push(e),
             }
         }
-
-        let status = {
-            let mut guard = control.child_process.lock().unwrap();
-            if let Some(mut ch) = guard.take() {
-                ch.wait().ok()
-            } else {
-                None
+        if candidate.audio_url.is_empty()
+            && let Some(ref yt_path) = ytdlp_bin
+        {
+            match download_via_ytdlp(&job_ctx, yt_path, ffmpeg_bin.as_deref()) {
+                Ok(art) => return Ok(art),
+                Err(DownloadFailure::Stopped(reason)) => {
+                    return Err(DownloadFailure::Stopped(reason));
+                }
+                Err(DownloadFailure::Error(e)) => errors.push(e),
             }
-        };
-
-        if control.is_cancelled() {
-            cleanup_staging_dir(&control.part_dir);
-            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if control.is_paused() {
-            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
-        }
-        if status.is_some_and(|s| s.success()) && staged_mp4.is_file() {
-            if let Ok(meta) = std::fs::metadata(&staged_mp4) {
-                control.set_progress(meta.len(), Some(meta.len()), 0.0);
+    } else {
+        // Non-HLS fallback when ureq failed
+        if let Some(ref yt_path) = ytdlp_bin {
+            match download_via_ytdlp(&job_ctx, yt_path, ffmpeg_bin.as_deref()) {
+                Ok(art) => return Ok(art),
+                Err(DownloadFailure::Stopped(reason)) => {
+                    return Err(DownloadFailure::Stopped(reason));
+                }
+                Err(DownloadFailure::Error(e)) => errors.push(e),
             }
-            return finalize_staged_download(
-                &control.part_dir,
-                &staged_mp4,
-                staged_sub.as_deref(),
-                dl_dir,
-                &safe_name,
-            )
-            .map_err(|e| DownloadFailure::Error(e.to_string()));
+        }
+        if let Some(ref ff_path) = ffmpeg_bin {
+            match download_via_ffmpeg(&job_ctx, ff_path) {
+                Ok(art) => return Ok(art),
+                Err(DownloadFailure::Stopped(reason)) => {
+                    return Err(DownloadFailure::Stopped(reason));
+                }
+                Err(DownloadFailure::Error(e)) => errors.push(e),
+            }
         }
     }
 
-    // 3. Separate audio/video or ffmpeg fallback staged to .mp4.part inside part_dir
-    if let Some(ref ffmpeg_path) = ffmpeg_bin {
-        let part_mp4 = control.part_dir.join(format!("{safe_name}.mp4.part"));
-        let _ = std::fs::remove_file(&part_mp4);
-
-        let mut cmd = Command::new(ffmpeg_path);
-        hide_console_on_windows(&mut cmd);
-        cmd.arg("-y");
-        if candidate.is_hls {
-            cmd.args(["-extension_picky", "0"]);
-        }
-        let origin_hdr = if candidate.origin.is_empty() {
-            String::new()
-        } else {
-            format!("Origin: {}\r\n", candidate.origin)
-        };
-        if !candidate.referer.is_empty() {
-            cmd.args(["-referer", &candidate.referer]);
-        }
-        if !origin_hdr.is_empty() {
-            cmd.args(["-headers", &origin_hdr]);
-        }
-        cmd.args([
-            "-loglevel",
-            "info",
-            "-nostats",
-            "-progress",
-            "pipe:1",
-            "-i",
-            &candidate.video_url,
-        ]);
-        if !candidate.audio_url.is_empty() {
-            cmd.args(["-extension_picky", "0"]);
-            if !candidate.referer.is_empty() {
-                cmd.args(["-referer", &candidate.referer]);
-            }
-            if !origin_hdr.is_empty() {
-                cmd.args(["-headers", &origin_hdr]);
-            }
-            cmd.args(["-i", &candidate.audio_url]);
-        }
-        cmd.args(["-c", "copy", "-f", "mp4"]).arg(&part_mp4);
-        for ef in settings.player_extra_flags.split_whitespace() {
-            cmd.arg(ef);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| DownloadFailure::Error(format!("Failed running ffmpeg: {e}")))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        control.set_child(Some(child));
-
-        let duration_us = Arc::new(AtomicU64::new(0));
-        let duration_us_err = Arc::clone(&duration_us);
-        let err_handle = stderr.map(|err_pipe| {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(dur) = parse_ffmpeg_duration_us(&line) {
-                        duration_us_err.fetch_max(dur, Ordering::Relaxed);
-                    }
-                }
-            })
-        });
-
-        let mut prev_bytes = 0u64;
-        let mut prev_t = Instant::now();
-        let mut smoothed_speed = 0.0_f64;
-        let mut last_sz: Option<u64> = None;
-        let mut last_out_time_us: u64 = 0;
-
-        if let Some(out) = stdout {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if control.is_cancelled() || control.is_paused() {
-                    break;
-                }
-                let trimmed = line.trim();
-                if let Some(val) = trimmed.strip_prefix("total_size=") {
-                    if let Ok(sz) = val.trim().parse::<u64>() {
-                        last_sz = Some(sz);
-                    }
-                } else if let Some(val) = trimmed.strip_prefix("out_time_us=") {
-                    if let Ok(us) = val.trim().parse::<u64>() {
-                        last_out_time_us = us;
-                    }
-                } else if trimmed.starts_with("progress=") {
-                    let sz = last_sz.or_else(|| std::fs::metadata(&part_mp4).ok().map(|m| m.len()));
-                    if let Some(sz) = sz {
-                        let dt = prev_t.elapsed().as_secs_f64();
-                        if dt >= 0.25 || trimmed == "progress=end" {
-                            let inst = if dt > 0.0 {
-                                sz.saturating_sub(prev_bytes) as f64 / dt
-                            } else {
-                                0.0
-                            };
-                            smoothed_speed = if smoothed_speed <= 1.0 {
-                                inst
-                            } else {
-                                smoothed_speed * 0.65 + inst * 0.35
-                            };
-                            prev_bytes = sz;
-                            prev_t = Instant::now();
-                            let dur = duration_us.load(Ordering::Relaxed);
-                            let est_total = estimate_ffmpeg_total_bytes(sz, last_out_time_us, dur);
-                            control.set_progress(sz, est_total, smoothed_speed);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(h) = err_handle {
-            let _ = h.join();
-        }
-
-        let status = {
-            let mut guard = control.child_process.lock().unwrap();
-            if let Some(mut ch) = guard.take() {
-                ch.wait().ok()
-            } else {
-                None
-            }
-        };
-
-        if control.is_cancelled() {
-            cleanup_staging_dir(&control.part_dir);
-            return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
-        }
-        if control.is_paused() {
-            let _ = std::fs::remove_file(&part_mp4);
-            return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
-        }
-        if status.is_some_and(|s| s.success()) && part_mp4.is_file() {
-            if let Ok(meta) = std::fs::metadata(&part_mp4) {
-                control.set_progress(meta.len(), Some(meta.len()), 0.0);
-            }
-            return finalize_staged_download(
-                &control.part_dir,
-                &part_mp4,
-                staged_sub.as_deref(),
-                dl_dir,
-                &safe_name,
-            )
-            .map_err(|e| DownloadFailure::Error(e.to_string()));
-        }
-        return Err(DownloadFailure::Error(format!(
-            "ffmpeg download exited with status {:?}",
-            status.and_then(|s| s.code())
-        )));
+    if errors.is_empty() {
+        Err(DownloadFailure::Error(
+            "Neither ffmpeg nor yt-dlp found on PATH".to_string(),
+        ))
+    } else {
+        Err(DownloadFailure::Error(errors.join(" | ")))
     }
-
-    Err(DownloadFailure::Error(
-        "Neither yt-dlp nor ffmpeg found on PATH".to_string(),
-    ))
 }
 
 /// Replicates `download()` from edited `ani-cli` (lines 500–515).
@@ -1616,9 +2827,9 @@ mod tests {
             &control,
         );
         assert!(matches!(first, Err(DownloadFailure::Stopped(DownloadStopReason::Paused))));
-        let part_file = part_dir.join("Test Show Episode 1.mp4.part");
+        let part_file = part_dir.join("Episode 01.mp4.part");
         assert!(part_file.is_file());
-        assert!(!tmp.join("Test Show Episode 1.mp4").exists());
+        assert!(!tmp.join("Test Show").join("Season 1").join("Episode 01.mp4").exists());
 
         // Resume to completion
         control.clear_pause();
@@ -1631,6 +2842,7 @@ mod tests {
             &control,
         )
         .expect("resume should finish cleanly");
+        assert_eq!(art.video_path, tmp.join("Test Show").join("Season 1").join("Episode 01.mp4"));
         assert_eq!(std::fs::read(&art.video_path).unwrap(), payload);
         assert!(!part_dir.exists());
 
@@ -1638,9 +2850,166 @@ mod tests {
         let cancel_dir = active_staging_root(&tmp).join("job_test_2");
         let cancel_ctl = DownloadControl::new(cancel_dir.clone());
         std::fs::create_dir_all(&cancel_dir).unwrap();
-        std::fs::write(cancel_dir.join("Test Show Episode 2.mp4.part"), b"partial").unwrap();
+        std::fs::write(cancel_dir.join("Episode 02.mp4.part"), b"partial").unwrap();
         cancel_ctl.request_cancel();
         assert!(!cancel_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn direct_mp4_follows_redirects_auto_resumes_dropped_connections_and_estimates_hls_size() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let payload: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let video_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&video_hits);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let data = payload_srv.clone();
+                let hits = Arc::clone(&hits_srv);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+
+                    if first_line.starts_with("GET /redirect.mp4") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /video.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+
+                    if first_line.starts_with("GET /playlist.m3u8") {
+                        let m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.ts\n#EXTINF:6.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            m3u8.len(),
+                            m3u8
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        return;
+                    }
+
+                    if first_line.starts_with("HEAD /seg1.ts") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    if first_line.starts_with("HEAD /seg2.ts") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1500000\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+
+                    // /video.mp4: intentionally drop connection mid-stream on first GET to test Range retry!
+                    let start = req_str
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.strip_prefix("range: bytes=")
+                                .and_then(|r| r.split('-').next())
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+
+                    let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                    if start == 0 {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let cut = if attempt == 0 { 60_000 } else { data.len() };
+                        let _ = stream.write_all(&data[..cut]);
+                        // Drop socket early on attempt 0
+                    } else {
+                        let slice = &data[start..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                            start,
+                            data.len() - 1,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("ani_gui_resilience_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let anime = AnimeSearchResult {
+            anime_id: "77:my-show:77".to_string(),
+            anilist_id: "77".to_string(),
+            miruro_id: "my-show".to_string(),
+            mal_id: "77".to_string(),
+            title: "My Show Season 2".to_string(),
+            english_title: None,
+            romaji_title: None,
+            format: Some("TV".to_string()),
+            cover_url: None,
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: Vec::new(),
+            description: None,
+        };
+        let cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: format!("http://{addr}/redirect.mp4"),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: false,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: "op:10.0-90.0".to_string(),
+        };
+        let mut settings = AppSettings::default();
+        settings.download_dir = tmp.to_string_lossy().into_owned();
+        let control = DownloadControl::new(active_staging_root(&tmp).join("job_resil"));
+
+        let art = download_episode_with_progress(
+            &anime,
+            "3",
+            &cand,
+            &ResolvedSubtitle::None,
+            &settings,
+            &control,
+        )
+        .expect("redirect + mid-stream drop should auto-resume and finish");
+
+        assert!(video_hits.load(Ordering::SeqCst) >= 2, "expected Range retry after early drop");
+        assert_eq!(control.snapshot().total_bytes, Some(payload.len() as u64));
+        assert_eq!(art.video_path, tmp.join("My Show").join("Season 2").join("Episode 03.mp4"));
+        assert_eq!(std::fs::read(&art.video_path).unwrap(), payload);
+        assert_eq!(art.season_name, "Season 2");
+        assert_eq!(art.skip_times, "op:10.0-90.0");
+
+        // Verify HLS total segment size estimation
+        let hls_cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: format!("http://{addr}/playlist.m3u8"),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        assert_eq!(estimate_hls_total_bytes(&hls_cand), Some(2_500_000));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1662,7 +3031,220 @@ mod tests {
             .expect("should parse ffmpeg duration");
         assert_eq!(dur, 1_440_500_000);
         assert_eq!(parse_ffmpeg_duration_us("  Duration: N/A, bitrate: N/A"), None);
-        let est = estimate_ffmpeg_total_bytes(25_000_000, 144_050_000, dur).unwrap();
-        assert_eq!(est, 250_000_000);
+        assert_eq!(estimate_ffmpeg_total_bytes(25_000_000, 144_050_000, dur).unwrap(), 250_000_000);
+    }
+
+    #[test]
+    fn offline_playback_candidate_preserves_skip_times_and_companion_subtitle() {
+        let tmp = std::env::temp_dir().join(format!("ani_gui_off_cand_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let vid = tmp.join("Episode 01.mp4");
+        let sub = tmp.join("Episode 01.ass");
+        std::fs::write(&vid, b"mp4").unwrap();
+        std::fs::write(&sub, b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi").unwrap();
+
+        let saved = SavedDownload {
+            anime_id: "1:show:1".to_string(),
+            anilist_id: "1".to_string(),
+            title: "Show".to_string(),
+            episode: "1".to_string(),
+            video_path: vid.clone(),
+            subtitle_path: None,
+            downloaded_at: 10,
+            file_size_bytes: 3,
+            season_name: "Season 1".to_string(),
+            skip_times: "op:85.0-175.0,ed:1300.0-1390.0".to_string(),
+            duration_secs: Some(1420.0),
+            mal_id: "1".to_string(),
+        };
+        let (cand, resolved_sub) = build_local_playback_candidate_and_sub(&saved);
+        assert_eq!(cand.skip_times, "op:85.0-175.0,ed:1300.0-1390.0");
+        assert_eq!(cand.server, "Saved on Device");
+        assert!(matches!(resolved_sub, ResolvedSubtitle::LocalExternalArabic { .. }));
+        assert_eq!(resolved_sub.as_player_arg().as_deref(), Some(sub.to_string_lossy().as_ref()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ffmpeg_args_omit_reconnect_at_eof_and_follow_master_m3u8_variant() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "krussdomi".to_string(),
+            video_url: "https://hls.example.com/playlist.m3u8".to_string(),
+            referer: "https://krussdomi.com/".to_string(),
+            origin: "https://krussdomi.com".to_string(),
+            is_hls: true,
+            audio_url: "https://hls.example.com/audio.m3u8".to_string(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        let args = build_ffmpeg_download_args(&cand, Path::new("/tmp/out.mp4.part"), "");
+        assert!(!args.iter().any(|a| a == "-reconnect_at_eof"), "must not pass -reconnect_at_eof for HLS");
+        assert!(args.windows(2).any(|w| w == ["-extension_picky", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-reconnect", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /master.m3u8") {
+                    let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/720p/media.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\n/1080p/media.m3u8\n";
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                } else if first.starts_with("GET /1080p/media.m3u8") {
+                    let body = "#EXTM3U\n#EXTINF:6.0,\n/seg0.jpg\n#EXTINF:6.0,\n/seg1.jpg\n";
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                } else if first.starts_with("HEAD /seg") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4000000\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(hdr.as_bytes());
+                } else if first.starts_with("HEAD /direct.mp4") {
+                    let _ = s.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if first.starts_with("GET /direct.mp4") {
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/157286400\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\0";
+                    let _ = s.write_all(hdr.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let master_cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: format!("http://{addr}/master.m3u8"),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        assert_eq!(estimate_hls_total_bytes(&master_cand), Some(8_000_000));
+
+        let mp4_cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: format!("http://{addr}/direct.mp4"),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: false,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        assert_eq!(estimate_candidate_total_bytes(&mp4_cand), Some(157_286_400));
+        drop(srv);
+    }
+
+    #[test]
+    fn hls_parallel_parses_segments_resumes_from_cached_ts_and_skips_encrypted() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Encrypted / discontinuity / init-map playlists must delegate cleanly to ffmpeg fallback (None)
+        let enc_m3u8 = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:6.0,\n0.ts\n#EXT-X-ENDLIST\n";
+        assert!(parse_simple_hls_segments("https://x.com/p.m3u8", enc_m3u8).is_none());
+        let vod_m3u8 = "#EXTM3U\n#EXTINF:6.0,\n//cdn.example.com/a.jpg\n#EXTINF:6.0,\n/b.jpg\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            parse_simple_hls_segments("https://x.com/sub/p.m3u8", vod_m3u8),
+            Some(vec![
+                "https://cdn.example.com/a.jpg".to_string(),
+                "https://x.com/b.jpg".to_string(),
+            ])
+        );
+
+        // 2. Concurrent segment download + pause + resume skips already completed segments
+        let tmp = std::env::temp_dir().join(format!("ani_gui_hls_par_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let seg0 = [0x47u8; 188 * 4];
+        let seg1 = [0x47u8; 188 * 4];
+        let seg0_hits = Arc::new(AtomicUsize::new(0));
+        let seg0_hits_srv = Arc::clone(&seg0_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /0.jpg") {
+                    seg0_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg0.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&seg0);
+                } else if first.starts_with("GET /1.jpg") {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", seg1.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&seg1);
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        // Pre-seed completed segment 0 as if prior run paused after finishing seg 0
+        let segs_dir = tmp.join("hls_segs");
+        std::fs::create_dir_all(&segs_dir).unwrap();
+        let p0 = segs_dir.join("v_00000.ts");
+        let p1 = segs_dir.join("v_00001.ts");
+        std::fs::write(&p0, &seg0).unwrap();
+        assert!(is_raw_streamable_segment(&p0));
+
+        // Download only pending segment 1 via segment downloader
+        let control = DownloadControl::new(tmp.clone());
+        let live = Arc::new(AtomicU64::new(seg0.len() as u64));
+        let agent = ureq::AgentBuilder::new().build();
+        let cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: format!("http://{addr}/p.m3u8"),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        let dl1 = download_hls_segment_to_file(
+            &agent,
+            &format!("http://{addr}/1.jpg"),
+            &cand,
+            &p1,
+            &control,
+            &live,
+            &|_| {},
+        );
+        assert!(dl1.is_ok());
+        assert_eq!(seg0_hits.load(Ordering::SeqCst), 0, "cached seg0 must not be re-fetched");
+
+        let merged = tmp.join("merged.ts");
+        concat_segment_files_streaming(&[p0.clone(), p1.clone()], &merged).unwrap();
+        assert_eq!(std::fs::metadata(&merged).unwrap().len(), (seg0.len() + seg1.len()) as u64);
+        assert!(!p0.exists() && !p1.exists(), "segments removed after concat");
+
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

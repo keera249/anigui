@@ -341,6 +341,8 @@ pub struct AppSettings {
     pub player: PlayerKind,
     pub player_extra_flags: String,
     pub download_dir: String,
+    #[serde(default)]
+    pub download_dir_customized: bool,
     pub tmp_dir: String,
     #[serde(default = "default_true")]
     pub auto_sub_sync: bool,
@@ -350,19 +352,31 @@ pub struct AppSettings {
     pub language: AppLanguage,
 }
 
+pub fn legacy_plain_download_dir() -> Option<String> {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")).filter(|p| p.is_dir()))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn default_download_dir() -> String {
+    std::env::var("ANI_CLI_DOWNLOAD_DIR").unwrap_or_else(|_| {
+        dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Ani-GUI")
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let mode = match std::env::var("ANI_CLI_MODE").as_deref() {
             Ok("dub") => WatchMode::Dub,
             _ => WatchMode::Sub,
         };
-        let download_dir = std::env::var("ANI_CLI_DOWNLOAD_DIR").unwrap_or_else(|_| {
-            dirs::download_dir()
-                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")).filter(|p| p.is_dir()))
-                .or_else(dirs::home_dir)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".".to_string())
-        });
+        let download_dir = default_download_dir();
         let tmp_dir = std::env::var("ANI_CLI_TMP_DIR")
             .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
         let log_episode = std::env::var("ANI_CLI_LOG")
@@ -403,6 +417,7 @@ impl Default for AppSettings {
             player,
             player_extra_flags,
             download_dir,
+            download_dir_customized: false,
             tmp_dir,
             auto_sub_sync: true,
             default_sub_delay_secs: 0.0,

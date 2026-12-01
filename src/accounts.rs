@@ -1755,6 +1755,87 @@ pub fn pick_avatar_image_file() -> Result<Option<PathBuf>> {
     }
 }
 
+/// Opens the desktop native folder picker to choose a downloads directory.
+pub fn pick_download_directory(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    use std::process::Command;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let init_esc = initial_dir
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .unwrap_or_default();
+        let set_sel = if init_esc.is_empty() {
+            String::new()
+        } else {
+            format!("$d.SelectedPath = '{init_esc}'; ")
+        };
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose Download Folder'; $d.ShowNewFolderButton = $true; {set_sel}if ($d.ShowDialog() -eq 'OK') {{ [Console]::Out.Write($d.SelectedPath) }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("Failed launching Windows folder picker")?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok((!p.is_empty()).then(|| PathBuf::from(p)));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let start_arg = initial_dir
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_string());
+        if crate::http::which_binary("zenity").is_some() {
+            let mut cmd = Command::new("zenity");
+            cmd.args([
+                "--file-selection",
+                "--directory",
+                "--title=Choose Download Folder",
+            ]);
+            if initial_dir.is_some_and(|p| p.exists()) {
+                cmd.arg(format!("--filename={}/", start_arg.trim_end_matches('/')));
+            }
+            let out = cmd.output().context("Failed launching zenity folder picker")?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then(|| PathBuf::from(p)));
+            }
+            return Ok(None);
+        }
+        if crate::http::which_binary("kdialog").is_some() {
+            let out = Command::new("kdialog")
+                .args(["--getexistingdirectory", &start_arg])
+                .output()
+                .context("Failed launching kdialog folder picker")?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then(|| PathBuf::from(p)));
+            }
+            return Ok(None);
+        }
+        if crate::http::which_binary("yad").is_some() {
+            let out = Command::new("yad")
+                .args(["--file", "--directory", "--title=Choose Download Folder"])
+                .output()
+                .context("Failed launching yad folder picker")?;
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then(|| PathBuf::from(p)));
+            }
+            return Ok(None);
+        }
+        bail!("No native folder picker (zenity/kdialog/yad) found — type or paste the folder path manually.")
+    }
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

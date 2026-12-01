@@ -54,9 +54,54 @@ class Store(private val context: Context) {
     val rootDir: File = File(context.filesDir, "ani-cli").apply { mkdirs() }
     val profilesRoot: File = File(rootDir, "profiles").apply { mkdirs() }
     val subsCacheDir: File = File(context.cacheDir, "subs-ar").apply { mkdirs() }
-    val downloadsDir: File = (context.getExternalFilesDir(null) ?: context.filesDir)
-        .let { File(it, "AniGUI-Downloads") }
-        .apply { mkdirs() }
+
+    /**
+     * Default download location creates an `Ani-GUI` folder inside the public system Downloads
+     * directory (e.g., `/storage/emulated/0/Download/Ani-GUI`), falling back to app-external
+     * Downloads if shared storage is unavailable on the device.
+     */
+    fun defaultPublicDownloadsDir(): File {
+        @Suppress("DEPRECATION")
+        val sysDl = android.os.Environment.getExternalStoragePublicDirectory(
+            android.os.Environment.DIRECTORY_DOWNLOADS
+        ) ?: context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+            ?: context.getExternalFilesDir(null)
+            ?: context.filesDir
+        return File(sysDl, "Ani-GUI")
+    }
+
+    val downloadsDir: File
+        get() {
+            val custom = loadSettings().customDownloadDir.trim()
+            val chosen = if (custom.isNotBlank()) File(custom) else defaultPublicDownloadsDir()
+            runCatching { chosen.mkdirs() }
+            return chosen
+        }
+
+    fun hasStorageAccessFor(dir: File = downloadsDir): Boolean {
+        val privRoot = context.getExternalFilesDir(null)?.absolutePath
+        if (dir.absolutePath.startsWith(context.filesDir.absolutePath) ||
+            (privRoot != null && dir.absolutePath.startsWith(privRoot))
+        ) {
+            return true
+        }
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager() && isDirectoryWritable(dir)
+        } else {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED && isDirectoryWritable(dir)
+        }
+    }
+
+    fun isDirectoryWritable(dir: File): Boolean = runCatching {
+        if (!dir.exists() && !dir.mkdirs()) return false
+        val probe = File(dir, ".ani_probe_${System.nanoTime()}")
+        probe.writeText("ok")
+        probe.delete()
+        true
+    }.getOrDefault(false)
 
     private val accountsFile = File(rootDir, "accounts.json")
     private val syncConfigFile = File(rootDir, "sync-config.json")

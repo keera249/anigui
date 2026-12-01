@@ -3,9 +3,9 @@ use crate::accounts::{
     PublicProfile, SavedSession, SyncConfig, SyncOutcome, apply_merged_bundle,
     bundles_semantically_equal, collect_local_bundle, encode_custom_avatar_from_bytes,
     encode_custom_avatar_from_path, fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
-    migrate_legacy_keera_state_if_needed, pick_avatar_image_file, push_admin_accounts,
-    push_user_avatar, push_user_pin, remote_login_with_credentials, set_active_profile_id,
-    sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
+    migrate_legacy_keera_state_if_needed, pick_avatar_image_file, pick_download_directory,
+    push_admin_accounts, push_user_avatar, push_user_pin, remote_login_with_credentials,
+    set_active_profile_id, sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
 use crate::downloads::{
@@ -28,7 +28,7 @@ use crate::miruro::{
 use crate::models::{
     AnimeSearchResult, AppSettings, DiscoveryCategory, DiscoveryFeed, FranchiseEntry,
     HistoryEntry, LatestEpisodeAlert, NextEpisodeCountdown, PlaybackSession, PlayerKind,
-    ResolvedSubtitle, StreamCandidate,
+    ResolvedSubtitle, StreamCandidate, default_download_dir, legacy_plain_download_dir,
 };
 use crate::player::{
     DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
@@ -169,6 +169,9 @@ enum WorkerEvent {
     SubFileTranslated {
         result: Result<PathBuf, String>,
     },
+    DownloadFolderPicked {
+        result: Result<Option<PathBuf>, String>,
+    },
     MetadataBatchLoaded {
         items: Vec<AniListMetadata>,
     },
@@ -305,6 +308,7 @@ pub struct AniGuiApp {
 
     // Now Playing / Downloads / Countdown / Manual Sub
     pub active_session: Option<PlaybackSession>,
+    pub episode_transition_banner: Option<(String, Instant, bool)>,
     pub show_sources_drawer: bool,
     pub show_debug_inspector: bool,
     pub downloads: Vec<DownloadItem>,
@@ -383,6 +387,7 @@ impl AniGuiApp {
         let cw_hidden = HashMap::new();
         let last_history_sig = (None, None);
         let library = LibraryState::default();
+        let _ = std::fs::create_dir_all(&settings.download_dir);
         let saved_downloads =
             load_and_scan_saved_downloads(Path::new(&settings.download_dir), &library.catalog);
         let default_list_id = library
@@ -456,6 +461,7 @@ impl AniGuiApp {
             new_collection_name: String::new(),
             rename_collection_input: String::new(),
             active_session: None,
+            episode_transition_banner: None,
             show_sources_drawer: false,
             show_debug_inspector: false,
             downloads: Vec::new(),
@@ -2064,6 +2070,15 @@ impl AniGuiApp {
             return;
         }
 
+        let is_switching_episode = self.active_session.as_ref().is_some_and(|cur| {
+            cur.episode != ep_no
+                && ((!cur.anime.anilist_id.is_empty() && cur.anime.anilist_id == anime.anilist_id)
+                    || cur.anime.title.eq_ignore_ascii_case(&anime.title))
+        });
+        if is_switching_episode {
+            self.episode_transition_banner = Some((ep_no.clone(), Instant::now(), false));
+        }
+
         if let Some(saved) = self
             .saved_episode_for(&anime.anilist_id, &anime.title, &ep_no)
             .cloned()
@@ -2202,6 +2217,13 @@ impl AniGuiApp {
                 }
                 self.refresh_history();
                 self.mark_profile_dirty_and_sync();
+                let switched_ep = self.episode_transition_banner.is_some()
+                    || self.active_session.as_ref().is_some_and(|cur| {
+                        cur.episode != saved.episode
+                            && ((!cur.anime.anilist_id.is_empty()
+                                && cur.anime.anilist_id == anime.anilist_id)
+                                || cur.anime.title.eq_ignore_ascii_case(&anime.title))
+                    });
                 self.active_session = Some(PlaybackSession {
                     anime: anime.clone(),
                     episode: saved.episode.clone(),
@@ -2216,6 +2238,10 @@ impl AniGuiApp {
                         (self.settings.default_sub_delay_secs * 1000.0).round() as i64
                     },
                 });
+                if switched_ep {
+                    self.episode_transition_banner =
+                        Some((saved.episode.clone(), Instant::now(), true));
+                }
                 self.show_debug_inspector = false;
                 self.show_sources_drawer = false;
                 self.tab = NavTab::NowPlaying;
@@ -3076,11 +3102,60 @@ impl AniGuiApp {
     }
 
     pub fn save_settings_action(&mut self) {
+        let trimmed = self.settings.download_dir.trim().to_string();
+        if trimmed.is_empty() {
+            self.settings.download_dir = default_download_dir();
+            self.settings.download_dir_customized = false;
+        } else {
+            self.settings.download_dir = trimmed;
+            self.settings.download_dir_customized =
+                self.settings.download_dir != default_download_dir();
+        }
+        if let Err(e) = std::fs::create_dir_all(&self.settings.download_dir) {
+            self.set_status(
+                format!("Could not create download folder '{}': {e}", self.settings.download_dir),
+                true,
+            );
+            return;
+        }
         self.refresh_saved_downloads();
         match save_gui_settings_file(&self.settings) {
             Ok(p) => self.set_status(format!("Saved settings to {}", p.display()), false),
             Err(e) => self.set_status(format!("Save failed: {e}"), true),
         }
+    }
+
+    pub fn apply_download_dir(&mut self, path: &str, customized: bool) {
+        let trimmed = path.trim();
+        let target = if trimmed.is_empty() {
+            default_download_dir()
+        } else {
+            trimmed.to_string()
+        };
+        if let Err(e) = std::fs::create_dir_all(&target) {
+            self.set_status(
+                format!("Could not create download folder '{target}': {e}"),
+                true,
+            );
+            return;
+        }
+        self.settings.download_dir = target.clone();
+        self.settings.download_dir_customized = customized;
+        self.refresh_saved_downloads();
+        match save_gui_settings_file(&self.settings) {
+            Ok(_) => self.set_status(format!("Download folder set to {target}"), false),
+            Err(e) => self.set_status(format!("Save failed: {e}"), true),
+        }
+    }
+
+    pub fn browse_download_folder_action(&self, ctx: egui::Context) {
+        let init_path = PathBuf::from(self.settings.download_dir.trim());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = pick_download_directory(Some(&init_path)).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::DownloadFolderPicked { result: res });
+            ctx.request_repaint();
+        });
     }
 
     #[cfg(not(windows))]
@@ -3240,8 +3315,20 @@ impl AniGuiApp {
                                     session.anime.title, session.episode
                                 )
                             };
+                            let switched_ep = !debug_only
+                                && (self.episode_transition_banner.is_some()
+                                    || self.active_session.as_ref().is_some_and(|cur| {
+                                        cur.episode != session.episode
+                                            && ((!cur.anime.anilist_id.is_empty()
+                                                && cur.anime.anilist_id == session.anime.anilist_id)
+                                                || cur.anime.title.eq_ignore_ascii_case(&session.anime.title))
+                                    }));
                             self.show_debug_inspector = debug_only;
                             self.show_sources_drawer = debug_only;
+                            if switched_ep {
+                                self.episode_transition_banner =
+                                    Some((session.episode.clone(), Instant::now(), true));
+                            }
                             self.active_session = Some(session);
                             self.tab = NavTab::NowPlaying;
                             self.set_status(msg, false);
@@ -3475,6 +3562,14 @@ impl AniGuiApp {
                             self.set_status(format!("Subtitle translation failed: {err}"), true)
                         }
                     }
+                }
+                WorkerEvent::DownloadFolderPicked { result } => match result {
+                    Ok(Some(chosen)) => {
+                        let s = chosen.to_string_lossy().into_owned();
+                        self.apply_download_dir(&s, s != default_download_dir());
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.set_status(err, true),
                 }
                 WorkerEvent::MetadataBatchLoaded { items } => {
                     let mut new_images: Vec<(String, Option<String>)> = Vec::new();
@@ -4730,6 +4825,13 @@ impl AniGuiApp {
                         })
                         .response
                         .interact(Sense::click());
+                    let bar_lang = self.lang();
+                    views::utility::render_episode_transition_pill(
+                        ui,
+                        ctx,
+                        &mut self.episode_transition_banner,
+                        bar_lang,
+                    );
                     if title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -5339,7 +5441,18 @@ pub fn apply_saved_gui_settings(settings: &mut AppSettings) {
     if let Some(saved) = load_gui_settings_file() {
         settings.miruro_base = saved.miruro_base;
         if std::env::var("ANI_CLI_DOWNLOAD_DIR").is_err() {
-            settings.download_dir = saved.download_dir;
+            let saved_dir = saved.download_dir.trim();
+            let is_legacy_default = !saved.download_dir_customized
+                && (saved_dir.is_empty()
+                    || legacy_plain_download_dir()
+                        .is_some_and(|legacy| legacy == saved_dir));
+            if is_legacy_default {
+                settings.download_dir = default_download_dir();
+                settings.download_dir_customized = false;
+            } else {
+                settings.download_dir = saved.download_dir;
+                settings.download_dir_customized = saved.download_dir_customized;
+            }
         }
         settings.tmp_dir = saved.tmp_dir;
         settings.auto_sub_sync = saved.auto_sub_sync;
@@ -6004,6 +6117,7 @@ mod tests {
                 manual_sub_shift_ms: 0,
             }),
             show_sources_drawer: false,
+            episode_transition_banner: None,
             show_debug_inspector: false,
             downloads: vec![active_dl],
             saved_downloads: vec![saved_dl],
@@ -6256,6 +6370,30 @@ mod tests {
                 None => std::env::remove_var("XDG_STATE_HOME"),
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_download_dir_uses_ani_gui_subfolder_and_allows_non_admin_custom_path() {
+        let def = PathBuf::from(default_download_dir());
+        assert_eq!(def.file_name().and_then(|s| s.to_str()), Some("Ani-GUI"));
+        if let Some(legacy) = legacy_plain_download_dir() {
+            assert_eq!(def, PathBuf::from(legacy).join("Ani-GUI"));
+        }
+
+        let tmp = std::env::temp_dir().join(format!("ani_gui_dl_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let custom_dir = tmp.join("CustomAnime");
+        let mut settings = AppSettings::default();
+        settings.download_dir = custom_dir.to_string_lossy().into_owned();
+        settings.download_dir_customized = true;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.download_dir, custom_dir.to_string_lossy());
+        assert!(decoded.download_dir_customized);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -79,7 +79,8 @@ data class AppSettings(
     val subTextColor: String = "white",
     val subOutlineEnabled: Boolean = true,
     val subBold: Boolean = true,
-    val subBottomMarginDp: Float = 20f
+    val subBottomMarginDp: Float = 20f,
+    val customDownloadDir: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("miruro_base", miruroBase)
@@ -97,6 +98,7 @@ data class AppSettings(
         put("sub_outline_enabled", subOutlineEnabled)
         put("sub_bold", subBold)
         put("sub_bottom_margin_dp", subBottomMarginDp.toDouble())
+        put("download_dir", customDownloadDir)
     }
 
     companion object {
@@ -115,7 +117,8 @@ data class AppSettings(
             subTextColor = o.optString("sub_text_color", "white").ifBlank { "white" },
             subOutlineEnabled = o.optBoolean("sub_outline_enabled", true),
             subBold = o.optBoolean("sub_bold", true),
-            subBottomMarginDp = o.optDouble("sub_bottom_margin_dp", 20.0).toFloat().coerceIn(8f, 96f)
+            subBottomMarginDp = o.optDouble("sub_bottom_margin_dp", 20.0).toFloat().coerceIn(8f, 96f),
+            customDownloadDir = o.optString("download_dir", "").trim()
         )
     }
 }

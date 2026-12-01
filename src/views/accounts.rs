@@ -836,6 +836,11 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
+        crate::views::utility::render_download_directory_editor(app, ui, ctx, true);
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(

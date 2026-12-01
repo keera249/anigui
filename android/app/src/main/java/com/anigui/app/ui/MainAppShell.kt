@@ -87,7 +87,9 @@ import com.anigui.app.state.UiState
 fun AniGuiRoot(
     vm: AppViewModel,
     onPickAvatarPhoto: (String) -> Unit,
-    onPickSubtitleFile: () -> Unit
+    onPickSubtitleFile: () -> Unit,
+    onPickDownloadFolder: () -> Unit,
+    onRequestStorageAccess: () -> Unit
 ) {
     val ui by vm.ui.collectAsState()
     val activeJobs by vm.downloadManager.activeJobs.collectAsState()
@@ -483,7 +485,12 @@ fun AniGuiRoot(
                         NavTab.Downloads -> DownloadsScreen(
                             activeJobs = activeJobs,
                             savedDownloads = savedDownloads,
-                            downloadsPath = vm.store.downloadsDir.absolutePath,
+                            downloadsPath = ui.downloadsPath.ifBlank { vm.store.downloadsDir.absolutePath },
+                            hasStorageAccess = ui.hasStorageAccess,
+                            onSaveDownloadDir = { vm.setCustomDownloadDir(it) },
+                            onBrowseDownloadFolder = onPickDownloadFolder,
+                            onResetDownloadFolder = { vm.resetDownloadDir() },
+                            onGrantStorageAccess = onRequestStorageAccess,
                             onScanFolder = { vm.downloadManager.refreshSavedDownloads(ui.library.catalog) },
                             onDismissFailed = { vm.downloadManager.dismissFailed() },
                             onPause = { vm.downloadManager.pause(it) },
@@ -522,6 +529,10 @@ fun AniGuiRoot(
                             onCheckUpdates = { vm.checkForAppUpdates(manual = true) },
                             onLogout = { vm.logout() },
                             onSaveSettings = { vm.saveSettings(it) },
+                            onSaveDownloadDir = { vm.setCustomDownloadDir(it) },
+                            onBrowseDownloadFolder = onPickDownloadFolder,
+                            onResetDownloadFolder = { vm.resetDownloadDir() },
+                            onGrantStorageAccess = onRequestStorageAccess,
                             onConnectSync = { vm.refreshProfilesFromServer(it) },
                             onSyncNow = { vm.syncNow(false) },
                             onPushUsers = { vm.adminPushUsersToServer() },

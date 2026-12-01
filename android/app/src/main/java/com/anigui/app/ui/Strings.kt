@@ -233,7 +233,16 @@ data class AppStrings(
     val checkingUpdates: String,
     val upToDate: String,
     val retryUpdate: String,
-    val allowInstallUnknownApps: String
+    val allowInstallUnknownApps: String,
+    val downloadDirectory: String,
+    val browseFolder: String,
+    val resetDefaultFolder: String,
+    val saveFolder: String,
+    val downloadFolderHint: String,
+    val grantStorageAccess: String,
+    val storagePermissionNeeded: String,
+    val startingEpisode: String,
+    val episodeStarted: String
 )
 
 val EnglishStrings = AppStrings(
@@ -453,7 +462,16 @@ val EnglishStrings = AppStrings(
     checkingUpdates = "Checking...",
     upToDate = "You are on the latest version.",
     retryUpdate = "Retry",
-    allowInstallUnknownApps = "Allow 'Install unknown apps' for Ani-GUI, then return to complete the update."
+    allowInstallUnknownApps = "Allow 'Install unknown apps' for Ani-GUI, then return to complete the update.",
+    downloadDirectory = "Download Folder",
+    browseFolder = "Browse",
+    resetDefaultFolder = "Default (Downloads/Ani-GUI)",
+    saveFolder = "Save Path",
+    downloadFolderHint = "Anyone can edit where episodes are saved. Default creates an Ani-GUI folder inside Downloads.",
+    grantStorageAccess = "Grant Folder Access",
+    storagePermissionNeeded = "Allow file storage access so Ani-GUI can save episodes to the Downloads or custom folder.",
+    startingEpisode = "Starting Ep",
+    episodeStarted = "Episode Started"
 )
 
 val ArabicStrings = AppStrings(
@@ -673,7 +691,16 @@ val ArabicStrings = AppStrings(
     checkingUpdates = "جارٍ الفحص...",
     upToDate = "أنت تستخدم أحدث إصدار.",
     retryUpdate = "إعادة المحاولة",
-    allowInstallUnknownApps = "فعّل خيار 'التثبيت من هذا المصدر' لـ Ani-GUI ثم ارجع لإكمال التحديث."
+    allowInstallUnknownApps = "فعّل خيار 'التثبيت من هذا المصدر' لـ Ani-GUI ثم ارجع لإكمال التحديث.",
+    downloadDirectory = "مجلد التنزيلات",
+    browseFolder = "تصفح",
+    resetDefaultFolder = "الافتراضي (Downloads/Ani-GUI)",
+    saveFolder = "حفظ المسار",
+    downloadFolderHint = "يمكن لأي مستخدم تعديل مسار حفظ الحلقات. الافتراضي ينشئ مجلد Ani-GUI داخل مجلد التنزيلات.",
+    grantStorageAccess = "منح صلاحية التخزين",
+    storagePermissionNeeded = "امنح صلاحية الوصول للملفات ليتمكن Ani-GUI من الحفظ في مجلد التنزيلات أو المجلد المختار.",
+    startingEpisode = "جارٍ تشغيل الحلقة",
+    episodeStarted = "بدأت الحلقة"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

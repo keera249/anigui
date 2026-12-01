@@ -10,8 +10,15 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -189,6 +196,15 @@ fun NowPlayingScreen(
     var isHolding2x by remember { mutableStateOf(false) }
     var isDraggingGesture by remember { mutableStateOf(false) }
     var centerBadge by remember { mutableStateOf<String?>(null) }
+    var previousEpisode by remember { mutableStateOf(session.episode) }
+    var switchingToEp by remember { mutableStateOf<String?>(null) }
+    var startedEpisodeBanner by remember { mutableStateOf<String?>(null) }
+    var edgeFlashTarget by remember { mutableFloatStateOf(0f) }
+    val edgeFlashAlpha by animateFloatAsState(
+        targetValue = edgeFlashTarget,
+        animationSpec = tween(durationMillis = 480),
+        label = "next_ep_flash"
+    )
     var activeSheet by remember { mutableStateOf<PlayerSheet?>(null) }
     var showSourceDrawer by remember { mutableStateOf(false) }
     var showDebug by remember { mutableStateOf(false) }
@@ -356,10 +372,38 @@ fun NowPlayingScreen(
         }
     }
 
+    LaunchedEffect(session.anime.anilistId, session.episode) {
+        if (session.episode != previousEpisode || (switchingToEp != null && switchingToEp == session.episode)) {
+            previousEpisode = session.episode
+            switchingToEp = null
+            startedEpisodeBanner = session.episode
+            edgeFlashTarget = 0.9f
+            delay(420L)
+            edgeFlashTarget = 0f
+            delay(1800L)
+            startedEpisodeBanner = null
+        }
+    }
+
+    LaunchedEffect(switchingToEp) {
+        if (switchingToEp != null) {
+            delay(9000L)
+            switchingToEp = null
+        }
+    }
+
     val epIndex = session.allEpisodes.indexOf(session.episode)
     val hasPrev = epIndex > 0
     val hasNext = epIndex >= 0 && epIndex < session.allEpisodes.lastIndex
     val nextEpLabel = if (hasNext) session.allEpisodes[epIndex + 1] else null
+    val triggerNextWithAnim: () -> Unit = {
+        if (nextEpLabel != null) {
+            switchingToEp = nextEpLabel
+            startedEpisodeBanner = null
+            edgeFlashTarget = 0.55f
+            onNextEpisode()
+        }
+    }
 
     val posSecs = positionMs / 1000.0
     val durSecs = durationMs / 1000.0
@@ -608,6 +652,68 @@ fun NowPlayingScreen(
             }
 
             // Hold-2x Speed indicator
+            if (edgeFlashAlpha > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(3.dp, Color(0xFF38BDF8).copy(alpha = edgeFlashAlpha * 0.85f))
+                        .background(Color(0xFF0EA5E9).copy(alpha = edgeFlashAlpha * 0.14f))
+                )
+            }
+
+            // Next Episode Transition Animation Overlay (Tap -> Resolving -> Episode Started)
+            AnimatedVisibility(
+                visible = switchingToEp != null || startedEpisodeBanner != null,
+                enter = fadeIn(tween(220)) +
+                    scaleIn(
+                        initialScale = 0.86f,
+                        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium)
+                    ) +
+                    slideInVertically(tween(240)) { -it / 2 },
+                exit = fadeOut(tween(280)) + slideOutVertically(tween(260)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp)
+            ) {
+                val started = startedEpisodeBanner != null
+                val epNum = startedEpisodeBanner ?: switchingToEp.orEmpty()
+                val accentBorder = if (started) AniColors.BadgeArabic else Color(0xFF38BDF8)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color(0xEC090D16))
+                        .border(1.5.dp, accentBorder, RoundedCornerShape(24.dp))
+                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                ) {
+                    if (!started) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF38BDF8),
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.SkipNext,
+                            contentDescription = null,
+                            tint = AniColors.BadgeArabic,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = if (started) {
+                            "${s.episodeStarted} · ${s.episodeShort} $epNum"
+                        } else {
+                            "${s.startingEpisode} $epNum..."
+                        },
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.5.sp
+                    )
+                }
+            }
+
             if (isHolding2x) {
                 Box(
                     modifier = Modifier
@@ -674,9 +780,9 @@ fun NowPlayingScreen(
                 val (pillLabel, pillAction) = when {
                     activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
                     activeSkip?.kind == "recap" -> s.skipRecap to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    activeSkip?.kind == "ed" && hasNext -> "${s.nextEp} $nextEpLabel ▶▶" to onNextEpisode
+                    activeSkip?.kind == "ed" && hasNext -> "${s.nextEp} $nextEpLabel ▶▶" to triggerNextWithAnim
                     activeSkip?.kind == "ed" -> s.skipOutro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    else -> "${s.nextEp} $nextEpLabel ▶▶" to onNextEpisode
+                    else -> "${s.nextEp} $nextEpLabel ▶▶" to triggerNextWithAnim
                 }
                 Box(
                     modifier = Modifier
@@ -839,7 +945,7 @@ fun NowPlayingScreen(
                             Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
                         }
                         if (hasNext) {
-                            IconButton(onClick = onNextEpisode, modifier = Modifier.size(40.dp)) {
+                            IconButton(onClick = triggerNextWithAnim, modifier = Modifier.size(40.dp)) {
                                 Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
                             }
                         }
@@ -1164,7 +1270,7 @@ fun NowPlayingScreen(
                     ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
                         exoPlayer.seekTo(0L); exoPlayer.play()
                     }
-                    ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext, modifier = Modifier.weight(1f), onClick = onNextEpisode)
+                    ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),

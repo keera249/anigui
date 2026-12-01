@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -35,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,11 +61,75 @@ import com.anigui.app.data.formatBytes
 import com.anigui.app.state.DownloadQualityModalState
 import java.io.File
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DownloadFolderCard(
+    downloadsPath: String,
+    hasStorageAccess: Boolean,
+    onSaveDownloadDir: (String) -> Unit,
+    onBrowseDownloadFolder: () -> Unit,
+    onResetDownloadFolder: () -> Unit,
+    onGrantStorageAccess: () -> Unit
+) {
+    val s = LocalStrings.current
+    var draftPath by remember(downloadsPath) { mutableStateOf(downloadsPath) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+            .border(1.dp, if (hasStorageAccess) AniColors.BorderSubtle else AniColors.BadgeWarn, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(s.downloadDirectory, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        OutlinedTextField(
+            value = draftPath,
+            onValueChange = { draftPath = it },
+            singleLine = true,
+            colors = aniTextFieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onBrowseDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                Text(s.browseFolder, color = AniColors.TextPrimary, fontSize = 12.sp)
+            }
+            Button(
+                onClick = { onSaveDownloadDir(draftPath) },
+                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(s.saveFolder, fontSize = 12.sp)
+            }
+            OutlinedButton(onClick = onResetDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                Text(s.resetDefaultFolder, color = AniColors.TextSecondary, fontSize = 12.sp)
+            }
+        }
+        if (!hasStorageAccess) {
+            Text(s.storagePermissionNeeded, color = AniColors.BadgeWarn, fontSize = 12.sp)
+            Button(
+                onClick = onGrantStorageAccess,
+                colors = ButtonDefaults.buttonColors(containerColor = AniColors.BadgeWarn, contentColor = Color.Black),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(s.grantStorageAccess, fontWeight = FontWeight.Bold)
+            }
+        } else {
+            Text(s.downloadFolderHint, color = AniColors.TextMuted, fontSize = 11.5.sp)
+        }
+    }
+}
+
 @Composable
 fun DownloadsScreen(
     activeJobs: List<DownloadJob>,
     savedDownloads: List<SavedDownload>,
     downloadsPath: String,
+    hasStorageAccess: Boolean,
+    onSaveDownloadDir: (String) -> Unit,
+    onBrowseDownloadFolder: () -> Unit,
+    onResetDownloadFolder: () -> Unit,
+    onGrantStorageAccess: () -> Unit,
     onScanFolder: () -> Unit,
     onDismissFailed: () -> Unit,
     onPause: (Long) -> Unit,
@@ -74,6 +140,7 @@ fun DownloadsScreen(
     onDeleteSaved: (SavedDownload) -> Unit
 ) {
     val s = LocalStrings.current
+    var showFolderEditor by remember { mutableStateOf(!hasStorageAccess) }
     val activeKeys = activeJobs
         .filter { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Paused }
         .map { "${it.anilistId}:${it.episode}" }
@@ -99,10 +166,26 @@ fun DownloadsScreen(
                 Text(s.downloads, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
                 Text(downloadsPath, color = AniColors.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            OutlinedButton(onClick = onScanFolder, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary, modifier = Modifier.size(16.dp))
-                Text(" ${s.scanFolder}", color = AniColors.TextPrimary, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { showFolderEditor = !showFolderEditor }) {
+                    Icon(Icons.Default.Edit, s.downloadDirectory, tint = if (hasStorageAccess) AniColors.AccentHover else AniColors.BadgeWarn)
+                }
+                OutlinedButton(onClick = onScanFolder, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary, modifier = Modifier.size(16.dp))
+                    Text(" ${s.scanFolder}", color = AniColors.TextPrimary, fontSize = 12.sp)
+                }
             }
+        }
+
+        if (showFolderEditor || !hasStorageAccess) {
+            DownloadFolderCard(
+                downloadsPath = downloadsPath,
+                hasStorageAccess = hasStorageAccess,
+                onSaveDownloadDir = onSaveDownloadDir,
+                onBrowseDownloadFolder = onBrowseDownloadFolder,
+                onResetDownloadFolder = onResetDownloadFolder,
+                onGrantStorageAccess = onGrantStorageAccess
+            )
         }
 
         // Active Downloads Queue

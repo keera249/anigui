@@ -329,10 +329,14 @@ class DownloadManager(private val store: Store) {
                         }
 
                         val epNo = getJob(jobId)?.episode ?: return@withPermit
+                        val dlRoot = store.downloadsDir
+                        if (!store.hasStorageAccessFor(dlRoot)) {
+                            throw IOException("Storage permission required for ${dlRoot.absolutePath} — tap Grant Folder Access in Downloads or Settings")
+                        }
                         val stage = stagingDir(jobId).apply { mkdirs() }
                         val stem = formatEpisodeStem(epNo)
                         val (animeFolder, seasonFolder) = resolveAnimeFolderAndSeason(resolvedAnime.title, resolvedAnime.format)
-                        val targetDir = File(File(store.downloadsDir, animeFolder), seasonFolder).apply { mkdirs() }
+                        val targetDir = File(File(dlRoot, animeFolder), seasonFolder).apply { mkdirs() }
 
                         // Build ordered candidate list: explicit/saved first, plus Miruro fallbacks on failure
                         val orderedCandidates = mutableListOf<StreamCandidate>()

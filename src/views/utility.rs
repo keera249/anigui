@@ -42,6 +42,77 @@ fn clean_subtitle_label(lang: AppLanguage, sub: &ResolvedSubtitle) -> String {
     }
 }
 
+pub fn render_episode_transition_pill(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    banner: &mut Option<(String, std::time::Instant, bool)>,
+    lang: crate::i18n::AppLanguage,
+) {
+    let Some((ep, started_at, is_started)) = banner.clone() else {
+        return;
+    };
+    let elapsed = started_at.elapsed().as_secs_f32();
+    let total_dur = if is_started { 2.6_f32 } else { 12.0_f32 };
+    if elapsed >= total_dur {
+        *banner = None;
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+
+    // Smooth pop-in and fade-out envelope + sweeping pulse highlight
+    let enter_t = (elapsed / 0.25).clamp(0.0, 1.0);
+    let fade_out = if is_started && elapsed > 2.0 {
+        ((2.6 - elapsed) / 0.6).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let alpha = enter_t * fade_out;
+    let pulse = 0.5 + 0.5 * (elapsed * 6.5).sin();
+    let accent = if is_started {
+        theme::BADGE_ARABIC
+    } else {
+        theme::ACCENT_HOVER
+    };
+    let fill = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        ((28.0 + pulse * 30.0) * alpha).round() as u8,
+    );
+    let stroke_col = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        ((190.0 + pulse * 65.0) * alpha).round() as u8,
+    );
+    let txt_col = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha).round() as u8);
+    let label = if is_started {
+        if lang == crate::i18n::AppLanguage::Arabic {
+            ui_text(lang, &format!("{} {} {}", icons::PLAY, t_raw(lang, "np.ep_started"), ltr_iso(&ep)))
+        } else {
+            format!("{} {} {ep}", icons::PLAY, t_raw(lang, "np.ep_started"))
+        }
+    } else if lang == crate::i18n::AppLanguage::Arabic {
+        ui_text(lang, &format!("{} {} {}...", icons::SKIP_FORWARD, t_raw(lang, "np.starting_ep"), ltr_iso(&ep)))
+    } else {
+        format!("{} {} {ep}...", icons::SKIP_FORWARD, t_raw(lang, "np.starting_ep"))
+    };
+
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.5, stroke_col))
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if !is_started {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(label).size(12.5).strong().color(txt_col));
+            });
+        });
+}
+
 pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
@@ -162,6 +233,15 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             };
                             theme::pill_badge(ui, &sub_lbl, sub_fg, theme::BG_ELEVATED);
                         });
+                        if app.episode_transition_banner.is_some() {
+                            ui.add_space(10.0);
+                            render_episode_transition_pill(
+                                ui,
+                                ctx,
+                                &mut app.episode_transition_banner,
+                                lang,
+                            );
+                        }
 
                         ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
@@ -473,6 +553,64 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
         });
 }
 
+pub fn render_download_directory_editor(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    show_title: bool,
+) {
+    let lang = app.lang();
+    if show_title {
+        ui.label(
+            RichText::new(t(lang, "settings.download_dir"))
+                .size(13.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+    }
+    ui.horizontal_wrapped(|ui| {
+        let w = (ui.available_width() - 260.0).clamp(180.0, 380.0);
+        let resp = ui.add_sized(
+            [w, 28.0],
+            egui::TextEdit::singleline(&mut app.settings.download_dir),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let p = app.settings.download_dir.clone();
+            app.apply_download_dir(&p, p.trim() != crate::models::default_download_dir());
+        }
+        if ui
+            .add(theme::secondary_button(icon_label(
+                lang,
+                icons::FOLDER_OPEN,
+                t_raw(lang, "dl.browse_folder"),
+            )))
+            .clicked()
+        {
+            app.browse_download_folder_action(ctx.clone());
+        }
+        if ui
+            .add(theme::primary_button(t(lang, "dl.save_folder")))
+            .clicked()
+        {
+            let p = app.settings.download_dir.clone();
+            app.apply_download_dir(&p, p.trim() != crate::models::default_download_dir());
+        }
+        if ui
+            .add(theme::secondary_button(t(lang, "dl.reset_folder")))
+            .clicked()
+        {
+            let def = crate::models::default_download_dir();
+            app.apply_download_dir(&def, false);
+        }
+    });
+    ui.label(
+        RichText::new(ui_wrapped(lang, t_raw(lang, "dl.folder_hint"), 76))
+            .size(11.5)
+            .color(theme::TEXT_MUTED),
+    );
+}
+
 pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
@@ -481,7 +619,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
         theme::section_title(ui, &t(lang, "dl.kicker"), &t(lang, "dl.title"));
     };
     let draw_dl_header_actions = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
-        if ui
+            if ui
             .add(theme::secondary_button(icon_label(
                 lang,
                 icons::FOLDER_OPEN,
@@ -489,6 +627,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
             )))
             .clicked()
         {
+            let _ = std::fs::create_dir_all(&app.settings.download_dir);
             if let Err(e) = open_folder_in_file_manager(std::path::Path::new(&app.settings.download_dir)) {
                 app.set_status(format!("Could not open folder: {e}"), true);
             }
@@ -555,6 +694,8 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
             .size(12.5)
             .color(theme::TEXT_SECONDARY),
     );
+    ui.add_space(6.0);
+    render_download_directory_editor(app, ui, ctx, false);
     ui.add_space(10.0);
 
     let active_queue: Vec<_> = app.downloads.iter().rev().cloned().collect();
@@ -1165,10 +1306,9 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     ui.end_row();
 
                     ui.label(t(lang, "settings.download_dir"));
-                    ui.add_sized(
-                        [320.0, 26.0],
-                        egui::TextEdit::singleline(&mut app.settings.download_dir),
-                    );
+                    ui.vertical(|ui| {
+                        render_download_directory_editor(app, ui, ctx, false);
+                    });
                     ui.end_row();
 
                     ui.label(t(lang, "settings.options"));

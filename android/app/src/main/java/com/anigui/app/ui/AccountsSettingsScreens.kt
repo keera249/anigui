@@ -477,6 +477,10 @@ fun SettingsScreen(
     onCheckUpdates: () -> Unit,
     onLogout: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
+    onSaveDownloadDir: (String) -> Unit,
+    onBrowseDownloadFolder: () -> Unit,
+    onResetDownloadFolder: () -> Unit,
+    onGrantStorageAccess: () -> Unit,
     onConnectSync: (String) -> Unit,
     onSyncNow: () -> Unit,
     onPushUsers: () -> Unit,
@@ -504,6 +508,14 @@ fun SettingsScreen(
                 onChangeOwnPin = onChangeOwnPin,
                 onCheckUpdates = onCheckUpdates,
                 onLogout = onLogout
+            )
+            DownloadFolderCard(
+                downloadsPath = ui.downloadsPath,
+                hasStorageAccess = ui.hasStorageAccess,
+                onSaveDownloadDir = onSaveDownloadDir,
+                onBrowseDownloadFolder = onBrowseDownloadFolder,
+                onResetDownloadFolder = onResetDownloadFolder,
+                onGrantStorageAccess = onGrantStorageAccess
             )
             SubtitleSettingsCard(
                 settings = ui.settings,
@@ -598,6 +610,16 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.saveSettings) }
         }
+
+        // Download Folder (editable by anyone)
+        DownloadFolderCard(
+            downloadsPath = ui.downloadsPath,
+            hasStorageAccess = ui.hasStorageAccess,
+            onSaveDownloadDir = onSaveDownloadDir,
+            onBrowseDownloadFolder = onBrowseDownloadFolder,
+            onResetDownloadFolder = onResetDownloadFolder,
+            onGrantStorageAccess = onGrantStorageAccess
+        )
 
         // Subtitle Appearance Settings (no background by default, customizable)
         SubtitleSettingsCard(

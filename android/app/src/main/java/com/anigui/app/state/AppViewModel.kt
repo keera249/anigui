@@ -113,7 +113,11 @@ data class UiState(
     val updateDownloadedBytes: Long = 0L,
     val updateTotalBytes: Long = 0L,
     val updateError: String? = null,
-    val pendingInstallApkPath: String? = null
+    val pendingInstallApkPath: String? = null,
+
+    // Download Storage Directory (editable by all users)
+    val downloadsPath: String = "",
+    val hasStorageAccess: Boolean = true
 ) {
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
@@ -285,6 +289,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // --- Toast & Busy helpers ---
     fun dismissToast() = _ui.update { it.copy(infoToast = null, errorToast = null) }
     fun showToastInfo(msg: String) = showInfo(msg)
+    fun showToastError(msg: String) = showError(msg)
     private fun showInfo(msg: String) = _ui.update { it.copy(infoToast = msg, errorToast = null) }
     private fun showError(msg: String) = _ui.update { it.copy(errorToast = msg, infoToast = null) }
 
@@ -295,8 +300,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveSettings(newSettings: AppSettings) {
+        val oldDir = _ui.value.settings.customDownloadDir.trim()
         store.saveSettings(newSettings)
         _ui.update { it.copy(settings = newSettings) }
+        if (oldDir != newSettings.customDownloadDir.trim()) {
+            refreshStorageState()
+            downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
+        }
+    }
+
+    fun refreshStorageState() {
+        val dir = store.downloadsDir
+        val access = store.hasStorageAccessFor(dir)
+        if (access) {
+            runCatching { dir.mkdirs() }
+        }
+        _ui.update { it.copy(downloadsPath = dir.absolutePath, hasStorageAccess = access) }
+    }
+
+    fun setCustomDownloadDir(rawPath: String) {
+        val clean = rawPath.trim().trimEnd('/')
+        if (clean.isBlank()) {
+            resetDownloadDir()
+            return
+        }
+        val nextSettings = _ui.value.settings.copy(customDownloadDir = clean)
+        store.saveSettings(nextSettings)
+        val dir = store.downloadsDir
+        val writable = store.hasStorageAccessFor(dir)
+        if (writable) {
+            runCatching { dir.mkdirs() }
+        }
+        _ui.update {
+            it.copy(
+                settings = nextSettings,
+                downloadsPath = dir.absolutePath,
+                hasStorageAccess = writable
+            )
+        }
+        downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
+        if (writable) {
+            showInfo("Download folder set to ${dir.absolutePath}")
+        } else {
+            showError("Storage permission required for ${dir.absolutePath}")
+        }
+    }
+
+    fun resetDownloadDir() {
+        val nextSettings = _ui.value.settings.copy(customDownloadDir = "")
+        store.saveSettings(nextSettings)
+        val dir = store.defaultPublicDownloadsDir()
+        val writable = store.hasStorageAccessFor(dir)
+        if (writable) {
+            runCatching { dir.mkdirs() }
+        }
+        _ui.update {
+            it.copy(
+                settings = nextSettings,
+                downloadsPath = dir.absolutePath,
+                hasStorageAccess = writable
+            )
+        }
+        downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
+        showInfo("Reset download folder to ${dir.absolutePath}")
     }
 
     // --- Sync Server & Profiles ---

@@ -2,8 +2,10 @@ package com.anigui.app.state
 
 import android.app.Application
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.anigui.app.BuildConfig
 import com.anigui.app.data.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,7 +103,17 @@ data class UiState(
 
     // Offline Subtitle Translator status
     val translatorBusy: Boolean = false,
-    val translatorResultPath: String? = null
+    val translatorResultPath: String? = null,
+
+    // In-App Auto-Updater
+    val availableUpdate: AppUpdateInfo? = null,
+    val updateDismissed: Boolean = false,
+    val updateChecking: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateDownloadedBytes: Long = 0L,
+    val updateTotalBytes: Long = 0L,
+    val updateError: String? = null,
+    val pendingInstallApkPath: String? = null
 ) {
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
@@ -173,6 +185,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) }
                 )
             }
+        }
+        checkForAppUpdates(manual = false)
+    }
+
+    // --- In-App Auto-Updater (GitHub Releases) ---
+    fun checkForAppUpdates(manual: Boolean = false) {
+        if (_ui.value.updateChecking || _ui.value.updateDownloading) return
+        _ui.update {
+            it.copy(
+                updateChecking = true,
+                updateDismissed = if (manual) false else it.updateDismissed,
+                updateError = if (manual) null else it.updateError
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val info = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+                _ui.update {
+                    it.copy(
+                        updateChecking = false,
+                        availableUpdate = info,
+                        updateDismissed = if (info != null) false else it.updateDismissed,
+                        updateError = null
+                    )
+                }
+                if (manual && info == null) {
+                    showInfo("You are on the latest version (v${BuildConfig.VERSION_NAME})")
+                }
+            } catch (e: Exception) {
+                _ui.update { it.copy(updateChecking = false) }
+                if (manual) {
+                    showError("Update check failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _ui.update { it.copy(updateDismissed = true) }
+    }
+
+    fun startAppSelfUpdate() {
+        val info = _ui.value.availableUpdate ?: return
+        if (_ui.value.updateDownloading) return
+        _ui.update {
+            it.copy(
+                updateDownloading = true,
+                updateDownloadedBytes = 0L,
+                updateTotalBytes = info.assetSize,
+                updateError = null
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val appCtx = getApplication<Application>()
+                val apkFile = AppUpdater.downloadApk(appCtx, info) { dl, tot ->
+                    _ui.update { it.copy(updateDownloadedBytes = dl, updateTotalBytes = tot) }
+                }
+                _ui.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadedBytes = apkFile.length(),
+                        updateTotalBytes = apkFile.length()
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    val launched = AppUpdater.installApk(appCtx, apkFile)
+                    if (!launched) {
+                        _ui.update { it.copy(pendingInstallApkPath = apkFile.absolutePath) }
+                        showInfo("Allow 'Install unknown apps' for Ani-GUI, then return to complete the update.")
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateError = e.message ?: "Update download failed"
+                    )
+                }
+                showError("Update failed: ${e.message}")
+            }
+        }
+    }
+
+    fun resumePendingApkInstall() {
+        val path = _ui.value.pendingInstallApkPath ?: return
+        val appCtx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !appCtx.packageManager.canRequestPackageInstalls()) {
+            return
+        }
+        val apkFile = File(path)
+        _ui.update { it.copy(pendingInstallApkPath = null) }
+        if (apkFile.isFile) {
+            runCatching { AppUpdater.installApk(appCtx, apkFile) }
         }
     }
 

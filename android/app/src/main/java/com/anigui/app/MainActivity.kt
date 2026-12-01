@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        vm.resumePendingApkInstall()
         vm.syncNow(silent = true)
     }
 }

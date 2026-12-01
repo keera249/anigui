@@ -222,7 +222,18 @@ data class AppStrings(
     val signingIn: String,
     val invalidCredentials: String,
     val sessionExpired: String,
-    val logOut: String
+    val logOut: String,
+    // In-App Auto-Updater
+    val updateAvailable: String,
+    val updateNow: String,
+    val updateLater: String,
+    val downloadingUpdate: String,
+    val installingUpdate: String,
+    val checkForUpdates: String,
+    val checkingUpdates: String,
+    val upToDate: String,
+    val retryUpdate: String,
+    val allowInstallUnknownApps: String
 )
 
 val EnglishStrings = AppStrings(
@@ -432,7 +443,17 @@ val EnglishStrings = AppStrings(
     signingIn = "Signing in...",
     invalidCredentials = "Invalid username or password.",
     sessionExpired = "Your session expired or password was changed. Please sign in again.",
-    logOut = "Log Out"
+    logOut = "Log Out",
+    updateAvailable = "Update Available",
+    updateNow = "Update Now",
+    updateLater = "Later",
+    downloadingUpdate = "Downloading update...",
+    installingUpdate = "Opening installer...",
+    checkForUpdates = "Check for Updates",
+    checkingUpdates = "Checking...",
+    upToDate = "You are on the latest version.",
+    retryUpdate = "Retry",
+    allowInstallUnknownApps = "Allow 'Install unknown apps' for Ani-GUI, then return to complete the update."
 )
 
 val ArabicStrings = AppStrings(
@@ -642,7 +663,17 @@ val ArabicStrings = AppStrings(
     signingIn = "جارٍ تسجيل الدخول...",
     invalidCredentials = "اسم المستخدم أو كلمة المرور غير صحيحة.",
     sessionExpired = "انتهت صلاحية الجلسة أو تم تغيير كلمة المرور. يرجى تسجيل الدخول مجدداً.",
-    logOut = "تسجيل الخروج"
+    logOut = "تسجيل الخروج",
+    updateAvailable = "يتوفر تحديث جديد",
+    updateNow = "تحديث الآن",
+    updateLater = "لاحقاً",
+    downloadingUpdate = "جارٍ تنزيل التحديث...",
+    installingUpdate = "جارٍ فتح المثبت...",
+    checkForUpdates = "التحقق من التحديثات",
+    checkingUpdates = "جارٍ الفحص...",
+    upToDate = "أنت تستخدم أحدث إصدار.",
+    retryUpdate = "إعادة المحاولة",
+    allowInstallUnknownApps = "فعّل خيار 'التثبيت من هذا المصدر' لـ Ani-GUI ثم ارجع لإكمال التحديث."
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

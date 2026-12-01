@@ -15,6 +15,7 @@ mod posters;
 mod subtitles;
 mod theme;
 mod ui;
+mod updater;
 mod views;
 
 use crate::downloads::{find_companion_subtitle, find_saved_episode, load_and_scan_saved_downloads};

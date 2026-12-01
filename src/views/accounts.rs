@@ -836,19 +836,38 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
-        if ui
-            .add(
-                theme::secondary_button(icon_label(
-                    lang,
-                    icons::SIGN_OUT,
-                    t_raw(lang, "accounts.log_out"),
-                ))
-                .fill(Color32::from_rgb(76, 24, 30)),
-            )
-            .clicked()
-        {
-            app.switch_user_logout(ctx.clone());
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    theme::secondary_button(icon_label(
+                        lang,
+                        icons::SIGN_OUT,
+                        t_raw(lang, "accounts.log_out"),
+                    ))
+                    .fill(Color32::from_rgb(76, 24, 30)),
+                )
+                .clicked()
+            {
+                app.switch_user_logout(ctx.clone());
+            }
+            let check_lbl = if app.update_checking {
+                t(lang, "update.checking")
+            } else {
+                icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "update.check_btn"))
+            };
+            if ui
+                .add_enabled(!app.update_checking && !app.update_installing, theme::secondary_button(check_lbl))
+                .clicked()
+            {
+                app.check_for_updates_async(true, ctx.clone());
+            }
+            theme::pill_badge(
+                ui,
+                &format!("v{}", crate::models::VERSION_NUMBER),
+                theme::TEXT_SECONDARY,
+                theme::BG_ELEVATED,
+            );
+        });
     });
 }
 

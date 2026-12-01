@@ -47,6 +47,9 @@ use crate::subtitles::{
     shift_subtitle_file, translate_subtitle_file,
 };
 use crate::theme;
+use crate::updater::{
+    UpdateInfo, UpdateProgress, check_for_update, download_and_install_update,
+};
 use crate::views;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, RichText, Sense, Stroke, Vec2};
@@ -221,6 +224,13 @@ enum WorkerEvent {
         new_pin_hash: String,
         result: Result<PublicProfile, String>,
     },
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    UpdateInstallFinished {
+        result: Result<(), String>,
+    },
 }
 
 pub struct StartupOptions {
@@ -340,6 +350,12 @@ pub struct AniGuiApp {
     pub admin_confirm_delete_id: Option<String>,
     pub admin_search_filter: String,
     pub avatar_textures: HashMap<String, egui::TextureHandle>,
+    pub available_update: Option<UpdateInfo>,
+    pub update_dismissed: bool,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_progress: Option<Arc<UpdateProgress>>,
+    pub update_error: Option<String>,
     pending_startup_query: Option<String>,
     egui_ctx_cache: egui::Context,
 }
@@ -483,13 +499,60 @@ impl AniGuiApp {
             admin_confirm_delete_id: None,
             admin_search_filter: String::new(),
             avatar_textures: HashMap::new(),
+            available_update: None,
+            update_dismissed: false,
+            update_checking: false,
+            update_installing: false,
+            update_progress: None,
+            update_error: None,
             pending_startup_query: startup.initial_query,
             egui_ctx_cache: cc.egui_ctx.clone(),
         };
 
         app.try_restore_saved_session(cc.egui_ctx.clone());
+        app.check_for_updates_async(false, cc.egui_ctx.clone());
 
         app
+    }
+
+    pub fn check_for_updates_async(&mut self, manual: bool, ctx: egui::Context) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_dismissed = false;
+            self.update_error = None;
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = check_for_update().map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::UpdateCheckFinished {
+                manual,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_self_update_action(&mut self, ctx: egui::Context) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_installing {
+            return;
+        }
+        let progress = Arc::new(UpdateProgress::default());
+        self.update_installing = true;
+        self.update_error = None;
+        self.update_progress = Some(progress.clone());
+        let tx = self.tx.clone();
+        let ctx_p = ctx.clone();
+        thread::spawn(move || {
+            let res = download_and_install_update(&info, progress).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::UpdateInstallFinished { result: res });
+            ctx_p.request_repaint();
+        });
     }
 
     pub fn try_restore_saved_session(&mut self, ctx: egui::Context) -> bool {
@@ -3836,6 +3899,47 @@ impl AniGuiApp {
                         }
                     }
                 }
+                WorkerEvent::UpdateCheckFinished { manual, result } => {
+                    self.update_checking = false;
+                    let lang = self.lang();
+                    match result {
+                        Ok(Some(info)) => {
+                            self.available_update = Some(info);
+                            self.update_dismissed = false;
+                            self.update_error = None;
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.set_status(
+                                    format!(
+                                        "{} (v{})",
+                                        t_raw(lang, "update.up_to_date"),
+                                        crate::models::VERSION_NUMBER
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.set_status(format!("Update check failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::UpdateInstallFinished { result } => {
+                    match result {
+                        Ok(()) => {
+                            std::process::exit(0);
+                        }
+                        Err(err) => {
+                            self.update_installing = false;
+                            self.update_progress = None;
+                            self.update_error = Some(err.clone());
+                            self.set_status(format!("Update failed: {err}"), true);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3937,10 +4041,147 @@ impl AniGuiApp {
 }
 
 impl AniGuiApp {
+    fn render_update_banner(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_dismissed && !self.update_installing {
+            return;
+        }
+        let lang = self.lang();
+        let rtl = self.is_rtl();
+        if self.update_installing {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        egui::Panel::top("app_update_banner")
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(20, 34, 52))
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248))),
+            )
+            .show(root_ui, |ui| {
+                let mut do_update = false;
+                let mut do_dismiss = false;
+
+                theme::header_row_dir(
+                    ui,
+                    rtl,
+                    |ui| {
+                        ui.label(
+                            RichText::new(icon_label(
+                                lang,
+                                icons::DOWNLOAD_SIMPLE,
+                                t_raw(lang, "update.available"),
+                            ))
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                        theme::pill_badge(
+                            ui,
+                            &format!("v{} → v{}", crate::models::VERSION_NUMBER, info.version),
+                            Color32::WHITE,
+                            Color32::from_rgb(14, 116, 144),
+                        );
+                        if info.asset_size > 0 && !self.update_installing {
+                            ui.label(
+                                RichText::new(format_file_size(info.asset_size))
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        if let Some(ref err) = self.update_error {
+                            ui.label(
+                                RichText::new(shape_for_egui(err))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                            );
+                        }
+                    },
+                    |ui| {
+                        if self.update_installing {
+                            ui.spinner();
+                            let (dl, tot) = self
+                                .update_progress
+                                .as_ref()
+                                .map(|p| p.snapshot())
+                                .unwrap_or((0, info.asset_size));
+                            let frac = self
+                                .update_progress
+                                .as_ref()
+                                .map(|p| p.fraction())
+                                .unwrap_or(0.0);
+                            let status_txt = if tot > 0 && dl >= tot {
+                                t(lang, "update.installing")
+                            } else if tot > 0 {
+                                format!(
+                                    "{} {}% ({} / {})",
+                                    t(lang, "update.downloading"),
+                                    (frac * 100.0).round() as u32,
+                                    format_file_size(dl),
+                                    format_file_size(tot)
+                                )
+                            } else {
+                                t(lang, "update.downloading")
+                            };
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        } else {
+                            let btn_key = if self.update_error.is_some() {
+                                "update.retry_btn"
+                            } else {
+                                "update.now_btn"
+                            };
+                            if ui
+                                .add(theme::primary_button(icon_label(
+                                    lang,
+                                    icons::ARROWS_CLOCKWISE,
+                                    t_raw(lang, btn_key),
+                                )))
+                                .clicked()
+                            {
+                                do_update = true;
+                            }
+                            if ui
+                                .add(theme::secondary_button(t(lang, "update.later_btn")))
+                                .clicked()
+                            {
+                                do_dismiss = true;
+                            }
+                        }
+                    },
+                );
+
+                if self.update_installing {
+                    if let Some(ref p) = self.update_progress {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(p.fraction())
+                                .fill(Color32::from_rgb(56, 189, 248))
+                                .desired_height(6.0),
+                        );
+                    }
+                }
+
+                if do_update {
+                    self.start_self_update_action(ctx.clone());
+                } else if do_dismiss {
+                    self.update_dismissed = true;
+                }
+            });
+    }
+
     pub(crate) fn render_app_frame(&mut self, root_ui: &mut egui::Ui) {
         let ctx = root_ui.ctx().clone();
         self.egui_ctx_cache = ctx.clone();
         self.poll_worker_events(&ctx);
+        self.render_update_banner(root_ui, &ctx);
 
         if self.logged_in_user.is_none() {
             if let Some(loading_profile) = self.login_loading_profile.clone() {
@@ -5778,6 +6019,12 @@ mod tests {
             admin_confirm_delete_id: None,
             admin_search_filter: String::new(),
             avatar_textures: HashMap::new(),
+            available_update: None,
+            update_dismissed: false,
+            update_checking: false,
+            update_installing: false,
+            update_progress: None,
+            update_error: None,
             pending_startup_query: None,
             egui_ctx_cache: ctx.clone(),
         };

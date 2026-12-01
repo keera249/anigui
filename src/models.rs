@@ -2,7 +2,7 @@ use crate::i18n::AppLanguage;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const VERSION_NUMBER: &str = "5.2.0";
+pub const VERSION_NUMBER: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MIRURO_BASE: &str = "https://miruro.cx";
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 

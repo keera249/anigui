@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anigui.app.BuildConfig
 import com.anigui.app.data.ADMIN_USER_ID
 import com.anigui.app.data.AppLanguage
 import com.anigui.app.data.AppSettings
@@ -73,6 +75,7 @@ fun MyProfileCard(
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit,
     onLogout: () -> Unit
 ) {
     val s = LocalStrings.current
@@ -212,6 +215,26 @@ fun MyProfileCard(
         ) { Text(s.updatePassword) }
 
         HorizontalDivider(color = AniColors.BorderSubtle)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = onCheckUpdates,
+                enabled = !ui.updateChecking && !ui.updateDownloading,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (ui.updateChecking) s.checkingUpdates else "${s.checkForUpdates} (v${BuildConfig.VERSION_NAME})",
+                    color = AniColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1
+                )
+            }
+        }
         OutlinedButton(
             onClick = onLogout,
             modifier = Modifier.fillMaxWidth()
@@ -231,6 +254,7 @@ fun UsersAdminScreen(
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit,
     onLogout: () -> Unit,
     onAddUser: (String, String, String?) -> Unit,
     onRenameUser: (String, String) -> Unit,
@@ -252,7 +276,7 @@ fun UsersAdminScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin, onLogout)
+        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin, onCheckUpdates, onLogout)
 
         if (!isAdmin) return
 
@@ -450,6 +474,7 @@ fun SettingsScreen(
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit,
     onLogout: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
     onConnectSync: (String) -> Unit,
@@ -477,6 +502,7 @@ fun SettingsScreen(
                 onSetAvatar = onSetAvatar,
                 onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
                 onChangeOwnPin = onChangeOwnPin,
+                onCheckUpdates = onCheckUpdates,
                 onLogout = onLogout
             )
             SubtitleSettingsCard(

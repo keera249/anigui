@@ -102,7 +102,6 @@ fun AniGuiRoot(
                     LoginGateScreen(
                         ui = ui,
                         onToggleLanguage = { vm.toggleLanguage() },
-                        onConnectServer = { vm.refreshProfilesFromServer(it) },
                         onRefreshUsers = { vm.refreshProfilesFromServer() },
                         onSelectProfile = { vm.selectProfileForPin(it) },
                         onSubmitPin = { p, pin -> vm.submitPin(p, pin) }
@@ -470,19 +469,21 @@ fun AniGuiRoot(
                             onPickPhoto = onPickAvatarPhoto,
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
                             onSetLanguage = { vm.saveSettings(ui.settings.copy(language = it)) },
+                            onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
                             onAddUser = { n, p, av -> vm.adminAddUser(n, p, av) },
                             onRenameUser = { id, n -> vm.adminRenameUser(id, n) },
                             onSetUserPin = { id, p -> vm.adminSetUserPin(id, p) },
-                            onDeleteUser = { vm.adminDeleteUser(it) },
-                            onConnectSync = { vm.refreshProfilesFromServer(it) },
-                            onSyncNow = { vm.syncNow(false) },
-                            onPushUsers = { vm.adminPushUsersToServer() }
+                            onDeleteUser = { vm.adminDeleteUser(it) }
                         )
                         NavTab.Settings -> SettingsScreen(
                             ui = ui,
                             onPickPhoto = onPickAvatarPhoto,
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
+                            onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
                             onSaveSettings = { vm.saveSettings(it) },
+                            onConnectSync = { vm.refreshProfilesFromServer(it) },
+                            onSyncNow = { vm.syncNow(false) },
+                            onPushUsers = { vm.adminPushUsersToServer() },
                             onPickSubtitleToTranslate = onPickSubtitleFile
                         )
                         NavTab.NowPlaying -> {

@@ -19,12 +19,12 @@ Host your 10-user profile directory, 4-digit PIN logins, lists, collections, wat
 Your free server URL will look like:
 `https://ani-gui-sync.<your-subdomain>.workers.dev`
 
-## Step 3: Connect Ani-GUI (from Any Laptop)
+## Step 3: Connect Ani-GUI (from Any Device)
 1. Launch `ani-gui`.
-2. On the **"Who's watching?"** screen, click **Sync Server** (top right), paste your Worker URL, and click **Connect**.
-3. Click **Keera** (`Admin`) and log in with the default 4-digit PIN **`0000`**.
-4. Open **Users & Admin** in the left sidebar:
-   - Change **Keera**'s 4-digit PIN right away.
+2. Click **Keera** (`Admin`) and log in with the default 4-digit PIN **`0000`**.
+3. Open **Settings** (admin-only) to configure or update your Cloud Sync Server URL and click **Save & Connect**.
+4. Open **Users & Admin** in the navigation menu:
+   - Change **Keera**'s 4-digit PIN right away (any user can also change their own 4-digit PIN anytime from their **Profile** section).
    - Add your other users (names + 4-digit PINs).
    - Rename users or reset anyone's PIN anytime.
-5. On any other laptop running `ani-gui`, paste the same Worker URL once — all users appear automatically on the **"Who's watching?"** screen, and lists, collections, watch history, and resume timestamps stay synced across devices!
+5. On any other device running `ani-gui`, configure the same Worker URL once in Admin **Settings** — all users appear automatically on the **"Who's watching?"** screen, and lists, collections, watch history, and resume timestamps stay synced across devices!

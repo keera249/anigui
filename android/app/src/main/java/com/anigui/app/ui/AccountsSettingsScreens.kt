@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Translate
@@ -31,6 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -68,10 +70,15 @@ fun MyProfileCard(
     ui: UiState,
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
-    onSetLanguage: (AppLanguage) -> Unit
+    onSetLanguage: (AppLanguage) -> Unit,
+    onChangeOwnPin: (String, String, String, () -> Unit) -> Unit
 ) {
     val s = LocalStrings.current
     val prof = ui.activeProfile ?: return
+    var currentPin by remember(prof.id) { mutableStateOf("") }
+    var newPin by remember(prof.id) { mutableStateOf("") }
+    var confirmPin by remember(prof.id) { mutableStateOf("") }
+    var pinLocalError by remember(prof.id) { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -142,6 +149,65 @@ fun MyProfileCard(
                 }
             }
         }
+
+        // Change Own Password (4-Digit PIN)
+        HorizontalDivider(color = AniColors.BorderSubtle)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Default.Lock, null, tint = AniColors.AccentHover, modifier = Modifier.size(17.dp))
+            Text(s.changePasswordTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
+        OutlinedTextField(
+            value = currentPin,
+            onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { currentPin = it; pinLocalError = null } },
+            placeholder = { Text(s.currentPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            colors = aniTextFieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = newPin,
+                onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { newPin = it; pinLocalError = null } },
+                placeholder = { Text(s.newPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                colors = aniTextFieldColors(),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = confirmPin,
+                onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { confirmPin = it; pinLocalError = null } },
+                placeholder = { Text(s.confirmPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                colors = aniTextFieldColors(),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (!pinLocalError.isNullOrBlank()) {
+            Text(pinLocalError!!, color = AniColors.ErrorText, fontSize = 12.sp)
+        }
+        Button(
+            onClick = {
+                if (newPin != confirmPin) {
+                    pinLocalError = s.pinMismatchError
+                } else {
+                    pinLocalError = null
+                    onChangeOwnPin(currentPin, newPin, confirmPin) {
+                        currentPin = ""
+                        newPin = ""
+                        confirmPin = ""
+                    }
+                }
+            },
+            enabled = currentPin.length == 4 && newPin.length == 4 && confirmPin.length == 4 && !ui.isSyncing,
+            colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(s.updatePassword) }
     }
 }
 
@@ -152,13 +218,11 @@ fun UsersAdminScreen(
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
+    onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
     onAddUser: (String, String, String?) -> Unit,
     onRenameUser: (String, String) -> Unit,
     onSetUserPin: (String, String) -> Unit,
-    onDeleteUser: (String) -> Unit,
-    onConnectSync: (String) -> Unit,
-    onSyncNow: () -> Unit,
-    onPushUsers: () -> Unit
+    onDeleteUser: (String) -> Unit
 ) {
     val s = LocalStrings.current
     val isAdmin = ui.activeProfile?.isAdmin == true
@@ -166,7 +230,6 @@ fun UsersAdminScreen(
     var newPin by remember { mutableStateOf("") }
     var presetIdx by remember { mutableIntStateOf(0) }
     var filterText by remember { mutableStateOf("") }
-    var syncInput by remember(ui.syncServerUrl) { mutableStateOf(ui.syncServerUrl) }
 
     Column(
         modifier = Modifier
@@ -176,7 +239,7 @@ fun UsersAdminScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage)
+        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin)
 
         if (!isAdmin) return
 
@@ -363,45 +426,6 @@ fun UsersAdminScreen(
                 }
             }
         }
-
-        // Cloud Sync Admin Section
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.CloudSync, null, tint = AniColors.BadgeArabic)
-                Text(s.cloudSync, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            }
-            OutlinedTextField(
-                value = syncInput,
-                onValueChange = { syncInput = it },
-                placeholder = { Text(DEFAULT_SYNC_SERVER_URL, color = AniColors.TextMuted) },
-                singleLine = true,
-                colors = aniTextFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onConnectSync(syncInput) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
-                    modifier = Modifier.weight(1f)
-                ) { Text(s.saveAndConnect, fontSize = 12.sp) }
-                OutlinedButton(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
-                    Text(s.syncMyProfileNow, color = AniColors.TextPrimary, fontSize = 12.sp)
-                }
-            }
-            OutlinedButton(onClick = onPushUsers, modifier = Modifier.fillMaxWidth()) {
-                Text(s.pushUsersToServer, color = AniColors.TextPrimary, fontSize = 12.sp)
-            }
-            if (ui.lastSyncMessage.isNotBlank()) {
-                Text(ui.lastSyncMessage, color = AniColors.BadgeArabic, fontSize = 12.sp)
-            }
-        }
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -412,12 +436,17 @@ fun SettingsScreen(
     ui: UiState,
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
+    onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
+    onConnectSync: (String) -> Unit,
+    onSyncNow: () -> Unit,
+    onPushUsers: () -> Unit,
     onPickSubtitleToTranslate: () -> Unit
 ) {
     val s = LocalStrings.current
     val isAdmin = ui.activeProfile?.isAdmin == true
     var draft by remember(ui.settings) { mutableStateOf(ui.settings) }
+    var syncInput by remember(ui.syncServerUrl) { mutableStateOf(ui.syncServerUrl) }
 
     Column(
         modifier = Modifier
@@ -432,7 +461,8 @@ fun SettingsScreen(
                 ui = ui,
                 onPickPhoto = onPickPhoto,
                 onSetAvatar = onSetAvatar,
-                onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) }
+                onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
+                onChangeOwnPin = onChangeOwnPin
             )
             return
         }
@@ -530,6 +560,47 @@ fun SettingsScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.saveSettings) }
+        }
+
+        // Cloud Sync Server Section (Admin Settings only)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.CloudSync, null, tint = AniColors.BadgeArabic)
+                Text(s.syncServer, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+            Text(s.cloudSyncDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+            Text(s.syncServerUrl, color = AniColors.TextSecondary, fontSize = 12.5.sp)
+            OutlinedTextField(
+                value = syncInput,
+                onValueChange = { syncInput = it },
+                placeholder = { Text(DEFAULT_SYNC_SERVER_URL, color = AniColors.TextMuted) },
+                singleLine = true,
+                colors = aniTextFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onConnectSync(syncInput) },
+                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                    modifier = Modifier.weight(1f)
+                ) { Text(s.saveAndConnect, fontSize = 12.sp) }
+                OutlinedButton(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
+                    Text(s.syncMyProfileNow, color = AniColors.TextPrimary, fontSize = 12.sp)
+                }
+            }
+            OutlinedButton(onClick = onPushUsers, modifier = Modifier.fillMaxWidth()) {
+                Text(s.pushUsersToServer, color = AniColors.TextPrimary, fontSize = 12.sp)
+            }
+            if (ui.lastSyncMessage.isNotBlank()) {
+                Text(ui.lastSyncMessage, color = AniColors.BadgeArabic, fontSize = 12.sp)
+            }
         }
 
         // Built-in Arabic Subtitle Engine Card

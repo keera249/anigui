@@ -223,6 +223,34 @@ export default {
       return jsonResponse({ ok: true, profile: toPublicProfile(user) });
     }
 
+    if (request.method === "POST" && path === "/profile/pin") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body" }, 400);
+      }
+      const id = String(body?.id || "");
+      const pinHash = String(body?.pin_hash || "");
+      const newPinHash = String(body?.new_pin_hash || "");
+      if (!/^[a-f0-9]{64}$/i.test(newPinHash)) {
+        return jsonResponse({ error: "Invalid new PIN hash" }, 400);
+      }
+      const accounts = await loadAccounts(env);
+      const user = accounts.find((u) => u.id === id);
+      if (!user) {
+        return jsonResponse({ error: "User not found" }, 404);
+      }
+      if (!pinHash || user.pin_hash !== pinHash) {
+        return jsonResponse({ error: "Current PIN verification failed" }, 401);
+      }
+      user.pin_hash = newPinHash.toLowerCase();
+      user.using_default_pin = false;
+      user.updated_at = Math.floor(Date.now() / 1000);
+      await env.ANI_SYNC.put("accounts", JSON.stringify(accounts));
+      return jsonResponse({ ok: true, profile: toPublicProfile(user) });
+    }
+
     if (request.method === "POST" && path === "/admin/accounts") {
       let body;
       try {

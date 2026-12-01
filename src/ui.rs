@@ -4,7 +4,7 @@ use crate::accounts::{
     collect_local_bundle, encode_custom_avatar_from_bytes, encode_custom_avatar_from_path,
     fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
     migrate_legacy_keera_state_if_needed, pick_avatar_image_file, push_admin_accounts,
-    push_user_avatar, remote_login_and_fetch_state, set_active_profile_id,
+    push_user_avatar, push_user_pin, remote_login_and_fetch_state, set_active_profile_id,
     sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
@@ -215,6 +215,11 @@ enum WorkerEvent {
         profile_id: String,
         result: Result<PublicProfile, String>,
     },
+    UserPinPushed {
+        profile_id: String,
+        new_pin_hash: String,
+        result: Result<PublicProfile, String>,
+    },
 }
 
 pub struct StartupOptions {
@@ -307,11 +312,14 @@ pub struct AniGuiApp {
     pub login_pin_input: String,
     pub login_error: Option<String>,
     pub login_focus_pin: bool,
-    pub login_show_server_setup: bool,
     pub login_loading_profile: Option<AccountProfile>,
     pub login_loading_started_at: Option<Instant>,
     pub login_loading_ready_at: Option<Instant>,
     pub pending_login_success: Option<(AccountProfile, String, bool)>,
+    pub profile_current_pin_input: String,
+    pub profile_new_pin_input: String,
+    pub profile_confirm_pin_input: String,
+    pub profile_pin_error: Option<String>,
     pub sync_url_input: String,
     pub sync_in_flight: bool,
     pub sync_pending_again: bool,
@@ -444,11 +452,14 @@ impl AniGuiApp {
             login_pin_input: String::new(),
             login_error: None,
             login_focus_pin: false,
-            login_show_server_setup: false,
             login_loading_profile: None,
             login_loading_started_at: None,
             login_loading_ready_at: None,
             pending_login_success: None,
+            profile_current_pin_input: String::new(),
+            profile_new_pin_input: String::new(),
+            profile_confirm_pin_input: String::new(),
+            profile_pin_error: None,
             sync_url_input,
             sync_in_flight: false,
             sync_pending_again: false,
@@ -566,6 +577,10 @@ impl AniGuiApp {
     }
 
     pub fn save_sync_url_and_refresh(&mut self, ctx: egui::Context) {
+        if !self.is_admin_logged_in() {
+            self.set_status("Only Keera (Admin) can edit the sync server.", true);
+            return;
+        }
         self.sync_config.server_url = self.sync_url_input.trim().trim_end_matches('/').to_string();
         self.sync_url_input = self.sync_config.server_url.clone();
         if let Err(e) = self.sync_config.save() {
@@ -650,7 +665,10 @@ impl AniGuiApp {
         self.login_selected_user_id = None;
         self.login_pin_input.clear();
         self.login_error = None;
-        self.login_show_server_setup = false;
+        self.profile_current_pin_input.clear();
+        self.profile_new_pin_input.clear();
+        self.profile_confirm_pin_input.clear();
+        self.profile_pin_error = None;
         self.reload_active_profile_state(&ctx);
 
         if let Some(q) = self.pending_startup_query.take() {
@@ -720,6 +738,10 @@ impl AniGuiApp {
         self.login_loading_started_at = None;
         self.login_loading_ready_at = None;
         self.pending_login_success = None;
+        self.profile_current_pin_input.clear();
+        self.profile_new_pin_input.clear();
+        self.profile_confirm_pin_input.clear();
+        self.profile_pin_error = None;
         self.tab = NavTab::Home;
         if self.sync_config.normalized_url().is_some() {
             self.refresh_remote_profiles_async(ctx);
@@ -879,6 +901,112 @@ impl AniGuiApp {
                 self.push_admin_accounts_to_server(ctx, None);
             }
             Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn change_own_pin_action(&mut self, ctx: egui::Context) {
+        let Some(active) = self.logged_in_user.clone() else {
+            return;
+        };
+        let lang = self.lang();
+        let current_pin = self.profile_current_pin_input.clone();
+        let new_pin = self.profile_new_pin_input.clone();
+        let confirm_pin = self.profile_confirm_pin_input.clone();
+
+        if !is_valid_pin(&current_pin) || !is_valid_pin(&new_pin) || !is_valid_pin(&confirm_pin) {
+            self.profile_pin_error = Some(t_raw(lang, "accounts.pin_invalid").to_string());
+            return;
+        }
+        if new_pin != confirm_pin {
+            self.profile_pin_error = Some(t_raw(lang, "accounts.pin_mismatch").to_string());
+            return;
+        }
+
+        let current_pin_hash = hash_pin(&active.id, &current_pin);
+        let expected_hash = self
+            .logged_in_pin_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                self.accounts
+                    .find(&active.id)
+                    .map(|p| p.pin_hash.as_str())
+                    .filter(|h| !h.is_empty())
+            });
+        if expected_hash != Some(current_pin_hash.as_str()) {
+            self.profile_pin_error = Some(t_raw(lang, "accounts.pin_wrong_current").to_string());
+            return;
+        }
+
+        let new_pin_hash = hash_pin(&active.id, &new_pin);
+        self.profile_pin_error = None;
+
+        if let Some(base_url) = self.sync_config.normalized_url() {
+            self.sync_in_flight = true;
+            let pid = active.id.clone();
+            let is_admin = active.is_admin;
+            let mut admin_fallback_accounts = if is_admin {
+                let mut cloned = self.accounts.clone();
+                let _ = cloned.change_pin(&pid, &new_pin);
+                Some(cloned.profiles)
+            } else {
+                None
+            };
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let res = match push_user_pin(&base_url, &pid, &current_pin_hash, &new_pin_hash) {
+                    Ok(updated) => Ok(updated),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("HTTP 404") || msg.contains("Not found") {
+                            if let Some(accs) = admin_fallback_accounts.take() {
+                                match push_admin_accounts(&base_url, &current_pin_hash, &accs) {
+                                    Ok(()) => accs
+                                        .iter()
+                                        .find(|u| u.id == pid)
+                                        .map(PublicProfile::from)
+                                        .ok_or_else(|| "Updated profile missing".to_string()),
+                                    Err(err) => Err(err.to_string()),
+                                }
+                            } else {
+                                Err("Sync server needs to be updated with /profile/pin (redeploy server/cloudflare-worker.js).".to_string())
+                            }
+                        } else {
+                            Err(msg)
+                        }
+                    }
+                };
+                let _ = tx.send(WorkerEvent::UserPinPushed {
+                    profile_id: pid,
+                    new_pin_hash,
+                    result: res,
+                });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        match self.accounts.change_pin(&active.id, &new_pin) {
+            Ok(()) => {
+                if let Err(e) = self.accounts.save() {
+                    self.profile_pin_error = Some(format!("Failed saving password locally: {e}"));
+                    return;
+                }
+                self.logged_in_pin_hash = Some(new_pin_hash.clone());
+                if let Some(ref mut cur) = self.logged_in_user {
+                    cur.pin_hash = new_pin_hash;
+                    cur.using_default_pin = false;
+                    cur.updated_at = unix_now();
+                }
+                self.profile_current_pin_input.clear();
+                self.profile_new_pin_input.clear();
+                self.profile_confirm_pin_input.clear();
+                self.profile_pin_error = None;
+                self.set_status(t_raw(lang, "accounts.pin_updated").to_string(), false);
+            }
+            Err(e) => {
+                self.profile_pin_error = Some(e.to_string());
+            }
         }
     }
 
@@ -3584,6 +3712,40 @@ impl AniGuiApp {
                         }
                     }
                 }
+                WorkerEvent::UserPinPushed {
+                    profile_id,
+                    new_pin_hash,
+                    result,
+                } => {
+                    self.sync_in_flight = false;
+                    let lang = self.lang();
+                    match result {
+                        Ok(updated) => {
+                            self.accounts
+                                .cache_verified_pin_hash(&updated, &new_pin_hash);
+                            let _ = self.accounts.save();
+                            if let Some(ref mut cur) = self.logged_in_user {
+                                if cur.id == profile_id {
+                                    cur.pin_hash = new_pin_hash.clone();
+                                    cur.using_default_pin = false;
+                                    cur.updated_at = updated.updated_at;
+                                    self.logged_in_pin_hash = Some(new_pin_hash);
+                                }
+                            }
+                            self.profile_current_pin_input.clear();
+                            self.profile_new_pin_input.clear();
+                            self.profile_confirm_pin_input.clear();
+                            self.profile_pin_error = None;
+                            self.last_sync_status =
+                                Some("Synced updated password to cloud.".to_string());
+                            self.set_status(t_raw(lang, "accounts.pin_updated").to_string(), false);
+                        }
+                        Err(err) => {
+                            self.profile_pin_error = Some(err.clone());
+                            self.set_status(format!("Failed updating password: {err}"), true);
+                        }
+                    }
+                }
             }
         }
     }
@@ -5495,11 +5657,14 @@ mod tests {
             login_pin_input: String::new(),
             login_error: None,
             login_focus_pin: false,
-            login_show_server_setup: false,
             login_loading_profile: None,
             login_loading_started_at: None,
             login_loading_ready_at: None,
             pending_login_success: None,
+            profile_current_pin_input: String::new(),
+            profile_new_pin_input: String::new(),
+            profile_confirm_pin_input: String::new(),
+            profile_pin_error: None,
             sync_url_input: String::new(),
             sync_in_flight: false,
             sync_pending_again: false,
@@ -5605,6 +5770,50 @@ mod tests {
                 modal_out.textures_delta.clear();
                 app.download_prompt = None;
             }
+        }
+
+        // Verify non-admin user cannot change sync server URL and can update their own 4-digit PIN locally
+        let regular = app.accounts.add_user("Sami", "1234").unwrap();
+        let regular_hash = hash_pin(&regular.id, "1234");
+        app.sync_config.server_url.clear();
+        app.logged_in_user = Some(regular.clone());
+        app.logged_in_pin_hash = Some(regular_hash.clone());
+        app.sync_url_input = "https://evil.example.com".to_string();
+        app.save_sync_url_and_refresh(ctx.clone());
+        assert!(app.sync_config.server_url.is_empty());
+
+        // Wrong current PIN rejected
+        app.profile_current_pin_input = "9999".to_string();
+        app.profile_new_pin_input = "5678".to_string();
+        app.profile_confirm_pin_input = "5678".to_string();
+        app.change_own_pin_action(ctx.clone());
+        assert!(app.profile_pin_error.is_some());
+        assert!(app.accounts.verify_pin(&regular.id, "1234"));
+
+        // Valid current PIN + matching new PIN succeeds
+        app.profile_current_pin_input = "1234".to_string();
+        app.profile_new_pin_input = "5678".to_string();
+        app.profile_confirm_pin_input = "5678".to_string();
+        app.change_own_pin_action(ctx.clone());
+        assert!(app.profile_pin_error.is_none());
+        assert!(app.accounts.verify_pin(&regular.id, "5678"));
+        assert_eq!(app.logged_in_pin_hash.as_deref(), Some(hash_pin(&regular.id, "5678").as_str()));
+
+        // Render login screen cleanly in EN & AR
+        app.logged_in_user = None;
+        for lang in [AppLanguage::English, AppLanguage::Arabic] {
+            app.settings.language = lang;
+            let login_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(login_input, |root_ui| {
+                app.render_app_frame(root_ui);
+            });
+            out.textures_delta.clear();
         }
 
         unsafe {

@@ -1364,6 +1364,27 @@ pub fn push_user_avatar(
     Ok(profile)
 }
 
+pub fn push_user_pin(
+    base_url: &str,
+    id: &str,
+    current_pin_hash: &str,
+    new_pin_hash: &str,
+) -> Result<PublicProfile> {
+    let url = format!("{}/profile/pin", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": id,
+        "pin_hash": current_pin_hash,
+        "new_pin_hash": new_pin_hash,
+    });
+    let v = post_json(&url, &payload)?;
+    let profile: PublicProfile = serde_json::from_value(
+        v.get("profile")
+            .cloned()
+            .context("Missing profile in PIN update response")?,
+    )?;
+    Ok(profile)
+}
+
 pub struct BuiltinAvatar {
     pub id: &'static str,
     pub label: &'static str,

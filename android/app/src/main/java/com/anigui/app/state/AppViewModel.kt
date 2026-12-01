@@ -153,10 +153,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Sync Server & Profiles ---
     fun refreshProfilesFromServer(customUrl: String? = null) {
+        if (customUrl != null && _ui.value.activeProfile?.isAdmin != true) {
+            showError("Only Admin can edit the sync server.")
+            return
+        }
         val url = (customUrl ?: _ui.value.syncServerUrl).trim().trimEnd('/')
         if (customUrl != null) {
             store.saveSyncServerUrl(url)
-            _ui.update { it.copy(syncServerUrl = url) }
+            _ui.update { it.copy(syncServerUrl = url, lastSyncMessage = if (url.isBlank()) "Local profiles only" else "Connecting to $url...") }
         }
         if (url.isBlank()) {
             val local = store.loadAccounts()
@@ -1330,6 +1334,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (it.id == userId) it.copy(name = newName.trim(), updatedAt = nowUnix()) else it
             }
             persistAndPushAdminAccounts(current, "User renamed")
+        }
+    }
+
+    fun changeOwnPin(currentPin: String, newPin: String, confirmPin: String, onSuccess: () -> Unit = {}) {
+        val active = _ui.value.activeProfile ?: return
+        if (!isValidPin(currentPin) || !isValidPin(newPin) || !isValidPin(confirmPin)) {
+            showError("Password must be exactly 4 digits")
+            return
+        }
+        if (newPin != confirmPin) {
+            showError("New PIN and confirmation do not match")
+            return
+        }
+        val currentHash = hashPin(active.id, currentPin)
+        val expectedHash = _ui.value.activePinHash.ifBlank {
+            store.loadAccounts().firstOrNull { it.id == active.id }?.pinHash.orEmpty()
+        }
+        if (expectedHash.isBlank() || currentHash != expectedHash) {
+            showError("Current 4-digit PIN is incorrect")
+            return
+        }
+        val newHash = hashPin(active.id, newPin)
+        val url = _ui.value.syncServerUrl
+        viewModelScope.launch(Dispatchers.IO) {
+            val updatedAccounts = store.loadAccounts().map { acc ->
+                if (acc.id == active.id) acc.copy(pinHash = newHash, usingDefaultPin = false, updatedAt = nowUnix()) else acc
+            }
+            if (url.isNotBlank()) {
+                try {
+                    try {
+                        SyncBackend.updatePinRemote(url, active.id, currentHash, newHash)
+                    } catch (e: SyncBackend.EndpointNotFoundException) {
+                        if (active.isAdmin) {
+                            SyncBackend.pushAdminAccounts(url, currentHash, updatedAccounts)
+                        } else {
+                            throw e
+                        }
+                    }
+                } catch (e: Exception) {
+                    showError(e.message ?: "Failed to update password on server")
+                    return@launch
+                }
+            }
+            store.saveAccounts(updatedAccounts)
+            _ui.update { cur ->
+                cur.copy(
+                    localAccounts = updatedAccounts,
+                    profiles = updatedAccounts.map { PublicProfile.fromAccount(it) },
+                    activePinHash = newHash,
+                    activeProfile = cur.activeProfile?.copy(usingDefaultPin = false)
+                )
+            }
+            showInfo("Password updated")
+            viewModelScope.launch(Dispatchers.Main) { onSuccess() }
         }
     }
 

@@ -1256,6 +1256,59 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
         theme::section_title_dir(
             ui,
             rtl,
+            &t(lang, "settings.sync_kicker"),
+            &t(lang, "settings.sync_title"),
+        );
+        ui.add_space(6.0);
+        theme::surface_card().show(ui, |ui| {
+            ui.label(
+                RichText::new(ui_wrapped(lang, t_raw(lang, "settings.sync_desc"), 78))
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(lang, "settings.sync_url"));
+                ui.add_sized(
+                    [340.0, 28.0],
+                    egui::TextEdit::singleline(&mut app.sync_url_input)
+                        .hint_text("https://ani-gui-sync.anisuda.workers.dev"),
+                );
+                if ui
+                    .add(theme::primary_button(t(lang, "settings.save_connect")))
+                    .clicked()
+                {
+                    app.save_sync_url_and_refresh(ctx.clone());
+                }
+                if app.sync_config.normalized_url().is_some() {
+                    if ui
+                        .add(theme::secondary_button(t(lang, "settings.sync_now_btn")))
+                        .clicked()
+                    {
+                        app.sync_active_profile_now(ctx.clone());
+                    }
+                    if ui
+                        .add(theme::secondary_button(t(lang, "settings.push_users_btn")))
+                        .clicked()
+                    {
+                        app.push_admin_accounts_to_server(ctx.clone(), None);
+                    }
+                }
+            });
+            if let Some(ref msg) = app.last_sync_status {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(shape_for_egui(msg))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+        });
+
+        ui.add_space(16.0);
+        theme::section_title_dir(
+            ui,
+            rtl,
             &t(lang, "settings.sub_kicker"),
             &t(lang, "settings.sub_title"),
         );

@@ -405,10 +405,10 @@ pub fn render_login_screen(
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.add_space(8.0);
-                    if let Some(ref url) = sync_url {
+                    if sync_url.is_some() {
                         theme::pill_badge(
                             ui,
-                            &format!("Cloud Sync: {url}"),
+                            &t(lang, "accounts.cloud_sync"),
                             theme::BADGE_ARABIC,
                             theme::BG_ELEVATED,
                         );
@@ -437,16 +437,6 @@ pub fn render_login_screen(
                     {
                         app.toggle_language();
                     }
-                    if ui
-                        .add(theme::secondary_button(icon_label(
-                            lang,
-                            icons::CLOUD,
-                            t_raw(lang, "accounts.sync_server"),
-                        )))
-                        .clicked()
-                    {
-                        app.login_show_server_setup = !app.login_show_server_setup;
-                    }
                     if sync_url.is_some()
                         && ui
                             .add(theme::secondary_button(icon_label(
@@ -470,40 +460,6 @@ pub fn render_login_screen(
         )
         .show(root_ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if app.login_show_server_setup {
-                    ui.vertical_centered(|ui| {
-                        ui.set_max_width(560.0);
-                        theme::surface_card().show(ui, |ui| {
-                            ui.label(
-                                RichText::new(t(lang, "accounts.connect_server"))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new(ui_wrapped(lang, t_raw(lang, "accounts.connect_desc"), 72))
-                                    .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [340.0, 28.0],
-                                    egui::TextEdit::singleline(&mut app.sync_url_input)
-                                        .hint_text("https://ani-gui-sync.anisuda.workers.dev"),
-                                );
-                                if ui.add(theme::primary_button(t(lang, "accounts.connect_btn"))).clicked() {
-                                    app.save_sync_url_and_refresh(ctx.clone());
-                                }
-                                if ui.add(theme::secondary_button(t(lang, "common.close"))).clicked() {
-                                    app.login_show_server_setup = false;
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(16.0);
-                }
-
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
 
@@ -918,6 +874,102 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
         ) {
             app.set_profile_avatar_action(&active_user.id, chosen, ctx.clone());
         }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(icon_label(
+                lang,
+                icons::LOCK_KEY,
+                t_raw(lang, "accounts.change_pin_title"),
+            ))
+            .size(14.0)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(8.0);
+        let mut submit_own_pin = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(t(lang, "accounts.current_pin"))
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            let cur_resp = ui.add_sized(
+                [76.0, 28.0],
+                egui::TextEdit::singleline(&mut app.profile_current_pin_input)
+                    .password(true)
+                    .horizontal_align(egui::Align::Center)
+                    .hint_text("••••"),
+            );
+            filter_pin_digits(&mut app.profile_current_pin_input);
+            if cur_resp.changed() {
+                app.profile_pin_error = None;
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t(lang, "accounts.new_pin"))
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            let new_resp = ui.add_sized(
+                [76.0, 28.0],
+                egui::TextEdit::singleline(&mut app.profile_new_pin_input)
+                    .password(true)
+                    .horizontal_align(egui::Align::Center)
+                    .hint_text("••••"),
+            );
+            filter_pin_digits(&mut app.profile_new_pin_input);
+            if new_resp.changed() {
+                app.profile_pin_error = None;
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t(lang, "accounts.confirm_pin"))
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            let conf_resp = ui.add_sized(
+                [76.0, 28.0],
+                egui::TextEdit::singleline(&mut app.profile_confirm_pin_input)
+                    .password(true)
+                    .horizontal_align(egui::Align::Center)
+                    .hint_text("••••"),
+            );
+            filter_pin_digits(&mut app.profile_confirm_pin_input);
+            if conf_resp.changed() {
+                app.profile_pin_error = None;
+            }
+
+            ui.add_space(6.0);
+            let can_submit = !app.sync_in_flight
+                && is_valid_pin(&app.profile_current_pin_input)
+                && is_valid_pin(&app.profile_new_pin_input)
+                && is_valid_pin(&app.profile_confirm_pin_input);
+            if ui
+                .add_enabled(
+                    can_submit,
+                    theme::primary_button(t(lang, "accounts.update_pin_btn")),
+                )
+                .clicked()
+            {
+                submit_own_pin = true;
+            }
+        });
+        if let Some(ref err) = app.profile_pin_error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(ui_text(lang, err))
+                    .size(12.0)
+                    .color(Color32::from_rgb(252, 165, 165)),
+            );
+        }
+        if submit_own_pin {
+            app.change_own_pin_action(ctx.clone());
+        }
     });
 }
 
@@ -1278,49 +1330,5 @@ pub fn render_admin_users_view(
             }
             ui.add_space(12.0);
         }
-
-        // 3. Cloud Sync Configuration Section
-        theme::section_title(ui, "CLOUD SYNC", "Automatic Sync & Server Connection");
-        ui.add_space(6.0);
-        theme::surface_card().show(ui, |ui| {
-            ui.label(
-                RichText::new(
-                    "Sync is automatic: logging in pulls your latest data, and any change to profiles, photos, lists, collections, or watch progress pushes automatically. Use the buttons below only if you want to force a manual sync.",
-                )
-                .size(12.0)
-                .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_sized(
-                    [360.0, 28.0],
-                    egui::TextEdit::singleline(&mut app.sync_url_input)
-                        .hint_text("https://ani-gui-sync.anisuda.workers.dev"),
-                );
-                if ui.add(theme::primary_button("Save & Connect")).clicked() {
-                    app.save_sync_url_and_refresh(ctx.clone());
-                }
-                if app.sync_config.normalized_url().is_some() {
-                    if ui.add(theme::secondary_button("Sync My Profile Now")).clicked() {
-                        app.sync_active_profile_now(ctx.clone());
-                    }
-                    if app.is_admin_logged_in()
-                        && ui
-                            .add(theme::secondary_button("Push Users to Server"))
-                            .clicked()
-                    {
-                        app.push_admin_accounts_to_server(ctx.clone(), None);
-                    }
-                }
-            });
-            if let Some(ref msg) = app.last_sync_status {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            }
-        });
     });
 }

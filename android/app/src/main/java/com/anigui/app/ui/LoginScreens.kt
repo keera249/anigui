@@ -32,7 +32,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
@@ -43,7 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,7 +60,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.anigui.app.data.DEFAULT_SYNC_SERVER_URL
 import com.anigui.app.data.PublicProfile
 import com.anigui.app.state.LoginLoadingState
 import com.anigui.app.state.UiState
@@ -71,7 +68,6 @@ import com.anigui.app.state.UiState
 fun LoginGateScreen(
     ui: UiState,
     onToggleLanguage: () -> Unit,
-    onConnectServer: (String) -> Unit,
     onRefreshUsers: () -> Unit,
     onSelectProfile: (PublicProfile?) -> Unit,
     onSubmitPin: (PublicProfile, String) -> Unit
@@ -82,9 +78,6 @@ fun LoginGateScreen(
         LoginLoadingOverlay(ui.loginLoading)
         return
     }
-
-    var showSyncDrawer by remember { mutableStateOf(false) }
-    var serverInput by remember(ui.syncServerUrl) { mutableStateOf(ui.syncServerUrl) }
 
     Column(
         modifier = Modifier
@@ -111,50 +104,10 @@ fun LoginGateScreen(
                 IconButton(onClick = onToggleLanguage) {
                     Icon(Icons.Default.Language, null, tint = AniColors.TextPrimary)
                 }
-                IconButton(onClick = { showSyncDrawer = !showSyncDrawer }) {
-                    Icon(Icons.Default.Cloud, null, tint = if (showSyncDrawer) AniColors.Accent else AniColors.TextPrimary)
-                }
                 if (ui.syncServerUrl.isNotBlank()) {
                     IconButton(onClick = onRefreshUsers) {
                         Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary)
                     }
-                }
-            }
-        }
-
-        // Expandable Cloud Sync Server Setup Card
-        if (showSyncDrawer) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp)
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(10.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(s.syncServer, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                OutlinedTextField(
-                    value = serverInput,
-                    onValueChange = { serverInput = it },
-                    placeholder = { Text(DEFAULT_SYNC_SERVER_URL, color = AniColors.TextMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    colors = aniTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            onConnectServer(serverInput)
-                            showSyncDrawer = false
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
-                        modifier = Modifier.weight(1f)
-                    ) { Text(s.connect) }
-                    OutlinedButton(
-                        onClick = { showSyncDrawer = false },
-                        modifier = Modifier.weight(1f)
-                    ) { Text(s.close, color = AniColors.TextPrimary) }
                 }
             }
         }

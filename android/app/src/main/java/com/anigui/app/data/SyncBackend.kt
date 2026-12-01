@@ -122,6 +122,26 @@ object SyncBackend {
         return PublicProfile.fromJson(json.getJSONObject("profile"))
     }
 
+    class EndpointNotFoundException(message: String) : IOException(message)
+
+    fun updatePinRemote(serverUrl: String, id: String, currentPinHash: String, newPinHash: String): PublicProfile {
+        val base = baseUrl(serverUrl)
+        val payload = JSONObject().apply {
+            put("id", id)
+            put("pin_hash", currentPinHash)
+            put("new_pin_hash", newPinHash)
+        }.toString()
+        val (code, body) = HttpClient.postJson("$base/profile/pin", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        if (code == 404) {
+            throw EndpointNotFoundException("Sync server needs to be updated with /profile/pin (redeploy server/cloudflare-worker.js).")
+        }
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code != 200 || json == null || !json.optBoolean("ok", false)) {
+            throw IOException(json?.optString("error")?.ifBlank { null } ?: "Password update failed (HTTP $code)")
+        }
+        return PublicProfile.fromJson(json.getJSONObject("profile"))
+    }
+
     fun pushAdminAccounts(serverUrl: String, adminPinHash: String, accounts: List<AccountProfile>) {
         val base = baseUrl(serverUrl)
         val payload = JSONObject().apply {

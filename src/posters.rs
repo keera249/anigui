@@ -1,0 +1,1162 @@
+use crate::arabic_text::shape_for_egui;
+use crate::http::{http_get_bytes, http_post_json};
+use crate::models::{AnimeSearchResult, DiscoveryCategory, DiscoveryFeed, FranchiseEntry};
+use crate::theme;
+use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use url::Url;
+
+const ANILIST_GRAPHQL: &str = "https://graphql.anilist.co";
+
+pub fn posters_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("ani-cli").join("posters")
+}
+
+pub fn safe_anilist_image_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if parsed.scheme() == "https" && (host == "anilist.co" || host.ends_with(".anilist.co")) {
+        Some(parsed.into())
+    } else {
+        None
+    }
+}
+
+pub fn strip_html_description(raw: &str) -> String {
+    static RE_BR: OnceLock<Regex> = OnceLock::new();
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    let re_br = RE_BR.get_or_init(|| Regex::new(r"(?i)<(?:br|/?p)\s*/?>").unwrap());
+    let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]*>").unwrap());
+    let step = re_br.replace_all(raw, " ");
+    let clean = re_tags.replace_all(&step, "");
+    clean
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone)]
+pub struct AniListMetadata {
+    pub anilist_id: String,
+    pub english_title: Option<String>,
+    pub romaji_title: Option<String>,
+    pub format: Option<String>,
+    pub cover_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub score: Option<u8>,
+    pub total_episodes: Option<u32>,
+    pub season_year: Option<u32>,
+    pub genres: Vec<String>,
+    pub description: Option<String>,
+}
+
+/// Fetches AniList high-resolution posters & rich metadata in a single batch GraphQL query.
+pub fn fetch_anilist_metadata_batch(anilist_ids: &[String]) -> Vec<AniListMetadata> {
+    let numeric_ids: Vec<i64> = anilist_ids
+        .iter()
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect();
+    if numeric_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for chunk in numeric_ids.chunks(25) {
+        let query = "query ($ids: [Int]) {
+          Page(page: 1, perPage: 25) {
+            media(id_in: $ids, type: ANIME) {
+              id
+              title { english romaji }
+              coverImage { extraLarge large }
+              bannerImage
+              averageScore
+              format
+              episodes
+              seasonYear
+              genres
+              description(asHtml: false)
+            }
+          }
+        }";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": { "ids": chunk }
+        });
+        let Ok(resp) = http_post_json(ANILIST_GRAPHQL, &payload, &[], 12) else {
+            continue;
+        };
+        let Some(media) = resp
+            .pointer("/data/Page/media")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in media {
+            if let Some(meta) = parse_anilist_metadata_item(item) {
+                out.push(meta);
+            }
+        }
+    }
+    out
+}
+
+fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetadata> {
+    let id = item.get("id").and_then(|v| v.as_i64())?;
+    let cover_url = item
+        .pointer("/coverImage/extraLarge")
+        .or_else(|| item.pointer("/coverImage/large"))
+        .and_then(|v| v.as_str())
+        .and_then(safe_anilist_image_url);
+    let banner_url = item
+        .get("bannerImage")
+        .and_then(|v| v.as_str())
+        .and_then(safe_anilist_image_url);
+    let english_title = item
+        .pointer("/title/english")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let romaji_title = item
+        .pointer("/title/romaji")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let format = item
+        .get("format")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let score = item
+        .get("averageScore")
+        .and_then(|v| v.as_u64())
+        .map(|s| s.min(100) as u8);
+    let total_episodes = item
+        .get("episodes")
+        .and_then(|v| v.as_u64())
+        .map(|e| e as u32);
+    let season_year = item
+        .get("seasonYear")
+        .and_then(|v| v.as_u64())
+        .map(|y| y as u32)
+        .or_else(|| {
+            item.pointer("/startDate/year")
+                .and_then(|v| v.as_u64())
+                .map(|y| y as u32)
+        });
+    let genres = item
+        .get("genres")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let description = item
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(strip_html_description)
+        .filter(|s| !s.is_empty());
+
+    Some(AniListMetadata {
+        anilist_id: id.to_string(),
+        english_title,
+        romaji_title,
+        format,
+        cover_url,
+        banner_url,
+        score,
+        total_episodes,
+        season_year,
+        genres,
+        description,
+    })
+}
+
+fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
+    let title = meta
+        .english_title
+        .clone()
+        .or_else(|| meta.romaji_title.clone())
+        .unwrap_or_else(|| format!("AniList #{}", meta.anilist_id));
+    AnimeSearchResult {
+        anime_id: format!("{}::", meta.anilist_id),
+        anilist_id: meta.anilist_id,
+        miruro_id: String::new(),
+        mal_id: String::new(),
+        title,
+        english_title: meta.english_title,
+        romaji_title: meta.romaji_title,
+        format: meta.format,
+        cover_url: meta.cover_url,
+        banner_url: meta.banner_url,
+        score: meta.score,
+        total_episodes: meta.total_episodes,
+        season_year: meta.season_year,
+        genres: meta.genres,
+        description: meta.description,
+    }
+}
+
+const ANILIST_DISCOVERY_MEDIA_FIELDS: &str = "id
+          title { english romaji }
+          coverImage { extraLarge large }
+          bannerImage
+          averageScore
+          format
+          episodes
+          seasonYear
+          startDate { year }
+          genres
+          description(asHtml: false)";
+
+pub fn parse_discovery_category_page_response(
+    resp: &serde_json::Value,
+    page_ptr: &str,
+) -> (Vec<AnimeSearchResult>, bool) {
+    let media_ptr = format!("{page_ptr}/media");
+    let has_next_ptr = format!("{page_ptr}/pageInfo/hasNextPage");
+    let items = resp
+        .pointer(&media_ptr)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_anilist_metadata_item)
+                .map(metadata_to_search_result)
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_next_page = resp
+        .pointer(&has_next_ptr)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (items, has_next_page)
+}
+
+pub fn parse_discovery_feed_response(resp: &serde_json::Value) -> DiscoveryFeed {
+    DiscoveryFeed {
+        latest_releases: parse_discovery_category_page_response(resp, "/data/latest").0,
+        trending: parse_discovery_category_page_response(resp, "/data/trending").0,
+        top_rated: parse_discovery_category_page_response(resp, "/data/topRated").0,
+    }
+}
+
+/// Fetches Latest Releases, Trending Worldwide, and Top Rated anime in a single batched AniList query.
+pub fn fetch_anilist_discovery_feed() -> Result<DiscoveryFeed, String> {
+    let query = format!(
+        "query {{
+      latest: Page(page: 1, perPage: 16) {{
+        media(type: ANIME, status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC], isAdult: false) {{
+          {ANILIST_DISCOVERY_MEDIA_FIELDS}
+        }}
+      }}
+      trending: Page(page: 1, perPage: 16) {{
+        media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) {{
+          {ANILIST_DISCOVERY_MEDIA_FIELDS}
+        }}
+      }}
+      topRated: Page(page: 1, perPage: 16) {{
+        media(type: ANIME, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false) {{
+          {ANILIST_DISCOVERY_MEDIA_FIELDS}
+        }}
+      }}
+    }}"
+    );
+    let payload = serde_json::json!({ "query": query });
+    let resp = http_post_json(ANILIST_GRAPHQL, &payload, &[], 15).map_err(|e| e.to_string())?;
+    let feed = parse_discovery_feed_response(&resp);
+    if feed.latest_releases.is_empty() && feed.trending.is_empty() && feed.top_rated.is_empty() {
+        return Err("AniList discovery returned no entries.".to_string());
+    }
+    Ok(feed)
+}
+
+/// Fetches a full paginated slice for one discovery category ("Show All" & "Load More").
+pub fn fetch_anilist_discovery_category_page(
+    category: DiscoveryCategory,
+    page: u32,
+    per_page: u32,
+) -> Result<(Vec<AnimeSearchResult>, bool), String> {
+    let media_args = match category {
+        DiscoveryCategory::LatestReleases => {
+            "type: ANIME, status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC], isAdult: false"
+        }
+        DiscoveryCategory::Trending => {
+            "type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false"
+        }
+        DiscoveryCategory::TopRated => {
+            "type: ANIME, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false"
+        }
+    };
+    let query = format!(
+        "query ($page: Int, $perPage: Int) {{
+      Page(page: $page, perPage: $perPage) {{
+        pageInfo {{ hasNextPage }}
+        media({media_args}) {{
+          {ANILIST_DISCOVERY_MEDIA_FIELDS}
+        }}
+      }}
+    }}"
+    );
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": { "page": page.max(1), "perPage": per_page.clamp(1, 50) }
+    });
+    let resp = http_post_json(ANILIST_GRAPHQL, &payload, &[], 15).map_err(|e| e.to_string())?;
+    Ok(parse_discovery_category_page_response(&resp, "/data/Page"))
+}
+
+fn is_franchise_relation_type(rel: &str) -> bool {
+    matches!(
+        rel,
+        "PREQUEL" | "SEQUEL" | "PARENT" | "SIDE_STORY" | "SUMMARY" | "SPIN_OFF" | "ALTERNATIVE"
+    )
+}
+
+fn relation_display_label(rel: &str) -> String {
+    match rel {
+        "CURRENT" => "Current".to_string(),
+        "PREQUEL" => "Prequel".to_string(),
+        "SEQUEL" => "Sequel".to_string(),
+        "PARENT" => "Main Story".to_string(),
+        "SIDE_STORY" => "Side Story".to_string(),
+        "SUMMARY" => "Summary".to_string(),
+        "SPIN_OFF" => "Spin-Off".to_string(),
+        "ALTERNATIVE" => "Alternative".to_string(),
+        _ => "Related".to_string(),
+    }
+}
+
+pub fn parse_franchise_node(
+    node: &serde_json::Value,
+    relation_type: &str,
+) -> Option<FranchiseEntry> {
+    if let Some(t) = node.get("type").and_then(|v| v.as_str()) {
+        if t != "ANIME" {
+            return None;
+        }
+    }
+    let meta = parse_anilist_metadata_item(node)?;
+    let sy = node
+        .pointer("/startDate/year")
+        .and_then(|v| v.as_u64())
+        .map(|y| y as u32)
+        .or(meta.season_year);
+    let sm = node
+        .pointer("/startDate/month")
+        .and_then(|v| v.as_u64())
+        .map(|m| m as u32);
+    let sd = node
+        .pointer("/startDate/day")
+        .and_then(|v| v.as_u64())
+        .map(|d| d as u32);
+    let title = meta
+        .english_title
+        .clone()
+        .or_else(|| meta.romaji_title.clone())
+        .unwrap_or_else(|| format!("AniList #{}", meta.anilist_id));
+
+    Some(FranchiseEntry {
+        anilist_id: meta.anilist_id,
+        title,
+        english_title: meta.english_title,
+        romaji_title: meta.romaji_title,
+        format: meta.format,
+        relation_type: relation_display_label(relation_type),
+        season_year: sy,
+        start_date: (sy, sm, sd),
+        total_episodes: meta.total_episodes,
+        score: meta.score,
+        cover_url: meta.cover_url,
+        genres: meta.genres,
+        description: meta.description,
+    })
+}
+
+pub fn sort_franchise_chronologically(entries: &mut [FranchiseEntry]) {
+    let format_rank = |fmt: Option<&str>| -> u8 {
+        match fmt.unwrap_or("") {
+            "TV" => 0,
+            "TV_SHORT" => 1,
+            "MOVIE" => 2,
+            "OVA" => 3,
+            "ONA" => 4,
+            "SPECIAL" => 5,
+            _ => 6,
+        }
+    };
+    entries.sort_by_key(|e| {
+        let (y, m, d) = e.start_date;
+        let id_num = e.anilist_id.parse::<u64>().unwrap_or(u64::MAX);
+        (
+            y.is_none(),
+            y.unwrap_or(9999),
+            m.unwrap_or(13),
+            d.unwrap_or(32),
+            format_rank(e.format.as_deref()),
+            id_num,
+        )
+    });
+}
+
+/// Fetches related seasons, movies, OVAs, and specials for an AniList anime ID (up to 2 hops
+/// across main chain links) and sorts them strictly in chronological release-date order.
+pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
+    let Ok(numeric_id) = anilist_id.trim().parse::<i64>() else {
+        return Vec::new();
+    };
+    if numeric_id <= 0 {
+        return Vec::new();
+    }
+
+    let query_root = "query ($id: Int) {
+      Media(id: $id, type: ANIME) {
+        id
+        type
+        title { english romaji }
+        coverImage { extraLarge large }
+        averageScore
+        format
+        episodes
+        seasonYear
+        startDate { year month day }
+        genres
+        description(asHtml: false)
+        relations {
+          edges {
+            relationType
+            node {
+              id
+              type
+              title { english romaji }
+              coverImage { extraLarge large }
+              averageScore
+              format
+              episodes
+              seasonYear
+              startDate { year month day }
+              genres
+              description(asHtml: false)
+            }
+          }
+        }
+      }
+    }";
+    let Ok(resp) = http_post_json(
+        ANILIST_GRAPHQL,
+        &serde_json::json!({ "query": query_root, "variables": { "id": numeric_id } }),
+        &[],
+        12,
+    ) else {
+        return Vec::new();
+    };
+
+    let Some(root) = resp.pointer("/data/Media") else {
+        return Vec::new();
+    };
+
+    let mut map: HashMap<String, FranchiseEntry> = HashMap::new();
+    if let Some(root_entry) = parse_franchise_node(root, "CURRENT") {
+        map.insert(root_entry.anilist_id.clone(), root_entry);
+    }
+
+    let mut hop_ids: Vec<i64> = Vec::new();
+    if let Some(edges) = root.pointer("/relations/edges").and_then(|v| v.as_array()) {
+        for edge in edges {
+            let rel = edge
+                .get("relationType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !is_franchise_relation_type(rel) {
+                continue;
+            }
+            if let Some(node) = edge.get("node") {
+                if let Some(entry) = parse_franchise_node(node, rel) {
+                    if matches!(rel, "PREQUEL" | "SEQUEL" | "PARENT") {
+                        if let Ok(nid) = entry.anilist_id.parse::<i64>() {
+                            if nid != numeric_id && !hop_ids.contains(&nid) {
+                                hop_ids.push(nid);
+                            }
+                        }
+                    }
+                    map.entry(entry.anilist_id.clone()).or_insert(entry);
+                }
+            }
+        }
+    }
+
+    // Second-hop batched lookup along PREQUEL/SEQUEL/PARENT links to capture full multi-season chains
+    if !hop_ids.is_empty() {
+        hop_ids.truncate(12);
+        let query_hop = "query ($ids: [Int]) {
+          Page(page: 1, perPage: 25) {
+            media(id_in: $ids, type: ANIME) {
+              relations {
+                edges {
+                  relationType
+                  node {
+                    id
+                    type
+                    title { english romaji }
+                    coverImage { extraLarge large }
+                    averageScore
+                    format
+                    episodes
+                    seasonYear
+                    startDate { year month day }
+                    genres
+                    description(asHtml: false)
+                  }
+                }
+              }
+            }
+          }
+        }";
+        if let Ok(hop_resp) = http_post_json(
+            ANILIST_GRAPHQL,
+            &serde_json::json!({ "query": query_hop, "variables": { "ids": hop_ids } }),
+            &[],
+            12,
+        ) {
+            if let Some(media) = hop_resp
+                .pointer("/data/Page/media")
+                .and_then(|v| v.as_array())
+            {
+                for m in media {
+                    if let Some(edges) = m.pointer("/relations/edges").and_then(|v| v.as_array()) {
+                        for edge in edges {
+                            let rel = edge
+                                .get("relationType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !is_franchise_relation_type(rel) {
+                                continue;
+                            }
+                            if let Some(node) = edge.get("node") {
+                                if let Some(entry) = parse_franchise_node(node, rel) {
+                                    map.entry(entry.anilist_id.clone()).or_insert(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<FranchiseEntry> = map.into_values().collect();
+    sort_franchise_chronologically(&mut out);
+    out
+}
+
+pub fn merge_metadata_into_anime(anime: &mut AnimeSearchResult, meta: &AniListMetadata) {
+    if anime.english_title.is_none() {
+        anime.english_title = meta.english_title.clone();
+    }
+    if anime.romaji_title.is_none() {
+        anime.romaji_title = meta.romaji_title.clone();
+    }
+    if anime.format.is_none() {
+        anime.format = meta.format.clone();
+    }
+    if meta.cover_url.is_some() {
+        anime.cover_url = meta.cover_url.clone();
+    }
+    if meta.banner_url.is_some() {
+        anime.banner_url = meta.banner_url.clone();
+    }
+    if meta.score.is_some() {
+        anime.score = meta.score;
+    }
+    if meta.total_episodes.is_some() {
+        anime.total_episodes = meta.total_episodes;
+    }
+    if meta.season_year.is_some() {
+        anime.season_year = meta.season_year;
+    }
+    if !meta.genres.is_empty() {
+        anime.genres = meta.genres.clone();
+    }
+    if meta.description.is_some() {
+        anime.description = meta.description.clone();
+    }
+}
+
+pub const ONE_WEEK_SECS: u64 = 7 * 86_400;
+
+/// Returns true iff `aired_at` is known and within `[now_unix - 7 days, now_unix]`.
+pub fn is_within_one_week(aired_at: Option<u64>, now_unix: u64) -> bool {
+    let Some(ts) = aired_at else {
+        return false;
+    };
+    ts <= now_unix && now_unix - ts <= ONE_WEEK_SECS
+}
+
+/// Formats a relative release age label like `"Just aired"`, `"5h ago"`, or `"2d ago"`.
+pub fn format_release_age(aired_at: u64, now_unix: u64) -> String {
+    let diff = now_unix.saturating_sub(aired_at);
+    if diff < 3_600 {
+        "Just aired".to_string()
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+fn ymd_to_unix_end_of_day(year: i64, month: i64, day: i64) -> Option<u64> {
+    if !(1970..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + 86_399)
+}
+
+fn parse_latest_aired_from_media(
+    item: &serde_json::Value,
+    now_unix: u64,
+) -> (Option<u64>, Option<i64>) {
+    let mut latest_ts: Option<u64> = None;
+    if let Some(nodes) = item
+        .pointer("/airingSchedule/nodes")
+        .and_then(|v| v.as_array())
+    {
+        for n in nodes {
+            if let Some(at) = n.get("airingAt").and_then(|v| v.as_u64()) {
+                if at <= now_unix {
+                    latest_ts = Some(latest_ts.map_or(at, |prev| prev.max(at)));
+                }
+            }
+        }
+    }
+    let last_page = item
+        .pointer("/airingSchedule/pageInfo/lastPage")
+        .and_then(|v| v.as_i64())
+        .filter(|&p| p > 1);
+    if latest_ts.is_some() && last_page.is_none() {
+        return (latest_ts, None);
+    }
+    if last_page.is_some() {
+        return (latest_ts, last_page);
+    }
+
+    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(status, "FINISHED" | "CANCELLED") {
+        if let (Some(y), Some(m), Some(d)) = (
+            item.pointer("/endDate/year").and_then(|v| v.as_i64()),
+            item.pointer("/endDate/month").and_then(|v| v.as_i64()),
+            item.pointer("/endDate/day").and_then(|v| v.as_i64()),
+        ) {
+            return (ymd_to_unix_end_of_day(y, m, d), None);
+        }
+    }
+    (None, None)
+}
+
+/// Fetches the most recent aired episode Unix timestamp for each AniList ID.
+pub fn fetch_anilist_latest_airing_times(
+    anilist_ids: &[String],
+    now_unix: u64,
+) -> HashMap<String, u64> {
+    let numeric_ids: Vec<i64> = anilist_ids
+        .iter()
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect();
+    let mut out = HashMap::new();
+    if numeric_ids.is_empty() {
+        return out;
+    }
+
+    let mut need_last_page: Vec<(i64, i64)> = Vec::new();
+    for chunk in numeric_ids.chunks(25) {
+        let query = "query ($ids: [Int]) {
+          Page(page: 1, perPage: 25) {
+            media(id_in: $ids, type: ANIME) {
+              id
+              status
+              endDate { year month day }
+              airingSchedule(notYetAired: false, page: 1, perPage: 50) {
+                pageInfo { lastPage }
+                nodes { episode airingAt }
+              }
+            }
+          }
+        }";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": { "ids": chunk }
+        });
+        let Ok(resp) = http_post_json(ANILIST_GRAPHQL, &payload, &[], 12) else {
+            continue;
+        };
+        let Some(media) = resp
+            .pointer("/data/Page/media")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in media {
+            let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let (ts, last_page) = parse_latest_aired_from_media(item, now_unix);
+            if let Some(lp) = last_page {
+                need_last_page.push((id, lp));
+            } else if let Some(t) = ts {
+                out.insert(id.to_string(), t);
+            }
+        }
+    }
+
+    for (id, lp) in need_last_page {
+        let query = "query ($id: Int, $page: Int) {
+          Media(id: $id, type: ANIME) {
+            id
+            airingSchedule(notYetAired: false, page: $page, perPage: 50) {
+              nodes { episode airingAt }
+            }
+          }
+        }";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": { "id": id, "page": lp }
+        });
+        if let Ok(resp) = http_post_json(ANILIST_GRAPHQL, &payload, &[], 10) {
+            if let Some(nodes) = resp
+                .pointer("/data/Media/airingSchedule/nodes")
+                .and_then(|v| v.as_array())
+            {
+                let mut latest = None;
+                for n in nodes {
+                    if let Some(at) = n.get("airingAt").and_then(|v| v.as_u64()) {
+                        if at <= now_unix {
+                            latest = Some(latest.map_or(at, |prev: u64| prev.max(at)));
+                        }
+                    }
+                }
+                if let Some(t) = latest {
+                    out.insert(id.to_string(), t);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn load_or_fetch_poster_bytes(anilist_id: &str, url: Option<&str>) -> Option<Vec<u8>> {
+    let clean_id: String = anilist_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean_id.is_empty() {
+        return None;
+    }
+    let dir = posters_cache_dir();
+    let cache_path = dir.join(format!("{clean_id}.img"));
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
+    }
+
+    let safe_url = url.and_then(safe_anilist_image_url)?;
+    let bytes = http_get_bytes(&safe_url, &[], 12).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{clean_id}.img.tmp"));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &cache_path);
+    }
+    Some(bytes)
+}
+
+pub fn decode_poster_color_image(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Computes normalized UV coordinates for `object-fit: cover` inside a target rectangle
+/// (e.g. strict 2:3 poster aspect ratio), preventing stretching or distortion.
+pub fn cover_crop_uv(image_size: [usize; 2], target_size: Vec2) -> Rect {
+    let iw = image_size[0].max(1) as f32;
+    let ih = image_size[1].max(1) as f32;
+    let tw = target_size.x.max(1.0);
+    let th = target_size.y.max(1.0);
+
+    let img_aspect = iw / ih;
+    let dst_aspect = tw / th;
+
+    if (img_aspect - dst_aspect).abs() < 0.001 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    if img_aspect > dst_aspect {
+        // Source is wider than 2:3 -> crop horizontally
+        let visible_w = dst_aspect / img_aspect;
+        let pad_x = (1.0 - visible_w) * 0.5;
+        Rect::from_min_max(Pos2::new(pad_x, 0.0), Pos2::new(1.0 - pad_x, 1.0))
+    } else {
+        // Source is taller than 2:3 -> crop vertically
+        let visible_h = img_aspect / dst_aspect;
+        let pad_y = (1.0 - visible_h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, pad_y), Pos2::new(1.0, 1.0 - pad_y))
+    }
+}
+
+#[derive(Default)]
+pub struct PosterCache {
+    pub textures: HashMap<String, TextureHandle>,
+    pub inflight: HashSet<String>,
+    pub failed: HashSet<String>,
+}
+
+impl PosterCache {
+    pub fn try_load_from_disk(&mut self, ctx: &egui::Context, anilist_id: &str) -> bool {
+        if self.textures.contains_key(anilist_id) {
+            return true;
+        }
+        let clean_id: String = anilist_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if clean_id.is_empty() {
+            return false;
+        }
+        let cache_path = posters_cache_dir().join(format!("{clean_id}.img"));
+        let Ok(bytes) = std::fs::read(&cache_path) else {
+            return false;
+        };
+        let Some(cimg) = decode_poster_color_image(&bytes) else {
+            return false;
+        };
+        let handle = ctx.load_texture(
+            format!("poster_{clean_id}"),
+            cimg,
+            TextureOptions::LINEAR,
+        );
+        self.textures.insert(anilist_id.to_string(), handle);
+        true
+    }
+
+    pub fn insert_image(&mut self, ctx: &egui::Context, anilist_id: &str, image: ColorImage) {
+        self.inflight.remove(anilist_id);
+        self.failed.remove(anilist_id);
+        let handle = ctx.load_texture(
+            format!("poster_{anilist_id}"),
+            image,
+            TextureOptions::LINEAR,
+        );
+        self.textures.insert(anilist_id.to_string(), handle);
+    }
+
+    pub fn mark_failed(&mut self, anilist_id: &str) {
+        self.inflight.remove(anilist_id);
+        self.failed.insert(anilist_id.to_string());
+    }
+}
+
+/// Renders a crisp `2:3` poster card artwork (`object-cover` cropped) with fallback
+/// placeholder, subtle 1px border, and optional top-right badge. Returns the allocated `Response`.
+pub fn draw_poster_2_3(
+    ui: &mut egui::Ui,
+    textures: &HashMap<String, TextureHandle>,
+    anilist_id: &str,
+    title: &str,
+    width: f32,
+    top_right_badge: Option<&str>,
+    sense: egui::Sense,
+) -> egui::Response {
+    let height = (width * 1.5).round();
+    let size = Vec2::new(width, height);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(6);
+
+    if let Some(tex) = textures.get(anilist_id) {
+        let uv = cover_crop_uv(tex.size(), size);
+        painter.image(tex.id(), rect, uv, Color32::WHITE);
+    } else {
+        // Fallback placeholder with strict 2:3 framing
+        painter.rect_filled(rect, radius, theme::BG_ELEVATED);
+        // Subtle top crimson bar accent on fallback
+        let bar_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0));
+        painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::ACCENT);
+
+        let initials: String = title
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(3)
+            .collect::<String>()
+            .to_uppercase();
+        if !initials.is_empty() && width >= 60.0 {
+            painter.text(
+                Pos2::new(rect.center().x, rect.center().y - (height * 0.08)),
+                egui::Align2::CENTER_CENTER,
+                initials,
+                egui::FontId::proportional((width * 0.20).clamp(12.0, 26.0)),
+                theme::TEXT_MUTED,
+            );
+        }
+        if width >= 88.0 {
+            let clipped: String = title.chars().take(28).collect();
+            painter.text(
+                Pos2::new(rect.center().x, rect.bottom() - 20.0),
+                egui::Align2::CENTER_CENTER,
+                shape_for_egui(&clipped),
+                egui::FontId::proportional(11.0),
+                theme::TEXT_SECONDARY,
+            );
+        }
+    }
+
+    if let Some(badge) = top_right_badge {
+        if width >= 72.0 && !badge.is_empty() {
+            let galley = painter.layout_no_wrap(
+                badge.to_string(),
+                egui::FontId::proportional(10.5),
+                Color32::WHITE,
+            );
+            let pad = Vec2::new(6.0, 2.5);
+            let badge_size = galley.size() + pad * 2.0;
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - badge_size.x - 6.0, rect.top() + 6.0),
+                badge_size,
+            );
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(11, 13, 18, 220),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(badge_rect.min + pad, galley, Color32::WHITE);
+        }
+    }
+
+    let border_stroke = if response.hovered() && sense.interactive() {
+        Stroke::new(1.5, theme::ACCENT)
+    } else {
+        Stroke::new(1.0, theme::BORDER_SUBTLE)
+    };
+    painter.rect_stroke(rect, radius, border_stroke, egui::StrokeKind::Inside);
+
+    if response.hovered() && sense.interactive() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let _ = RichText::new("");
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_object_cover_uv_crop_without_distortion() {
+        // Exact 2:3 image -> full UV
+        let exact = cover_crop_uv([400, 600], Vec2::new(120.0, 180.0));
+        assert!((exact.min.x - 0.0).abs() < 0.01);
+        assert!((exact.max.x - 1.0).abs() < 0.01);
+        assert!((exact.min.y - 0.0).abs() < 0.01);
+        assert!((exact.max.y - 1.0).abs() < 0.01);
+
+        // Wide 1:1 square image in 2:3 box -> crops left/right symmetrically
+        let wide = cover_crop_uv([600, 600], Vec2::new(120.0, 180.0));
+        assert!(wide.min.x > 0.15 && wide.max.x < 0.85);
+        assert!((wide.min.y - 0.0).abs() < 0.001);
+        assert!((wide.max.y - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn allows_only_https_anilist_poster_urls() {
+        assert!(safe_anilist_image_url("https://s4.anilist.co/file/cover.jpg").is_some());
+        assert!(safe_anilist_image_url("http://s4.anilist.co/file/cover.jpg").is_none());
+        assert!(safe_anilist_image_url("https://evil.example/cover.jpg").is_none());
+    }
+
+    #[test]
+    fn filters_latest_episodes_to_at_most_one_week_old() {
+        let now = 1_795_800_000_u64;
+        assert!(is_within_one_week(Some(now - 3_600), now));
+        assert!(is_within_one_week(Some(now - ONE_WEEK_SECS), now));
+        assert!(!is_within_one_week(Some(now - ONE_WEEK_SECS - 1), now));
+        assert!(!is_within_one_week(None, now));
+
+        let finished_old = serde_json::json!({
+            "status": "FINISHED",
+            "endDate": { "year": 2023, "month": 10, "day": 1 },
+            "airingSchedule": { "pageInfo": { "lastPage": 1 }, "nodes": [] }
+        });
+        let (ts_old, lp_old) = parse_latest_aired_from_media(&finished_old, now);
+        assert!(lp_old.is_none());
+        assert!(!is_within_one_week(ts_old, now));
+
+        let recent_show = serde_json::json!({
+            "status": "RELEASING",
+            "endDate": { "year": null, "month": null, "day": null },
+            "airingSchedule": {
+                "pageInfo": { "lastPage": 1 },
+                "nodes": [
+                    { "episode": 1, "airingAt": now - 10 * 86_400 },
+                    { "episode": 2, "airingAt": now - 2 * 86_400 }
+                ]
+            }
+        });
+        let (ts_recent, lp_recent) = parse_latest_aired_from_media(&recent_show, now);
+        assert!(lp_recent.is_none());
+        assert_eq!(ts_recent, Some(now - 2 * 86_400));
+        assert!(is_within_one_week(ts_recent, now));
+    }
+
+    #[test]
+    fn sorts_franchise_entries_chronologically_with_movies_between_seasons() {
+        let mut entries = vec![
+            parse_franchise_node(
+                &serde_json::json!({
+                    "id": 300,
+                    "type": "ANIME",
+                    "format": "TV",
+                    "title": { "english": "Show Season 3" },
+                    "episodes": 12,
+                    "seasonYear": 2024,
+                    "startDate": { "year": 2024, "month": 1, "day": 10 }
+                }),
+                "SEQUEL",
+            )
+            .unwrap(),
+            parse_franchise_node(
+                &serde_json::json!({
+                    "id": 250,
+                    "type": "ANIME",
+                    "format": "MOVIE",
+                    "title": { "english": "Show Movie" },
+                    "episodes": 1,
+                    "seasonYear": 2022,
+                    "startDate": { "year": 2022, "month": 11, "day": 5 }
+                }),
+                "SIDE_STORY",
+            )
+            .unwrap(),
+            parse_franchise_node(
+                &serde_json::json!({
+                    "id": 100,
+                    "type": "ANIME",
+                    "format": "TV",
+                    "title": { "english": "Show Season 1" },
+                    "episodes": 24,
+                    "seasonYear": 2020,
+                    "startDate": { "year": 2020, "month": 4, "day": 1 }
+                }),
+                "PREQUEL",
+            )
+            .unwrap(),
+            parse_franchise_node(
+                &serde_json::json!({
+                    "id": 200,
+                    "type": "ANIME",
+                    "format": "TV",
+                    "title": { "english": "Show Season 2" },
+                    "episodes": 12,
+                    "seasonYear": 2022,
+                    "startDate": { "year": 2022, "month": 4, "day": 3 }
+                }),
+                "CURRENT",
+            )
+            .unwrap(),
+            // Non-anime node (e.g., MANGA) must be ignored
+        ];
+        assert!(
+            parse_franchise_node(
+                &serde_json::json!({
+                    "id": 999,
+                    "type": "MANGA",
+                    "title": { "english": "Original Manga" }
+                }),
+                "ADAPTATION"
+            )
+            .is_none()
+        );
+
+        sort_franchise_chronologically(&mut entries);
+        let ordered_titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            ordered_titles,
+            vec![
+                "Show Season 1",
+                "Show Season 2",
+                "Show Movie",
+                "Show Season 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_discovery_feed_three_sections() {
+        let payload = serde_json::json!({
+            "data": {
+                "latest": { "media": [{ "id": 1, "title": { "english": "Airing Show" }, "format": "TV", "averageScore": 82, "episodes": 12, "seasonYear": 2026 }] },
+                "trending": { "media": [{ "id": 2, "title": { "romaji": "Trending Show" }, "format": "TV", "averageScore": 88, "episodes": 24, "seasonYear": 2026 }] },
+                "topRated": { "media": [{ "id": 3, "title": { "english": "Classic Movie" }, "format": "MOVIE", "averageScore": 92, "episodes": 1, "seasonYear": 2016 }] }
+            }
+        });
+        let feed = parse_discovery_feed_response(&payload);
+        assert_eq!(feed.latest_releases.len(), 1);
+        assert_eq!(feed.latest_releases[0].title, "Airing Show");
+        assert_eq!(feed.trending.len(), 1);
+        assert_eq!(feed.trending[0].title, "Trending Show");
+        assert_eq!(feed.top_rated.len(), 1);
+        assert_eq!(feed.top_rated[0].format.as_deref(), Some("MOVIE"));
+    }
+
+    #[test]
+    fn parses_discovery_category_page_with_pagination() {
+        let payload = serde_json::json!({
+            "data": {
+                "Page": {
+                    "pageInfo": { "hasNextPage": true },
+                    "media": [
+                        { "id": 10, "title": { "english": "Show 10" }, "format": "TV", "averageScore": 85 },
+                        { "id": 20, "title": { "romaji": "Show 20" }, "format": "OVA", "episodes": 4 }
+                    ]
+                }
+            }
+        });
+        let (items, has_next) = parse_discovery_category_page_response(&payload, "/data/Page");
+        assert!(has_next);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Show 10");
+        assert_eq!(items[1].anilist_id, "20");
+    }
+}

@@ -1,0 +1,279 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod accounts;
+mod arabic_text;
+mod downloads;
+mod history;
+mod http;
+mod i18n;
+mod library;
+mod miruro;
+mod models;
+mod mpv_config;
+mod player;
+mod posters;
+mod subtitles;
+mod theme;
+mod ui;
+mod views;
+
+use crate::history::{clear_all_history, update_history};
+use crate::miruro::{
+    extract_mal_id, fetch_next_episode_countdown, miruro_media, select_quality_index,
+};
+use crate::models::{AppSettings, PlayerKind, VERSION_NUMBER, WatchMode};
+use crate::mpv_config::ensure_managed_mpv_config;
+use crate::player::fetch_aniskip_raw_json;
+use crate::subtitles::{
+    SubtitleProviderKeys, fetch_external_sub_ar, resolve_episode_subtitle_with_candidates,
+    translate_subtitle_file,
+};
+use crate::ui::{AniGuiApp, StartupOptions, apply_saved_gui_settings};
+use clap::Parser;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ani-gui",
+    disable_version_flag = true,
+    about = "Native Rust Linux Desktop GUI copy of edited ani-cli + ani-sub-ar"
+)]
+struct CliArgs {
+    /// Continue watching from history
+    #[arg(short = 'c', long = "continue")]
+    continue_watching: bool,
+
+    /// Download the video instead of playing it
+    #[arg(short = 'd', long = "download")]
+    download: bool,
+
+    /// Delete history and mpv resume states
+    #[arg(short = 'D', long = "delete")]
+    delete_history: bool,
+
+    /// Show system journal logs for ani-cli
+    #[arg(short = 'l', long = "logview")]
+    logview: bool,
+
+    /// Use Syncplay to watch with friends
+    #[arg(short = 's', long = "syncplay")]
+    syncplay: bool,
+
+    /// Select nth search entry automatically
+    #[arg(short = 'S', long = "select-nth")]
+    select_nth: Option<usize>,
+
+    /// Specify the video quality (best, 1080p, 720p, 480p, worst)
+    #[arg(short = 'q', long = "quality")]
+    quality: Option<String>,
+
+    /// Use VLC to play the video
+    #[arg(short = 'v', long = "vlc")]
+    vlc: bool,
+
+    /// Show the version and exit
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+
+    /// Specify episode or range to watch (e.g. 2, 5-6, -1)
+    #[arg(short = 'e', long = "episode", visible_short_alias = 'r', visible_alias = "range")]
+    episode: Option<String>,
+
+    /// Play dubbed version
+    #[arg(long = "dub")]
+    dub: bool,
+
+    /// Use ani-skip to skip the intro of the episode (mpv only)
+    #[arg(long = "skip")]
+    skip: bool,
+
+    /// Don't detach the player
+    #[arg(long = "no-detach")]
+    no_detach: bool,
+
+    /// Exit after playback finishes
+    #[arg(long = "exit-after-play")]
+    exit_after_play: bool,
+
+    /// Display a countdown to the next episode (CLI mode)
+    #[arg(short = 'N', long = "nextep-countdown")]
+    nextep_countdown: bool,
+
+    /// Built-in ani-sub-ar compatible subtitle translation (`--translate-sub <IN> <OUT>`)
+    #[arg(long = "translate-sub", num_args = 2, value_names = ["INPUT_SUB", "OUTPUT_SUB"])]
+    translate_sub: Option<Vec<PathBuf>>,
+
+    /// Built-in ani-sub-ar compatible external Arabic fetch (`--fetch-sub <TITLE> <EP> <CACHE_DIR>`)
+    #[arg(long = "fetch-sub", num_args = 3, value_names = ["TITLE", "EPISODE", "CACHE_DIR"])]
+    fetch_sub: Option<Vec<String>>,
+
+    /// Resolve stream + synced subtitle for in-player mpv episode switching (`--resolve-episode <ANIME_ID> <TITLE> <EP> <QUALITY> <MODE>`)
+    #[arg(long = "resolve-episode", num_args = 5, allow_hyphen_values = true, value_names = ["ANIME_ID", "TITLE", "EPISODE", "QUALITY", "MODE"])]
+    resolve_episode: Option<Vec<String>>,
+
+    /// Fetch AniSkip v2 JSON for in-player mpv skip buttons (`--aniskip <MAL_ID> <EPISODE>`)
+    #[arg(long = "aniskip", num_args = 2, value_names = ["MAL_ID", "EPISODE"])]
+    aniskip: Option<Vec<String>>,
+
+    /// Optional anime search query
+    #[arg(trailing_var_arg = true)]
+    query: Vec<String>,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = CliArgs::parse();
+
+    if args.version {
+        println!("{VERSION_NUMBER}");
+        return Ok(());
+    }
+
+    if let Some(aniskip_args) = args.aniskip {
+        let json = fetch_aniskip_raw_json(&aniskip_args[0], &aniskip_args[1])?;
+        print!("{json}");
+        return Ok(());
+    }
+
+    if args.delete_history {
+        clear_all_history()?;
+        return Ok(());
+    }
+
+    if args.logview {
+        let status = Command::new("journalctl")
+            .args(["-t", "ani-cli"])
+            .status()?;
+        std::process::exit(status.code().unwrap_or(0));
+    }
+
+    let mut settings = AppSettings::default();
+    apply_saved_gui_settings(&mut settings);
+    if args.vlc {
+        settings.player = PlayerKind::Vlc;
+    }
+    if args.syncplay {
+        settings.player = PlayerKind::Syncplay;
+    }
+    if args.download {
+        settings.player = PlayerKind::Download;
+    }
+    if let Some(q) = args.quality {
+        settings.quality = q;
+    }
+    if args.dub {
+        settings.mode = WatchMode::Dub;
+    }
+    if args.skip {
+        settings.skip_intro = true;
+    }
+    if args.no_detach || args.exit_after_play {
+        settings.no_detach = true;
+    }
+    if args.exit_after_play {
+        settings.exit_after_play = true;
+    }
+
+    if let Some(r_args) = args.resolve_episode {
+        let anime_id = &r_args[0];
+        let anime_title = &r_args[1];
+        let ep_no = &r_args[2];
+        let quality = &r_args[3];
+        let mode = if r_args[4].eq_ignore_ascii_case("dub") {
+            WatchMode::Dub
+        } else {
+            WatchMode::Sub
+        };
+        let candidates = miruro_media(anime_id, ep_no, mode, &settings.miruro_base)?;
+        let idx = select_quality_index(&candidates, quality)
+            .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
+        let chosen = &candidates[idx];
+        let sub = resolve_episode_subtitle_with_candidates(
+            anime_title,
+            ep_no,
+            mode,
+            idx,
+            &candidates,
+            &settings,
+        );
+        let _ = update_history(anime_id, ep_no, anime_title);
+        println!("video_link={}", chosen.video_url);
+        println!("audio_link={}", chosen.audio_url);
+        println!("sub_link={}", sub.as_player_arg().unwrap_or_default());
+        println!("refr={}", chosen.referer);
+        println!("origin={}", chosen.origin);
+        println!("hls={}", u8::from(chosen.is_hls));
+        println!("mal_id={}", extract_mal_id(anime_id));
+        println!("skip_times={}", chosen.skip_times);
+        return Ok(());
+    }
+
+    if let Some(paths) = args.translate_sub {
+        translate_subtitle_file(&paths[0], &paths[1], "ar")?;
+        print!("{}", paths[1].display());
+        return Ok(());
+    }
+
+    if let Some(fetch_args) = args.fetch_sub {
+        let keys = SubtitleProviderKeys::load_merged(&settings);
+        let cache_dir = PathBuf::from(&fetch_args[2]);
+        if let Some((saved, provider)) =
+            fetch_external_sub_ar(&fetch_args[0], &fetch_args[1], &cache_dir, &keys)?
+        {
+            eprintln!("Arabic subtitles loaded from {provider}");
+            print!("{}", saved.display());
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
+    let joined_query = args.query.join(" ").trim().to_string();
+    if args.nextep_countdown {
+        if joined_query.is_empty() {
+            anyhow::bail!("Provide an anime query with -N / --nextep-countdown");
+        }
+        let items = fetch_next_episode_countdown(&joined_query)?;
+        for item in items {
+            println!("Eng: {}", item.english_title);
+            println!("Jpn: {}", item.romaji_title);
+            println!("Status: {}", item.status);
+            if item.status != "Finished" {
+                match (&item.next_sub_ep, &item.next_sub_countdown) {
+                    (Some(ep), Some(cd)) => println!("Next Sub: Episode {ep} in {cd}"),
+                    _ => println!("Next Sub: N/A"),
+                }
+                match (&item.next_dub_ep, &item.next_dub_countdown) {
+                    (Some(ep), Some(cd)) => println!("Next Dub: Episode {ep} in {cd}"),
+                    _ => println!("Next Dub: N/A"),
+                }
+            }
+            println!();
+        }
+        return Ok(());
+    }
+
+    let _ = ensure_managed_mpv_config();
+
+    let startup = StartupOptions {
+        initial_query: (!joined_query.is_empty()).then_some(joined_query),
+        initial_episode: args.episode,
+        open_continue_tab: args.continue_watching,
+        select_nth: args.select_nth,
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Ani-GUI")
+            .with_app_id("ani-gui")
+            .with_inner_size([1180.0, 740.0])
+            .with_min_inner_size([480.0, 420.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Ani-GUI",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(AniGuiApp::new(cc, settings, startup)))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+}

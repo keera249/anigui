@@ -1,0 +1,4708 @@
+use crate::accounts::{
+    ADMIN_USER_ID, AccountProfile, AccountsStore, PROFILE_SYNC_SCHEMA_V2, ProfileSyncBundle,
+    PublicProfile, SyncConfig, SyncOutcome, apply_merged_bundle, bundles_semantically_equal,
+    collect_local_bundle, encode_custom_avatar_from_bytes, encode_custom_avatar_from_path,
+    fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
+    migrate_legacy_keera_state_if_needed, pick_avatar_image_file, push_admin_accounts,
+    push_user_avatar, remote_login_and_fetch_state, set_active_profile_id,
+    sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
+};
+use crate::arabic_text::{install_fonts, shape_for_egui};
+use crate::downloads::{
+    SavedDownload, active_staging_root, cleanup_staging_dir, find_saved_episode,
+    load_and_scan_saved_downloads, remove_saved_download, sanitize_filename, upsert_saved_download,
+};
+use crate::history::{
+    HiddenCwEntry, hide_all_cw_entries, hide_cw_entry, hist_file_path, is_entry_hidden_from_cw,
+    load_cw_hidden, load_history, next_episode_after, prev_episode_before,
+    resolve_episode_selection, resume_dir, should_auto_hide_finished_entry, state_home_dir,
+    unix_now,
+};
+use crate::i18n::{AppLanguage, icon_label, ltr_iso, t, t_raw, ui_text};
+use crate::library::{LIST_WATCHING, LibraryState};
+use crate::miruro::{
+    available_quality_labels, extract_anilist_id, fetch_next_episode_countdown, miruro_episodes,
+    miruro_media, miruro_search, select_closest_quality_index, select_quality_index,
+};
+use crate::models::{
+    AnimeSearchResult, AppSettings, DiscoveryCategory, DiscoveryFeed, FranchiseEntry,
+    HistoryEntry, LatestEpisodeAlert, NextEpisodeCountdown, PlaybackSession, PlayerKind,
+    ResolvedSubtitle, StreamCandidate,
+};
+use crate::player::{
+    DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
+    build_local_playback_candidate_and_sub, download_episode_with_progress,
+    effective_offline_player, is_mpv_ipc_alive, launch_playback, send_mpv_sub_delay_delta,
+    send_mpv_sub_delay_reset,
+};
+use crate::posters::{
+    AniListMetadata, PosterCache, decode_poster_color_image, draw_poster_2_3,
+    fetch_anilist_discovery_category_page, fetch_anilist_discovery_feed, fetch_anilist_franchise,
+    fetch_anilist_latest_airing_times, fetch_anilist_metadata_batch, is_within_one_week,
+    load_or_fetch_poster_bytes, merge_metadata_into_anime,
+};
+use crate::subtitles::{
+    resolve_cached_or_native_subtitle_fast, resolve_episode_subtitle_with_candidates,
+    shift_subtitle_file, translate_subtitle_file,
+};
+use crate::theme;
+use crate::views;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, RichText, Sense, Stroke, Vec2};
+use egui_phosphor::regular as icons;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+fn download_slot_semaphore() -> &'static Arc<(Mutex<usize>, Condvar)> {
+    static SEM: OnceLock<Arc<(Mutex<usize>, Condvar)>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new((Mutex::new(0), Condvar::new())))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Home,
+    Search,
+    Details,
+    Lists,
+    Collections,
+    NowPlaying,
+    Downloads,
+    Schedule,
+    Users,
+    Settings,
+}
+
+#[derive(Clone)]
+pub struct DownloadItem {
+    pub id: u64,
+    pub anime: AnimeSearchResult,
+    pub title: String,
+    pub episode: String,
+    pub quality: String,
+    pub chosen_candidate: Option<StreamCandidate>,
+    pub control: Arc<DownloadControl>,
+    pub status: DownloadStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadQualityPrompt {
+    pub anime: AnimeSearchResult,
+    pub episodes: Vec<String>,
+    pub probing: bool,
+    pub probe_error: Option<String>,
+    pub probe_candidates: Vec<StreamCandidate>,
+    pub available_qualities: Vec<String>,
+    pub selected_quality: String,
+    pub selected_candidate_idx: Option<usize>,
+}
+
+enum WorkerEvent {
+    SearchResults {
+        query: String,
+        results: Result<Vec<AnimeSearchResult>, String>,
+    },
+    AutocompleteResults {
+        query: String,
+        results: Vec<AnimeSearchResult>,
+    },
+    EpisodesLoaded {
+        anime: AnimeSearchResult,
+        episodes: Result<Vec<String>, String>,
+        open_details: bool,
+    },
+    PlaybackPrepared {
+        result: Result<(PlaybackSession, bool), String>,
+    },
+    LateSubtitleAttached {
+        anime_id: String,
+        episode: String,
+        subtitle: ResolvedSubtitle,
+    },
+    RangeCompleted {
+        summary: Result<String, String>,
+    },
+    DownloadQualitiesProbed {
+        anime_id: String,
+        first_episode: String,
+        result: Result<Vec<StreamCandidate>, String>,
+    },
+    DownloadStarted {
+        id: u64,
+    },
+    DownloadFinished {
+        id: u64,
+        result: Result<DownloadArtifact, DownloadFailure>,
+    },
+    CountdownLoaded {
+        results: Result<Vec<NextEpisodeCountdown>, String>,
+    },
+    SubFileTranslated {
+        result: Result<PathBuf, String>,
+    },
+    MetadataBatchLoaded {
+        items: Vec<AniListMetadata>,
+    },
+    PosterDecoded {
+        anilist_id: String,
+        image: Option<ColorImage>,
+    },
+    WatchingAlertsLoaded {
+        alerts: Vec<LatestEpisodeAlert>,
+    },
+    DiscoveryLoaded {
+        feed: Result<DiscoveryFeed, String>,
+    },
+    DiscoveryCategoryPageLoaded {
+        category: DiscoveryCategory,
+        page: u32,
+        result: Result<(Vec<AnimeSearchResult>, bool), String>,
+    },
+    FranchiseLoaded {
+        root_anilist_id: String,
+        entries: Vec<FranchiseEntry>,
+    },
+    HistoryEpisodesChecked {
+        anilist_id: String,
+        anime: Option<AnimeSearchResult>,
+        episodes: Result<Vec<String>, String>,
+    },
+    RemoteProfilesFetched {
+        result: Result<Vec<PublicProfile>, String>,
+    },
+    LoginCompleted {
+        profile_id: String,
+        pin_hash: String,
+        result: Result<(PublicProfile, Option<ProfileSyncBundle>), String>,
+    },
+    ProfileSynced {
+        profile_id: String,
+        result: Result<SyncOutcome, String>,
+    },
+    AdminAccountsPushed {
+        new_admin_pin_hash: Option<String>,
+        result: Result<(), String>,
+    },
+    SyncUrlTested {
+        url: String,
+        result: Result<(), String>,
+    },
+    UserAvatarPushed {
+        profile_id: String,
+        result: Result<PublicProfile, String>,
+    },
+}
+
+pub struct StartupOptions {
+    pub initial_query: Option<String>,
+    pub initial_episode: Option<String>,
+    pub open_continue_tab: bool,
+    pub select_nth: Option<usize>,
+}
+
+pub struct AniGuiApp {
+    pub tab: NavTab,
+    pub settings: AppSettings,
+    pub library: LibraryState,
+    pub posters: PosterCache,
+
+    tx: Sender<WorkerEvent>,
+    rx: Receiver<WorkerEvent>,
+    pub busy_message: Option<String>,
+    pub status_banner: Option<(String, bool)>,
+    metadata_requested_ids: HashSet<String>,
+
+    // Home / History / Watching Feed
+    pub history: Vec<HistoryEntry>,
+    pub cw_hidden: HashMap<String, HiddenCwEntry>,
+    pub episode_lists_cache: HashMap<String, Vec<String>>,
+    history_ep_check_inflight: HashSet<String>,
+    history_ep_checked_failed: HashSet<String>,
+    last_history_poll: Instant,
+    last_history_sig: (Option<SystemTime>, Option<SystemTime>),
+    was_window_focused: bool,
+    pub watching_alerts: Vec<LatestEpisodeAlert>,
+    pub watching_feed_loading: bool,
+    pub pending_remove_history: Option<(String, String)>,
+
+    // Search & Autocomplete & Discovery
+    pub search_query: String,
+    pub search_input_error: bool,
+    pub search_results: Vec<AnimeSearchResult>,
+    pub autocomplete_open: bool,
+    pub autocomplete_results: Vec<AnimeSearchResult>,
+    last_autocomplete_edit: Option<(String, Instant)>,
+    last_autocomplete_sent: String,
+    search_box_rect: Option<egui::Rect>,
+    pub discovery_feed: Option<DiscoveryFeed>,
+    pub discovery_loading: bool,
+    pub discovery_error: Option<String>,
+    pub discovery_expanded_category: Option<DiscoveryCategory>,
+    pub discovery_category_pages: HashMap<DiscoveryCategory, u32>,
+    pub discovery_category_has_more: HashMap<DiscoveryCategory, bool>,
+    pub discovery_category_loading: Option<DiscoveryCategory>,
+    pub discovery_category_error: Option<String>,
+
+    // Details & Episodes & Franchise
+    pub selected_anime: Option<AnimeSearchResult>,
+    pub episodes: Vec<String>,
+    pub episode_filter: String,
+    pub range_spec: String,
+    pending_auto_episode: Option<String>,
+    pending_select_nth: Option<usize>,
+    pub franchise_cache: HashMap<String, Vec<FranchiseEntry>>,
+    pub franchise_loading_id: Option<String>,
+
+    // Lists & Collections UI inputs
+    pub selected_status_list_id: String,
+    pub new_list_name: String,
+    pub rename_list_input: String,
+    pub selected_collection_id: String,
+    pub new_collection_name: String,
+    pub rename_collection_input: String,
+
+    // Now Playing / Downloads / Countdown / Manual Sub
+    pub active_session: Option<PlaybackSession>,
+    pub show_sources_drawer: bool,
+    pub show_debug_inspector: bool,
+    pub downloads: Vec<DownloadItem>,
+    pub saved_downloads: Vec<SavedDownload>,
+    pub next_download_id: u64,
+    pub download_prompt: Option<DownloadQualityPrompt>,
+    pub countdown_query: String,
+    pub countdowns: Vec<NextEpisodeCountdown>,
+    pub manual_sub_in: String,
+    pub manual_sub_out: String,
+
+    // Multi-User Profiles, 4-Digit PIN Login & Cloud Sync
+    pub accounts: AccountsStore,
+    pub sync_config: SyncConfig,
+    pub logged_in_user: Option<AccountProfile>,
+    pub logged_in_pin_hash: Option<String>,
+    pub login_selected_user_id: Option<String>,
+    pub login_pin_input: String,
+    pub login_error: Option<String>,
+    pub login_focus_pin: bool,
+    pub login_show_server_setup: bool,
+    pub login_loading_profile: Option<AccountProfile>,
+    pub login_loading_started_at: Option<Instant>,
+    pub login_loading_ready_at: Option<Instant>,
+    pub pending_login_success: Option<(AccountProfile, String, bool)>,
+    pub sync_url_input: String,
+    pub sync_in_flight: bool,
+    pub sync_pending_again: bool,
+    pub last_cloud_sync_at: Option<Instant>,
+    pub pending_sync_debounce_at: Option<Instant>,
+    pub last_sync_status: Option<String>,
+    pub admin_new_user_name: String,
+    pub admin_new_user_pin: String,
+    pub admin_new_user_avatar: Option<String>,
+    pub admin_edit_names: HashMap<String, String>,
+    pub admin_edit_pins: HashMap<String, String>,
+    pub admin_avatar_target_id: Option<String>,
+    pub admin_confirm_delete_id: Option<String>,
+    pub admin_search_filter: String,
+    pub avatar_textures: HashMap<String, egui::TextureHandle>,
+    pending_startup_query: Option<String>,
+    egui_ctx_cache: egui::Context,
+}
+
+impl AniGuiApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        mut settings: AppSettings,
+        startup: StartupOptions,
+    ) -> Self {
+        install_fonts(&cc.egui_ctx);
+        theme::apply_cinematic_theme(&cc.egui_ctx);
+
+        apply_saved_gui_settings(&mut settings);
+        set_active_profile_id(None);
+
+        let accounts = AccountsStore::load();
+        let _ = accounts.save();
+        let sync_config = SyncConfig::load();
+        let sync_url_input = sync_config.server_url.clone();
+
+        let history = Vec::new();
+        let cw_hidden = HashMap::new();
+        let last_history_sig = (None, None);
+        let library = LibraryState::default();
+        let saved_downloads =
+            load_and_scan_saved_downloads(Path::new(&settings.download_dir), &library.catalog);
+        let default_list_id = library
+            .status_lists
+            .first()
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| LIST_WATCHING.to_string());
+        let default_col_id = library
+            .collections
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let (tx, rx) = unbounded();
+
+        let default_tab = if startup.initial_query.is_some() {
+            NavTab::Search
+        } else {
+            let _ = startup.open_continue_tab;
+            NavTab::Home
+        };
+
+        let mut app = Self {
+            tab: default_tab,
+            settings,
+            library,
+            posters: PosterCache::default(),
+            tx,
+            rx,
+            busy_message: None,
+            status_banner: None,
+            metadata_requested_ids: HashSet::new(),
+            history,
+            cw_hidden,
+            episode_lists_cache: HashMap::new(),
+            history_ep_check_inflight: HashSet::new(),
+            history_ep_checked_failed: HashSet::new(),
+            last_history_poll: Instant::now(),
+            last_history_sig,
+            was_window_focused: true,
+            watching_alerts: Vec::new(),
+            watching_feed_loading: false,
+            pending_remove_history: None,
+            search_query: startup.initial_query.clone().unwrap_or_default(),
+            search_input_error: false,
+            search_results: Vec::new(),
+            autocomplete_open: false,
+            autocomplete_results: Vec::new(),
+            last_autocomplete_edit: None,
+            last_autocomplete_sent: String::new(),
+            search_box_rect: None,
+            discovery_feed: None,
+            discovery_loading: false,
+            discovery_error: None,
+            discovery_expanded_category: None,
+            discovery_category_pages: HashMap::new(),
+            discovery_category_has_more: HashMap::new(),
+            discovery_category_loading: None,
+            discovery_category_error: None,
+            selected_anime: None,
+            episodes: Vec::new(),
+            episode_filter: String::new(),
+            range_spec: startup.initial_episode.clone().unwrap_or_default(),
+            pending_auto_episode: startup.initial_episode,
+            pending_select_nth: startup.select_nth,
+            franchise_cache: HashMap::new(),
+            franchise_loading_id: None,
+            selected_status_list_id: default_list_id,
+            new_list_name: String::new(),
+            rename_list_input: String::new(),
+            selected_collection_id: default_col_id,
+            new_collection_name: String::new(),
+            rename_collection_input: String::new(),
+            active_session: None,
+            show_sources_drawer: false,
+            show_debug_inspector: false,
+            downloads: Vec::new(),
+            saved_downloads,
+            next_download_id: 1,
+            download_prompt: None,
+            countdown_query: String::new(),
+            countdowns: Vec::new(),
+            manual_sub_in: String::new(),
+            manual_sub_out: String::new(),
+            accounts,
+            sync_config,
+            logged_in_user: None,
+            logged_in_pin_hash: None,
+            login_selected_user_id: None,
+            login_pin_input: String::new(),
+            login_error: None,
+            login_focus_pin: false,
+            login_show_server_setup: false,
+            login_loading_profile: None,
+            login_loading_started_at: None,
+            login_loading_ready_at: None,
+            pending_login_success: None,
+            sync_url_input,
+            sync_in_flight: false,
+            sync_pending_again: false,
+            last_cloud_sync_at: None,
+            pending_sync_debounce_at: None,
+            last_sync_status: None,
+            admin_new_user_name: String::new(),
+            admin_new_user_pin: String::new(),
+            admin_new_user_avatar: None,
+            admin_edit_names: HashMap::new(),
+            admin_edit_pins: HashMap::new(),
+            admin_avatar_target_id: None,
+            admin_confirm_delete_id: None,
+            admin_search_filter: String::new(),
+            avatar_textures: HashMap::new(),
+            pending_startup_query: startup.initial_query,
+            egui_ctx_cache: cc.egui_ctx.clone(),
+        };
+
+        if app.sync_config.normalized_url().is_some() {
+            app.refresh_remote_profiles_async(cc.egui_ctx.clone());
+        }
+
+        app
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_banner = Some((msg.into(), is_error));
+    }
+
+    pub fn lang(&self) -> AppLanguage {
+        self.settings.language
+    }
+
+    pub fn is_rtl(&self) -> bool {
+        self.settings.language.is_rtl()
+    }
+
+    pub fn tr(&self, key: &str) -> String {
+        t(self.settings.language, key)
+    }
+
+    pub fn txt(&self, text: &str) -> String {
+        ui_text(self.settings.language, text)
+    }
+
+    pub fn toggle_language(&mut self) {
+        self.settings.language = self.settings.language.toggle();
+        let _ = save_gui_settings_file(&self.settings);
+    }
+
+    pub fn is_admin_logged_in(&self) -> bool {
+        self.logged_in_user.as_ref().is_some_and(|u| u.is_admin)
+    }
+
+    pub fn save_library_and_sync(&mut self) {
+        let _ = self.library.save();
+        self.mark_profile_dirty_and_sync();
+    }
+
+    pub fn mark_profile_dirty_and_sync(&mut self) {
+        let Some(user) = self.logged_in_user.clone() else {
+            return;
+        };
+        touch_profile_local_update(&user.id);
+        self.pending_sync_debounce_at = None;
+        if self.sync_config.normalized_url().is_none() || self.logged_in_pin_hash.is_none() {
+            return;
+        }
+        let ctx = self.egui_ctx_cache.clone();
+        self.sync_active_profile_now(ctx);
+    }
+
+    pub fn sync_active_profile_now(&mut self, ctx: egui::Context) {
+        let Some(user) = self.logged_in_user.clone() else {
+            return;
+        };
+        let Some(base_url) = self.sync_config.normalized_url() else {
+            self.set_status("No Sync Server URL configured.", true);
+            return;
+        };
+        let Some(pin_hash) = self.logged_in_pin_hash.clone() else {
+            return;
+        };
+        if self.sync_in_flight {
+            self.sync_pending_again = true;
+            return;
+        }
+        self.sync_in_flight = true;
+        self.sync_pending_again = false;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 12)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ProfileSynced {
+                profile_id: user.id,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn refresh_remote_profiles_async(&mut self, ctx: egui::Context) {
+        let Some(base_url) = self.sync_config.normalized_url() else {
+            return;
+        };
+        self.sync_in_flight = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fetch_remote_profiles(&base_url).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::RemoteProfilesFetched { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_sync_url_and_refresh(&mut self, ctx: egui::Context) {
+        self.sync_config.server_url = self.sync_url_input.trim().trim_end_matches('/').to_string();
+        self.sync_url_input = self.sync_config.server_url.clone();
+        if let Err(e) = self.sync_config.save() {
+            self.set_status(format!("Failed saving sync URL: {e}"), true);
+            return;
+        }
+        let Some(url) = self.sync_config.normalized_url() else {
+            self.last_sync_status = Some("Sync disabled (Local profiles only).".to_string());
+            self.set_status("Cleared Sync Server URL (local mode).", false);
+            return;
+        };
+        self.sync_in_flight = true;
+        self.last_sync_status = Some(format!("Connecting to {url}..."));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = test_sync_server(&url).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SyncUrlTested { url, result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn attempt_login(&mut self, profile_id: String, pin: String, ctx: egui::Context) {
+        if !is_valid_pin(&pin) {
+            self.login_error = Some("Password must be exactly 4 digits.".to_string());
+            return;
+        }
+        let pin_hash = hash_pin(&profile_id, &pin);
+        let preview_profile = self.accounts.find(&profile_id).cloned();
+
+        if let Some(base_url) = self.sync_config.normalized_url() {
+            self.sync_in_flight = true;
+            self.login_error = None;
+            self.login_loading_profile = preview_profile;
+            self.login_loading_started_at = Some(Instant::now());
+            self.login_loading_ready_at = None;
+            self.pending_login_success = None;
+
+            let tx = self.tx.clone();
+            let pid = profile_id.clone();
+            let ph = pin_hash.clone();
+            thread::spawn(move || {
+                let res = remote_login_and_fetch_state(&base_url, &pid, &ph)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::LoginCompleted {
+                    profile_id: pid,
+                    pin_hash: ph,
+                    result: res,
+                });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        if self.accounts.verify_pin(&profile_id, &pin) {
+            if let Some(profile) = preview_profile {
+                self.login_error = None;
+                self.login_loading_profile = Some(profile.clone());
+                self.login_loading_started_at = Some(Instant::now());
+                self.login_loading_ready_at = Some(Instant::now());
+                self.pending_login_success = Some((profile, pin_hash, false));
+                ctx.request_repaint();
+            }
+        } else {
+            self.login_error = Some("Wrong 4-digit PIN.".to_string());
+            self.login_pin_input.clear();
+            self.login_focus_pin = true;
+        }
+    }
+
+    fn finish_login(&mut self, profile: AccountProfile, pin_hash: String, ctx: egui::Context) {
+        set_active_profile_id(Some(profile.id.clone()));
+        if profile.id == ADMIN_USER_ID {
+            migrate_legacy_keera_state_if_needed();
+        }
+        let _ = crate::history::prune_old_state();
+        self.logged_in_user = Some(profile.clone());
+        self.logged_in_pin_hash = Some(pin_hash);
+        self.last_cloud_sync_at = Some(Instant::now());
+        self.pending_sync_debounce_at = None;
+        self.sync_pending_again = false;
+        self.login_selected_user_id = None;
+        self.login_pin_input.clear();
+        self.login_error = None;
+        self.login_show_server_setup = false;
+        self.reload_active_profile_state(&ctx);
+
+        if let Some(q) = self.pending_startup_query.take() {
+            if !q.trim().is_empty() {
+                self.search_query = q;
+                self.trigger_search(ctx);
+            }
+        }
+    }
+
+    fn reload_active_profile_state(&mut self, ctx: &egui::Context) {
+        self.library = LibraryState::load();
+        self.history = load_history();
+        self.cw_hidden = load_cw_hidden();
+        self.last_history_sig = history_fs_signature();
+        self.watching_alerts.clear();
+        self.active_session = None;
+        self.selected_anime = None;
+        self.episodes.clear();
+        self.selected_status_list_id = self
+            .library
+            .status_lists
+            .first()
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| LIST_WATCHING.to_string());
+        self.selected_collection_id = self
+            .library
+            .collections
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        self.admin_edit_names.clear();
+        self.admin_edit_pins.clear();
+        self.tab = NavTab::Home;
+
+        self.request_missing_posters(ctx);
+        self.check_missing_history_episodes(ctx.clone());
+        if self.tracked_latest_anime_count() > 0 {
+            self.refresh_watching_latest_episodes(ctx.clone());
+        }
+    }
+
+    pub fn switch_user_logout(&mut self, ctx: egui::Context) {
+        if let (Some(user), Some(pin_hash), Some(base_url)) = (
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+            self.sync_config.normalized_url(),
+        ) {
+            thread::spawn(move || {
+                let _ = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 6);
+            });
+        }
+        set_active_profile_id(None);
+        self.logged_in_user = None;
+        self.logged_in_pin_hash = None;
+        self.active_session = None;
+        self.selected_anime = None;
+        self.episodes.clear();
+        self.watching_alerts.clear();
+        self.history.clear();
+        self.cw_hidden.clear();
+        self.library = LibraryState::default();
+        self.login_selected_user_id = None;
+        self.login_pin_input.clear();
+        self.login_error = None;
+        self.login_loading_profile = None;
+        self.login_loading_started_at = None;
+        self.login_loading_ready_at = None;
+        self.pending_login_success = None;
+        self.tab = NavTab::Home;
+        if self.sync_config.normalized_url().is_some() {
+            self.refresh_remote_profiles_async(ctx);
+        }
+    }
+
+    pub fn push_admin_accounts_to_server(
+        &mut self,
+        ctx: egui::Context,
+        new_admin_pin_hash: Option<String>,
+    ) {
+        let Some(base_url) = self.sync_config.normalized_url() else {
+            return;
+        };
+        let Some(auth_hash) = self.logged_in_pin_hash.clone() else {
+            return;
+        };
+        self.sync_in_flight = true;
+        let accounts_list = self.accounts.profiles.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = push_admin_accounts(&base_url, &auth_hash, &accounts_list)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::AdminAccountsPushed {
+                new_admin_pin_hash,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn admin_add_user_action(&mut self, name: &str, pin: &str, ctx: egui::Context) {
+        if !self.is_admin_logged_in() {
+            self.set_status("Only Keera can add users.", true);
+            return;
+        }
+        match self.accounts.add_user(name, pin) {
+            Ok(created) => {
+                if let Some(av) = self.admin_new_user_avatar.take() {
+                    let _ = self.accounts.set_avatar(&created.id, Some(av));
+                }
+                if let Err(e) = self.accounts.save() {
+                    self.set_status(format!("Failed saving accounts: {e}"), true);
+                    return;
+                }
+                self.admin_new_user_name.clear();
+                self.admin_new_user_pin.clear();
+                self.set_status(format!("Added user '{}'", created.name), false);
+                self.push_admin_accounts_to_server(ctx, None);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn set_profile_avatar_action(
+        &mut self,
+        target_id: &str,
+        avatar: Option<String>,
+        ctx: egui::Context,
+    ) {
+        let Some(active) = self.logged_in_user.clone() else {
+            return;
+        };
+        if active.id != target_id && !active.is_admin {
+            self.set_status("Only Keera can edit another user's photo.", true);
+            return;
+        }
+        if let Err(e) = self.accounts.set_avatar(target_id, avatar.clone()) {
+            self.set_status(e.to_string(), true);
+            return;
+        }
+        if let Err(e) = self.accounts.save() {
+            self.set_status(format!("Failed saving avatar locally: {e}"), true);
+            return;
+        }
+        if let Some(ref mut cur) = self.logged_in_user {
+            if cur.id == target_id {
+                cur.avatar = avatar.clone();
+            }
+        }
+        self.set_status("Updated profile photo.", false);
+
+        let Some(base_url) = self.sync_config.normalized_url() else {
+            return;
+        };
+        if active.id == target_id {
+            if let Some(pin_hash) = self.logged_in_pin_hash.clone() {
+                self.sync_in_flight = true;
+                let pid = target_id.to_string();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let res = push_user_avatar(&base_url, &pid, &pin_hash, avatar.as_deref())
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerEvent::UserAvatarPushed {
+                        profile_id: pid,
+                        result: res,
+                    });
+                    ctx.request_repaint();
+                });
+            }
+        } else if active.is_admin {
+            self.push_admin_accounts_to_server(ctx, None);
+        }
+    }
+
+    pub fn upload_profile_avatar_action(&mut self, target_id: &str, ctx: egui::Context) {
+        match pick_avatar_image_file() {
+            Ok(Some(path)) => match encode_custom_avatar_from_path(&path) {
+                Ok(encoded) => self.set_profile_avatar_action(target_id, Some(encoded), ctx),
+                Err(e) => self.set_status(format!("Could not load photo: {e}"), true),
+            },
+            Ok(None) => {}
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn handle_dropped_avatar_files(&mut self, ctx: &egui::Context) {
+        if !matches!(self.tab, NavTab::Users | NavTab::Settings) {
+            return;
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let Some(file) = dropped.into_iter().next() else {
+            return;
+        };
+        let target_id = self
+            .admin_avatar_target_id
+            .clone()
+            .or_else(|| self.logged_in_user.as_ref().map(|u| u.id.clone()));
+        let Some(target_id) = target_id else {
+            return;
+        };
+        let encoded = if let Ok(bytes) = file.bytes() {
+            encode_custom_avatar_from_bytes(&bytes)
+        } else {
+            encode_custom_avatar_from_path(file.path())
+        };
+        match encoded {
+            Ok(av) => self.set_profile_avatar_action(&target_id, Some(av), ctx.clone()),
+            Err(e) => self.set_status(format!("Could not use dropped image: {e}"), true),
+        }
+    }
+
+    pub fn admin_rename_user_action(&mut self, id: &str, new_name: &str, ctx: egui::Context) {
+        if !self.is_admin_logged_in() {
+            self.set_status("Only Keera can rename users.", true);
+            return;
+        }
+        match self.accounts.rename_user(id, new_name) {
+            Ok(()) => {
+                let _ = self.accounts.save();
+                if let Some(ref mut cur) = self.logged_in_user {
+                    if cur.id == id {
+                        cur.name = new_name.trim().to_string();
+                    }
+                }
+                self.set_status(format!("Renamed user to '{}'", new_name.trim()), false);
+                self.push_admin_accounts_to_server(ctx, None);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn admin_change_pin_action(&mut self, id: &str, new_pin: &str, ctx: egui::Context) {
+        if !self.is_admin_logged_in() {
+            self.set_status("Only Keera can change user PINs.", true);
+            return;
+        }
+        match self.accounts.change_pin(id, new_pin) {
+            Ok(()) => {
+                let _ = self.accounts.save();
+                let new_hash = self.accounts.find(id).map(|u| u.pin_hash.clone());
+                if id == ADMIN_USER_ID {
+                    if let Some(ref mut cur) = self.logged_in_user {
+                        cur.using_default_pin = false;
+                        if let Some(ref h) = new_hash {
+                            cur.pin_hash = h.clone();
+                        }
+                    }
+                    // Update local hash immediately if offline; server push uses current logged_in_pin_hash first!
+                    if self.sync_config.normalized_url().is_none() {
+                        self.logged_in_pin_hash = new_hash.clone();
+                    }
+                }
+                self.admin_edit_pins.insert(id.to_string(), String::new());
+                let uname = self
+                    .accounts
+                    .find(id)
+                    .map(|u| u.name.clone())
+                    .unwrap_or_else(|| id.to_string());
+                self.set_status(format!("Updated 4-digit PIN for '{uname}'"), false);
+                self.push_admin_accounts_to_server(
+                    ctx,
+                    if id == ADMIN_USER_ID { new_hash } else { None },
+                );
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn admin_delete_user_action(&mut self, id: &str, ctx: egui::Context) {
+        if !self.is_admin_logged_in() {
+            self.set_status("Only Keera can delete users.", true);
+            return;
+        }
+        match self.accounts.delete_user(id) {
+            Ok(()) => {
+                let _ = self.accounts.save();
+                self.admin_edit_names.remove(id);
+                self.admin_edit_pins.remove(id);
+                self.set_status(format!("Deleted user '{id}'"), false);
+                self.push_admin_accounts_to_server(ctx, None);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn continue_watching_entries(&self) -> Vec<HistoryEntry> {
+        self.history
+            .iter()
+            .filter(|entry| !is_entry_hidden_from_cw(entry, &self.cw_hidden))
+            .cloned()
+            .collect()
+    }
+
+    fn is_entry_currently_playing(&self, entry: &HistoryEntry) -> bool {
+        if self.settings.player == PlayerKind::Mpv && is_mpv_ipc_alive(&entry.anilist_id) {
+            return true;
+        }
+        self.active_session.as_ref().is_some_and(|s| {
+            s.anime.anilist_id == entry.anilist_id
+                && s.episode == entry.ep_no
+                && unix_now().saturating_sub(entry.timestamp) < 15
+        })
+    }
+
+    pub fn reconcile_continue_watching(&mut self) {
+        let now = unix_now();
+        let mut to_hide: Vec<(String, String, u64)> = Vec::new();
+        for entry in &self.history {
+            if is_entry_hidden_from_cw(entry, &self.cw_hidden) {
+                continue;
+            }
+            if let Some(eps) = self.episode_lists_cache.get(&entry.anilist_id) {
+                let playing = self.is_entry_currently_playing(entry);
+                if should_auto_hide_finished_entry(entry, eps, now, playing) {
+                    to_hide.push((
+                        entry.anilist_id.clone(),
+                        entry.ep_no.clone(),
+                        entry.timestamp,
+                    ));
+                }
+            }
+        }
+        for (al_id, ep_no, ts) in to_hide {
+            if hide_cw_entry(&al_id, &ep_no, ts, false).is_ok() {
+                self.cw_hidden.insert(
+                    al_id,
+                    HiddenCwEntry {
+                        ep_no,
+                        history_timestamp: ts,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn check_missing_history_episodes(&mut self, ctx: egui::Context) {
+        let mut missing: Vec<(String, AnimeSearchResult)> = Vec::new();
+        for entry in &self.history {
+            if is_entry_hidden_from_cw(entry, &self.cw_hidden) || entry.resume.is_some() {
+                continue;
+            }
+            let al = extract_anilist_id(&entry.anilist_id).to_string();
+            if al.is_empty()
+                || self.episode_lists_cache.contains_key(&al)
+                || self.history_ep_check_inflight.contains(&al)
+                || self.history_ep_checked_failed.contains(&al)
+            {
+                continue;
+            }
+            self.history_ep_check_inflight.insert(al.clone());
+            let mut anime = self.resolve_or_placeholder_anime(&al);
+            if anime.title.starts_with("AniList #") && !entry.title.is_empty() {
+                anime.title = entry.title.clone();
+            }
+            missing.push((al, anime));
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let base = self.settings.miruro_base.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            for (al, mut anime) in missing {
+                let mut resolved_anime = None;
+                if anime.miruro_id.is_empty() {
+                    if let Ok(list) = miruro_search(&anime.title, false, &base) {
+                        if let Some(m) = list
+                            .iter()
+                            .find(|a| extract_anilist_id(&a.anime_id) == al)
+                            .cloned()
+                            .or_else(|| list.into_iter().next())
+                        {
+                            anime = m;
+                            resolved_anime = Some(anime.clone());
+                        }
+                    }
+                }
+                let episodes = if anime.miruro_id.is_empty() {
+                    Err("Could not resolve anime on Miruro".to_string())
+                } else {
+                    miruro_episodes(&anime.anime_id, &base).map_err(|e| e.to_string())
+                };
+                let _ = tx.send(WorkerEvent::HistoryEpisodesChecked {
+                    anilist_id: al,
+                    anime: resolved_anime,
+                    episodes,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn refresh_history(&mut self) {
+        self.history = load_history();
+        self.cw_hidden = load_cw_hidden();
+        self.last_history_sig = history_fs_signature();
+        for alert in &mut self.watching_alerts {
+            alert.watched_ep = self
+                .history
+                .iter()
+                .find(|h| h.anilist_id == alert.anilist_id)
+                .map(|h| h.ep_no.clone());
+        }
+        self.reconcile_continue_watching();
+    }
+
+    fn poll_history_changes(&mut self, ctx: &egui::Context) {
+        let focused_now = ctx.input(|i| i.focused);
+        let gained_focus = focused_now && !self.was_window_focused;
+        self.was_window_focused = focused_now;
+
+        if self.active_session.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+
+        if let Some(debounce_at) = self.pending_sync_debounce_at {
+            if debounce_at.elapsed() >= Duration::from_secs(2) && self.logged_in_user.is_some() {
+                self.pending_sync_debounce_at = None;
+                if self.sync_config.normalized_url().is_some() {
+                    self.sync_active_profile_now(ctx.clone());
+                }
+            }
+        }
+
+        if !gained_focus && self.last_history_poll.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_history_poll = Instant::now();
+
+        let sig = history_fs_signature();
+        let has_pending_finished_check = self.history.iter().any(|e| {
+            !is_entry_hidden_from_cw(e, &self.cw_hidden)
+                && e.resume.is_none()
+                && self.episode_lists_cache.contains_key(&e.anilist_id)
+        });
+        if sig != self.last_history_sig || gained_focus {
+            let changed = sig != self.last_history_sig;
+            self.refresh_history();
+            self.check_missing_history_episodes(ctx.clone());
+            if changed {
+                if let Some(ref user) = self.logged_in_user {
+                    touch_profile_local_update(&user.id);
+                }
+                if self.logged_in_user.is_some() && self.sync_config.normalized_url().is_some() {
+                    if gained_focus {
+                        self.pending_sync_debounce_at = None;
+                        self.sync_active_profile_now(ctx.clone());
+                    } else {
+                        self.pending_sync_debounce_at = Some(Instant::now());
+                    }
+                }
+            } else if gained_focus
+                && self.logged_in_user.is_some()
+                && self.sync_config.normalized_url().is_some()
+                && self
+                    .last_cloud_sync_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+            {
+                self.sync_active_profile_now(ctx.clone());
+            }
+        } else if has_pending_finished_check {
+            self.reconcile_continue_watching();
+        } else if self.logged_in_user.is_some()
+            && self.sync_config.normalized_url().is_some()
+            && self
+                .last_cloud_sync_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
+        {
+            self.sync_active_profile_now(ctx.clone());
+        }
+    }
+
+    pub fn prune_untracked_alerts(&mut self) {
+        let tracked: HashSet<String> = self.tracked_latest_anime_ids().into_iter().collect();
+        self.watching_alerts
+            .retain(|a| tracked.contains(&a.anilist_id));
+    }
+
+    pub fn clear_history_action(&mut self) {
+        match hide_all_cw_entries(&self.history) {
+            Ok(()) => {
+                self.refresh_history();
+                self.mark_profile_dirty_and_sync();
+                self.set_status(
+                    "Cleared Continue Watching (Latest Episodes tracking preserved).",
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Failed clearing Continue Watching: {e}"), true),
+        }
+    }
+
+    pub fn remove_history_item(&mut self, anilist_id: &str, title: &str, _ctx: &egui::Context) {
+        let al = extract_anilist_id(anilist_id).to_string();
+        let (ep_no, ts) = self
+            .history
+            .iter()
+            .find(|h| h.anilist_id == al)
+            .map(|h| (h.ep_no.clone(), h.timestamp))
+            .unwrap_or_else(|| (String::new(), unix_now()));
+        match hide_cw_entry(&al, &ep_no, ts, true) {
+            Ok(()) => {
+                self.refresh_history();
+                self.mark_profile_dirty_and_sync();
+                self.set_status(
+                    format!(
+                        "Removed '{title}' from Continue Watching (Latest Episodes tracking kept)."
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Failed removing '{title}': {e}"), true),
+        }
+    }
+
+    pub fn adjust_active_subtitle_delay(&mut self, delta_secs: f64) {
+        let Some(ref mut session) = self.active_session else {
+            return;
+        };
+        if let Ok(new_delay) = send_mpv_sub_delay_delta(&session.anime.anilist_id, delta_secs) {
+            self.set_status(
+                format!("Adjusted live mpv subtitle delay to {new_delay:+.2}s"),
+                false,
+            );
+            return;
+        }
+        if let Some(sub_path) = session
+            .resolved_subtitle
+            .as_player_arg()
+            .filter(|s| !s.starts_with("http"))
+        {
+            let delta_ms = (delta_secs * 1000.0).round() as i64;
+            match shift_subtitle_file(std::path::Path::new(&sub_path), delta_ms) {
+                Ok(()) => {
+                    session.manual_sub_shift_ms += delta_ms;
+                    let total_secs = session.manual_sub_shift_ms as f64 / 1000.0;
+                    self.set_status(
+                        format!(
+                            "Shifted subtitle file by {delta_secs:+.2}s (total manual shift {total_secs:+.2}s; click Replay to apply)"
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(format!("Subtitle shift failed: {e}"), true),
+            }
+        } else {
+            self.set_status(
+                "Use z / x inside mpv to adjust remote subtitle timing live.",
+                false,
+            );
+        }
+    }
+
+    pub fn reset_active_subtitle_delay(&mut self) {
+        let Some(ref mut session) = self.active_session else {
+            return;
+        };
+        if let Ok(new_delay) = send_mpv_sub_delay_reset(&session.anime.anilist_id) {
+            self.set_status(
+                format!("Reset live mpv subtitle delay to {new_delay:+.2}s"),
+                false,
+            );
+            return;
+        }
+        if session.manual_sub_shift_ms != 0 {
+            if let Some(sub_path) = session
+                .resolved_subtitle
+                .as_player_arg()
+                .filter(|s| !s.starts_with("http"))
+            {
+                let revert_ms = -session.manual_sub_shift_ms;
+                match shift_subtitle_file(std::path::Path::new(&sub_path), revert_ms) {
+                    Ok(()) => {
+                        session.manual_sub_shift_ms = 0;
+                        self.set_status(
+                            "Reset manual subtitle file shift back to 0.00s (click Replay to apply)",
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_status(format!("Subtitle reset failed: {e}"), true),
+                }
+                return;
+            }
+        }
+        self.set_status("Subtitle delay is already at 0.00s.", false);
+    }
+
+    pub fn resolve_or_placeholder_anime(&self, anilist_id: &str) -> AnimeSearchResult {
+        let al = extract_anilist_id(anilist_id);
+        if let Some(found) = self.library.get_anime(al) {
+            return found.clone();
+        }
+        let hist_title = self
+            .history
+            .iter()
+            .find(|h| h.anilist_id == al)
+            .map(|h| h.title.clone())
+            .unwrap_or_else(|| format!("AniList #{al}"));
+        AnimeSearchResult {
+            anime_id: format!("{al}::"),
+            anilist_id: al.to_string(),
+            miruro_id: String::new(),
+            mal_id: String::new(),
+            title: hist_title,
+            english_title: None,
+            romaji_title: None,
+            format: None,
+            cover_url: None,
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: Vec::new(),
+            description: None,
+        }
+    }
+
+    pub fn request_missing_posters(&mut self, ctx: &egui::Context) {
+        let mut need_meta: Vec<String> = Vec::new();
+        let mut need_image: Vec<(String, Option<String>)> = Vec::new();
+
+        let mut candidate_ids: Vec<String> = Vec::new();
+        for h in &self.history {
+            candidate_ids.push(h.anilist_id.clone());
+        }
+        for s in &self.search_results {
+            candidate_ids.push(s.anilist_id.clone());
+        }
+        for a in &self.autocomplete_results {
+            candidate_ids.push(a.anilist_id.clone());
+        }
+        for list in &self.library.status_lists {
+            candidate_ids.extend(list.items.iter().cloned());
+        }
+        for col in &self.library.collections {
+            candidate_ids.extend(col.items.iter().cloned());
+        }
+        if let Some(ref sel) = self.selected_anime {
+            candidate_ids.push(sel.anilist_id.clone());
+        }
+
+        let mut seen = HashSet::new();
+        for raw_id in candidate_ids {
+            let id = extract_anilist_id(&raw_id).to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            if self.posters.try_load_from_disk(ctx, &id) {
+                if self
+                    .library
+                    .get_anime(&id)
+                    .is_none_or(|a| a.cover_url.is_none())
+                    && self.metadata_requested_ids.insert(id.clone())
+                {
+                    need_meta.push(id);
+                }
+                continue;
+            }
+            let cover = self
+                .library
+                .get_anime(&id)
+                .and_then(|a| a.cover_url.clone())
+                .or_else(|| {
+                    self.search_results
+                        .iter()
+                        .find(|a| a.anilist_id == id)
+                        .and_then(|a| a.cover_url.clone())
+                });
+            if cover.is_some() {
+                if !self.posters.inflight.contains(&id) && !self.posters.failed.contains(&id) {
+                    self.posters.inflight.insert(id.clone());
+                    need_image.push((id, cover));
+                }
+            } else if self.metadata_requested_ids.insert(id.clone()) {
+                need_meta.push(id);
+            }
+        }
+
+        if !need_meta.is_empty() {
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            thread::spawn(move || {
+                let items = fetch_anilist_metadata_batch(&need_meta);
+                let _ = tx.send(WorkerEvent::MetadataBatchLoaded { items });
+                ctx_c.request_repaint();
+            });
+        }
+
+        if !need_image.is_empty() {
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            thread::spawn(move || {
+                for (id, url) in need_image {
+                    let img = load_or_fetch_poster_bytes(&id, url.as_deref())
+                        .and_then(|b| decode_poster_color_image(&b));
+                    let _ = tx.send(WorkerEvent::PosterDecoded {
+                        anilist_id: id,
+                        image: img,
+                    });
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+    }
+
+    pub fn trigger_search(&mut self, ctx: egui::Context) {
+        self.autocomplete_open = false;
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            self.search_input_error = true;
+            self.set_status("Enter an anime title to search.", true);
+            return;
+        }
+        self.search_input_error = false;
+        self.tab = NavTab::Search;
+        self.busy_message = Some(format!("Searching Miruro for '{q}'..."));
+        let exact = self.settings.exact_match;
+        let base = self.settings.miruro_base.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = miruro_search(&q, exact, &base).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SearchResults {
+                query: q,
+                results: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn maybe_run_autocomplete(&mut self, ctx: &egui::Context) {
+        let Some((ref q, edited_at)) = self.last_autocomplete_edit else {
+            return;
+        };
+        let trimmed = q.trim().to_string();
+        if trimmed.chars().count() < 2 {
+            self.autocomplete_open = false;
+            self.autocomplete_results.clear();
+            return;
+        }
+        if edited_at.elapsed() < Duration::from_millis(320) || trimmed == self.last_autocomplete_sent
+        {
+            return;
+        }
+        self.last_autocomplete_sent = trimmed.clone();
+        let base = self.settings.miruro_base.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(mut list) = miruro_search(&trimmed, false, &base) {
+                list.truncate(6);
+                let _ = tx.send(WorkerEvent::AutocompleteResults {
+                    query: trimmed,
+                    results: list,
+                });
+                ctx_c.request_repaint();
+            }
+        });
+    }
+
+    pub fn open_anime_details(
+        &mut self,
+        mut anime: AnimeSearchResult,
+        preloaded_episodes: Option<Vec<String>>,
+        ctx: egui::Context,
+    ) {
+        self.autocomplete_open = false;
+        if let Some(cached) = self.library.get_anime(&anime.anilist_id) {
+            if anime.cover_url.is_none() {
+                anime.cover_url = cached.cover_url.clone();
+            }
+            if anime.description.is_none() {
+                anime.description = cached.description.clone();
+            }
+            if anime.score.is_none() {
+                anime.score = cached.score;
+            }
+            if anime.genres.is_empty() {
+                anime.genres = cached.genres.clone();
+            }
+            if anime.season_year.is_none() {
+                anime.season_year = cached.season_year;
+            }
+            if anime.total_episodes.is_none() {
+                anime.total_episodes = cached.total_episodes;
+            }
+            if anime.miruro_id.is_empty() && !cached.miruro_id.is_empty() {
+                anime.miruro_id = cached.miruro_id.clone();
+                anime.anime_id = cached.anime_id.clone();
+            }
+        }
+        self.library.upsert_anime(&anime);
+        let _ = self.library.save();
+
+        self.selected_anime = Some(anime.clone());
+        self.tab = NavTab::Details;
+        self.request_missing_posters(&ctx);
+        self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+
+        if let Some(eps) = preloaded_episodes {
+            self.episodes = eps;
+        } else {
+            self.trigger_load_episodes(anime, ctx);
+        }
+    }
+
+    pub fn ensure_discovery_loaded(&mut self, ctx: egui::Context, force: bool) {
+        if !force && (self.discovery_feed.is_some() || self.discovery_loading) {
+            return;
+        }
+        if force {
+            self.discovery_category_pages.clear();
+            self.discovery_category_has_more.clear();
+            self.discovery_category_error = None;
+        }
+        self.discovery_loading = true;
+        self.discovery_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let feed = fetch_anilist_discovery_feed();
+            let _ = tx.send(WorkerEvent::DiscoveryLoaded { feed });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn open_discovery_category(&mut self, category: DiscoveryCategory, ctx: egui::Context) {
+        self.discovery_expanded_category = Some(category);
+        self.discovery_category_error = None;
+        if self.discovery_category_pages.get(&category).copied().unwrap_or(0) == 0 {
+            self.load_more_discovery_category(category, ctx);
+        }
+    }
+
+    pub fn refresh_discovery_category(&mut self, category: DiscoveryCategory, ctx: egui::Context) {
+        self.discovery_category_pages.remove(&category);
+        self.discovery_category_has_more.remove(&category);
+        self.discovery_category_error = None;
+        if let Some(ref mut feed) = self.discovery_feed {
+            feed.items_mut(category).clear();
+        }
+        self.load_more_discovery_category(category, ctx);
+    }
+
+    pub fn load_more_discovery_category(
+        &mut self,
+        category: DiscoveryCategory,
+        ctx: egui::Context,
+    ) {
+        if self.discovery_category_loading.is_some() {
+            return;
+        }
+        let next_page = self.discovery_category_pages.get(&category).copied().unwrap_or(0) + 1;
+        self.discovery_category_loading = Some(category);
+        self.discovery_category_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = fetch_anilist_discovery_category_page(category, next_page, 50);
+            let _ = tx.send(WorkerEvent::DiscoveryCategoryPageLoaded {
+                category,
+                page: next_page,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn ingest_discovery_items<'a>(
+        &mut self,
+        ctx: &egui::Context,
+        items: impl IntoIterator<Item = &'a AnimeSearchResult>,
+    ) {
+        let mut images_to_fetch: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for item in items {
+            self.library.upsert_anime(item);
+            if seen.insert(item.anilist_id.clone())
+                && !self.posters.try_load_from_disk(ctx, &item.anilist_id)
+                && item.cover_url.is_some()
+                && !self.posters.inflight.contains(&item.anilist_id)
+            {
+                self.posters.inflight.insert(item.anilist_id.clone());
+                images_to_fetch.push((item.anilist_id.clone(), item.cover_url.clone()));
+            }
+        }
+        let _ = self.library.save();
+        if !images_to_fetch.is_empty() {
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            thread::spawn(move || {
+                for (id, url) in images_to_fetch {
+                    let img = load_or_fetch_poster_bytes(&id, url.as_deref())
+                        .and_then(|b| decode_poster_color_image(&b));
+                    let _ = tx.send(WorkerEvent::PosterDecoded {
+                        anilist_id: id,
+                        image: img,
+                    });
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+    }
+
+    pub fn ensure_franchise_loaded(&mut self, anilist_id: &str, ctx: egui::Context) {
+        let al = extract_anilist_id(anilist_id).trim().to_string();
+        if al.is_empty()
+            || self.franchise_cache.contains_key(&al)
+            || self.franchise_loading_id.as_deref() == Some(al.as_str())
+        {
+            return;
+        }
+        self.franchise_loading_id = Some(al.clone());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let entries = fetch_anilist_franchise(&al);
+            let _ = tx.send(WorkerEvent::FranchiseLoaded {
+                root_anilist_id: al,
+                entries,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn open_details_by_history(&mut self, entry: HistoryEntry, ctx: egui::Context) {
+        let mut anime = self.resolve_or_placeholder_anime(&entry.anilist_id);
+        if anime.title.starts_with("AniList #") {
+            anime.title = entry.title.clone();
+        }
+        if anime.miruro_id.is_empty() {
+            self.busy_message = Some(format!("Resolving '{}' on Miruro...", entry.title));
+            let base = self.settings.miruro_base.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let Ok(list) = miruro_search(&entry.title, false, &base) else {
+                    return;
+                };
+                let matched = list
+                    .iter()
+                    .find(|a| extract_anilist_id(&a.anime_id) == entry.anilist_id)
+                    .cloned()
+                    .or_else(|| list.into_iter().next());
+                if let Some(a) = matched {
+                    let eps = miruro_episodes(&a.anime_id, &base).map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                        anime: a,
+                        episodes: eps,
+                        open_details: true,
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        } else {
+            self.open_anime_details(anime, None, ctx);
+        }
+    }
+
+    pub fn trigger_load_episodes(&mut self, anime: AnimeSearchResult, ctx: egui::Context) {
+        self.selected_anime = Some(anime.clone());
+        self.episodes.clear();
+        self.busy_message = Some(format!("Loading episodes for {}...", anime.title));
+        let base = self.settings.miruro_base.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let resolved_anime = if anime.miruro_id.is_empty() {
+                miruro_search(&anime.title, false, &base)
+                    .ok()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|a| extract_anilist_id(&a.anime_id) == anime.anilist_id)
+                            .cloned()
+                            .or_else(|| list.into_iter().next())
+                    })
+                    .unwrap_or(anime)
+            } else {
+                anime
+            };
+            let res = miruro_episodes(&resolved_anime.anime_id, &base).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                anime: resolved_anime,
+                episodes: res,
+                open_details: true,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_history_action(
+        &mut self,
+        entry: HistoryEntry,
+        resume_same_ep: bool,
+        browse_only: bool,
+        ctx: egui::Context,
+    ) {
+        self.busy_message = Some(format!("Resolving '{}'...", entry.title));
+        let cached_anime = self
+            .library
+            .get_anime(&entry.anilist_id)
+            .cloned()
+            .filter(|a| !a.miruro_id.is_empty());
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let matched = match cached_anime {
+                Some(a) => Some(a),
+                None => {
+                    let search = match miruro_search(&entry.title, false, &settings.miruro_base) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            let _ = tx.send(WorkerEvent::PlaybackPrepared {
+                                result: Err(format!("Could not resolve '{}': {e}", entry.title)),
+                            });
+                            ctx.request_repaint();
+                            return;
+                        }
+                    };
+                    search
+                        .iter()
+                        .find(|a| extract_anilist_id(&a.anime_id) == entry.anilist_id)
+                        .cloned()
+                        .or_else(|| search.into_iter().next())
+                }
+            };
+
+            let Some(anime) = matched else {
+                let _ = tx.send(WorkerEvent::PlaybackPrepared {
+                    result: Err(format!("Could not resolve '{}' on Miruro", entry.title)),
+                });
+                ctx.request_repaint();
+                return;
+            };
+
+            let eps = match miruro_episodes(&anime.anime_id, &settings.miruro_base) {
+                Ok(e) => e,
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::PlaybackPrepared {
+                        result: Err(format!("Failed fetching episodes: {err}")),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            if browse_only {
+                let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                    anime,
+                    episodes: Ok(eps),
+                    open_details: true,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            let target_ep = if resume_same_ep {
+                entry.ep_no.clone()
+            } else {
+                match next_episode_after(&eps, &entry.ep_no) {
+                    Some(next_ep) => next_ep,
+                    None => {
+                        let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                            anime,
+                            episodes: Ok(eps),
+                            open_details: true,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            };
+
+            let res = prepare_and_launch_single(
+                &anime,
+                &target_ep,
+                eps,
+                &settings,
+                false,
+                Some((&tx, &ctx)),
+            );
+            let _ = tx.send(WorkerEvent::PlaybackPrepared { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_play_episode(
+        &mut self,
+        anime: AnimeSearchResult,
+        ep_no: String,
+        episodes: Vec<String>,
+        download_only: bool,
+        ctx: egui::Context,
+    ) {
+        self.library.upsert_anime(&anime);
+        let _ = self.library.save();
+        if download_only || self.settings.player == PlayerKind::Download {
+            self.open_download_quality_prompt(anime, vec![ep_no], ctx);
+            return;
+        }
+
+        if let Some(saved) = self
+            .saved_episode_for(&anime.anilist_id, &anime.title, &ep_no)
+            .cloned()
+        {
+            self.play_saved_download(saved, Some(anime), Some(episodes), &ctx);
+            return;
+        }
+
+        self.busy_message = Some(format!(
+            "Opening {} Ep {}...",
+            anime.title, ep_no
+        ));
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = prepare_and_launch_single(
+                &anime,
+                &ep_no,
+                episodes,
+                &settings,
+                false,
+                Some((&tx, &ctx)),
+            );
+            let _ = tx.send(WorkerEvent::PlaybackPrepared { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn is_episode_actively_downloading(
+        &self,
+        anilist_id: &str,
+        title: &str,
+        ep_no: &str,
+    ) -> bool {
+        downloads_contain_active_episode(&self.downloads, anilist_id, title, ep_no)
+    }
+
+    pub fn refresh_saved_downloads(&mut self) {
+        let mut scanned = load_and_scan_saved_downloads(
+            Path::new(&self.settings.download_dir),
+            &self.library.catalog,
+        );
+        scanned.retain(|s| !self.is_episode_actively_downloading(&s.anilist_id, &s.title, &s.episode));
+        self.saved_downloads = scanned;
+    }
+
+    pub fn saved_episode_for(
+        &self,
+        anilist_id: &str,
+        title: &str,
+        ep_no: &str,
+    ) -> Option<&SavedDownload> {
+        if self.is_episode_actively_downloading(anilist_id, title, ep_no) {
+            return None;
+        }
+        find_saved_episode(&self.saved_downloads, anilist_id, title, ep_no)
+    }
+
+    pub fn play_saved_download(
+        &mut self,
+        saved: SavedDownload,
+        anime_override: Option<AnimeSearchResult>,
+        episodes_override: Option<Vec<String>>,
+        ctx: &egui::Context,
+    ) {
+        if !saved.video_path.is_file() {
+            self.set_status(
+                format!("Saved file no longer exists: {}", saved.video_path.display()),
+                true,
+            );
+            self.refresh_saved_downloads();
+            return;
+        }
+
+        let anime = anime_override
+            .or_else(|| {
+                if !saved.anilist_id.is_empty() {
+                    self.library.get_anime(&saved.anilist_id).cloned()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| AnimeSearchResult {
+                anime_id: saved.anime_id.clone(),
+                anilist_id: saved.anilist_id.clone(),
+                miruro_id: String::new(),
+                mal_id: String::new(),
+                title: saved.title.clone(),
+                english_title: Some(saved.title.clone()),
+                romaji_title: None,
+                format: None,
+                cover_url: None,
+                banner_url: None,
+                score: None,
+                total_episodes: None,
+                season_year: None,
+                genres: Vec::new(),
+                description: None,
+            });
+
+        let has_full_episodes = episodes_override.is_some();
+        let episodes = episodes_override.unwrap_or_else(|| {
+            let mut eps: Vec<String> = self
+                .saved_downloads
+                .iter()
+                .filter(|d| {
+                    (!saved.anilist_id.is_empty() && d.anilist_id == saved.anilist_id)
+                        || d.title.eq_ignore_ascii_case(&saved.title)
+                })
+                .map(|d| d.episode.clone())
+                .collect();
+            if !eps.contains(&saved.episode) {
+                eps.push(saved.episode.clone());
+            }
+            eps.sort_by(|a, b| {
+                a.parse::<f32>()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&b.parse::<f32>().unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(b))
+            });
+            eps.dedup();
+            eps
+        });
+
+        let (cand, resolved_sub) = build_local_playback_candidate_and_sub(&saved);
+        let mut play_settings = self.settings.clone();
+        play_settings.player = effective_offline_player(play_settings.player);
+
+        match launch_playback(
+            &anime,
+            &saved.episode,
+            &episodes,
+            &cand,
+            &resolved_sub,
+            &play_settings,
+            false,
+        ) {
+            Ok(_) => {
+                if has_full_episodes && !anime.anilist_id.is_empty() {
+                    self.episode_lists_cache
+                        .insert(anime.anilist_id.clone(), episodes.clone());
+                }
+                self.refresh_history();
+                self.active_session = Some(PlaybackSession {
+                    anime: anime.clone(),
+                    episode: saved.episode.clone(),
+                    episodes,
+                    mode: self.settings.mode,
+                    candidates: vec![cand],
+                    selected_index: 0,
+                    resolved_subtitle: resolved_sub,
+                    manual_sub_shift_ms: if self.settings.auto_sub_sync {
+                        0
+                    } else {
+                        (self.settings.default_sub_delay_secs * 1000.0).round() as i64
+                    },
+                });
+                self.show_debug_inspector = false;
+                self.show_sources_drawer = false;
+                self.tab = NavTab::NowPlaying;
+                self.request_missing_posters(ctx);
+                self.set_status(
+                    format!("Playing saved episode: {} — Ep {}", saved.title, saved.episode),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.set_status(format!("Could not play saved episode: {e}"), true);
+            }
+        }
+    }
+
+    pub fn delete_saved_download(&mut self, video_path: &Path) {
+        match remove_saved_download(&mut self.saved_downloads, video_path) {
+            Ok(()) => self.set_status(
+                format!("Deleted saved file: {}", video_path.display()),
+                false,
+            ),
+            Err(e) => self.set_status(format!("Failed deleting file: {e}"), true),
+        }
+    }
+
+    pub fn open_saved_download_details(&mut self, saved: &SavedDownload, ctx: egui::Context) {
+        if !saved.anilist_id.is_empty() {
+            if let Some(meta) = self.library.get_anime(&saved.anilist_id).cloned() {
+                self.open_anime_details(meta, None, ctx);
+                return;
+            }
+        }
+        self.search_query = saved.title.clone();
+        self.trigger_search(ctx);
+    }
+
+    pub fn trigger_play_range(&mut self, download_only: bool, ctx: egui::Context) {
+        let Some(anime) = self.selected_anime.clone() else {
+            return;
+        };
+        let ep_list = self.episodes.clone();
+        let selected_eps = match resolve_episode_selection(&self.range_spec, &ep_list) {
+            Ok(list) => list,
+            Err(e) => {
+                self.set_status(e.to_string(), true);
+                return;
+            }
+        };
+
+        if selected_eps.len() == 1 {
+            self.trigger_play_episode(
+                anime,
+                selected_eps[0].clone(),
+                ep_list,
+                download_only,
+                ctx,
+            );
+            return;
+        }
+
+        if download_only {
+            self.open_download_quality_prompt(anime, selected_eps, ctx);
+            return;
+        }
+
+        self.busy_message = Some(format!(
+            "Playing episode range ({} episodes) sequentially...",
+            selected_eps.len()
+        ));
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            for ep in &selected_eps {
+                if let Err(e) =
+                    prepare_and_launch_single(&anime, ep, ep_list.clone(), &settings, true, None)
+                {
+                    let _ = tx.send(WorkerEvent::RangeCompleted { summary: Err(e) });
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            let _ = tx.send(WorkerEvent::RangeCompleted {
+                summary: Ok(format!(
+                    "Finished range ({} episodes) of {}",
+                    selected_eps.len(),
+                    anime.title
+                )),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn open_download_quality_prompt(
+        &mut self,
+        anime: AnimeSearchResult,
+        episodes: Vec<String>,
+        ctx: egui::Context,
+    ) {
+        if episodes.is_empty() {
+            self.set_status("No episodes selected to download.", true);
+            return;
+        }
+        let first_ep = episodes[0].clone();
+        let default_q = if self.settings.quality.trim().is_empty() {
+            "best".to_string()
+        } else {
+            self.settings.quality.clone()
+        };
+        let fallback_qualities = vec![
+            "best".to_string(),
+            "1080p".to_string(),
+            "720p".to_string(),
+            "480p".to_string(),
+            "360p".to_string(),
+            "worst".to_string(),
+        ];
+        self.download_prompt = Some(DownloadQualityPrompt {
+            anime: anime.clone(),
+            episodes,
+            probing: true,
+            probe_error: None,
+            probe_candidates: Vec::new(),
+            available_qualities: fallback_qualities,
+            selected_quality: default_q,
+            selected_candidate_idx: None,
+        });
+
+        let miruro_base = self.settings.miruro_base.clone();
+        let mode = self.settings.mode;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = miruro_media(&anime.anime_id, &first_ep, mode, &miruro_base)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::DownloadQualitiesProbed {
+                anime_id: anime.anime_id,
+                first_episode: first_ep,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn enqueue_download_batch_with_quality(
+        &mut self,
+        anime: AnimeSearchResult,
+        episodes: Vec<String>,
+        quality_pref: String,
+        pre_probed_single: Option<(Vec<StreamCandidate>, Option<usize>)>,
+        ctx: egui::Context,
+    ) {
+        if episodes.is_empty() {
+            self.set_status("No episodes selected to download.", true);
+            return;
+        }
+        let count = episodes.len();
+        for (idx, ep) in episodes.into_iter().enumerate() {
+            let chosen_cand = if idx == 0 {
+                pre_probed_single
+                    .as_ref()
+                    .and_then(|(cands, cand_idx)| {
+                        cand_idx
+                            .and_then(|ci| cands.get(ci).cloned())
+                            .or_else(|| {
+                                select_closest_quality_index(cands, &quality_pref)
+                                    .and_then(|ci| cands.get(ci).cloned())
+                            })
+                    })
+            } else {
+                None
+            };
+            self.enqueue_download_with_choice(
+                anime.clone(),
+                ep,
+                quality_pref.clone(),
+                chosen_cand,
+                ctx.clone(),
+            );
+        }
+        if count > 1 {
+            let msg = if self.is_rtl() {
+                format!(
+                    "تمت إضافة {} حلقات من {} إلى قائمة التنزيلات بجودة {}",
+                    ltr_iso(&count.to_string()),
+                    ltr_iso(&anime.title),
+                    ltr_iso(&quality_pref)
+                )
+            } else {
+                format!(
+                    "Queued {count} episodes of {} ({quality_pref}) for download.",
+                    anime.title
+                )
+            };
+            self.set_status(msg, false);
+        }
+        self.tab = NavTab::Downloads;
+    }
+
+    pub fn enqueue_download_with_choice(
+        &mut self,
+        anime: AnimeSearchResult,
+        ep_no: String,
+        quality_pref: String,
+        chosen_candidate: Option<StreamCandidate>,
+        ctx: egui::Context,
+    ) {
+        self.library.upsert_anime(&anime);
+        let _ = self.library.save();
+
+        // Remove any previous Failed item for the exact same anime+episode so queue stays tidy
+        let safe_t = sanitize_filename(&anime.title);
+        self.downloads.retain(|d| {
+            !(matches!(d.status, DownloadStatus::Failed(_))
+                && d.episode == ep_no
+                && ((!anime.anilist_id.is_empty() && d.anime.anilist_id == anime.anilist_id)
+                    || sanitize_filename(&d.title).eq_ignore_ascii_case(&safe_t)))
+        });
+
+        let id = self.next_download_id;
+        self.next_download_id += 1;
+        let dl_dir = PathBuf::from(&self.settings.download_dir);
+        let part_dir = active_staging_root(&dl_dir).join(format!("job_{id}"));
+        let control = DownloadControl::new(part_dir);
+
+        let display_q = chosen_candidate
+            .as_ref()
+            .map(|c| c.quality.clone())
+            .unwrap_or_else(|| quality_pref.clone());
+
+        let item = DownloadItem {
+            id,
+            anime: anime.clone(),
+            title: anime.title.clone(),
+            episode: ep_no.clone(),
+            quality: display_q.clone(),
+            chosen_candidate,
+            control,
+            status: DownloadStatus::Queued,
+        };
+        self.downloads.push(item.clone());
+        // Strict Active vs Saved separation: remove from saved_downloads while active
+        self.saved_downloads.retain(|s| {
+            !(s.episode == ep_no
+                && ((!anime.anilist_id.is_empty() && s.anilist_id == anime.anilist_id)
+                    || sanitize_filename(&s.title).eq_ignore_ascii_case(&safe_t)))
+        });
+        let status_msg = if self.is_rtl() {
+            format!(
+                "تمت إضافة {} الحلقة {} ({}) إلى التنزيلات",
+                ltr_iso(&anime.title),
+                ltr_iso(&ep_no),
+                ltr_iso(&display_q)
+            )
+        } else {
+            format!("Queued {} Episode {} ({})...", anime.title, ep_no, display_q)
+        };
+        self.set_status(status_msg, false);
+        self.spawn_download_worker(item, quality_pref, ctx);
+    }
+
+    fn spawn_download_worker(
+        &self,
+        item: DownloadItem,
+        quality_pref: String,
+        ctx: egui::Context,
+    ) {
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        let sem = Arc::clone(download_slot_semaphore());
+        thread::spawn(move || {
+            {
+                let (lock, cvar) = &*sem;
+                let mut active = lock.lock().unwrap();
+                while *active >= 3 && !item.control.is_cancelled() && !item.control.is_paused() {
+                    active = cvar.wait_timeout(active, Duration::from_millis(250)).unwrap().0;
+                }
+                if item.control.is_cancelled() {
+                    cleanup_staging_dir(&item.control.part_dir);
+                    let _ = tx.send(WorkerEvent::DownloadFinished {
+                        id: item.id,
+                        result: Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled)),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                if item.control.is_paused() {
+                    let _ = tx.send(WorkerEvent::DownloadFinished {
+                        id: item.id,
+                        result: Err(DownloadFailure::Stopped(DownloadStopReason::Paused)),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                *active += 1;
+            }
+
+            let _ = tx.send(WorkerEvent::DownloadStarted { id: item.id });
+            ctx.request_repaint();
+
+            let outcome = (|| -> Result<DownloadArtifact, DownloadFailure> {
+                let (cands, idx) = if let Some(ref pre) = item.chosen_candidate {
+                    (vec![pre.clone()], 0usize)
+                } else {
+                    let list = miruro_media(
+                        &item.anime.anime_id,
+                        &item.episode,
+                        settings.mode,
+                        &settings.miruro_base,
+                    )
+                    .map_err(|e| DownloadFailure::Error(e.to_string()))?;
+                    let chosen_i = select_closest_quality_index(&list, &quality_pref)
+                        .ok_or_else(|| DownloadFailure::Error("No valid stream found".to_string()))?;
+                    (list, chosen_i)
+                };
+                if item.control.is_cancelled() {
+                    cleanup_staging_dir(&item.control.part_dir);
+                    return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
+                }
+                if item.control.is_paused() {
+                    return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+                }
+                let cand = &cands[idx];
+                let sub = resolve_episode_subtitle_with_candidates(
+                    &item.anime.title,
+                    &item.episode,
+                    settings.mode,
+                    idx,
+                    &cands,
+                    &settings,
+                );
+                download_episode_with_progress(
+                    &item.anime,
+                    &item.episode,
+                    cand,
+                    &sub,
+                    &settings,
+                    &item.control,
+                )
+            })();
+
+            {
+                let (lock, cvar) = &*sem;
+                let mut active = lock.lock().unwrap();
+                *active = active.saturating_sub(1);
+                cvar.notify_one();
+            }
+            let _ = tx.send(WorkerEvent::DownloadFinished {
+                id: item.id,
+                result: outcome,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn pause_download(&mut self, id: u64) {
+        if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+            item.control.request_pause();
+            item.status = DownloadStatus::Paused;
+        }
+    }
+
+    pub fn resume_download(&mut self, id: u64, ctx: egui::Context) {
+        if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+            item.control.clear_pause();
+            item.status = DownloadStatus::Queued;
+            let q = item.quality.clone();
+            let cloned = item.clone();
+            self.spawn_download_worker(cloned, q, ctx);
+        }
+    }
+
+    pub fn cancel_download(&mut self, id: u64) {
+        if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
+            let item = self.downloads.remove(pos);
+            item.control.request_cancel();
+            self.refresh_saved_downloads();
+        }
+    }
+
+    pub fn switch_candidate(&mut self, new_idx: usize, relaunch: bool) {
+        let (anime, ep_no, episodes, cand, resolved_sub) = {
+            let Some(ref mut session) = self.active_session else {
+                return;
+            };
+            if new_idx >= session.candidates.len() {
+                return;
+            }
+            session.selected_index = new_idx;
+            session.manual_sub_shift_ms = 0;
+            let cand = session.candidates[new_idx].clone();
+            session.resolved_subtitle = resolve_episode_subtitle_with_candidates(
+                &session.anime.title,
+                &session.episode,
+                session.mode,
+                new_idx,
+                &session.candidates,
+                &self.settings,
+            );
+            (
+                session.anime.clone(),
+                session.episode.clone(),
+                session.episodes.clone(),
+                cand,
+                session.resolved_subtitle.clone(),
+            )
+        };
+
+        if relaunch {
+            if let Err(e) = launch_playback(
+                &anime,
+                &ep_no,
+                &episodes,
+                &cand,
+                &resolved_sub,
+                &self.settings,
+                false,
+            ) {
+                self.set_status(format!("Player error: {e}"), true);
+            } else {
+                self.refresh_history();
+                self.set_status(
+                    format!(
+                        "Switched to {} ({}) — playing Episode {}",
+                        cand.server, cand.quality, ep_no
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn assign_anime_status(
+        &mut self,
+        anime: &AnimeSearchResult,
+        list_id: &str,
+        ctx: &egui::Context,
+    ) {
+        self.library.upsert_anime(anime);
+        match self.library.set_status_list(&anime.anilist_id, list_id) {
+            Ok(()) => {
+                self.save_library_and_sync();
+                let list_name = self
+                    .library
+                    .status_list_for(&anime.anilist_id)
+                    .map(|l| l.name.clone())
+                    .unwrap_or_default();
+                self.set_status(
+                    format!("Moved '{}' to {} (exclusive)", anime.title, list_name),
+                    false,
+                );
+                if list_id == LIST_WATCHING {
+                    self.refresh_watching_latest_episodes(ctx.clone());
+                } else {
+                    self.prune_untracked_alerts();
+                }
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn clear_anime_status(&mut self, anime: &AnimeSearchResult) {
+        self.library.clear_status_list(&anime.anilist_id);
+        self.save_library_and_sync();
+        self.prune_untracked_alerts();
+        self.set_status(
+            format!("Removed '{}' from Status Lists", anime.title),
+            false,
+        );
+    }
+
+    pub fn create_custom_status_list(&mut self, name: &str) -> bool {
+        match self.library.create_custom_status_list(name) {
+            Ok(id) => {
+                self.save_library_and_sync();
+                self.selected_status_list_id = id;
+                self.rename_list_input = name.trim().to_string();
+                self.set_status(format!("Created status list '{}'", name.trim()), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(e.to_string(), true);
+                false
+            }
+        }
+    }
+
+    pub fn rename_custom_status_list(&mut self, list_id: &str, new_name: &str) {
+        match self.library.rename_custom_status_list(list_id, new_name) {
+            Ok(()) => {
+                self.save_library_and_sync();
+                self.set_status(format!("Renamed list to '{}'", new_name.trim()), false);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn delete_custom_status_list(&mut self, list_id: &str) {
+        match self.library.delete_custom_status_list(list_id) {
+            Ok(()) => {
+                self.save_library_and_sync();
+                self.selected_status_list_id = LIST_WATCHING.to_string();
+                self.set_status("Deleted custom status list.", false);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn toggle_anime_collection(
+        &mut self,
+        anime: &AnimeSearchResult,
+        col_id: &str,
+        ctx: &egui::Context,
+    ) {
+        self.library.upsert_anime(anime);
+        match self
+            .library
+            .toggle_collection_item(&anime.anilist_id, col_id)
+        {
+            Ok(added) => {
+                self.save_library_and_sync();
+                let cname = self
+                    .library
+                    .collections
+                    .iter()
+                    .find(|c| c.id == col_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                let verb = if added { "Added to" } else { "Removed from" };
+                if added {
+                    self.refresh_watching_latest_episodes(ctx.clone());
+                } else {
+                    self.prune_untracked_alerts();
+                }
+                self.set_status(format!("{verb} collection '{cname}'"), false);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn create_collection(&mut self, name: &str) -> bool {
+        match self.library.create_collection(name) {
+            Ok(id) => {
+                self.save_library_and_sync();
+                self.selected_collection_id = id;
+                self.rename_collection_input = name.trim().to_string();
+                self.set_status(format!("Created collection '{}'", name.trim()), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(e.to_string(), true);
+                false
+            }
+        }
+    }
+
+    pub fn rename_collection(&mut self, col_id: &str, new_name: &str) {
+        match self.library.rename_collection(col_id, new_name) {
+            Ok(()) => {
+                self.save_library_and_sync();
+                self.set_status(
+                    format!("Renamed collection to '{}'", new_name.trim()),
+                    false,
+                );
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn delete_collection(&mut self, col_id: &str) {
+        match self.library.delete_collection(col_id) {
+            Ok(()) => {
+                self.save_library_and_sync();
+                self.selected_collection_id = self
+                    .library
+                    .collections
+                    .first()
+                    .map(|c| c.id.clone())
+                    .unwrap_or_default();
+                self.prune_untracked_alerts();
+                self.set_status("Deleted collection.", false);
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    /// Collects anime IDs to track for Latest Episodes from Continue Watching,
+    /// the entire Watching status list, and all Collections.
+    pub fn tracked_latest_anime_ids(&self) -> Vec<String> {
+        let watching = self.library.watching_anime_ids();
+        let collections = self.library.all_collection_anime_ids();
+        compute_tracked_latest_ids(&self.history, &watching, &collections)
+    }
+
+    pub fn tracked_latest_anime_count(&self) -> usize {
+        self.tracked_latest_anime_ids().len()
+    }
+
+    pub fn refresh_watching_latest_episodes(&mut self, ctx: egui::Context) {
+        let tracked_ids = self.tracked_latest_anime_ids();
+        if tracked_ids.is_empty() {
+            self.watching_alerts.clear();
+            self.watching_feed_loading = false;
+            return;
+        }
+        self.watching_feed_loading = true;
+        let items: Vec<(usize, AnimeSearchResult, Option<String>)> = tracked_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| {
+                let anime = self.resolve_or_placeholder_anime(id);
+                let watched = self
+                    .history
+                    .iter()
+                    .find(|h| h.anilist_id == *id)
+                    .map(|h| h.ep_no.clone());
+                (idx, anime, watched)
+            })
+            .collect();
+        let base = self.settings.miruro_base.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_secs();
+            let airing_map = fetch_anilist_latest_airing_times(&tracked_ids, now_unix);
+            let recent_items: Vec<(usize, AnimeSearchResult, Option<String>, Option<u64>)> = items
+                .into_iter()
+                .filter_map(|(idx, anime, watched_ep)| {
+                    let aired_at = airing_map.get(&anime.anilist_id).copied();
+                    is_within_one_week(aired_at, now_unix)
+                        .then_some((idx, anime, watched_ep, aired_at))
+                })
+                .collect();
+
+            let queue = std::sync::Mutex::new(recent_items.into_iter());
+            let alerts_mtx = std::sync::Mutex::new(Vec::<(usize, LatestEpisodeAlert)>::new());
+            let worker_count = 4usize;
+            thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| loop {
+                        let next = queue.lock().ok().and_then(|mut g| g.next());
+                        let Some((idx, mut anime, watched_ep, aired_at)) = next else {
+                            break;
+                        };
+                        if anime.miruro_id.is_empty() {
+                            if let Ok(list) = miruro_search(&anime.title, false, &base) {
+                                if let Some(m) = list
+                                    .iter()
+                                    .find(|a| extract_anilist_id(&a.anime_id) == anime.anilist_id)
+                                    .cloned()
+                                    .or_else(|| list.into_iter().next())
+                                {
+                                    anime.miruro_id = m.miruro_id;
+                                    anime.anime_id = m.anime_id;
+                                }
+                            }
+                        }
+                        if anime.miruro_id.is_empty() {
+                            continue;
+                        }
+                        if let Ok(eps) = miruro_episodes(&anime.anime_id, &base) {
+                            if let Some(latest_ep) = eps.last().cloned() {
+                                if let Ok(mut guard) = alerts_mtx.lock() {
+                                    guard.push((
+                                        idx,
+                                        LatestEpisodeAlert {
+                                            anilist_id: anime.anilist_id.clone(),
+                                            title: anime.title.clone(),
+                                            latest_ep,
+                                            watched_ep,
+                                            total_count: eps.len(),
+                                            episodes: eps,
+                                            aired_at,
+                                            anime,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut indexed = alerts_mtx.into_inner().unwrap_or_default();
+            indexed.sort_by_key(|(idx, a)| {
+                let is_new = match a.watched_ep.as_deref() {
+                    None => true,
+                    Some(w) => a
+                        .episodes
+                        .iter()
+                        .position(|e| e == w)
+                        .is_none_or(|pos| pos + 1 < a.episodes.len()),
+                };
+                (std::cmp::Reverse(is_new), *idx)
+            });
+            let alerts: Vec<LatestEpisodeAlert> = indexed.into_iter().map(|(_, a)| a).collect();
+            let _ = tx.send(WorkerEvent::WatchingAlertsLoaded { alerts });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_countdown_lookup(&mut self, ctx: egui::Context) {
+        let q = self.countdown_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.busy_message = Some(format!("Checking AnimeSchedule for '{q}'..."));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fetch_next_episode_countdown(&q).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::CountdownLoaded { results: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_settings_action(&mut self) {
+        self.refresh_saved_downloads();
+        match save_gui_settings_file(&self.settings) {
+            Ok(p) => self.set_status(format!("Saved settings to {}", p.display()), false),
+            Err(e) => self.set_status(format!("Save failed: {e}"), true),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn install_desktop_action(&mut self) {
+        match install_desktop_entry() {
+            Ok(p) => self.set_status(format!("Installed desktop entry at {}", p.display()), false),
+            Err(e) => self.set_status(format!("Could not install .desktop launcher: {e}"), true),
+        }
+    }
+
+    pub fn translate_local_sub_action(
+        &mut self,
+        in_p: PathBuf,
+        out_p: PathBuf,
+        ctx: egui::Context,
+    ) {
+        if !in_p.is_file() {
+            self.set_status(
+                format!("Input subtitle file does not exist: {}", in_p.display()),
+                true,
+            );
+            return;
+        }
+        self.busy_message = Some(format!("Translating {} to Arabic...", in_p.display()));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = translate_subtitle_file(&in_p, &out_p, "ar")
+                .map(|()| out_p)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SubFileTranslated { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_worker_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WorkerEvent::SearchResults { query, results } => {
+                    self.busy_message = None;
+                    match results {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.search_results.clear();
+                                self.set_status(format!("No results found for '{query}'!"), true);
+                            } else {
+                                for item in &list {
+                                    self.library.upsert_anime(item);
+                                }
+                                let _ = self.library.save();
+                                self.set_status(
+                                    format!("Found {} results for '{query}'", list.len()),
+                                    false,
+                                );
+                                self.search_results = list;
+                                self.request_missing_posters(ctx);
+
+                                if self.pending_select_nth.is_some()
+                                    || self.pending_auto_episode.is_some()
+                                {
+                                    let auto_idx = self
+                                        .pending_select_nth
+                                        .take()
+                                        .and_then(|n| n.checked_sub(1))
+                                        .unwrap_or(0);
+                                    if let Some(chosen) = self.search_results.get(auto_idx).cloned()
+                                    {
+                                        self.trigger_load_episodes(chosen, ctx.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+                WorkerEvent::LateSubtitleAttached {
+                    anime_id,
+                    episode,
+                    subtitle,
+                } => {
+                    if let Some(ref mut session) = self.active_session {
+                        if session.anime.anime_id == anime_id && session.episode == episode {
+                            session.resolved_subtitle = subtitle;
+                        }
+                    }
+                }
+                WorkerEvent::AutocompleteResults { query, results } => {
+                    if self.search_query.trim() == query && !results.is_empty() {
+                        for item in &results {
+                            self.library.upsert_anime(item);
+                        }
+                        self.autocomplete_results = results.clone();
+                        if self.tab == NavTab::Search {
+                            self.search_results = results;
+                            self.autocomplete_open = false;
+                        } else {
+                            self.autocomplete_open = true;
+                        }
+                        self.request_missing_posters(ctx);
+                    }
+                }
+                WorkerEvent::EpisodesLoaded {
+                    anime,
+                    episodes,
+                    open_details,
+                } => {
+                    self.busy_message = None;
+                    self.library.upsert_anime(&anime);
+                    let _ = self.library.save();
+                    match episodes {
+                        Ok(eps) => {
+                            self.episode_lists_cache
+                                .insert(anime.anilist_id.clone(), eps.clone());
+                            self.reconcile_continue_watching();
+                            self.selected_anime = Some(anime.clone());
+                            self.episodes = eps.clone();
+                            self.ensure_franchise_loaded(&anime.anilist_id, ctx.clone());
+                            if open_details {
+                                self.tab = NavTab::Details;
+                            }
+                            if let Some(spec) = self.pending_auto_episode.take() {
+                                self.range_spec = spec;
+                                self.trigger_play_range(
+                                    self.settings.player == PlayerKind::Download,
+                                    ctx.clone(),
+                                );
+                            } else {
+                                self.set_status(
+                                    format!("Loaded {} episodes for {}", eps.len(), anime.title),
+                                    false,
+                                );
+                            }
+                            self.request_missing_posters(ctx);
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+                WorkerEvent::PlaybackPrepared { result } => {
+                    self.busy_message = None;
+                    match result {
+                        Ok((session, debug_only)) => {
+                            self.episode_lists_cache
+                                .insert(session.anime.anilist_id.clone(), session.episodes.clone());
+                            self.refresh_history();
+                            if !debug_only {
+                                self.refresh_watching_latest_episodes(ctx.clone());
+                            }
+                            let msg = if debug_only {
+                                format!(
+                                    "Fetched {} stream links for {} Ep {}",
+                                    session.candidates.len(),
+                                    session.anime.title,
+                                    session.episode
+                                )
+                            } else {
+                                format!(
+                                    "Playing {} — Episode {}",
+                                    session.anime.title, session.episode
+                                )
+                            };
+                            self.show_debug_inspector = debug_only;
+                            self.show_sources_drawer = debug_only;
+                            self.active_session = Some(session);
+                            self.tab = NavTab::NowPlaying;
+                            self.set_status(msg, false);
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+                WorkerEvent::RangeCompleted { summary } => {
+                    self.busy_message = None;
+                    self.refresh_history();
+                    match summary {
+                        Ok(msg) => self.set_status(msg, false),
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+                WorkerEvent::DownloadQualitiesProbed {
+                    anime_id,
+                    first_episode,
+                    result,
+                } => {
+                    if let Some(ref mut prompt) = self.download_prompt {
+                        if prompt.anime.anime_id == anime_id
+                            && prompt.episodes.first().is_some_and(|e| e == &first_episode)
+                        {
+                            prompt.probing = false;
+                            match result {
+                                Ok(cands) => {
+                                    let detected = available_quality_labels(&cands);
+                                    let mut merged = Vec::new();
+                                    merged.push("best".to_string());
+                                    for q in &detected {
+                                        if !merged.iter().any(|x| x.eq_ignore_ascii_case(q)) {
+                                            merged.push(q.clone());
+                                        }
+                                    }
+                                    for std_q in ["1080p", "720p", "480p", "360p", "worst"] {
+                                        if !merged.iter().any(|x| x.eq_ignore_ascii_case(std_q)) {
+                                            merged.push(std_q.to_string());
+                                        }
+                                    }
+                                    prompt.available_qualities = merged;
+                                    let def_idx = select_closest_quality_index(
+                                        &cands,
+                                        &prompt.selected_quality,
+                                    );
+                                    prompt.selected_candidate_idx = def_idx;
+                                    if prompt.episodes.len() == 1 {
+                                        if let Some(ci) = def_idx {
+                                            prompt.selected_quality = cands[ci].quality.clone();
+                                        }
+                                    } else if let Some(first_q) = detected.first() {
+                                        if !detected
+                                            .iter()
+                                            .any(|q| q.eq_ignore_ascii_case(&prompt.selected_quality))
+                                            && !prompt.selected_quality.eq_ignore_ascii_case("best")
+                                            && !prompt.selected_quality.eq_ignore_ascii_case("worst")
+                                        {
+                                            prompt.selected_quality = first_q.clone();
+                                        }
+                                    }
+                                    prompt.probe_candidates = cands;
+                                    prompt.probe_error = None;
+                                }
+                                Err(err) => {
+                                    prompt.probe_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::DownloadStarted { id } => {
+                    if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        if !item.control.is_cancelled() && !item.control.is_paused() {
+                            item.status = DownloadStatus::Downloading;
+                        }
+                    }
+                }
+                WorkerEvent::DownloadFinished { id, result } => {
+                    let mut banner = None;
+                    let mut saved_entry = None;
+                    let mut remove_idx = None;
+                    if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
+                        match result {
+                            Ok(artifact) => {
+                                let item = &self.downloads[pos];
+                                let size_bytes = std::fs::metadata(&artifact.video_path)
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                let now_secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                saved_entry = Some(SavedDownload {
+                                    anime_id: item.anime.anime_id.clone(),
+                                    anilist_id: item.anime.anilist_id.clone(),
+                                    title: item.anime.title.clone(),
+                                    episode: item.episode.clone(),
+                                    video_path: artifact.video_path.clone(),
+                                    subtitle_path: artifact.subtitle_path,
+                                    downloaded_at: now_secs,
+                                    file_size_bytes: size_bytes,
+                                });
+                                banner = Some((
+                                    if self.is_rtl() {
+                                        format!(
+                                            "اكتمل تنزيل {} الحلقة {}",
+                                            ltr_iso(&item.title),
+                                            ltr_iso(&item.episode)
+                                        )
+                                    } else {
+                                        format!(
+                                            "Downloaded {} Ep {} -> {}",
+                                            item.title,
+                                            item.episode,
+                                            artifact.video_path.display()
+                                        )
+                                    },
+                                    false,
+                                ));
+                                remove_idx = Some(pos);
+                            }
+                            Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled)) => {
+                                remove_idx = Some(pos);
+                            }
+                            Err(DownloadFailure::Stopped(DownloadStopReason::Paused)) => {
+                                self.downloads[pos].status = DownloadStatus::Paused;
+                            }
+                            Err(DownloadFailure::Error(err)) => {
+                                let title = self.downloads[pos].title.clone();
+                                let ep = self.downloads[pos].episode.clone();
+                                banner = Some((
+                                    format!("Download failed for {title} Ep {ep}: {err}"),
+                                    true,
+                                ));
+                                self.downloads[pos].status = DownloadStatus::Failed(err);
+                            }
+                        }
+                    }
+                    if let Some(pos) = remove_idx {
+                        self.downloads.remove(pos);
+                    }
+                    if let Some(entry) = saved_entry {
+                        upsert_saved_download(&mut self.saved_downloads, entry);
+                        self.request_missing_posters(ctx);
+                    }
+                    if let Some((msg, is_err)) = banner {
+                        self.set_status(msg, is_err);
+                    }
+                    self.refresh_history();
+                }
+                WorkerEvent::CountdownLoaded { results } => {
+                    self.busy_message = None;
+                    match results {
+                        Ok(items) => {
+                            if items.is_empty() {
+                                self.set_status("No schedule entries found.", true);
+                            } else {
+                                self.set_status(
+                                    format!("Loaded {} schedule entries", items.len()),
+                                    false,
+                                );
+                            }
+                            self.countdowns = items;
+                        }
+                        Err(err) => self.set_status(format!("Schedule error: {err}"), true),
+                    }
+                }
+                WorkerEvent::SubFileTranslated { result } => {
+                    self.busy_message = None;
+                    match result {
+                        Ok(out_path) => self.set_status(
+                            format!("Translated Arabic subtitle saved to {}", out_path.display()),
+                            false,
+                        ),
+                        Err(err) => {
+                            self.set_status(format!("Subtitle translation failed: {err}"), true)
+                        }
+                    }
+                }
+                WorkerEvent::MetadataBatchLoaded { items } => {
+                    let mut new_images: Vec<(String, Option<String>)> = Vec::new();
+                    for meta in items {
+                        if let Some(existing) = self.library.catalog.get_mut(&meta.anilist_id) {
+                            merge_metadata_into_anime(existing, &meta);
+                        } else {
+                            let title = meta
+                                .english_title
+                                .clone()
+                                .or_else(|| meta.romaji_title.clone())
+                                .unwrap_or_else(|| format!("AniList #{}", meta.anilist_id));
+                            let mut entry = AnimeSearchResult {
+                                anime_id: format!("{}::", meta.anilist_id),
+                                anilist_id: meta.anilist_id.clone(),
+                                miruro_id: String::new(),
+                                mal_id: String::new(),
+                                title,
+                                english_title: meta.english_title.clone(),
+                                romaji_title: meta.romaji_title.clone(),
+                                format: meta.format.clone(),
+                                cover_url: None,
+                                banner_url: None,
+                                score: None,
+                                total_episodes: None,
+                                season_year: None,
+                                genres: Vec::new(),
+                                description: None,
+                            };
+                            merge_metadata_into_anime(&mut entry, &meta);
+                            self.library.upsert_anime(&entry);
+                        }
+
+                        for item in &mut self.search_results {
+                            if item.anilist_id == meta.anilist_id {
+                                merge_metadata_into_anime(item, &meta);
+                            }
+                        }
+                        for item in &mut self.autocomplete_results {
+                            if item.anilist_id == meta.anilist_id {
+                                merge_metadata_into_anime(item, &meta);
+                            }
+                        }
+                        if let Some(ref mut sel) = self.selected_anime {
+                            if sel.anilist_id == meta.anilist_id {
+                                merge_metadata_into_anime(sel, &meta);
+                            }
+                        }
+                        if meta.cover_url.is_some()
+                            && !self.posters.textures.contains_key(&meta.anilist_id)
+                            && !self.posters.inflight.contains(&meta.anilist_id)
+                        {
+                            self.posters.inflight.insert(meta.anilist_id.clone());
+                            new_images.push((meta.anilist_id.clone(), meta.cover_url.clone()));
+                        }
+                    }
+                    let _ = self.library.save();
+
+                    if !new_images.is_empty() {
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        thread::spawn(move || {
+                            for (id, url) in new_images {
+                                let img = load_or_fetch_poster_bytes(&id, url.as_deref())
+                                    .and_then(|b| decode_poster_color_image(&b));
+                                let _ = tx.send(WorkerEvent::PosterDecoded {
+                                    anilist_id: id,
+                                    image: img,
+                                });
+                                ctx_c.request_repaint();
+                            }
+                        });
+                    }
+                }
+                WorkerEvent::PosterDecoded { anilist_id, image } => {
+                    if let Some(cimg) = image {
+                        self.posters.insert_image(ctx, &anilist_id, cimg);
+                    } else {
+                        self.posters.mark_failed(&anilist_id);
+                    }
+                }
+                WorkerEvent::WatchingAlertsLoaded { alerts } => {
+                    self.watching_feed_loading = false;
+                    for a in &alerts {
+                        self.library.upsert_anime(&a.anime);
+                        self.episode_lists_cache
+                            .insert(a.anilist_id.clone(), a.episodes.clone());
+                    }
+                    let _ = self.library.save();
+                    self.watching_alerts = alerts;
+                    self.reconcile_continue_watching();
+                    self.request_missing_posters(ctx);
+                }
+                WorkerEvent::DiscoveryLoaded { feed } => {
+                    self.discovery_loading = false;
+                    match feed {
+                        Ok(f) => {
+                            let all_items: Vec<AnimeSearchResult> = f
+                                .latest_releases
+                                .iter()
+                                .chain(f.trending.iter())
+                                .chain(f.top_rated.iter())
+                                .cloned()
+                                .collect();
+                            self.ingest_discovery_items(ctx, all_items.iter());
+                            self.discovery_feed = Some(f);
+                            self.discovery_error = None;
+                        }
+                        Err(err) => {
+                            self.discovery_error = Some(err);
+                        }
+                    }
+                }
+                WorkerEvent::DiscoveryCategoryPageLoaded {
+                    category,
+                    page,
+                    result,
+                } => {
+                    if self.discovery_category_loading == Some(category) {
+                        self.discovery_category_loading = None;
+                    }
+                    match result {
+                        Ok((items, has_more)) => {
+                            self.ingest_discovery_items(ctx, items.iter());
+                            let feed = self.discovery_feed.get_or_insert_with(DiscoveryFeed::default);
+                            let dest = feed.items_mut(category);
+                            let mut seen_ids: HashSet<String> =
+                                dest.iter().map(|i| i.anilist_id.clone()).collect();
+                            for item in items {
+                                if seen_ids.insert(item.anilist_id.clone()) {
+                                    dest.push(item);
+                                }
+                            }
+                            self.discovery_category_pages.insert(category, page);
+                            self.discovery_category_has_more.insert(category, has_more);
+                            self.discovery_category_error = None;
+                        }
+                        Err(err) => {
+                            self.discovery_category_error = Some(err);
+                        }
+                    }
+                }
+                WorkerEvent::FranchiseLoaded {
+                    root_anilist_id,
+                    entries,
+                } => {
+                    if self.franchise_loading_id.as_deref() == Some(root_anilist_id.as_str()) {
+                        self.franchise_loading_id = None;
+                    }
+                    let mut images_to_fetch: Vec<(String, Option<String>)> = Vec::new();
+                    for fe in &entries {
+                        let as_res = fe.to_anime_search_result();
+                        self.library.upsert_anime(&as_res);
+                        if !self.posters.try_load_from_disk(ctx, &fe.anilist_id)
+                            && fe.cover_url.is_some()
+                            && !self.posters.inflight.contains(&fe.anilist_id)
+                        {
+                            self.posters.inflight.insert(fe.anilist_id.clone());
+                            images_to_fetch.push((fe.anilist_id.clone(), fe.cover_url.clone()));
+                        }
+                        self.franchise_cache
+                            .insert(fe.anilist_id.clone(), entries.clone());
+                    }
+                    self.franchise_cache.insert(root_anilist_id, entries);
+                    let _ = self.library.save();
+                    if !images_to_fetch.is_empty() {
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        thread::spawn(move || {
+                            for (id, url) in images_to_fetch {
+                                let img = load_or_fetch_poster_bytes(&id, url.as_deref())
+                                    .and_then(|b| decode_poster_color_image(&b));
+                                let _ = tx.send(WorkerEvent::PosterDecoded {
+                                    anilist_id: id,
+                                    image: img,
+                                });
+                                ctx_c.request_repaint();
+                            }
+                        });
+                    }
+                }
+                WorkerEvent::HistoryEpisodesChecked {
+                    anilist_id,
+                    anime,
+                    episodes,
+                } => {
+                    self.history_ep_check_inflight.remove(&anilist_id);
+                    if let Some(a) = anime {
+                        self.library.upsert_anime(&a);
+                        let _ = self.library.save();
+                    }
+                    match episodes {
+                        Ok(eps) => {
+                            self.episode_lists_cache.insert(anilist_id, eps);
+                            self.reconcile_continue_watching();
+                        }
+                        Err(_) => {
+                            self.history_ep_checked_failed.insert(anilist_id);
+                        }
+                    }
+                }
+                WorkerEvent::RemoteProfilesFetched { result } => {
+                    self.sync_in_flight = false;
+                    match result {
+                        Ok(remote_list) => {
+                            self.accounts.merge_public_profiles(&remote_list);
+                            let _ = self.accounts.save();
+                            self.last_sync_status = Some(format!(
+                                "Loaded {} user profile(s) from sync server.",
+                                self.accounts.profiles.len()
+                            ));
+                        }
+                        Err(err) => {
+                            self.last_sync_status = Some(format!("Profile refresh failed: {err}"));
+                        }
+                    }
+                }
+                WorkerEvent::LoginCompleted {
+                    profile_id,
+                    pin_hash,
+                    result,
+                } => {
+                    self.sync_in_flight = false;
+                    match result {
+                        Ok((public_profile, remote_bundle)) => {
+                            self.accounts
+                                .cache_verified_pin_hash(&public_profile, &pin_hash);
+                            let _ = self.accounts.save();
+
+                            if profile_id == ADMIN_USER_ID {
+                                migrate_legacy_keera_state_if_needed();
+                            }
+                            let local_bundle = collect_local_bundle(&profile_id);
+                            let mut should_push_local = false;
+                            if let Some(remote) = remote_bundle {
+                                let merged = merge_bundles(&local_bundle, &remote);
+                                let _ = apply_merged_bundle(&profile_id, &merged, remote.rev);
+                                should_push_local = !bundles_semantically_equal(&merged, &remote)
+                                    || remote.schema_version < PROFILE_SYNC_SCHEMA_V2;
+                                self.last_sync_status =
+                                    Some("Synced lists & watch progress from server.".to_string());
+                            } else if local_bundle.has_any_data() {
+                                should_push_local = true;
+                            }
+
+                            let account = self
+                                .accounts
+                                .find(&profile_id)
+                                .cloned()
+                                .unwrap_or(AccountProfile {
+                                    id: public_profile.id,
+                                    name: public_profile.name,
+                                    is_admin: public_profile.is_admin,
+                                    pin_hash: pin_hash.clone(),
+                                    using_default_pin: public_profile.using_default_pin,
+                                    avatar: public_profile.avatar,
+                                    updated_at: public_profile.updated_at,
+                                });
+                            self.login_loading_profile = Some(account.clone());
+                            if self.login_loading_started_at.is_none() {
+                                self.login_loading_started_at = Some(Instant::now());
+                            }
+                            self.login_loading_ready_at = Some(Instant::now());
+                            self.pending_login_success = Some((account, pin_hash, should_push_local));
+                        }
+                        Err(err) => {
+                            let is_network_err = err.starts_with("Could not reach sync server");
+                            let cached_match = self
+                                .accounts
+                                .find(&profile_id)
+                                .is_some_and(|p| !p.pin_hash.is_empty() && p.pin_hash == pin_hash);
+                            if is_network_err && cached_match {
+                                if let Some(account) = self.accounts.find(&profile_id).cloned() {
+                                    self.login_loading_profile = Some(account.clone());
+                                    if self.login_loading_started_at.is_none() {
+                                        self.login_loading_started_at = Some(Instant::now());
+                                    }
+                                    self.login_loading_ready_at = Some(Instant::now());
+                                    self.pending_login_success = Some((account, pin_hash, false));
+                                    self.set_status(
+                                        format!("Logged in offline (sync server unreachable: {err})"),
+                                        true,
+                                    );
+                                    continue;
+                                }
+                            }
+                            self.login_loading_profile = None;
+                            self.login_loading_started_at = None;
+                            self.login_loading_ready_at = None;
+                            self.pending_login_success = None;
+                            self.login_error = Some(err);
+                            self.login_pin_input.clear();
+                            self.login_focus_pin = true;
+                        }
+                    }
+                }
+                WorkerEvent::ProfileSynced { profile_id, result } => {
+                    self.sync_in_flight = false;
+                    self.last_cloud_sync_at = Some(Instant::now());
+                    let is_active = self
+                        .logged_in_user
+                        .as_ref()
+                        .is_some_and(|u| u.id == profile_id);
+                    match result {
+                        Ok(outcome) => {
+                            if is_active && outcome.pulled_changes {
+                                self.library = LibraryState::load();
+                                self.refresh_history();
+                                self.check_missing_history_episodes(ctx.clone());
+                                self.request_missing_posters(&ctx);
+                            }
+                            self.last_sync_status = Some(if outcome.pulled_changes && outcome.pushed {
+                                "Merged local & cloud progress.".to_string()
+                            } else if outcome.pulled_changes {
+                                "Updated from cloud progress.".to_string()
+                            } else if outcome.pushed {
+                                "Synced lists, collections & watch history to cloud.".to_string()
+                            } else {
+                                "Cloud sync up to date.".to_string()
+                            });
+                            if is_active && self.sync_pending_again {
+                                self.sync_pending_again = false;
+                                self.sync_active_profile_now(ctx.clone());
+                            }
+                        }
+                        Err(err) => {
+                            self.sync_pending_again = false;
+                            self.last_sync_status = Some(format!("Cloud sync error: {err}"));
+                        }
+                    }
+                }
+                WorkerEvent::AdminAccountsPushed {
+                    new_admin_pin_hash,
+                    result,
+                } => {
+                    self.sync_in_flight = false;
+                    match result {
+                        Ok(()) => {
+                            if let Some(new_hash) = new_admin_pin_hash {
+                                self.logged_in_pin_hash = Some(new_hash);
+                            }
+                            self.last_sync_status =
+                                Some("Updated user accounts on sync server.".to_string());
+                        }
+                        Err(err) => {
+                            self.set_status(format!("Saved locally, but server sync failed: {err}"), true);
+                            self.last_sync_status = Some(format!("Admin sync error: {err}"));
+                        }
+                    }
+                }
+                WorkerEvent::SyncUrlTested { url, result } => {
+                    self.sync_in_flight = false;
+                    match result {
+                        Ok(()) => {
+                            self.last_sync_status = Some(format!("Connected to {url}"));
+                            self.set_status(format!("Connected to sync server {url}"), false);
+                            self.refresh_remote_profiles_async(ctx.clone());
+                        }
+                        Err(err) => {
+                            self.last_sync_status = Some(format!("Connection failed: {err}"));
+                            self.set_status(format!("Sync server error: {err}"), true);
+                        }
+                    }
+                }
+                WorkerEvent::UserAvatarPushed { profile_id, result } => {
+                    self.sync_in_flight = false;
+                    match result {
+                        Ok(updated) => {
+                            if let Some(pin_hash) = self.logged_in_pin_hash.clone() {
+                                self.accounts.cache_verified_pin_hash(&updated, &pin_hash);
+                                let _ = self.accounts.save();
+                            }
+                            if let Some(ref mut cur) = self.logged_in_user {
+                                if cur.id == profile_id {
+                                    cur.avatar = updated.avatar;
+                                    cur.updated_at = updated.updated_at;
+                                }
+                            }
+                            self.last_sync_status =
+                                Some("Synced profile photo to cloud.".to_string());
+                        }
+                        Err(err) => {
+                            self.set_status(
+                                format!("Saved photo locally, but server sync failed: {err}"),
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_autocomplete_dropdown(&mut self, ctx: &egui::Context) {
+        if !self.autocomplete_open || self.autocomplete_results.is_empty() {
+            return;
+        }
+        let Some(anchor) = self.search_box_rect else {
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.autocomplete_open = false;
+            return;
+        }
+
+        let items = self.autocomplete_results.clone();
+        let screen_rect = ctx.input(|i| i.content_rect());
+        let max_avail_w = (screen_rect.right() - anchor.left() - 12.0).max(220.0);
+        let drop_w = anchor.width().max(320.0).min(max_avail_w);
+        let drop_x = anchor.left().min((screen_rect.right() - drop_w - 8.0).max(8.0));
+        let drop_pos = Pos2::new(drop_x, anchor.bottom() + 4.0);
+
+        let area_resp = egui::Area::new(egui::Id::new("search_autocomplete_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(drop_pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    .show(ui, |ui| {
+                        ui.set_width(drop_w);
+                        for item in items {
+                            let row_resp = ui
+                                .horizontal(|ui| {
+                                    let _ = draw_poster_2_3(
+                                        ui,
+                                        &self.posters.textures,
+                                        &item.anilist_id,
+                                        &item.title,
+                                        34.0,
+                                        None,
+                                        Sense::hover(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(shape_for_egui(&item.title))
+                                                .size(13.5)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        let mut sub = Vec::new();
+                                        if let Some(ref fmt) = item.format {
+                                            sub.push(fmt.clone());
+                                        }
+                                        if let Some(yr) = item.season_year {
+                                            sub.push(yr.to_string());
+                                        }
+                                        if let Some(sc) = item.score {
+                                            sub.push(format!("★ {sc}%"));
+                                        }
+                                        ui.label(
+                                            RichText::new(if sub.is_empty() {
+                                                format!("AniList #{}", item.anilist_id)
+                                            } else {
+                                                sub.join(" · ")
+                                            })
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+
+                            if row_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if row_resp.clicked() {
+                                self.open_anime_details(item, None, ctx.clone());
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+            });
+
+        if ctx.input(|i| i.pointer.any_click()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !area_resp.response.rect.contains(pos) && !anchor.contains(pos) {
+                    self.autocomplete_open = false;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for AniGuiApp {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
+        self.egui_ctx_cache = ctx.clone();
+        self.poll_worker_events(&ctx);
+
+        if self.logged_in_user.is_none() {
+            if let Some(loading_profile) = self.login_loading_profile.clone() {
+                let total_elapsed = self
+                    .login_loading_started_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let ready_elapsed = self
+                    .login_loading_ready_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                if self.pending_login_success.is_some()
+                    && total_elapsed >= 0.75
+                    && ready_elapsed >= 0.45
+                {
+                    if let Some((account, pin_hash, should_push_local)) =
+                        self.pending_login_success.take()
+                    {
+                        self.login_loading_profile = None;
+                        self.login_loading_started_at = None;
+                        self.login_loading_ready_at = None;
+                        self.finish_login(account, pin_hash, ctx.clone());
+                        if should_push_local {
+                            self.sync_active_profile_now(ctx.clone());
+                        }
+                    }
+                } else {
+                    views::accounts::render_login_loading_screen(
+                        self,
+                        root_ui,
+                        &ctx,
+                        &loading_profile,
+                    );
+                    return;
+                }
+            } else {
+                views::accounts::render_login_screen(self, root_ui, &ctx);
+                return;
+            }
+        }
+
+        self.poll_history_changes(&ctx);
+        self.maybe_run_autocomplete(&ctx);
+        self.handle_dropped_avatar_files(&ctx);
+
+        if self
+            .downloads
+            .iter()
+            .any(|d| matches!(d.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+        {
+            ctx.request_repaint_after(Duration::from_millis(160));
+        }
+
+        let viewport_w = root_ui.available_width();
+        let compact_rail = viewport_w < 840.0;
+        let lang = self.lang();
+        let rtl = self.is_rtl();
+
+        // Top Bar (mirrors cleanly in RTL mode)
+        egui::Panel::top("top_header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+            )
+            .show(root_ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                let draw_brand_and_search = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    ui.label(
+                        RichText::new(format!("{} ANI-GUI", icons::FILM_STRIP))
+                            .size(17.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    let search_w = (viewport_w * 0.24).clamp(140.0, 330.0);
+                    let search_frame = egui::Frame::NONE
+                        .stroke(Stroke::new(
+                            1.0,
+                            if app.search_input_error {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                    let search_hint = app.tr("top.search_hint");
+                    let search_resp = search_frame
+                        .show(ui, |ui| {
+                            let resp = ui.add_sized(
+                                [search_w, 28.0],
+                                egui::TextEdit::singleline(&mut app.search_query)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(Margin::symmetric(8, 5))
+                                    .hint_text(search_hint),
+                            );
+                            if resp.changed() {
+                                app.search_input_error = false;
+                                if app.search_query.trim().is_empty() {
+                                    app.search_results.clear();
+                                    app.autocomplete_open = false;
+                                    app.autocomplete_results.clear();
+                                    app.last_autocomplete_sent.clear();
+                                    app.ensure_discovery_loaded(ctx.clone(), false);
+                                }
+                                app.last_autocomplete_edit =
+                                    Some((app.search_query.clone(), Instant::now()));
+                            }
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                app.trigger_search(ctx.clone());
+                            }
+                            resp
+                        })
+                        .inner;
+                    app.search_box_rect = Some(search_resp.rect);
+
+                    if ui
+                        .add(theme::primary_button(icon_label(
+                            lang,
+                            icons::MAGNIFYING_GLASS,
+                            t_raw(lang, "top.search"),
+                        )))
+                        .clicked()
+                    {
+                        app.trigger_search(ctx.clone());
+                    }
+
+                    if let Some(ref msg) = app.busy_message {
+                        ui.separator();
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(app.txt(msg))
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                };
+
+                let draw_user_controls = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    let lang_btn_label = if rtl { "EN" } else { "عربي" };
+                    if ui
+                        .add(theme::secondary_button(ui_text(lang, lang_btn_label)))
+                        .on_hover_text(app.tr("common.language"))
+                        .clicked()
+                    {
+                        app.toggle_language();
+                    }
+
+                    if let Some(active_user) = app.logged_in_user.clone() {
+                        if ui
+                            .add(theme::secondary_button(icon_label(
+                                lang,
+                                icons::SIGN_OUT,
+                                t_raw(lang, "top.switch_user"),
+                            )))
+                            .clicked()
+                        {
+                            app.switch_user_logout(ctx.clone());
+                        }
+                        if app.sync_config.normalized_url().is_some()
+                            && ui
+                                .add(theme::secondary_button(if app.sync_in_flight {
+                                    icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.syncing"))
+                                } else {
+                                    icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.sync"))
+                                }))
+                                .clicked()
+                        {
+                            app.sync_active_profile_now(ctx.clone());
+                        }
+                        let profile_btn_resp = ui
+                            .horizontal(|ui| {
+                                views::accounts::draw_profile_avatar(
+                                    ui,
+                                    &mut app.avatar_textures,
+                                    &active_user,
+                                    26.0,
+                                );
+                                let badge_label = if active_user.is_admin {
+                                    format!("{} {}", icons::CROWN, app.txt(&active_user.name))
+                                } else {
+                                    app.txt(&active_user.name)
+                                };
+                                theme::pill_badge(
+                                    ui,
+                                    &badge_label,
+                                    if active_user.is_admin {
+                                        theme::ACCENT_HOVER
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    },
+                                    theme::BG_ELEVATED,
+                                );
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if profile_btn_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if profile_btn_resp.clicked() {
+                            app.tab = if active_user.is_admin {
+                                NavTab::Users
+                            } else {
+                                NavTab::Settings
+                            };
+                        }
+                    }
+                };
+
+                if rtl {
+                    ui.horizontal(|ui| {
+                        draw_user_controls(ui, self);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_brand_and_search(ui, self);
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_brand_and_search(ui, self);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_user_controls(ui, self);
+                        });
+                    });
+                }
+            });
+
+        // Bottom Status Banner
+        if let Some((ref text, is_err)) = self.status_banner.clone() {
+            egui::Panel::bottom("status_footer")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(if is_err {
+                            theme::ACCENT_SUBTLE
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .inner_margin(Margin::symmetric(14, 7))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_err {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_SUBTLE
+                            },
+                        )),
+                )
+                .show(root_ui, |ui| {
+                    let icon = if is_err {
+                        icons::WARNING_CIRCLE
+                    } else {
+                        icons::CHECK_CIRCLE
+                    };
+                    let msg_txt = RichText::new(format!("{icon} {}", self.txt(text))).color(
+                        if is_err {
+                            Color32::from_rgb(254, 202, 202)
+                        } else {
+                            theme::TEXT_PRIMARY
+                        },
+                    );
+                    if rtl {
+                        ui.horizontal(|ui| {
+                            if ui.small_button(self.tr("common.dismiss")).clicked() {
+                                self.status_banner = None;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(msg_txt);
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(msg_txt);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(self.tr("common.dismiss")).clicked() {
+                                    self.status_banner = None;
+                                }
+                            });
+                        });
+                    }
+                });
+        }
+
+        // Compact bottom mini-player strip when a session is active outside Now Playing
+        if self.tab != NavTab::NowPlaying {
+            self.render_mini_player_bar(root_ui, &ctx);
+        }
+
+        // Navigation Rail (Left in LTR, Right in RTL Arabic mode)
+        let rail_w = if compact_rail { 56.0 } else { 182.0 };
+        let rail_frame = egui::Frame::NONE
+            .fill(theme::BG_SURFACE)
+            .inner_margin(Margin::symmetric(10, 14))
+            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE));
+        let rail_panel = if rtl {
+            egui::Panel::right("nav_rail")
+        } else {
+            egui::Panel::left("nav_rail")
+        };
+        rail_panel
+            .resizable(false)
+            .exact_size(rail_w)
+            .frame(rail_frame)
+            .show(root_ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
+
+                let running_dl = self
+                    .downloads
+                    .iter()
+                    .filter(|d| {
+                        matches!(
+                            d.status,
+                            DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+                        )
+                    })
+                    .count();
+                let saved_dl = self.saved_downloads.len();
+                let dl_base = t_raw(lang, "nav.downloads");
+                let dl_label = match (running_dl, saved_dl) {
+                    (0, 0) => ui_text(lang, dl_base),
+                    (0, s) => ui_text(lang, &format!("{dl_base} ({s})")),
+                    (r, 0) => ui_text(lang, &format!("{dl_base} ({r}↓)")),
+                    (r, s) => ui_text(lang, &format!("{dl_base} ({r}↓ · {s})")),
+                };
+
+                let mut nav_items = vec![
+                    (NavTab::Home, icons::HOUSE, self.tr("nav.home")),
+                    (NavTab::Search, icons::COMPASS, self.tr("nav.search")),
+                    (NavTab::Details, icons::FILM_SLATE, self.tr("nav.details")),
+                    (NavTab::Lists, icons::LIST_BULLETS, self.tr("nav.lists")),
+                    (
+                        NavTab::Collections,
+                        icons::BOOKMARK_SIMPLE,
+                        self.tr("nav.collections"),
+                    ),
+                    (NavTab::Downloads, icons::DOWNLOAD_SIMPLE, dl_label),
+                ];
+                if self.is_admin_logged_in() {
+                    nav_items.push((NavTab::Users, icons::USERS_THREE, self.tr("nav.users")));
+                    nav_items.push((NavTab::Settings, icons::GEAR, self.tr("nav.settings")));
+                } else {
+                    nav_items.push((NavTab::Settings, icons::USER, self.tr("nav.profile")));
+                }
+
+                for (t_tab, icon, text) in nav_items {
+                    let selected = self.tab == t_tab;
+                    let label = if compact_rail {
+                        icon.to_string()
+                    } else if rtl {
+                        format!("{text}  {icon}")
+                    } else {
+                        format!("{icon}  {text}")
+                    };
+                    let btn_w = if compact_rail { 36.0 } else { 162.0 };
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(13.5)
+                            .color(if selected {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(if selected {
+                        theme::ACCENT
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if selected {
+                        Stroke::new(1.0, theme::ACCENT_HOVER)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(btn_w, 36.0));
+
+                    let resp = ui.add(btn);
+                    if compact_rail {
+                        resp.clone().on_hover_text(text);
+                    }
+                    if resp.clicked() {
+                        if t_tab == NavTab::Home {
+                            self.refresh_history();
+                            self.check_missing_history_episodes(ctx.clone());
+                        }
+                        if t_tab == NavTab::Search {
+                            self.ensure_discovery_loaded(ctx.clone(), false);
+                        }
+                        if t_tab == NavTab::Downloads {
+                            self.refresh_saved_downloads();
+                        }
+                        self.tab = t_tab;
+                        self.request_missing_posters(&ctx);
+                    }
+                }
+            });
+
+        // Main Central Panel
+        let central_margin = if viewport_w < 640.0 {
+            Margin::symmetric(10, 10)
+        } else {
+            Margin::symmetric(18, 16)
+        };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(central_margin),
+            )
+            .show(root_ui, |ui| match self.tab {
+                NavTab::Home => views::home::render(self, ui, &ctx),
+                NavTab::Search => views::search::render(self, ui, &ctx),
+                NavTab::Details => views::details::render(self, ui, &ctx),
+                NavTab::Lists => views::lists::render(self, ui, &ctx),
+                NavTab::Collections => views::collections::render(self, ui, &ctx),
+                NavTab::NowPlaying => views::utility::render_now_playing(self, ui, &ctx),
+                NavTab::Downloads => views::utility::render_downloads(self, ui, &ctx),
+                NavTab::Schedule => views::utility::render_schedule(self, ui, &ctx),
+                NavTab::Users => views::accounts::render_admin_users_view(self, ui, &ctx),
+                NavTab::Settings => views::utility::render_settings(self, ui, &ctx),
+            });
+
+        // Autocomplete Dropdown Overlay
+        self.render_autocomplete_dropdown(&ctx);
+
+        // Confirmation Modal for removing an anime from Continue Watching
+        self.render_remove_history_modal(&ctx);
+
+        // Download Quality Selection Modal (Single & Batch)
+        self.render_download_quality_modal(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let (Some(user), Some(pin_hash), Some(base_url)) = (
+            self.logged_in_user.as_ref(),
+            self.logged_in_pin_hash.as_ref(),
+            self.sync_config.normalized_url(),
+        ) {
+            let _ = sync_profile_bidirectional(&base_url, &user.id, pin_hash, 4);
+        }
+    }
+}
+
+impl AniGuiApp {
+    fn render_mini_player_bar(&mut self, root_ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang();
+        let Some(session) = self.active_session.clone() else {
+            return;
+        };
+        let prev_ep = prev_episode_before(&session.episodes, &session.episode);
+        let next_ep = next_episode_after(&session.episodes, &session.episode);
+
+        egui::Panel::bottom("mini_player_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_ELEVATED)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
+            )
+            .show(root_ui, |ui| {
+                let bar_w = ui.available_width();
+                ui.horizontal(|ui| {
+                    if bar_w >= 540.0 {
+                        let _ = draw_poster_2_3(
+                            ui,
+                            &self.posters.textures,
+                            &session.anime.anilist_id,
+                            &session.anime.title,
+                            24.0,
+                            None,
+                            Sense::hover(),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    let title_resp = ui
+                        .vertical(|ui| {
+                            ui.set_max_width((bar_w - 260.0).max(90.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shape_for_egui(&session.anime.title))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                            let ep_label = if lang == crate::i18n::AppLanguage::Arabic {
+                                ui_text(lang, &format!("الحلقة {}", ltr_iso(&session.episode)))
+                            } else {
+                                format!("Episode {}", session.episode)
+                            };
+                            ui.label(
+                                RichText::new(ep_label)
+                                    .size(11.5)
+                                    .color(theme::ACCENT_HOVER),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if title_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if title_resp.clicked() {
+                        self.tab = NavTab::NowPlaying;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::secondary_button(icons::X.to_string()))
+                            .on_hover_text(t(lang, "common.dismiss"))
+                            .clicked()
+                        {
+                            self.active_session = None;
+                        }
+                        if ui
+                            .add(theme::secondary_button(icon_label(
+                                lang,
+                                icons::SLIDERS,
+                                if lang == crate::i18n::AppLanguage::Arabic {
+                                    "التحكم"
+                                } else {
+                                    "Controls"
+                                },
+                            )))
+                            .clicked()
+                        {
+                            self.tab = NavTab::NowPlaying;
+                        }
+                        if let Some(next) = next_ep {
+                            if ui
+                                .add(theme::primary_button(format!("{} Ep {next}", icons::SKIP_FORWARD)))
+                                .clicked()
+                            {
+                                self.trigger_play_episode(
+                                    session.anime.clone(),
+                                    next,
+                                    session.episodes.clone(),
+                                    false,
+                                    ctx.clone(),
+                                );
+                            }
+                        }
+                        if ui
+                            .add(theme::secondary_button(icons::ARROW_COUNTER_CLOCKWISE.to_string()))
+                            .on_hover_text(t(lang, "np.replay"))
+                            .clicked()
+                        {
+                            let cand = &session.candidates[session.selected_index];
+                            if let Err(e) = launch_playback(
+                                &session.anime,
+                                &session.episode,
+                                &session.episodes,
+                                cand,
+                                &session.resolved_subtitle,
+                                &self.settings,
+                                false,
+                            ) {
+                                self.set_status(format!("Replay failed: {e}"), true);
+                            }
+                        }
+                        if let Some(prev) = prev_ep {
+                            if ui
+                                .add(theme::secondary_button(icons::SKIP_BACK.to_string()))
+                                .on_hover_text(format!("Previous (Ep {prev})"))
+                                .clicked()
+                            {
+                                self.trigger_play_episode(
+                                    session.anime.clone(),
+                                    prev,
+                                    session.episodes.clone(),
+                                    false,
+                                    ctx.clone(),
+                                );
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_remove_history_modal(&mut self, ctx: &egui::Context) {
+        let Some((al_id, title)) = self.pending_remove_history.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pending_remove_history = None;
+            return;
+        }
+
+        let screen_rect = ctx.input(|i| i.content_rect());
+        egui::Area::new(egui::Id::new("remove_history_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 185),
+                );
+                if resp.clicked() {
+                    self.pending_remove_history = None;
+                }
+            });
+
+        let modal_w = (screen_rect.width() - 32.0).clamp(260.0, 390.0);
+        egui::Window::new("Confirm Removal")
+            .id(egui::Id::new("remove_history_confirm_window"))
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, 150.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18))
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
+            )
+            .show(ctx, |ui| {
+                let rem_title = if self.is_rtl() {
+                    self.txt("إزالة من متابعة المشاهدة؟")
+                } else {
+                    "Remove from Continue Watching?".to_string()
+                };
+                let rem_body = if self.is_rtl() {
+                    self.txt(&format!(
+                        "هل تريد إزالة {} وحذف موضع التوقف المحفوظ؟ سيستمر تتبع الحلقات الجديدة.",
+                        ltr_iso(&title)
+                    ))
+                } else {
+                    format!(
+                        "Remove \"{}\" from Continue Watching and clear its saved resume position? Latest Episodes news for this anime will stay tracked.",
+                        shape_for_egui(&title)
+                    )
+                };
+                ui.label(
+                    RichText::new(rem_title)
+                        .size(16.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(rem_body)
+                        .size(13.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::primary_button(icon_label(
+                                self.lang(),
+                                icons::TRASH,
+                                t_raw(self.lang(), "common.remove"),
+                            )))
+                            .clicked()
+                        {
+                            self.pending_remove_history = None;
+                            self.remove_history_item(&al_id, &title, ctx);
+                        }
+                        if ui.add(theme::secondary_button(self.tr("common.cancel"))).clicked() {
+                            self.pending_remove_history = None;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_download_quality_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.download_prompt.take() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+
+        let screen_rect = ctx.input(|i| i.content_rect());
+        let mut close_modal = false;
+        let mut start_download = false;
+
+        egui::Area::new(egui::Id::new("dl_quality_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 185),
+                );
+                if resp.clicked() {
+                    close_modal = true;
+                }
+            });
+
+        let is_batch = prompt.episodes.len() > 1;
+        let lang = self.lang();
+        let rtl = self.is_rtl();
+        let modal_w = (screen_rect.width() - 32.0).clamp(300.0, 500.0);
+
+        egui::Window::new("Download Quality")
+            .id(egui::Id::new("dl_quality_modal_window"))
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(modal_w)
+            .max_width(modal_w)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18))
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
+            )
+            .show(ctx, |ui| {
+                let title_key = if is_batch {
+                    "dl.modal_batch_title"
+                } else {
+                    "dl.modal_single_title"
+                };
+                ui.label(
+                    RichText::new(t(lang, title_key))
+                        .size(17.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                let subtitle = if is_batch {
+                    if rtl {
+                        ui_text(
+                            lang,
+                            &format!(
+                                "{} · {} حلقات",
+                                ltr_iso(&prompt.anime.title),
+                                ltr_iso(&prompt.episodes.len().to_string())
+                            ),
+                        )
+                    } else {
+                        format!(
+                            "{} · {} episodes",
+                            prompt.anime.title,
+                            prompt.episodes.len()
+                        )
+                    }
+                } else {
+                    let ep = &prompt.episodes[0];
+                    if rtl {
+                        ui_text(
+                            lang,
+                            &format!("{} · الحلقة {}", ltr_iso(&prompt.anime.title), ltr_iso(ep)),
+                        )
+                    } else {
+                        format!("{} · Episode {ep}", prompt.anime.title)
+                    }
+                };
+                ui.label(
+                    RichText::new(subtitle)
+                        .size(13.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(10.0);
+
+                if prompt.probing {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(t(lang, "dl.modal_probing"))
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(8.0);
+                } else if let Some(ref err) = prompt.probe_error {
+                    ui.label(
+                        RichText::new(ui_text(lang, err))
+                            .size(12.0)
+                            .color(theme::BADGE_WARN),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                ui.label(
+                    RichText::new(t(lang, "dl.modal_quality_label"))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+
+                if !is_batch && !prompt.probe_candidates.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dl_single_cand_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (idx, cand) in prompt.probe_candidates.iter().enumerate() {
+                                let selected = prompt.selected_candidate_idx == Some(idx);
+                                let lbl = format!(
+                                    "{} · {} · {}{}",
+                                    cand.quality,
+                                    cand.server,
+                                    cand.subtitle.badge_label(),
+                                    if cand.is_hls { " · HLS" } else { " · MP4" }
+                                );
+                                let btn = if selected {
+                                    theme::primary_button(lbl).min_size(Vec2::new(modal_w - 36.0, 32.0))
+                                } else {
+                                    theme::secondary_button(lbl).min_size(Vec2::new(modal_w - 36.0, 32.0))
+                                };
+                                if ui.add(btn).clicked() {
+                                    prompt.selected_candidate_idx = Some(idx);
+                                    prompt.selected_quality = cand.quality.clone();
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for q in &prompt.available_qualities {
+                            let selected = prompt.selected_quality.eq_ignore_ascii_case(q);
+                            let label = if q == "best" {
+                                t(lang, "dl.modal_fallback_best")
+                            } else if q == "worst" {
+                                t(lang, "dl.modal_fallback_worst")
+                            } else {
+                                q.clone()
+                            };
+                            let btn = if selected {
+                                theme::primary_button(label).min_size(Vec2::new(84.0, 32.0))
+                            } else {
+                                theme::secondary_button(label).min_size(Vec2::new(84.0, 32.0))
+                            };
+                            if ui.add(btn).clicked() {
+                                prompt.selected_quality = q.clone();
+                                prompt.selected_candidate_idx = None;
+                            }
+                        }
+                    });
+                }
+
+                if is_batch {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(t(lang, "dl.modal_batch_hint"))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let start_txt = if is_batch {
+                            if rtl {
+                                ui_text(
+                                    lang,
+                                    &format!(
+                                        "{} ({})",
+                                        t_raw(lang, "dl.modal_start"),
+                                        ltr_iso(&prompt.episodes.len().to_string())
+                                    ),
+                                )
+                            } else {
+                                format!("{} ({})", t_raw(lang, "dl.modal_start"), prompt.episodes.len())
+                            }
+                        } else {
+                            t(lang, "dl.modal_start")
+                        };
+                        if ui
+                            .add(theme::primary_button(format!(
+                                "{} {start_txt}",
+                                icons::DOWNLOAD_SIMPLE
+                            )))
+                            .clicked()
+                        {
+                            start_download = true;
+                        }
+                        if ui.add(theme::secondary_button(t(lang, "common.cancel"))).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if start_download {
+            let pre_probed = if !is_batch && !prompt.probe_candidates.is_empty() {
+                Some((prompt.probe_candidates, prompt.selected_candidate_idx))
+            } else {
+                None
+            };
+            self.enqueue_download_batch_with_quality(
+                prompt.anime,
+                prompt.episodes,
+                prompt.selected_quality,
+                pre_probed,
+                ctx.clone(),
+            );
+        } else if !close_modal {
+            self.download_prompt = Some(prompt);
+        }
+    }
+}
+
+fn prepare_and_launch_single(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    episodes: Vec<String>,
+    settings: &AppSettings,
+    wait_for_exit: bool,
+    async_sub_hook: Option<(&Sender<WorkerEvent>, &egui::Context)>,
+) -> Result<(PlaybackSession, bool), String> {
+    let candidates = miruro_media(
+        &anime.anime_id,
+        ep_no,
+        settings.mode,
+        &settings.miruro_base,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let selected_index = select_quality_index(&candidates, &settings.quality)
+        .ok_or_else(|| "Episode is released, but no valid sources!".to_string())?;
+
+    let chosen = &candidates[selected_index];
+    let can_hot_attach_sub =
+        async_sub_hook.is_some() && !wait_for_exit && settings.player == PlayerKind::Mpv;
+    let (resolved_subtitle, needs_async_sub) = if can_hot_attach_sub {
+        resolve_cached_or_native_subtitle_fast(
+            &anime.title,
+            ep_no,
+            settings.mode,
+            selected_index,
+            &candidates,
+            settings,
+        )
+    } else {
+        (
+            resolve_episode_subtitle_with_candidates(
+                &anime.title,
+                ep_no,
+                settings.mode,
+                selected_index,
+                &candidates,
+                settings,
+            ),
+            false,
+        )
+    };
+
+    let debug_only = settings.player == PlayerKind::Debug;
+    launch_playback(
+        anime,
+        ep_no,
+        &episodes,
+        chosen,
+        &resolved_subtitle,
+        settings,
+        wait_for_exit,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if needs_async_sub {
+        if let Some((tx, ctx)) = async_sub_hook {
+            let tx_c = tx.clone();
+            let ctx_c = ctx.clone();
+            let anime_c = anime.clone();
+            let ep_c = ep_no.to_string();
+            let cands_c = candidates.clone();
+            let settings_c = settings.clone();
+            thread::spawn(move || {
+                let full_sub = resolve_episode_subtitle_with_candidates(
+                    &anime_c.title,
+                    &ep_c,
+                    settings_c.mode,
+                    selected_index,
+                    &cands_c,
+                    &settings_c,
+                );
+                if let Some(sub_arg) = full_sub.as_player_arg() {
+                    if attach_mpv_subtitle(&anime_c.anilist_id, &sub_arg).is_ok() {
+                        let _ = tx_c.send(WorkerEvent::LateSubtitleAttached {
+                            anime_id: anime_c.anime_id,
+                            episode: ep_c,
+                            subtitle: full_sub,
+                        });
+                        ctx_c.request_repaint();
+                    }
+                }
+            });
+        }
+    }
+
+    Ok((
+        PlaybackSession {
+            anime: anime.clone(),
+            episode: ep_no.to_string(),
+            episodes,
+            mode: settings.mode,
+            candidates,
+            selected_index,
+            resolved_subtitle,
+            manual_sub_shift_ms: if settings.auto_sub_sync {
+                0
+            } else {
+                (settings.default_sub_delay_secs * 1000.0).round() as i64
+            },
+        },
+        debug_only,
+    ))
+}
+
+fn gui_settings_path() -> PathBuf {
+    state_home_dir().join("ani-cli").join("gui-settings.json")
+}
+
+pub fn apply_saved_gui_settings(settings: &mut AppSettings) {
+    if let Some(saved) = load_gui_settings_file() {
+        settings.miruro_base = saved.miruro_base;
+        settings.download_dir = saved.download_dir;
+        settings.tmp_dir = saved.tmp_dir;
+        settings.auto_sub_sync = saved.auto_sub_sync;
+        settings.default_sub_delay_secs = saved.default_sub_delay_secs;
+        settings.language = saved.language;
+        if std::env::var("ANI_CLI_QUALITY").is_err() {
+            settings.quality = saved.quality;
+        }
+        if std::env::var("ANI_CLI_MODE").is_err() {
+            settings.mode = saved.mode;
+        }
+        if std::env::var("ANI_CLI_SKIP_INTRO").is_err() {
+            settings.skip_intro = saved.skip_intro;
+        }
+        if std::env::var("ANI_CLI_EXACT").is_err() {
+            settings.exact_match = saved.exact_match;
+        }
+        if std::env::var("ANI_CLI_PLAYER").is_err() {
+            settings.player = saved.player;
+        }
+        if std::env::var("ANI_CLI_PLAYER_FLAGS").is_err() {
+            settings.player_extra_flags = saved.player_extra_flags;
+        }
+        if std::env::var("ANI_CLI_LOG").is_err() {
+            settings.log_episode = saved.log_episode;
+        }
+        if std::env::var("ANI_CLI_NO_DETACH").is_err() {
+            settings.no_detach = saved.no_detach;
+        }
+    }
+}
+
+fn load_gui_settings_file() -> Option<AppSettings> {
+    let raw = std::fs::read_to_string(gui_settings_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_gui_settings_file(settings: &AppSettings) -> anyhow::Result<PathBuf> {
+    let p = gui_settings_path();
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&p, serde_json::to_string_pretty(settings)?)?;
+    Ok(p)
+}
+
+#[cfg(not(windows))]
+fn install_desktop_entry() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let apps_dir = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        .join("applications");
+    std::fs::create_dir_all(&apps_dir)?;
+    let target = apps_dir.join("ani-gui.desktop");
+    let content = format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Ani-GUI\n\
+GenericName=Anime Streamer & Downloader\n\
+Comment=Linux Desktop GUI replica of edited ani-cli with Miruro & Arabic subtitles\n\
+Exec=\"{}\"\n\
+Icon=multimedia-video-player\n\
+Terminal=false\n\
+Categories=AudioVideo;Video;Player;Network;\n\
+Keywords=anime;ani-cli;mpv;arabic;subtitles;streaming;\n\
+StartupWMClass=ani-gui\n",
+        exe.display()
+    );
+    std::fs::write(&target, content)?;
+    Ok(target)
+}
+
+fn history_fs_signature() -> (Option<SystemTime>, Option<SystemTime>) {
+    let hist_mtime = std::fs::metadata(hist_file_path())
+        .and_then(|m| m.modified())
+        .ok();
+    let rdir = resume_dir();
+    let mut res_mtime = std::fs::metadata(&rdir).and_then(|m| m.modified()).ok();
+    if let Ok(entries) = std::fs::read_dir(&rdir) {
+        for entry in entries.flatten() {
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                res_mtime = Some(match res_mtime {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+        }
+    }
+    (hist_mtime, res_mtime)
+}
+
+fn compute_tracked_latest_ids(
+    history: &[HistoryEntry],
+    watching_ids: &[String],
+    collection_ids: &[String],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in history
+        .iter()
+        .map(|h| h.anilist_id.as_str())
+        .chain(watching_ids.iter().map(String::as_str))
+        .chain(collection_ids.iter().map(String::as_str))
+    {
+        let al = extract_anilist_id(raw).to_string();
+        if !al.is_empty() && seen.insert(al.clone()) {
+            out.push(al);
+        }
+    }
+    out
+}
+
+fn downloads_contain_active_episode(
+    downloads: &[DownloadItem],
+    anilist_id: &str,
+    title: &str,
+    ep_no: &str,
+) -> bool {
+    let safe_title = sanitize_filename(title);
+    downloads.iter().any(|d| {
+        matches!(
+            d.status,
+            DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+        ) && d.episode == ep_no
+            && ((!anilist_id.is_empty() && d.anime.anilist_id == anilist_id)
+                || sanitize_filename(&d.title).eq_ignore_ascii_case(&safe_title))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_continue_watching_watching_list_and_collections() {
+        let history = vec![
+            HistoryEntry {
+                ep_no: "5".to_string(),
+                anilist_id: "101".to_string(),
+                title: "Show A".to_string(),
+                timestamp: 20,
+                resume: None,
+            },
+            HistoryEntry {
+                ep_no: "12".to_string(),
+                anilist_id: "202".to_string(),
+                title: "Show B".to_string(),
+                timestamp: 10,
+                resume: None,
+            },
+        ];
+        let watching = vec!["101".to_string(), "303".to_string()];
+        let collections = vec!["303".to_string(), "404".to_string()];
+
+        let tracked = compute_tracked_latest_ids(&history, &watching, &collections);
+        assert_eq!(tracked, vec!["101", "202", "303", "404"]);
+    }
+
+    #[test]
+    fn active_queued_and_paused_downloads_stay_excluded_from_saved_view() {
+        let anime = AnimeSearchResult {
+            anime_id: "101:101:101".to_string(),
+            anilist_id: "101".to_string(),
+            miruro_id: "101".to_string(),
+            mal_id: "101".to_string(),
+            title: "Solo Leveling".to_string(),
+            english_title: None,
+            romaji_title: None,
+            format: None,
+            cover_url: None,
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: Vec::new(),
+            description: None,
+        };
+        let active = vec![
+            DownloadItem {
+                id: 1,
+                anime: anime.clone(),
+                title: anime.title.clone(),
+                episode: "3".to_string(),
+                quality: "1080p".to_string(),
+                chosen_candidate: None,
+                control: DownloadControl::new(PathBuf::from("/tmp/part1")),
+                status: DownloadStatus::Downloading,
+            },
+            DownloadItem {
+                id: 2,
+                anime: anime.clone(),
+                title: anime.title.clone(),
+                episode: "4".to_string(),
+                quality: "720p".to_string(),
+                chosen_candidate: None,
+                control: DownloadControl::new(PathBuf::from("/tmp/part2")),
+                status: DownloadStatus::Paused,
+            },
+            DownloadItem {
+                id: 3,
+                anime,
+                title: "Solo Leveling".to_string(),
+                episode: "5".to_string(),
+                quality: "720p".to_string(),
+                chosen_candidate: None,
+                control: DownloadControl::new(PathBuf::from("/tmp/part3")),
+                status: DownloadStatus::Queued,
+            },
+        ];
+        let mut saved = vec![
+            SavedDownload {
+                anime_id: "101".to_string(),
+                anilist_id: "101".to_string(),
+                title: "Solo Leveling".to_string(),
+                episode: "3".to_string(),
+                video_path: PathBuf::from("/tmp/ep3.mp4"),
+                subtitle_path: None,
+                downloaded_at: 0,
+                file_size_bytes: 100,
+            },
+            SavedDownload {
+                anime_id: "101".to_string(),
+                anilist_id: "101".to_string(),
+                title: "Solo Leveling".to_string(),
+                episode: "2".to_string(),
+                video_path: PathBuf::from("/tmp/ep2.mp4"),
+                subtitle_path: None,
+                downloaded_at: 0,
+                file_size_bytes: 200,
+            },
+        ];
+        saved.retain(|s| {
+            !downloads_contain_active_episode(&active, &s.anilist_id, &s.title, &s.episode)
+        });
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].episode, "2");
+        assert!(downloads_contain_active_episode(&active, "101", "Solo Leveling", "4"));
+        assert!(downloads_contain_active_episode(&active, "101", "Solo Leveling", "5"));
+    }
+}

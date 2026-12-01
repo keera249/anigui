@@ -1,0 +1,1323 @@
+use crate::arabic_text::shape_for_egui;
+use crate::downloads::{format_file_size, open_folder_in_file_manager};
+use crate::history::{next_episode_after, prev_episode_before};
+use crate::i18n::{AppLanguage, icon_label, ltr_iso, t, t_raw, ui_text, ui_wrapped};
+use crate::models::{PlayerKind, RawSubtitleRef, ResolvedSubtitle, WatchMode};
+use crate::player::{format_debug_report, launch_playback};
+use crate::posters::draw_poster_2_3;
+use crate::subtitles::subtitles_cache_dir;
+use crate::theme;
+use crate::ui::{AniGuiApp, DownloadStatus, NavTab};
+use egui::{Color32, RichText, Sense, Vec2};
+use egui_phosphor::regular as icons;
+use std::path::PathBuf;
+
+fn clean_subtitle_label(lang: AppLanguage, sub: &ResolvedSubtitle) -> String {
+    match sub {
+        ResolvedSubtitle::None => t(lang, "np.no_ar_sub"),
+        ResolvedSubtitle::RemoteNativeArabic(_) => t(lang, "np.native_ar_sub"),
+        ResolvedSubtitle::LocalExternalArabic {
+            provider,
+            sync_note,
+            ..
+        } => {
+            if let Some(note) = sync_note {
+                ui_text(
+                    lang,
+                    &format!(
+                        "{} · {} ({})",
+                        t_raw(lang, "dl.ar_sub"),
+                        ltr_iso(provider),
+                        ltr_iso(note)
+                    ),
+                )
+            } else {
+                ui_text(
+                    lang,
+                    &format!("{} · {}", t_raw(lang, "dl.ar_sub"), ltr_iso(provider)),
+                )
+            }
+        }
+        ResolvedSubtitle::LocalTranslatedArabic { .. } => t(lang, "np.translated_ar_sub"),
+    }
+}
+
+pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let header_layout = if rtl {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    ui.with_layout(header_layout, |ui| {
+        if ui
+            .add(theme::secondary_button(icon_label(
+                lang,
+                if rtl { icons::ARROW_RIGHT } else { icons::ARROW_LEFT },
+                t_raw(lang, "common.back"),
+            )))
+            .clicked()
+        {
+            app.tab = if app.selected_anime.is_some() {
+                NavTab::Details
+            } else {
+                NavTab::Home
+            };
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(t(lang, "np.title"))
+                .size(20.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+    });
+    ui.add_space(12.0);
+
+    let Some(session) = app.active_session.clone() else {
+        theme::surface_card().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new(t(lang, "np.empty"))
+                        .size(15.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(10.0);
+                if ui
+                    .add(theme::primary_button(icon_label(
+                        lang,
+                        icons::HOUSE,
+                        t_raw(lang, "np.go_home"),
+                    )))
+                    .clicked()
+                {
+                    app.tab = NavTab::Home;
+                }
+                ui.add_space(18.0);
+            });
+        });
+        return;
+    };
+
+    let cand = &session.candidates[session.selected_index];
+    egui::ScrollArea::vertical()
+        .id_salt("now_playing_scroll")
+        .show(ui, |ui| {
+            theme::active_card()
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width();
+                    let stacked = avail_w < 540.0;
+                    let draw_np_body = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                        let align = if rtl {
+                            egui::Align::Max
+                        } else {
+                            egui::Align::Min
+                        };
+                        ui.with_layout(egui::Layout::top_down(align), |ui| {
+                            ui.label(
+                                RichText::new(shape_for_egui(&session.anime.title))
+                                    .size(22.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let ep_badge = if rtl {
+                                ui_text(
+                                    lang,
+                                    &format!("الحلقة {}", ltr_iso(&session.episode)),
+                                )
+                            } else {
+                                format!("Episode {}", session.episode)
+                            };
+                            theme::pill_badge(ui, &ep_badge, Color32::WHITE, theme::ACCENT);
+                            theme::pill_badge(
+                                ui,
+                                &session.mode.as_str().to_uppercase(),
+                                theme::TEXT_PRIMARY,
+                                theme::BG_ELEVATED,
+                            );
+                            theme::pill_badge(
+                                ui,
+                                &cand.quality,
+                                theme::TEXT_PRIMARY,
+                                theme::BG_ELEVATED,
+                            );
+                            let sub_lbl = clean_subtitle_label(lang, &session.resolved_subtitle);
+                            let sub_fg = if matches!(
+                                session.resolved_subtitle,
+                                ResolvedSubtitle::None
+                            ) {
+                                theme::TEXT_SECONDARY
+                            } else {
+                                theme::BADGE_ARABIC
+                            };
+                            theme::pill_badge(ui, &sub_lbl, sub_fg, theme::BG_ELEVATED);
+                        });
+
+                        ui.add_space(16.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(prev_ep) =
+                                prev_episode_before(&session.episodes, &session.episode)
+                            {
+                                let prev_lbl = if rtl {
+                                    ui_text(lang, &format!("{} السابق {}", icons::SKIP_BACK, ltr_iso(&prev_ep)))
+                                } else {
+                                    format!("{} Ep {prev_ep}", icons::SKIP_BACK)
+                                };
+                                if ui
+                                    .add(
+                                        theme::secondary_button(prev_lbl)
+                                            .min_size(Vec2::new(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.trigger_play_episode(
+                                        session.anime.clone(),
+                                        prev_ep,
+                                        session.episodes.clone(),
+                                        false,
+                                        ctx.clone(),
+                                    );
+                                }
+                            }
+                            if ui
+                                .add(
+                                    theme::secondary_button(icon_label(
+                                        lang,
+                                        icons::ARROW_COUNTER_CLOCKWISE,
+                                        t_raw(lang, "np.replay"),
+                                    ))
+                                    .min_size(Vec2::new(0.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                if let Err(e) = launch_playback(
+                                    &session.anime,
+                                    &session.episode,
+                                    &session.episodes,
+                                    cand,
+                                    &session.resolved_subtitle,
+                                    &app.settings,
+                                    false,
+                                ) {
+                                    app.set_status(format!("Replay failed: {e}"), true);
+                                }
+                            }
+                            if let Some(next_ep) =
+                                next_episode_after(&session.episodes, &session.episode)
+                            {
+                                let next_lbl = if rtl {
+                                    ui_text(lang, &format!("{} التالي {}", icons::SKIP_FORWARD, ltr_iso(&next_ep)))
+                                } else {
+                                    format!("{} Next Ep {next_ep}", icons::SKIP_FORWARD)
+                                };
+                                if ui
+                                    .add(
+                                        theme::primary_button(next_lbl)
+                                            .min_size(Vec2::new(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    app.trigger_play_episode(
+                                        session.anime.clone(),
+                                        next_ep,
+                                        session.episodes.clone(),
+                                        false,
+                                        ctx.clone(),
+                                    );
+                                }
+                            }
+                            if ui
+                                .add(
+                                    theme::secondary_button(icon_label(
+                                        lang,
+                                        icons::DOWNLOAD_SIMPLE,
+                                        t_raw(lang, "np.download"),
+                                    ))
+                                    .min_size(Vec2::new(0.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                app.open_download_quality_prompt(
+                                    session.anime.clone(),
+                                    vec![session.episode.clone()],
+                                    ctx.clone(),
+                                );
+                            }
+                            if ui
+                                .add(
+                                    theme::secondary_button(icon_label(
+                                        lang,
+                                        icons::LIST_NUMBERS,
+                                        t_raw(lang, "np.episodes"),
+                                    ))
+                                    .min_size(Vec2::new(0.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                app.selected_anime = Some(session.anime.clone());
+                                app.episodes = session.episodes.clone();
+                                app.tab = NavTab::Details;
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let sync_lbl = if rtl {
+                                if session.manual_sub_shift_ms == 0 {
+                                    ui_text(lang, "تزامن الترجمة (تلقائي · 0.00s):")
+                                } else if session.manual_sub_shift_ms < 0 {
+                                    ui_text(
+                                        lang,
+                                        &format!(
+                                            "تزامن الترجمة ({} تقديم):",
+                                            ltr_iso(&format!("{:+.2}s", session.manual_sub_shift_ms as f64 / 1000.0))
+                                        ),
+                                    )
+                                } else {
+                                    ui_text(
+                                        lang,
+                                        &format!(
+                                            "تزامن الترجمة ({} تأخير):",
+                                            ltr_iso(&format!("{:+.2}s", session.manual_sub_shift_ms as f64 / 1000.0))
+                                        ),
+                                    )
+                                }
+                            } else if session.manual_sub_shift_ms == 0 {
+                                "Caption Sync (Automatic · 0.00s):".to_string()
+                            } else if session.manual_sub_shift_ms < 0 {
+                                format!(
+                                    "Caption Sync ({:+.2}s Earlier):",
+                                    session.manual_sub_shift_ms as f64 / 1000.0
+                                )
+                            } else {
+                                format!(
+                                    "Caption Sync ({:+.2}s Latency):",
+                                    session.manual_sub_shift_ms as f64 / 1000.0
+                                )
+                            };
+                            ui.label(
+                                RichText::new(sync_lbl)
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            for (lbl, delta) in [
+                                (t(lang, "settings.sub_offset_earlier_1"), -1.0_f64),
+                                ("-0.25s".to_string(), -0.25),
+                                ("+0.25s".to_string(), 0.25),
+                                (t(lang, "settings.sub_offset_later_1"), 1.0),
+                            ] {
+                                if ui.add(theme::secondary_button(lbl)).clicked() {
+                                    app.adjust_active_subtitle_delay(delta);
+                                }
+                            }
+                            if ui.add(theme::secondary_button(t(lang, "np.auto_zero"))).clicked() {
+                                app.reset_active_subtitle_delay();
+                            }
+                        });
+                    };
+
+                    if stacked {
+                        ui.vertical(|ui| {
+                            let _ = draw_poster_2_3(
+                                ui,
+                                &app.posters.textures,
+                                &session.anime.anilist_id,
+                                &session.anime.title,
+                                116.0,
+                                None,
+                                Sense::hover(),
+                            );
+                            ui.add_space(12.0);
+                            draw_np_body(ui, app);
+                        });
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            let _ = draw_poster_2_3(
+                                ui,
+                                &app.posters.textures,
+                                &session.anime.anilist_id,
+                                &session.anime.title,
+                                (avail_w * 0.16).clamp(112.0, 140.0),
+                                None,
+                                Sense::hover(),
+                            );
+                            ui.add_space(18.0);
+                            ui.vertical(|ui| {
+                                draw_np_body(ui, app);
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let toggle_lbl = if app.show_sources_drawer {
+                    icon_label(lang, icons::CARET_UP, t_raw(lang, "np.hide_sources"))
+                } else {
+                    icon_label(lang, icons::CARET_DOWN, t_raw(lang, "np.show_sources"))
+                };
+                if ui.add(theme::secondary_button(toggle_lbl)).clicked() {
+                    app.show_sources_drawer = !app.show_sources_drawer;
+                }
+            });
+
+            if app.show_sources_drawer {
+                ui.add_space(8.0);
+                let mut clicked_idx = None;
+                for (idx, c) in session.candidates.iter().enumerate() {
+                    let is_active = idx == session.selected_index;
+                    let sub_color = match c.subtitle {
+                        RawSubtitleRef::NativeArabic(_) => theme::BADGE_ARABIC,
+                        RawSubtitleRef::AutoTranslateEnglish(_) => theme::BADGE_WARN,
+                        RawSubtitleRef::None => theme::TEXT_MUTED,
+                    };
+                    let frame = if is_active {
+                        theme::active_card()
+                    } else {
+                        theme::surface_card()
+                    };
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} · {}", c.quality, c.server))
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new(c.subtitle.badge_label()).color(sub_color));
+                            if c.is_hls {
+                                theme::pill_badge(
+                                    ui,
+                                    "HLS",
+                                    theme::TEXT_PRIMARY,
+                                    theme::BG_ELEVATED,
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_active {
+                                        ui.label(
+                                            RichText::new(t(lang, "np.active")).color(theme::BADGE_ARABIC),
+                                        );
+                                    } else if ui
+                                        .add(theme::secondary_button(t(lang, "np.switch_play")))
+                                        .clicked()
+                                    {
+                                        clicked_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+
+                if let Some(new_i) = clicked_idx {
+                    app.switch_candidate(new_i, true);
+                }
+
+                ui.add_space(6.0);
+                ui.checkbox(&mut app.show_debug_inspector, t(lang, "np.debug_inspector"));
+                if app.show_debug_inspector {
+                    ui.add_space(8.0);
+                    let report =
+                        format_debug_report(&session.candidates, cand, &session.resolved_subtitle);
+                    theme::surface_card().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t(lang, "np.debug_report"))
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            if ui
+                                .add(theme::secondary_button(icon_label(
+                                    lang,
+                                    icons::COPY,
+                                    t_raw(lang, "np.copy_report"),
+                                )))
+                                .clicked()
+                            {
+                                ctx.copy_text(report.clone());
+                                app.set_status("Copied stream debug report to clipboard.", false);
+                            }
+                            if ui.add(theme::secondary_button(t(lang, "np.copy_url"))).clicked() {
+                                ctx.copy_text(cand.video_url.clone());
+                                app.set_status("Copied video stream URL to clipboard.", false);
+                            }
+                        });
+                        let mut ro = report;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ro)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(7)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                }
+            }
+        });
+}
+
+pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let avail_w = ui.available_width().max(220.0);
+    let draw_dl_header_title = |ui: &mut egui::Ui| {
+        theme::section_title(ui, &t(lang, "dl.kicker"), &t(lang, "dl.title"));
+    };
+    let draw_dl_header_actions = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+        if ui
+            .add(theme::secondary_button(icon_label(
+                lang,
+                icons::FOLDER_OPEN,
+                t_raw(lang, "dl.open_folder"),
+            )))
+            .clicked()
+        {
+            if let Err(e) = open_folder_in_file_manager(std::path::Path::new(&app.settings.download_dir)) {
+                app.set_status(format!("Could not open folder: {e}"), true);
+            }
+        }
+        if ui
+            .add(theme::secondary_button(icon_label(
+                lang,
+                icons::ARROWS_CLOCKWISE,
+                t_raw(lang, "dl.scan_folder"),
+            )))
+            .clicked()
+        {
+            app.refresh_saved_downloads();
+            let msg = if rtl {
+                format!(
+                    "تم فحص {} (تم العثور على {} حلقات محفوظة)",
+                    ltr_iso(&app.settings.download_dir),
+                    ltr_iso(&app.saved_downloads.len().to_string())
+                )
+            } else {
+                format!(
+                    "Scanned {} ({} saved episodes found)",
+                    app.settings.download_dir,
+                    app.saved_downloads.len()
+                )
+            };
+            app.set_status(msg, false);
+        }
+    };
+
+    if avail_w < 540.0 {
+        draw_dl_header_title(ui);
+        ui.horizontal_wrapped(|ui| draw_dl_header_actions(ui, app));
+    } else if rtl {
+        ui.horizontal(|ui| {
+            draw_dl_header_actions(ui, app);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.vertical(|ui| draw_dl_header_title(ui));
+            });
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| draw_dl_header_title(ui));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_dl_header_actions(ui, app);
+            });
+        });
+    }
+
+    let folder_txt = if rtl {
+        ui_text(
+            lang,
+            &format!(
+                "{} {}",
+                t_raw(lang, "dl.target_folder"),
+                ltr_iso(&app.settings.download_dir)
+            ),
+        )
+    } else {
+        format!("{} {}", t_raw(lang, "dl.target_folder"), app.settings.download_dir)
+    };
+    ui.label(
+        RichText::new(folder_txt)
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+    );
+    ui.add_space(10.0);
+
+    let active_queue: Vec<_> = app.downloads.iter().rev().cloned().collect();
+    let any_active = active_queue.iter().any(|d| {
+        matches!(
+            d.status,
+            DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+        )
+    });
+    let any_failed = active_queue
+        .iter()
+        .any(|d| matches!(d.status, DownloadStatus::Failed(_)));
+
+    let mut pause_id: Option<u64> = None;
+    let mut resume_id: Option<u64> = None;
+    let mut cancel_id: Option<u64> = None;
+    let mut retry_job: Option<(u64, crate::models::AnimeSearchResult, String, String)> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("downloads_scroll")
+        .show(ui, |ui| {
+            if !active_queue.is_empty() {
+                ui.horizontal(|ui| {
+                    let hdr = ui_text(
+                        lang,
+                        &format!(
+                            "{} ({})",
+                            t_raw(lang, "dl.active_queue"),
+                            ltr_iso(&active_queue.len().to_string())
+                        ),
+                    );
+                    if rtl {
+                        if !any_active && any_failed {
+                            if ui.add(theme::secondary_button(t(lang, "dl.dismiss_failed"))).clicked() {
+                                app.downloads.retain(|d| !matches!(d.status, DownloadStatus::Failed(_)));
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(hdr).size(11.5).strong().color(theme::ACCENT));
+                        });
+                    } else {
+                        ui.label(RichText::new(hdr).size(11.5).strong().color(theme::ACCENT));
+                        if !any_active && any_failed {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(theme::secondary_button(t(lang, "dl.dismiss_failed"))).clicked() {
+                                    app.downloads.retain(|d| !matches!(d.status, DownloadStatus::Failed(_)));
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                for item in &active_queue {
+                    let snap = item.control.snapshot();
+                    let pct_opt = snap.percent();
+                    let frac = snap.fraction();
+                    let dl_mb = format!("{:.1} MB", snap.downloaded_bytes as f64 / (1024.0 * 1024.0));
+                    let size_counter = match snap.total_bytes.filter(|&t| t > 0) {
+                        Some(tot) => format!(
+                            "{dl_mb} / {:.1} MB",
+                            tot as f64 / (1024.0 * 1024.0)
+                        ),
+                        None => format!("{dl_mb} / ..."),
+                    };
+                    let speed_str = if matches!(item.status, DownloadStatus::Downloading)
+                        && snap.speed_bytes_per_sec > 1.0
+                    {
+                        format!("{:.1} MB/s", snap.speed_bytes_per_sec / (1024.0 * 1024.0))
+                    } else if matches!(item.status, DownloadStatus::Downloading) {
+                        "0.0 MB/s".to_string()
+                    } else {
+                        "—".to_string()
+                    };
+                    let pct_str = match pct_opt {
+                        Some(p) => format!("{p}%"),
+                        None if snap.downloaded_bytes > 0 => "···".to_string(),
+                        None => "0%".to_string(),
+                    };
+
+                    theme::surface_card().show(ui, |ui| {
+                        let row_title = if rtl {
+                            ui_text(
+                                lang,
+                                &format!(
+                                    "{} — الحلقة {}",
+                                    ltr_iso(&item.title),
+                                    ltr_iso(&item.episode)
+                                ),
+                            )
+                        } else {
+                            format!("{} — Episode {}", item.title, item.episode)
+                        };
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(row_title)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            theme::pill_badge(
+                                ui,
+                                &item.quality,
+                                Color32::WHITE,
+                                theme::BG_ELEVATED,
+                            );
+                            let (status_lbl, status_fg, status_bg) = match &item.status {
+                                DownloadStatus::Queued => (
+                                    t(lang, "dl.queued"),
+                                    theme::TEXT_PRIMARY,
+                                    theme::BG_ELEVATED,
+                                ),
+                                DownloadStatus::Downloading => (
+                                    t(lang, "dl.downloading"),
+                                    Color32::WHITE,
+                                    theme::ACCENT,
+                                ),
+                                DownloadStatus::Paused => (
+                                    t(lang, "dl.paused"),
+                                    Color32::BLACK,
+                                    theme::BADGE_WARN,
+                                ),
+                                DownloadStatus::Failed(_) => (
+                                    t(lang, "dl.failed"),
+                                    Color32::WHITE,
+                                    Color32::from_rgb(130, 30, 38),
+                                ),
+                            };
+                            theme::pill_badge(ui, &status_lbl, status_fg, status_bg);
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            theme::secondary_button(format!(
+                                                "{} {}",
+                                                icons::X,
+                                                t(lang, "dl.cancel")
+                                            ))
+                                            .fill(Color32::from_rgb(76, 24, 30)),
+                                        )
+                                        .clicked()
+                                    {
+                                        cancel_id = Some(item.id);
+                                    }
+
+                                    match &item.status {
+                                        DownloadStatus::Downloading | DownloadStatus::Queued => {
+                                            if ui
+                                                .add(theme::secondary_button(format!(
+                                                    "{} {}",
+                                                    icons::PAUSE,
+                                                    t(lang, "dl.pause")
+                                                )))
+                                                .clicked()
+                                            {
+                                                pause_id = Some(item.id);
+                                            }
+                                        }
+                                        DownloadStatus::Paused => {
+                                            if ui
+                                                .add(theme::primary_button(format!(
+                                                    "{} {}",
+                                                    icons::PLAY,
+                                                    t(lang, "dl.resume")
+                                                )))
+                                                .clicked()
+                                            {
+                                                resume_id = Some(item.id);
+                                            }
+                                        }
+                                        DownloadStatus::Failed(_) => {
+                                            if ui
+                                                .add(theme::primary_button(format!(
+                                                    "{} {}",
+                                                    icons::ARROWS_CLOCKWISE,
+                                                    t(lang, "dl.retry")
+                                                )))
+                                                .clicked()
+                                            {
+                                                retry_job = Some((
+                                                    item.id,
+                                                    item.anime.clone(),
+                                                    item.episode.clone(),
+                                                    item.quality.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Progress Bar + Percentage (kept strictly LTR for progress reading)
+                        let pb = egui::ProgressBar::new(frac)
+                            .fill(if matches!(item.status, DownloadStatus::Paused) {
+                                theme::BADGE_WARN
+                            } else {
+                                theme::ACCENT
+                            })
+                            .desired_height(8.0);
+                        ui.add(pb);
+                        ui.add_space(5.0);
+
+                        // Telemetry strip: Percentage | Downloaded MB / Total MB | Speed (LTR numbers)
+                        ui.horizontal_wrapped(|ui| {
+                            theme::pill_badge(
+                                ui,
+                                &pct_str,
+                                Color32::WHITE,
+                                theme::BG_ELEVATED,
+                            );
+                            ui.label(
+                                RichText::new(&size_counter)
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new(format!("·  {speed_str}"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if matches!(item.status, DownloadStatus::Downloading) {
+                                        theme::BADGE_ARABIC
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            );
+                            if let DownloadStatus::Failed(ref err) = item.status {
+                                ui.label(
+                                    RichText::new(format!("·  {}", ui_text(lang, err)))
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(252, 165, 165)),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_space(10.0);
+            }
+
+            // Strict State Separation: Saved section explicitly excludes any active/queued/paused item
+            let saved_list: Vec<_> = app
+                .saved_downloads
+                .iter()
+                .filter(|s| !app.is_episode_actively_downloading(&s.anilist_id, &s.title, &s.episode))
+                .cloned()
+                .collect();
+            let saved_hdr = ui_text(
+                lang,
+                &format!(
+                    "{} ({})",
+                    t_raw(lang, "dl.saved_section"),
+                    ltr_iso(&saved_list.len().to_string())
+                ),
+            );
+            ui.label(
+                RichText::new(saved_hdr)
+                    .size(11.5)
+                    .strong()
+                    .color(theme::BADGE_ARABIC),
+            );
+            ui.add_space(6.0);
+
+            if saved_list.is_empty() {
+                theme::surface_card().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(t(lang, "dl.empty_saved"))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            } else {
+                let confirm_del_id = ui.make_persistent_id("downloads_confirm_delete_path");
+                let confirm_path = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<Option<PathBuf>>(confirm_del_id))
+                    .flatten();
+                let mut next_confirm: Option<Option<PathBuf>> = None;
+
+                for item in saved_list {
+                    let is_confirming = confirm_path.as_ref() == Some(&item.video_path);
+                    let fname = item
+                        .video_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("episode.mp4")
+                        .to_string();
+                    let size_str = format_file_size(item.file_size_bytes);
+
+                    theme::surface_card().show(ui, |ui| {
+                        let row_w = ui.available_width();
+                        let stack_actions = row_w < 560.0;
+                        let draw_info = |ui: &mut egui::Ui| {
+                            ui.horizontal(|ui| {
+                                if !item.anilist_id.is_empty() {
+                                    let _ = draw_poster_2_3(
+                                        ui,
+                                        &app.posters.textures,
+                                        &item.anilist_id,
+                                        &item.title,
+                                        44.0,
+                                        None,
+                                        Sense::hover(),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                ui.vertical(|ui| {
+                                    let saved_title = if rtl {
+                                        ui_text(
+                                            lang,
+                                            &format!(
+                                                "{} — الحلقة {}",
+                                                ltr_iso(&item.title),
+                                                ltr_iso(&item.episode)
+                                            ),
+                                        )
+                                    } else {
+                                        format!("{} — Episode {}", item.title, item.episode)
+                                    };
+                                    ui.label(
+                                        RichText::new(saved_title)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme::pill_badge(
+                                            ui,
+                                            &t(lang, "dl.offline_ready"),
+                                            Color32::WHITE,
+                                            Color32::from_rgb(28, 84, 52),
+                                        );
+                                        if item.subtitle_path.is_some() {
+                                            theme::pill_badge(
+                                                ui,
+                                                &t(lang, "dl.ar_sub"),
+                                                Color32::WHITE,
+                                                Color32::from_rgb(38, 86, 130),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{size_str} · {fname}"))
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                });
+                            });
+                        };
+
+                        let mut do_play = false;
+                        let mut do_details = false;
+                        let mut do_delete = false;
+                        let mut render_btns = |ui: &mut egui::Ui, reversed: bool| {
+                            #[derive(Clone, Copy)]
+                            enum DlBtn {
+                                Play,
+                                Details,
+                                ConfirmDelete,
+                                CancelDelete,
+                                AskDelete,
+                            }
+                            let mut order: Vec<DlBtn> = vec![DlBtn::Play];
+                            if !item.title.is_empty() {
+                                order.push(DlBtn::Details);
+                            }
+                            if is_confirming {
+                                order.push(DlBtn::ConfirmDelete);
+                                order.push(DlBtn::CancelDelete);
+                            } else {
+                                order.push(DlBtn::AskDelete);
+                            }
+                            if reversed {
+                                order.reverse();
+                            }
+                            for act in order {
+                                match act {
+                                    DlBtn::Play => {
+                                        if ui
+                                            .add(theme::primary_button(icon_label(
+                                                lang,
+                                                icons::PLAY,
+                                                t_raw(lang, "common.play"),
+                                            )))
+                                            .clicked()
+                                        {
+                                            do_play = true;
+                                        }
+                                    }
+                                    DlBtn::Details => {
+                                        if ui
+                                            .add(theme::secondary_button(t(lang, "common.details")))
+                                            .clicked()
+                                        {
+                                            do_details = true;
+                                        }
+                                    }
+                                    DlBtn::ConfirmDelete => {
+                                        if ui
+                                            .add(
+                                                theme::secondary_button(t(lang, "common.confirm"))
+                                                    .fill(Color32::from_rgb(130, 30, 38)),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_delete = true;
+                                            next_confirm = Some(None);
+                                        }
+                                    }
+                                    DlBtn::CancelDelete => {
+                                        if ui.add(theme::secondary_button(t(lang, "common.cancel"))).clicked() {
+                                            next_confirm = Some(None);
+                                        }
+                                    }
+                                    DlBtn::AskDelete => {
+                                        if ui
+                                            .add(theme::secondary_button(icons::TRASH.to_string()))
+                                            .clicked()
+                                        {
+                                            next_confirm = Some(Some(item.video_path.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        if stack_actions {
+                            draw_info(ui);
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| render_btns(ui, false));
+                        } else {
+                            ui.horizontal(|ui| {
+                                draw_info(ui);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    render_btns(ui, true);
+                                });
+                            });
+                        }
+
+                        if do_play {
+                            app.play_saved_download(item.clone(), None, None, ctx);
+                        } else if do_details {
+                            app.open_saved_download_details(&item, ctx.clone());
+                        } else if do_delete {
+                            app.delete_saved_download(&item.video_path);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                if let Some(updated) = next_confirm {
+                    ui.ctx().data_mut(|d| d.insert_temp(confirm_del_id, updated));
+                }
+            }
+        });
+
+    if let Some(id) = pause_id {
+        app.pause_download(id);
+    }
+    if let Some(id) = resume_id {
+        app.resume_download(id, ctx.clone());
+    }
+    if let Some(id) = cancel_id {
+        app.cancel_download(id);
+    }
+    if let Some((old_id, anime, ep, quality)) = retry_job {
+        app.cancel_download(old_id);
+        app.enqueue_download_with_choice(anime, ep, quality, None, ctx.clone());
+    }
+}
+
+pub fn render_schedule(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    theme::section_title(ui, "ANIMESCHEDULE.NET", "Next Episode Release Countdown");
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let resp = ui.add_sized(
+            [300.0, 30.0],
+            egui::TextEdit::singleline(&mut app.countdown_query)
+                .hint_text("Enter anime name for release schedule..."),
+        );
+        let run = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || ui.add(theme::primary_button("Check Countdown")).clicked();
+        if run && !app.countdown_query.trim().is_empty() {
+            app.trigger_countdown_lookup(ctx.clone());
+        }
+    });
+    ui.add_space(12.0);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for item in &app.countdowns {
+            theme::surface_card().show(ui, |ui| {
+                ui.label(
+                    RichText::new(&item.english_title)
+                        .size(16.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Romaji: {} · Status: {}",
+                        item.romaji_title, item.status
+                    ))
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                if item.status != "Finished" {
+                    let sub_line = match (&item.next_sub_ep, &item.next_sub_countdown) {
+                        (Some(ep), Some(cd)) => format!("Next Sub: Episode {ep} at {cd}"),
+                        _ => "Next Sub: N/A".to_string(),
+                    };
+                    let dub_line = match (&item.next_dub_ep, &item.next_dub_countdown) {
+                        (Some(ep), Some(cd)) => format!("Next Dub: Episode {ep} at {cd}"),
+                        _ => "Next Dub: N/A".to_string(),
+                    };
+                    ui.label(RichText::new(sub_line).color(theme::BADGE_ARABIC));
+                    ui.label(RichText::new(dub_line).color(theme::TEXT_PRIMARY));
+                }
+            });
+            ui.add_space(8.0);
+        }
+    });
+}
+
+pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if !app.is_admin_logged_in() {
+            crate::views::accounts::render_my_profile_card(app, ui, ctx);
+            return;
+        }
+
+        theme::section_title_dir(ui, rtl, &t(lang, "settings.kicker"), &t(lang, "settings.title"));
+        ui.add_space(8.0);
+
+        theme::surface_card().show(ui, |ui| {
+            egui::Grid::new("playback_settings_grid")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(t(lang, "settings.language"));
+                    ui.horizontal(|ui| {
+                        let before = app.settings.language;
+                        ui.selectable_value(
+                            &mut app.settings.language,
+                            AppLanguage::English,
+                            "English",
+                        );
+                        ui.selectable_value(
+                            &mut app.settings.language,
+                            AppLanguage::Arabic,
+                            ui_text(AppLanguage::Arabic, "العربية"),
+                        );
+                        if app.settings.language != before {
+                            app.save_settings_action();
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.audio_mode"));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut app.settings.mode,
+                            WatchMode::Sub,
+                            "SUB (Arabic)",
+                        );
+                        ui.selectable_value(&mut app.settings.mode, WatchMode::Dub, "DUB");
+                    });
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.video_quality"));
+                    egui::ComboBox::from_id_salt("settings_quality_combo")
+                        .selected_text(&app.settings.quality)
+                        .show_ui(ui, |ui| {
+                            for q in ["best", "1080p", "720p", "480p", "360p", "worst"] {
+                                ui.selectable_value(&mut app.settings.quality, q.to_string(), q);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.player_backend"));
+                    egui::ComboBox::from_id_salt("player_kind_combo")
+                        .selected_text(app.settings.player.label())
+                        .show_ui(ui, |ui| {
+                            for &pk in PlayerKind::all() {
+                                ui.selectable_value(&mut app.settings.player, pk, pk.label());
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.extra_flags"));
+                    ui.add_sized(
+                        [320.0, 26.0],
+                        egui::TextEdit::singleline(&mut app.settings.player_extra_flags)
+                            .hint_text("e.g. --fs --sub-scale=1.15"),
+                    );
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.miruro_url"));
+                    ui.add_sized(
+                        [320.0, 26.0],
+                        egui::TextEdit::singleline(&mut app.settings.miruro_base),
+                    );
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.download_dir"));
+                    ui.add_sized(
+                        [320.0, 26.0],
+                        egui::TextEdit::singleline(&mut app.settings.download_dir),
+                    );
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.options"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut app.settings.exact_match, t(lang, "settings.exact_match"));
+                        ui.checkbox(&mut app.settings.skip_intro, t(lang, "settings.ani_skip"));
+                        #[cfg(not(windows))]
+                        ui.checkbox(&mut app.settings.log_episode, t(lang, "settings.syslog"));
+                        ui.checkbox(&mut app.settings.no_detach, t(lang, "settings.no_detach"));
+                    });
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.caption_timing"));
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(
+                                &mut app.settings.auto_sub_sync,
+                                true,
+                                t(lang, "settings.sub_mode_auto"),
+                            );
+                            ui.selectable_value(
+                                &mut app.settings.auto_sub_sync,
+                                false,
+                                t(lang, "settings.sub_mode_manual"),
+                            );
+                        });
+                        if !app.settings.auto_sub_sync {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut app.settings.default_sub_delay_secs)
+                                        .range(-30.0..=30.0)
+                                        .speed(0.05)
+                                        .fixed_decimals(2)
+                                        .suffix("s"),
+                                );
+                                for (lbl, delta) in [
+                                    (t(lang, "settings.sub_offset_earlier_1"), -1.0_f32),
+                                    ("-0.25s".to_string(), -0.25),
+                                    ("+0.25s".to_string(), 0.25),
+                                    (t(lang, "settings.sub_offset_later_1"), 1.0),
+                                ] {
+                                    if ui.add(theme::secondary_button(lbl)).clicked() {
+                                        app.settings.default_sub_delay_secs =
+                                            (app.settings.default_sub_delay_secs + delta)
+                                                .clamp(-30.0, 30.0);
+                                    }
+                                }
+                                if ui
+                                    .add(theme::secondary_button(t(
+                                        lang,
+                                        "settings.sub_offset_reset",
+                                    )))
+                                    .clicked()
+                                {
+                                    app.settings.default_sub_delay_secs = 0.0;
+                                }
+                            });
+                            ui.label(
+                                RichText::new(t(lang, "settings.sub_offset_hint"))
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::primary_button(t(lang, "settings.save_btn"))).clicked() {
+                    app.save_settings_action();
+                }
+                #[cfg(not(windows))]
+                if ui
+                    .add(theme::secondary_button(t(lang, "settings.install_desktop")))
+                    .clicked()
+                {
+                    app.install_desktop_action();
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+        theme::section_title_dir(
+            ui,
+            rtl,
+            &t(lang, "settings.sub_kicker"),
+            &t(lang, "settings.sub_title"),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Cache: {}",
+                subtitles_cache_dir().display()
+            ))
+            .size(12.0)
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+
+        theme::surface_card().show(ui, |ui| {
+            ui.label(
+                RichText::new(ui_wrapped(lang, t_raw(lang, "settings.sub_desc"), 78))
+                    .size(13.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+
+        ui.add_space(16.0);
+        theme::section_title_dir(
+            ui,
+            rtl,
+            &t(lang, "settings.offline_kicker"),
+            &t(lang, "settings.offline_title"),
+        );
+        ui.add_space(6.0);
+
+        theme::surface_card().show(ui, |ui| {
+            let path_w = (ui.available_width() - 200.0).clamp(150.0, 380.0);
+            egui::Grid::new("manual_sub_translate_grid")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(t(lang, "settings.input_sub_path"));
+                    ui.add_sized(
+                        [path_w, 26.0],
+                        egui::TextEdit::singleline(&mut app.manual_sub_in)
+                            .hint_text("/path/to/episode.en.srt"),
+                    );
+                    ui.end_row();
+
+                    ui.label(t(lang, "settings.output_sub_path"));
+                    ui.add_sized(
+                        [path_w, 26.0],
+                        egui::TextEdit::singleline(&mut app.manual_sub_out)
+                            .hint_text("/path/to/episode.ar.srt"),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            if ui
+                .add(theme::secondary_button(t(lang, "settings.translate_btn")))
+                .clicked()
+            {
+                let in_p = PathBuf::from(app.manual_sub_in.trim());
+                let out_p = if app.manual_sub_out.trim().is_empty() {
+                    let ext = in_p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or("srt");
+                    in_p.with_extension(format!("ar.{ext}"))
+                } else {
+                    PathBuf::from(app.manual_sub_out.trim())
+                };
+                app.translate_local_sub_action(in_p, out_p, ctx.clone());
+            }
+        });
+    });
+}

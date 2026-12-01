@@ -1,0 +1,8 @@
+name = "ani-gui-sync"
+main = "cloudflare-worker.js"
+compatibility_date = "2025-01-01"
+account_id = "f330dd6f40f2ad28962e237209fb23d8"
+
+[[kv_namespaces]]
+binding = "ANI_SYNC"
+id = "35b2820f2f674c129e758ca764ee49d4"

@@ -1,0 +1,9 @@
+/target/
+*.pdb
+windows/Ani-GUI-Setup-*.exe
+windows/*.zip
+windows/bundle/*.exe
+windows/bundle/bin/*.exe
+windows/bundle/bin/*.dll
+.DS_Store
+Thumbs.db

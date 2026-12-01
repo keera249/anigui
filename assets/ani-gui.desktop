@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ani-GUI
+GenericName=Anime Streamer & Downloader
+Comment=Linux Desktop GUI replica of edited ani-cli with Miruro & Arabic subtitles
+Exec=ani-gui
+Icon=multimedia-video-player
+Terminal=false
+Categories=AudioVideo;Video;Player;Network;
+Keywords=anime;ani-cli;mpv;arabic;subtitles;streaming;
+StartupWMClass=ani-gui

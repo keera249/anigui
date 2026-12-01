@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
@@ -71,7 +72,8 @@ fun MyProfileCard(
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
-    onChangeOwnPin: (String, String, String, () -> Unit) -> Unit
+    onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onLogout: () -> Unit
 ) {
     val s = LocalStrings.current
     val prof = ui.activeProfile ?: return
@@ -208,6 +210,16 @@ fun MyProfileCard(
             colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
             modifier = Modifier.fillMaxWidth()
         ) { Text(s.updatePassword) }
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+        OutlinedButton(
+            onClick = onLogout,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Logout, null, tint = AniColors.ErrorText, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.logOut, color = AniColors.ErrorText, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
     }
 }
 
@@ -219,6 +231,7 @@ fun UsersAdminScreen(
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onLogout: () -> Unit,
     onAddUser: (String, String, String?) -> Unit,
     onRenameUser: (String, String) -> Unit,
     onSetUserPin: (String, String) -> Unit,
@@ -239,7 +252,7 @@ fun UsersAdminScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin)
+        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin, onLogout)
 
         if (!isAdmin) return
 
@@ -437,6 +450,7 @@ fun SettingsScreen(
     onPickPhoto: (String) -> Unit,
     onSetAvatar: (String, String?) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onLogout: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
     onConnectSync: (String) -> Unit,
     onSyncNow: () -> Unit,
@@ -462,7 +476,8 @@ fun SettingsScreen(
                 onPickPhoto = onPickPhoto,
                 onSetAvatar = onSetAvatar,
                 onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
-                onChangeOwnPin = onChangeOwnPin
+                onChangeOwnPin = onChangeOwnPin,
+                onLogout = onLogout
             )
             SubtitleSettingsCard(
                 settings = ui.settings,

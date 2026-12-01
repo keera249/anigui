@@ -16,6 +16,16 @@ object SyncBackend {
         val state: ProfileSyncBundle?
     )
 
+    data class CredentialLoginResult(
+        val profile: PublicProfile,
+        val pinHash: String,
+        val state: ProfileSyncBundle?
+    )
+
+    class AuthFailedException(message: String) : IOException(message)
+
+    const val GENERIC_LOGIN_ERROR = "Invalid username or password."
+
     data class SyncResult(
         val profile: PublicProfile?,
         val rev: Long,
@@ -51,12 +61,46 @@ object SyncBackend {
         val payload = JSONObject().put("id", id).put("pin_hash", pinHash).toString()
         val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
         val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code == 401 || code == 404) {
+            throw AuthFailedException(GENERIC_LOGIN_ERROR)
+        }
         if (code != 200 || json == null || !json.optBoolean("ok", false)) {
             throw IOException(json?.optString("error")?.ifBlank { null } ?: "Login failed (HTTP $code)")
         }
         val profile = PublicProfile.fromJson(json.getJSONObject("profile"))
         val state = if (json.isNull("state")) null else ProfileSyncBundle.fromJson(json.getJSONObject("state"))
         return LoginResult(profile, state)
+    }
+
+    fun loginWithCredentials(serverUrl: String, username: String, pin: String): CredentialLoginResult {
+        val trimmed = username.trim()
+        if (trimmed.isBlank() || !isValidPin(pin)) {
+            throw AuthFailedException(GENERIC_LOGIN_ERROR)
+        }
+        val base = baseUrl(serverUrl)
+        val payload = JSONObject().put("username", trimmed).put("pin", pin).toString()
+        val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code == 200 && json != null && json.optBoolean("ok", false)) {
+            val profile = PublicProfile.fromJson(json.getJSONObject("profile"))
+            val state = if (json.isNull("state")) null else ProfileSyncBundle.fromJson(json.getJSONObject("state"))
+            return CredentialLoginResult(profile, hashPin(profile.id, pin), state)
+        }
+        // Compatibility fallback if remote Worker hasn't been redeployed with { username, pin } yet:
+        // Older Worker sees empty `id` and returns 404 "User not found".
+        if (code == 404) {
+            val profiles = fetchProfiles(serverUrl)
+            val matched = profiles.firstOrNull {
+                it.id.equals(trimmed, ignoreCase = true) || it.name.trim().equals(trimmed, ignoreCase = true)
+            } ?: throw AuthFailedException(GENERIC_LOGIN_ERROR)
+            val pinHash = hashPin(matched.id, pin)
+            val res = loginRemote(serverUrl, matched.id, pinHash)
+            return CredentialLoginResult(res.profile, pinHash, res.state)
+        }
+        if (code == 401 || code == 400) {
+            throw AuthFailedException(GENERIC_LOGIN_ERROR)
+        }
+        throw IOException(json?.optString("error")?.ifBlank { null } ?: "Login failed (HTTP $code)")
     }
 
     fun fetchStateRemote(serverUrl: String, id: String, pinHash: String, timeoutSec: Long = 12): LoginResult {

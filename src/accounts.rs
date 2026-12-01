@@ -5,7 +5,9 @@ use crate::history::{
 use crate::library::{LibraryState, merge_libraries};
 use crate::models::HistoryEntry;
 use anyhow::{Context, Result, anyhow, bail};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -67,6 +69,12 @@ pub fn accounts_file_path() -> PathBuf {
 pub fn sync_config_path() -> PathBuf {
     global_ani_dir().join("sync-config.json")
 }
+
+pub fn session_file_path() -> PathBuf {
+    global_ani_dir().join("session.dat")
+}
+
+pub const GENERIC_LOGIN_ERROR: &str = "Invalid username or password.";
 
 pub fn profile_root_dir(profile_id: &str) -> PathBuf {
     global_ani_dir().join("profiles").join(profile_id)
@@ -222,6 +230,16 @@ impl AccountsStore {
 
     pub fn find(&self, id: &str) -> Option<&AccountProfile> {
         self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_by_username(&self, username: &str) -> Option<&AccountProfile> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.profiles.iter().find(|p| {
+            p.id.eq_ignore_ascii_case(trimmed) || p.name.trim().eq_ignore_ascii_case(trimmed)
+        })
     }
 
     pub fn verify_pin(&self, id: &str, pin: &str) -> bool {
@@ -459,6 +477,120 @@ impl SyncConfig {
             None
         } else {
             Some(trimmed.to_string())
+        }
+    }
+}
+
+const SESSION_MAGIC: &[u8; 5] = b"AGSS1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub version: u32,
+    pub profile_id: String,
+    pub pin_hash: String,
+    pub profile: PublicProfile,
+    pub saved_at: u64,
+}
+
+fn derive_session_key_bytes(scope_path: &Path) -> [u8; 32] {
+    let user_part = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "ani-gui-user".to_string());
+    let material = format!(
+        "ani-gui-session-key-v1:{}:{}",
+        scope_path.to_string_lossy(),
+        user_part
+    );
+    let sum = digest::digest(&digest::SHA256, material.as_bytes());
+    let mut key = [0u8; 32];
+    key.copy_from_slice(sum.as_ref());
+    key
+}
+
+impl SavedSession {
+    pub fn new(profile: PublicProfile, pin_hash: String) -> Self {
+        Self {
+            version: 1,
+            profile_id: profile.id.clone(),
+            pin_hash,
+            profile,
+            saved_at: unix_now(),
+        }
+    }
+
+    pub fn load() -> Option<Self> {
+        Self::load_from(&session_file_path())
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() <= SESSION_MAGIC.len() + 12 || &raw[..SESSION_MAGIC.len()] != SESSION_MAGIC {
+            return None;
+        }
+        let nonce_bytes: [u8; 12] = raw[SESSION_MAGIC.len()..SESSION_MAGIC.len() + 12]
+            .try_into()
+            .ok()?;
+        let mut in_out = raw[SESSION_MAGIC.len() + 12..].to_vec();
+        let key_bytes = derive_session_key_bytes(path);
+        let unbound = UnboundKey::new(&aead::AES_256_GCM, &key_bytes).ok()?;
+        let key = LessSafeKey::new(unbound);
+        let plaintext = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::empty(), &mut in_out)
+            .ok()?;
+        let session: SavedSession = serde_json::from_slice(plaintext).ok()?;
+        if session.profile_id.trim().is_empty() || session.pin_hash.trim().is_empty() {
+            return None;
+        }
+        Some(session)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&session_file_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut plaintext = serde_json::to_vec(self).context("Failed serializing session")?;
+        let mut nonce_bytes = [0u8; 12];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| anyhow!("Failed generating random nonce"))?;
+        let key_bytes = derive_session_key_bytes(path);
+        let unbound = UnboundKey::new(&aead::AES_256_GCM, &key_bytes)
+            .map_err(|_| anyhow!("Failed initializing session cipher"))?;
+        let key = LessSafeKey::new(unbound);
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut plaintext,
+        )
+        .map_err(|_| anyhow!("Failed encrypting session"))?;
+
+        let mut blob = Vec::with_capacity(SESSION_MAGIC.len() + 12 + plaintext.len());
+        blob.extend_from_slice(SESSION_MAGIC);
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&plaintext);
+
+        let tmp = path.with_extension("dat.tmp");
+        std::fs::write(&tmp, &blob)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn clear() {
+        Self::clear_at(&session_file_path());
+    }
+
+    pub fn clear_at(path: &Path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1109,6 +1241,70 @@ pub fn remote_login_and_fetch_state(
         _ => None,
     };
     Ok((profile, bundle))
+}
+
+/// Authenticates privately using username (display name or ID) + 4-digit PIN without exposing
+/// any list of accounts in the UI. Falls back gracefully if the remote Worker has not yet been
+/// updated with `{ username, pin }` support.
+pub fn remote_login_with_credentials(
+    base_url: &str,
+    username: &str,
+    pin: &str,
+) -> Result<(PublicProfile, String, Option<ProfileSyncBundle>)> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() || !is_valid_pin(pin) {
+        bail!("{GENERIC_LOGIN_ERROR}");
+    }
+    let url = format!("{}/login", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "username": trimmed,
+        "pin": pin,
+    });
+    match post_json(&url, &payload) {
+        Ok(v) => {
+            let profile: PublicProfile = serde_json::from_value(
+                v.get("profile")
+                    .cloned()
+                    .context("Missing profile in login response")?,
+            )?;
+            let bundle: Option<ProfileSyncBundle> = match v.get("state") {
+                Some(s) if !s.is_null() => Some(serde_json::from_value(s.clone())?),
+                _ => None,
+            };
+            let pin_hash = hash_pin(&profile.id, pin);
+            Ok((profile, pin_hash, bundle))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("Could not reach sync server") {
+                return Err(e);
+            }
+            // Compatibility fallback for older Worker deployments that expect `{ id, pin_hash }`:
+            // Older Worker returns 404 "User not found" when `id` is omitted.
+            if msg.contains("User not found") || msg.contains("HTTP 404") {
+                let profiles = fetch_remote_profiles(base_url)?;
+                let matched = profiles.into_iter().find(|p| {
+                    p.id.eq_ignore_ascii_case(trimmed)
+                        || p.name.trim().eq_ignore_ascii_case(trimmed)
+                });
+                let Some(prof) = matched else {
+                    bail!("{GENERIC_LOGIN_ERROR}");
+                };
+                let pin_hash = hash_pin(&prof.id, pin);
+                return match remote_login_and_fetch_state(base_url, &prof.id, &pin_hash) {
+                    Ok((profile, bundle)) => Ok((profile, pin_hash, bundle)),
+                    Err(err) => {
+                        if err.to_string().starts_with("Could not reach sync server") {
+                            Err(err)
+                        } else {
+                            bail!("{GENERIC_LOGIN_ERROR}")
+                        }
+                    }
+                };
+            }
+            bail!("{GENERIC_LOGIN_ERROR}")
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1825,5 +2021,58 @@ mod tests {
         let img = image::load_from_memory(&decoded).unwrap();
         assert_eq!(img.width(), 160);
         assert_eq!(img.height(), 160);
+    }
+
+    #[test]
+    fn saved_session_encrypts_at_rest_and_round_trips() {
+        let dir = temp_dir("session");
+        let path = dir.join("session.dat");
+        let pub_prof = PublicProfile {
+            id: "sami".to_string(),
+            name: "Sami".to_string(),
+            is_admin: false,
+            using_default_pin: false,
+            avatar: Some("preset:crimson_blade".to_string()),
+            updated_at: 1_700_000_000,
+        };
+        let pin_hash = hash_pin("sami", "4829");
+        let session = SavedSession::new(pub_prof.clone(), pin_hash.clone());
+        session.save_to(&path).unwrap();
+
+        // Raw file must be encrypted (must not contain plaintext profile_id or pin_hash)
+        let raw_bytes = std::fs::read(&path).unwrap();
+        let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_lossy.contains(&pin_hash));
+        assert!(!raw_lossy.contains("crimson_blade"));
+
+        // Decryption returns exact session
+        let loaded = SavedSession::load_from(&path).expect("decrypt session");
+        assert_eq!(loaded.profile_id, "sami");
+        assert_eq!(loaded.pin_hash, pin_hash);
+        assert_eq!(loaded.profile, pub_prof);
+
+        // Tampering fails authentication cleanly
+        let mut tampered = raw_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(SavedSession::load_from(&path).is_none());
+
+        // Clear removes file
+        SavedSession::clear_at(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_account_by_id_or_display_name_case_insensitively() {
+        let mut store = AccountsStore::default();
+        let ali = store.add_user("Ali HD", "2580").unwrap();
+        assert_eq!(store.find_by_username("keera").unwrap().id, "keera");
+        assert_eq!(store.find_by_username("KEERA").unwrap().id, "keera");
+        assert_eq!(store.find_by_username("ali hd").unwrap().id, ali.id);
+        assert_eq!(store.find_by_username(&ali.id).unwrap().id, ali.id);
+        assert!(store.find_by_username("unknown_user").is_none());
+        assert!(store.find_by_username("   ").is_none());
     }
 }

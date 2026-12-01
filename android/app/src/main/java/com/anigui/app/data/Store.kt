@@ -5,6 +5,50 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+data class SavedSession(
+    val profileId: String,
+    val pinHash: String,
+    val profile: PublicProfile,
+    val savedAt: Long = nowUnix()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("version", 1)
+        put("profile_id", profileId)
+        put("pin_hash", pinHash)
+        put("saved_at", savedAt)
+        put(
+            "profile",
+            JSONObject().apply {
+                put("id", profile.id)
+                put("name", profile.name)
+                put("is_admin", profile.isAdmin)
+                put("using_default_pin", profile.usingDefaultPin)
+                if (profile.avatar != null) put("avatar", profile.avatar) else put("avatar", JSONObject.NULL)
+                put("updated_at", profile.updatedAt)
+            }
+        )
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): SavedSession? {
+            val pid = o.optString("profile_id", "").trim()
+            val ph = o.optString("pin_hash", "").trim()
+            val profObj = o.optJSONObject("profile") ?: return null
+            if (pid.isBlank() || ph.isBlank()) return null
+            return SavedSession(
+                profileId = pid,
+                pinHash = ph,
+                profile = PublicProfile.fromJson(profObj),
+                savedAt = o.optLong("saved_at", 0L)
+            )
+        }
+    }
+}
 
 class Store(private val context: Context) {
     val rootDir: File = File(context.filesDir, "ani-cli").apply { mkdirs() }
@@ -18,6 +62,7 @@ class Store(private val context: Context) {
     private val syncConfigFile = File(rootDir, "sync-config.json")
     private val settingsFile = File(rootDir, "gui-settings.json")
     private val downloadsManifestFile = File(rootDir, "downloads.json")
+    private val sessionFile = File(rootDir, "session.dat")
 
     fun profileDir(profileId: String): File = File(profilesRoot, sanitizeId(profileId)).apply { mkdirs() }
     fun resumeDir(profileId: String): File = File(profileDir(profileId), "mpv/resume").apply { mkdirs() }
@@ -68,6 +113,63 @@ class Store(private val context: Context) {
         val clean = url.trim().trimEnd('/')
         val obj = JSONObject().put("server_url", clean)
         writeAtomic(syncConfigFile, obj.toString(2))
+    }
+
+    // --- Encrypted Persistent Local Session (AES-256-GCM) ---
+    private fun sessionSecretKey(): SecretKeySpec {
+        val material = "ani-gui-android-session-v1:${context.packageName}:${context.filesDir.absolutePath}"
+        val keyBytes = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
+        return SecretKeySpec(keyBytes, "AES")
+    }
+
+    fun saveSession(session: SavedSession) {
+        try {
+            val plaintext = session.toJson().toString().toByteArray(Charsets.UTF_8)
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, sessionSecretKey(), GCMParameterSpec(128, iv))
+            val ciphertext = cipher.doFinal(plaintext)
+            val magic = "AGSS1".toByteArray(Charsets.US_ASCII)
+            val blob = ByteArray(magic.size + iv.size + ciphertext.size)
+            System.arraycopy(magic, 0, blob, 0, magic.size)
+            System.arraycopy(iv, 0, blob, magic.size, iv.size)
+            System.arraycopy(ciphertext, 0, blob, magic.size + iv.size, ciphertext.size)
+
+            sessionFile.parentFile?.mkdirs()
+            val tmp = File(sessionFile.parentFile, "${sessionFile.name}.tmp.${System.nanoTime()}")
+            tmp.writeBytes(blob)
+            if (!tmp.renameTo(sessionFile)) {
+                sessionFile.writeBytes(blob)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadSession(): SavedSession? {
+        if (!sessionFile.exists()) return null
+        return try {
+            val raw = sessionFile.readBytes()
+            val magic = "AGSS1".toByteArray(Charsets.US_ASCII)
+            if (raw.size <= magic.size + 12) return null
+            for (i in magic.indices) {
+                if (raw[i] != magic[i]) return null
+            }
+            val iv = raw.copyOfRange(magic.size, magic.size + 12)
+            val ciphertext = raw.copyOfRange(magic.size + 12, raw.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, sessionSecretKey(), GCMParameterSpec(128, iv))
+            val plaintext = cipher.doFinal(ciphertext)
+            SavedSession.fromJson(JSONObject(String(plaintext, Charsets.UTF_8)))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearSession() {
+        if (sessionFile.exists()) {
+            runCatching { sessionFile.delete() }
+        }
     }
 
     // --- Accounts ---

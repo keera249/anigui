@@ -1,10 +1,10 @@
 use crate::accounts::{
     ADMIN_USER_ID, AccountProfile, AccountsStore, PROFILE_SYNC_SCHEMA_V2, ProfileSyncBundle,
-    PublicProfile, SyncConfig, SyncOutcome, apply_merged_bundle, bundles_semantically_equal,
-    collect_local_bundle, encode_custom_avatar_from_bytes, encode_custom_avatar_from_path,
-    fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
+    PublicProfile, SavedSession, SyncConfig, SyncOutcome, apply_merged_bundle,
+    bundles_semantically_equal, collect_local_bundle, encode_custom_avatar_from_bytes,
+    encode_custom_avatar_from_path, fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
     migrate_legacy_keera_state_if_needed, pick_avatar_image_file, push_admin_accounts,
-    push_user_avatar, push_user_pin, remote_login_and_fetch_state, set_active_profile_id,
+    push_user_avatar, push_user_pin, remote_login_with_credentials, set_active_profile_id,
     sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
@@ -195,9 +195,10 @@ enum WorkerEvent {
         result: Result<Vec<PublicProfile>, String>,
     },
     LoginCompleted {
-        profile_id: String,
-        pin_hash: String,
-        result: Result<(PublicProfile, Option<ProfileSyncBundle>), String>,
+        username: String,
+        pin: String,
+        remember_me: bool,
+        result: Result<(PublicProfile, String, Option<ProfileSyncBundle>), String>,
     },
     ProfileSynced {
         profile_id: String,
@@ -308,14 +309,17 @@ pub struct AniGuiApp {
     pub sync_config: SyncConfig,
     pub logged_in_user: Option<AccountProfile>,
     pub logged_in_pin_hash: Option<String>,
-    pub login_selected_user_id: Option<String>,
-    pub login_pin_input: String,
+    pub session_persisted: bool,
+    pub login_username_input: String,
+    pub login_password_input: String,
+    pub login_show_password: bool,
+    pub login_remember_me: bool,
     pub login_error: Option<String>,
-    pub login_focus_pin: bool,
+    pub login_focus_username: bool,
     pub login_loading_profile: Option<AccountProfile>,
     pub login_loading_started_at: Option<Instant>,
     pub login_loading_ready_at: Option<Instant>,
-    pub pending_login_success: Option<(AccountProfile, String, bool)>,
+    pub pending_login_success: Option<(AccountProfile, String, bool, bool)>,
     pub profile_current_pin_input: String,
     pub profile_new_pin_input: String,
     pub profile_confirm_pin_input: String,
@@ -448,10 +452,13 @@ impl AniGuiApp {
             sync_config,
             logged_in_user: None,
             logged_in_pin_hash: None,
-            login_selected_user_id: None,
-            login_pin_input: String::new(),
+            session_persisted: false,
+            login_username_input: String::new(),
+            login_password_input: String::new(),
+            login_show_password: false,
+            login_remember_me: true,
             login_error: None,
-            login_focus_pin: false,
+            login_focus_username: true,
             login_loading_profile: None,
             login_loading_started_at: None,
             login_loading_ready_at: None,
@@ -480,11 +487,48 @@ impl AniGuiApp {
             egui_ctx_cache: cc.egui_ctx.clone(),
         };
 
-        if app.sync_config.normalized_url().is_some() {
-            app.refresh_remote_profiles_async(cc.egui_ctx.clone());
-        }
+        app.try_restore_saved_session(cc.egui_ctx.clone());
 
         app
+    }
+
+    pub fn try_restore_saved_session(&mut self, ctx: egui::Context) -> bool {
+        let Some(saved) = SavedSession::load() else {
+            return false;
+        };
+        self.accounts
+            .cache_verified_pin_hash(&saved.profile, &saved.pin_hash);
+        let account = self
+            .accounts
+            .find(&saved.profile_id)
+            .cloned()
+            .unwrap_or(AccountProfile {
+                id: saved.profile.id.clone(),
+                name: saved.profile.name.clone(),
+                is_admin: saved.profile.is_admin || saved.profile.id == ADMIN_USER_ID,
+                pin_hash: saved.pin_hash.clone(),
+                using_default_pin: saved.profile.using_default_pin,
+                avatar: saved.profile.avatar.clone(),
+                updated_at: saved.profile.updated_at,
+            });
+        let is_admin = account.is_admin;
+        self.finish_login(account, saved.pin_hash, true, ctx.clone());
+        if self.sync_config.normalized_url().is_some() {
+            self.sync_active_profile_now(ctx.clone());
+            if is_admin {
+                self.refresh_remote_profiles_async(ctx);
+            }
+        }
+        true
+    }
+
+    fn persist_active_session_if_remembered(&self) {
+        if !self.session_persisted {
+            return;
+        }
+        if let (Some(user), Some(pin_hash)) = (&self.logged_in_user, &self.logged_in_pin_hash) {
+            let _ = SavedSession::new(PublicProfile::from(user), pin_hash.clone()).save();
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -602,31 +646,31 @@ impl AniGuiApp {
         });
     }
 
-    pub fn attempt_login(&mut self, profile_id: String, pin: String, ctx: egui::Context) {
-        if !is_valid_pin(&pin) {
-            self.login_error = Some("Password must be exactly 4 digits.".to_string());
+    pub fn attempt_login_credentials(&mut self, ctx: egui::Context) {
+        let lang = self.lang();
+        let username = self.login_username_input.trim().to_string();
+        let pin = self.login_password_input.trim().to_string();
+        let remember_me = self.login_remember_me;
+
+        if username.is_empty() || !is_valid_pin(&pin) {
+            self.login_error = Some(t_raw(lang, "accounts.invalid_credentials").to_string());
+            self.login_password_input.clear();
             return;
         }
-        let pin_hash = hash_pin(&profile_id, &pin);
-        let preview_profile = self.accounts.find(&profile_id).cloned();
 
         if let Some(base_url) = self.sync_config.normalized_url() {
             self.sync_in_flight = true;
             self.login_error = None;
-            self.login_loading_profile = preview_profile;
-            self.login_loading_started_at = Some(Instant::now());
-            self.login_loading_ready_at = None;
-            self.pending_login_success = None;
-
             let tx = self.tx.clone();
-            let pid = profile_id.clone();
-            let ph = pin_hash.clone();
+            let u = username.clone();
+            let p = pin.clone();
             thread::spawn(move || {
-                let res = remote_login_and_fetch_state(&base_url, &pid, &ph)
+                let res = remote_login_with_credentials(&base_url, &u, &p)
                     .map_err(|e| e.to_string());
                 let _ = tx.send(WorkerEvent::LoginCompleted {
-                    profile_id: pid,
-                    pin_hash: ph,
+                    username: u,
+                    pin: p,
+                    remember_me,
                     result: res,
                 });
                 ctx.request_repaint();
@@ -634,36 +678,50 @@ impl AniGuiApp {
             return;
         }
 
-        if self.accounts.verify_pin(&profile_id, &pin) {
-            if let Some(profile) = preview_profile {
+        if let Some(profile) = self.accounts.find_by_username(&username).cloned() {
+            if self.accounts.verify_pin(&profile.id, &pin) {
+                let pin_hash = hash_pin(&profile.id, &pin);
                 self.login_error = None;
                 self.login_loading_profile = Some(profile.clone());
                 self.login_loading_started_at = Some(Instant::now());
                 self.login_loading_ready_at = Some(Instant::now());
-                self.pending_login_success = Some((profile, pin_hash, false));
+                self.pending_login_success = Some((profile, pin_hash, false, remember_me));
                 ctx.request_repaint();
+                return;
             }
-        } else {
-            self.login_error = Some("Wrong 4-digit PIN.".to_string());
-            self.login_pin_input.clear();
-            self.login_focus_pin = true;
         }
+        self.login_error = Some(t_raw(lang, "accounts.invalid_credentials").to_string());
+        self.login_password_input.clear();
     }
 
-    fn finish_login(&mut self, profile: AccountProfile, pin_hash: String, ctx: egui::Context) {
+    fn finish_login(
+        &mut self,
+        profile: AccountProfile,
+        pin_hash: String,
+        persist_session: bool,
+        ctx: egui::Context,
+    ) {
         set_active_profile_id(Some(profile.id.clone()));
         if profile.id == ADMIN_USER_ID {
             migrate_legacy_keera_state_if_needed();
         }
         let _ = crate::history::prune_old_state();
+        if persist_session {
+            let _ = SavedSession::new(PublicProfile::from(&profile), pin_hash.clone()).save();
+            self.session_persisted = true;
+        } else {
+            SavedSession::clear();
+            self.session_persisted = false;
+        }
         self.logged_in_user = Some(profile.clone());
         self.logged_in_pin_hash = Some(pin_hash);
         self.last_cloud_sync_at = Some(Instant::now());
         self.pending_sync_debounce_at = None;
         self.sync_pending_again = false;
         self.pending_offline_sync = false;
-        self.login_selected_user_id = None;
-        self.login_pin_input.clear();
+        self.login_username_input.clear();
+        self.login_password_input.clear();
+        self.login_show_password = false;
         self.login_error = None;
         self.profile_current_pin_input.clear();
         self.profile_new_pin_input.clear();
@@ -711,7 +769,7 @@ impl AniGuiApp {
         }
     }
 
-    pub fn switch_user_logout(&mut self, ctx: egui::Context) {
+    pub fn switch_user_logout(&mut self, _ctx: egui::Context) {
         if let (Some(user), Some(pin_hash), Some(base_url)) = (
             self.logged_in_user.clone(),
             self.logged_in_pin_hash.clone(),
@@ -721,6 +779,8 @@ impl AniGuiApp {
                 let _ = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 6);
             });
         }
+        SavedSession::clear();
+        self.session_persisted = false;
         set_active_profile_id(None);
         self.logged_in_user = None;
         self.logged_in_pin_hash = None;
@@ -731,9 +791,11 @@ impl AniGuiApp {
         self.history.clear();
         self.cw_hidden.clear();
         self.library = LibraryState::default();
-        self.login_selected_user_id = None;
-        self.login_pin_input.clear();
+        self.login_username_input.clear();
+        self.login_password_input.clear();
+        self.login_show_password = false;
         self.login_error = None;
+        self.login_focus_username = true;
         self.login_loading_profile = None;
         self.login_loading_started_at = None;
         self.login_loading_ready_at = None;
@@ -743,9 +805,6 @@ impl AniGuiApp {
         self.profile_confirm_pin_input.clear();
         self.profile_pin_error = None;
         self.tab = NavTab::Home;
-        if self.sync_config.normalized_url().is_some() {
-            self.refresh_remote_profiles_async(ctx);
-        }
     }
 
     pub fn push_admin_accounts_to_server(
@@ -998,6 +1057,7 @@ impl AniGuiApp {
                     cur.using_default_pin = false;
                     cur.updated_at = unix_now();
                 }
+                self.persist_active_session_if_remembered();
                 self.profile_current_pin_input.clear();
                 self.profile_new_pin_input.clear();
                 self.profile_confirm_pin_input.clear();
@@ -3535,13 +3595,16 @@ impl AniGuiApp {
                     }
                 }
                 WorkerEvent::LoginCompleted {
-                    profile_id,
-                    pin_hash,
+                    username,
+                    pin,
+                    remember_me,
                     result,
                 } => {
                     self.sync_in_flight = false;
+                    let lang = self.lang();
                     match result {
-                        Ok((public_profile, remote_bundle)) => {
+                        Ok((public_profile, pin_hash, remote_bundle)) => {
+                            let profile_id = public_profile.id.clone();
                             self.accounts
                                 .cache_verified_pin_hash(&public_profile, &pin_hash);
                             let _ = self.accounts.save();
@@ -3580,36 +3643,50 @@ impl AniGuiApp {
                                 self.login_loading_started_at = Some(Instant::now());
                             }
                             self.login_loading_ready_at = Some(Instant::now());
-                            self.pending_login_success = Some((account, pin_hash, should_push_local));
+                            self.pending_login_success =
+                                Some((account, pin_hash, should_push_local, remember_me));
                         }
                         Err(err) => {
                             let is_network_err = err.starts_with("Could not reach sync server");
-                            let cached_match = self
-                                .accounts
-                                .find(&profile_id)
-                                .is_some_and(|p| !p.pin_hash.is_empty() && p.pin_hash == pin_hash);
-                            if is_network_err && cached_match {
-                                if let Some(account) = self.accounts.find(&profile_id).cloned() {
-                                    self.login_loading_profile = Some(account.clone());
-                                    if self.login_loading_started_at.is_none() {
-                                        self.login_loading_started_at = Some(Instant::now());
+                            if is_network_err {
+                                if let Some(account) =
+                                    self.accounts.find_by_username(&username).cloned()
+                                {
+                                    let candidate_hash = hash_pin(&account.id, &pin);
+                                    if !account.pin_hash.is_empty()
+                                        && account.pin_hash == candidate_hash
+                                    {
+                                        self.login_loading_profile = Some(account.clone());
+                                        if self.login_loading_started_at.is_none() {
+                                            self.login_loading_started_at = Some(Instant::now());
+                                        }
+                                        self.login_loading_ready_at = Some(Instant::now());
+                                        self.pending_login_success = Some((
+                                            account,
+                                            candidate_hash,
+                                            false,
+                                            remember_me,
+                                        ));
+                                        self.set_status(
+                                            format!(
+                                                "Logged in offline (sync server unreachable: {err})"
+                                            ),
+                                            true,
+                                        );
+                                        continue;
                                     }
-                                    self.login_loading_ready_at = Some(Instant::now());
-                                    self.pending_login_success = Some((account, pin_hash, false));
-                                    self.set_status(
-                                        format!("Logged in offline (sync server unreachable: {err})"),
-                                        true,
-                                    );
-                                    continue;
                                 }
                             }
                             self.login_loading_profile = None;
                             self.login_loading_started_at = None;
                             self.login_loading_ready_at = None;
                             self.pending_login_success = None;
-                            self.login_error = Some(err);
-                            self.login_pin_input.clear();
-                            self.login_focus_pin = true;
+                            self.login_error = Some(if is_network_err {
+                                err
+                            } else {
+                                t_raw(lang, "accounts.invalid_credentials").to_string()
+                            });
+                            self.login_password_input.clear();
                         }
                     }
                 }
@@ -3646,6 +3723,16 @@ impl AniGuiApp {
                             }
                         }
                         Err(err) => {
+                            let is_auth_rejected = err.contains("Unauthorized")
+                                || err.contains("User not found")
+                                || err.contains("Invalid username or password");
+                            if is_active && is_auth_rejected {
+                                let lang = self.lang();
+                                self.switch_user_logout(ctx.clone());
+                                self.login_error =
+                                    Some(t_raw(lang, "accounts.session_expired").to_string());
+                                continue;
+                            }
                             if is_active && self.sync_config.normalized_url().is_some() {
                                 self.pending_offline_sync = true;
                             }
@@ -3664,6 +3751,7 @@ impl AniGuiApp {
                             if let Some(new_hash) = new_admin_pin_hash {
                                 self.logged_in_pin_hash = Some(new_hash);
                             }
+                            self.persist_active_session_if_remembered();
                             self.last_sync_status =
                                 Some("Updated user accounts on sync server.".to_string());
                         }
@@ -3701,6 +3789,7 @@ impl AniGuiApp {
                                     cur.updated_at = updated.updated_at;
                                 }
                             }
+                            self.persist_active_session_if_remembered();
                             self.last_sync_status =
                                 Some("Synced profile photo to cloud.".to_string());
                         }
@@ -3732,6 +3821,7 @@ impl AniGuiApp {
                                     self.logged_in_pin_hash = Some(new_pin_hash);
                                 }
                             }
+                            self.persist_active_session_if_remembered();
                             self.profile_current_pin_input.clear();
                             self.profile_new_pin_input.clear();
                             self.profile_confirm_pin_input.clear();
@@ -3866,15 +3956,19 @@ impl AniGuiApp {
                     && total_elapsed >= 0.75
                     && ready_elapsed >= 0.45
                 {
-                    if let Some((account, pin_hash, should_push_local)) =
+                    if let Some((account, pin_hash, should_push_local, remember_me)) =
                         self.pending_login_success.take()
                     {
+                        let is_admin = account.is_admin;
                         self.login_loading_profile = None;
                         self.login_loading_started_at = None;
                         self.login_loading_ready_at = None;
-                        self.finish_login(account, pin_hash, ctx.clone());
+                        self.finish_login(account, pin_hash, remember_me, ctx.clone());
                         if should_push_local {
                             self.sync_active_profile_now(ctx.clone());
+                        }
+                        if is_admin && self.sync_config.normalized_url().is_some() {
+                            self.refresh_remote_profiles_async(ctx.clone());
                         }
                     }
                 } else {
@@ -5653,10 +5747,13 @@ mod tests {
                 updated_at: 0,
             }),
             logged_in_pin_hash: Some("0000".to_string()),
-            login_selected_user_id: None,
-            login_pin_input: String::new(),
+            session_persisted: false,
+            login_username_input: String::new(),
+            login_password_input: String::new(),
+            login_show_password: false,
+            login_remember_me: true,
             login_error: None,
-            login_focus_pin: false,
+            login_focus_username: false,
             login_loading_profile: None,
             login_loading_started_at: None,
             login_loading_ready_at: None,
@@ -5799,8 +5896,49 @@ mod tests {
         assert!(app.accounts.verify_pin(&regular.id, "5678"));
         assert_eq!(app.logged_in_pin_hash.as_deref(), Some(hash_pin(&regular.id, "5678").as_str()));
 
-        // Render login screen cleanly in EN & AR
+        // Verify private login, generic errors, encrypted auto-login persistence & explicit logout
+        app.switch_user_logout(ctx.clone());
+        assert!(app.logged_in_user.is_none());
+        assert!(SavedSession::load().is_none());
+
+        // Unknown username vs wrong password must yield the exact same generic error
+        app.login_username_input = "nonexistent_user".to_string();
+        app.login_password_input = "5678".to_string();
+        app.attempt_login_credentials(ctx.clone());
+        let err_unknown = app.login_error.clone().expect("unknown user error");
+
+        app.login_username_input = "Sami".to_string();
+        app.login_password_input = "0000".to_string();
+        app.attempt_login_credentials(ctx.clone());
+        let err_wrong_pw = app.login_error.clone().expect("wrong password error");
+        assert_eq!(err_unknown, err_wrong_pw);
+        assert!(app.logged_in_user.is_none());
+
+        // Valid login with Remember Me persists encrypted session
+        app.login_username_input = "sami".to_string();
+        app.login_password_input = "5678".to_string();
+        app.login_remember_me = true;
+        app.attempt_login_credentials(ctx.clone());
+        let (acc, ph, _, rem) = app.pending_login_success.take().expect("login ready");
+        app.login_loading_profile = None;
+        app.finish_login(acc, ph, rem, ctx.clone());
+        assert_eq!(app.logged_in_user.as_ref().unwrap().id, regular.id);
+        assert!(SavedSession::load().is_some());
+
+        // Simulated restart (offline) auto-logs directly back in without credentials
         app.logged_in_user = None;
+        app.logged_in_pin_hash = None;
+        assert!(app.try_restore_saved_session(ctx.clone()));
+        assert_eq!(app.logged_in_user.as_ref().unwrap().id, regular.id);
+
+        // Explicit logout clears persisted session and returns to empty login screen
+        app.switch_user_logout(ctx.clone());
+        assert!(app.logged_in_user.is_none());
+        assert!(SavedSession::load().is_none());
+        assert!(app.login_username_input.is_empty());
+        assert!(app.login_password_input.is_empty());
+
+        // Render private login screen cleanly in EN & AR
         for lang in [AppLanguage::English, AppLanguage::Arabic] {
             app.settings.language = lang;
             let login_input = egui::RawInput {

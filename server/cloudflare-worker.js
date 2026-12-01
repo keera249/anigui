@@ -95,17 +95,35 @@ export default {
       } catch {
         return jsonResponse({ error: "Invalid JSON body" }, 400);
       }
-      const id = String(body?.id || "");
-      const pinHash = String(body?.pin_hash || "");
       const accounts = await loadAccounts(env);
-      const user = accounts.find((u) => u.id === id);
-      if (!user) {
-        return jsonResponse({ error: "User not found" }, 404);
+      const id = String(body?.id || "").trim();
+      const pinHash = String(body?.pin_hash || "").trim();
+      const username = String(body?.username || "").trim();
+      const pin = String(body?.pin || "").trim();
+
+      let user = null;
+      let valid = false;
+
+      if (username && pin) {
+        const needle = username.toLowerCase();
+        user = accounts.find(
+          (u) =>
+            String(u.id || "").toLowerCase() === needle ||
+            String(u.name || "").trim().toLowerCase() === needle,
+        );
+        if (user) {
+          const computed = await sha256Hex(`ani-gui-pin-v1:${user.id}:${pin}`);
+          valid = computed === user.pin_hash;
+        }
+      } else if (id && pinHash) {
+        user = accounts.find((u) => u.id === id);
+        valid = Boolean(user && user.pin_hash === pinHash);
       }
-      if (!pinHash || user.pin_hash !== pinHash) {
-        return jsonResponse({ error: "Wrong 4-digit PIN." }, 401);
+
+      if (!user || !valid) {
+        return jsonResponse({ error: "Invalid username or password." }, 401);
       }
-      const state = await env.ANI_SYNC.get(`state:${id}`, "json");
+      const state = await env.ANI_SYNC.get(`state:${user.id}`, "json");
       if (state && typeof state === "object") {
         state.rev = Number(state.rev || 0);
         state.schema_version = Number(state.schema_version || 1);

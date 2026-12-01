@@ -13,7 +13,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,25 +22,28 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,11 +58,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.anigui.app.data.PublicProfile
 import com.anigui.app.state.LoginLoadingState
 import com.anigui.app.state.UiState
 
@@ -68,9 +72,8 @@ import com.anigui.app.state.UiState
 fun LoginGateScreen(
     ui: UiState,
     onToggleLanguage: () -> Unit,
-    onRefreshUsers: () -> Unit,
-    onSelectProfile: (PublicProfile?) -> Unit,
-    onSubmitPin: (PublicProfile, String) -> Unit
+    onClearError: () -> Unit,
+    onSubmitCredentials: (username: String, password: String, rememberMe: Boolean) -> Unit
 ) {
     val s = LocalStrings.current
 
@@ -79,13 +82,20 @@ fun LoginGateScreen(
         return
     }
 
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var rememberMe by remember { mutableStateOf(true) }
+
+    val canSubmit = !ui.loginBusy && username.trim().isNotEmpty() && password.trim().isNotEmpty()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(AniColors.BgCanvas)
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
-        // Top Header Bar
+        // Top Header Bar (no user list, no sync server editor)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -98,205 +108,191 @@ fun LoginGateScreen(
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusPill(
-                    text = if (ui.cloudConnected) s.cloudSync else s.localProfiles,
-                    color = if (ui.cloudConnected) AniColors.BadgeArabic else AniColors.TextSecondary
+                    text = if (ui.syncServerUrl.isNotBlank()) s.cloudSync else s.localProfiles,
+                    color = if (ui.syncServerUrl.isNotBlank()) AniColors.BadgeArabic else AniColors.TextSecondary
                 )
                 IconButton(onClick = onToggleLanguage) {
                     Icon(Icons.Default.Language, null, tint = AniColors.TextPrimary)
                 }
-                if (ui.syncServerUrl.isNotBlank()) {
-                    IconButton(onClick = onRefreshUsers) {
-                        Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary)
-                    }
-                }
             }
         }
 
-        Spacer(Modifier.height(14.dp))
-
-        if (ui.selectedLoginProfile != null) {
-            PinEntryCard(
-                profile = ui.selectedLoginProfile,
-                errorText = ui.errorToast,
-                onBack = { onSelectProfile(null) },
-                onSubmit = { pin -> onSubmitPin(ui.selectedLoginProfile, pin) }
-            )
-        } else {
-            // Who's Watching Grid
-            Text(
-                s.whosWatching,
-                color = AniColors.TextPrimary,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 28.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 12.dp)
-            )
-
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                items(ui.profiles, key = { it.id }) { prof ->
-                    Column(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(AniColors.BgSurface)
-                            .border(1.dp, if (prof.isAdmin) AniColors.Accent.copy(alpha = 0.55f) else AniColors.BorderSubtle, RoundedCornerShape(12.dp))
-                            .clickable { onSelectProfile(prof) }
-                            .padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AvatarCircle(
-                            avatar = prof.avatar,
-                            name = prof.name,
-                            isAdmin = prof.isAdmin,
-                            size = 84.dp
-                        )
-                        Text(
-                            prof.name,
-                            color = AniColors.TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (prof.isAdmin) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(AniColors.AccentSubtle)
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Icon(Icons.Default.Star, null, tint = AniColors.AccentHover, modifier = Modifier.size(12.dp))
-                                Text(s.admin, color = AniColors.AccentHover, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                        } else {
-                            Text(s.pin4Digit, color = AniColors.TextMuted, fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PinEntryCard(
-    profile: PublicProfile,
-    errorText: String?,
-    onBack: () -> Unit,
-    onSubmit: (String) -> Unit
-) {
-    val s = LocalStrings.current
-    var pin by remember(profile.id) { mutableStateOf("") }
-
-    fun appendDigit(d: String) {
-        if (pin.length >= 4) return
-        val next = pin + d
-        pin = next
-        if (next.length == 4) onSubmit(next)
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
+        // Centered Private Login Form
         Column(
             modifier = Modifier
-                .widthIn(max = 360.dp)
-                .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(14.dp))
-                .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(14.dp))
-                .padding(20.dp),
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.Center
         ) {
-            AvatarCircle(avatar = profile.avatar, name = profile.name, isAdmin = profile.isAdmin, size = 84.dp)
-            Text("${s.enterPinFor} ${profile.name}", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, textAlign = TextAlign.Center)
-            if (profile.usingDefaultPin && profile.isAdmin) {
-                StatusPill(s.defaultPinHint, AniColors.BadgeWarn)
-            }
-            if (!errorText.isNullOrBlank()) {
-                Text(errorText, color = AniColors.ErrorText, fontSize = 12.5.sp, textAlign = TextAlign.Center)
-            }
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 400.dp)
+                    .fillMaxWidth()
+                    .background(AniColors.BgSurface, RoundedCornerShape(14.dp))
+                    .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                    .padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Brand Lock Emblem
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(AniColors.AccentSubtle)
+                        .border(1.5.dp, AniColors.Accent, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Lock, null, tint = AniColors.AccentHover, modifier = Modifier.size(30.dp))
+                }
 
-            // 4-dot PIN fill indicator
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(vertical = 6.dp)) {
-                repeat(4) { idx ->
-                    val filled = idx < pin.length
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .background(if (filled) AniColors.Accent else AniColors.BgElevated)
-                            .border(1.5.dp, if (filled) AniColors.AccentHover else AniColors.BorderStrong, CircleShape)
+                Text(
+                    s.signInTitle,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 22.sp,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    s.signInSubtitle,
+                    color = AniColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 18.sp
+                )
+
+                Spacer(Modifier.height(4.dp))
+
+                // Username input
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(s.usernameLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = {
+                            username = it
+                            if (!ui.errorToast.isNullOrBlank()) onClearError()
+                        },
+                        placeholder = { Text(s.usernameHint, color = AniColors.TextMuted, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Person, null, tint = AniColors.TextSecondary, modifier = Modifier.size(19.dp)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-            }
 
-            // On-screen numeric keypad
-            val rows = listOf(
-                listOf("1", "2", "3"),
-                listOf("4", "5", "6"),
-                listOf("7", "8", "9"),
-                listOf("CLR", "0", "DEL")
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                for (row in rows) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        for (key in row) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(54.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(AniColors.BgElevated)
-                                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        when (key) {
-                                            "CLR" -> pin = ""
-                                            "DEL" -> if (pin.isNotEmpty()) pin = pin.dropLast(1)
-                                            else -> appendDigit(key)
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                when (key) {
-                                    "CLR" -> Text(s.clear, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                    "DEL" -> Icon(Icons.AutoMirrored.Filled.Backspace, null, tint = AniColors.TextPrimary, modifier = Modifier.size(20.dp))
-                                    else -> Text(key, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                // Password input with Show/Hide toggle icon
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(s.passwordLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = {
+                            password = it
+                            if (!ui.errorToast.isNullOrBlank()) onClearError()
+                        },
+                        placeholder = { Text(s.passwordHint, color = AniColors.TextMuted, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Lock, null, tint = AniColors.TextSecondary, modifier = Modifier.size(19.dp)) },
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = null,
+                                    tint = AniColors.TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (canSubmit) {
+                                    onSubmitCredentials(username, password, rememberMe)
+                                    password = ""
                                 }
                             }
-                        }
+                        ),
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // Remember Me / Keep me logged in checkbox (checked by default)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { rememberMe = !rememberMe }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = rememberMe,
+                        onCheckedChange = { rememberMe = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = AniColors.Accent,
+                            uncheckedColor = AniColors.BorderStrong,
+                            checkmarkColor = Color.White
+                        )
+                    )
+                    Text(s.rememberMe, color = AniColors.TextPrimary, fontSize = 13.sp)
+                }
+
+                // Generic error message
+                if (!ui.errorToast.isNullOrBlank()) {
+                    val localizedErr = if (ui.errorToast == "Invalid username or password.") {
+                        s.invalidCredentials
+                    } else if (ui.errorToast.startsWith("Your session expired")) {
+                        s.sessionExpired
+                    } else {
+                        ui.errorToast
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF38141A))
+                            .border(1.dp, Color(0xFF991B1B), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            localizedErr,
+                            color = AniColors.ErrorText,
+                            fontSize = 12.5.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
-            }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = onBack, modifier = Modifier.weight(1f)) {
-                    Text(s.back, color = AniColors.TextPrimary)
-                }
+                // Sign In button
                 Button(
-                    onClick = { onSubmit(pin) },
-                    enabled = pin.length == 4,
+                    onClick = {
+                        onSubmitCredentials(username, password, rememberMe)
+                        password = ""
+                    },
+                    enabled = canSubmit,
                     colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
                 ) {
-                    Text(s.logIn)
+                    if (ui.loginBusy) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(s.signingIn, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    } else {
+                        Text(s.signIn, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                    }
                 }
             }
         }

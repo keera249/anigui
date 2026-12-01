@@ -42,10 +42,11 @@ data class UiState(
     val cloudConnected: Boolean = false,
     val profiles: List<PublicProfile> = emptyList(),
     val localAccounts: List<AccountProfile> = emptyList(),
-    val selectedLoginProfile: PublicProfile? = null,
+    val loginBusy: Boolean = false,
     val loginLoading: LoginLoadingState? = null,
     val activeProfile: PublicProfile? = null,
     val activePinHash: String = "",
+    val sessionPersisted: Boolean = false,
     val lastSyncMessage: String = "",
     val isSyncing: Boolean = false,
 
@@ -125,15 +126,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val settings = store.loadSettings()
         val syncUrl = store.loadSyncServerUrl()
         val localAccounts = store.loadAccounts()
-        _ui.update {
-            it.copy(
-                settings = settings,
-                syncServerUrl = syncUrl,
-                localAccounts = localAccounts,
-                profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) }
-            )
+        val savedSession = store.loadSession()
+        if (savedSession != null) {
+            // Auto-login immediately from encrypted local session (works 100% offline with zero login screen flash)
+            val lib = store.loadLibrary(savedSession.profileId)
+            val hist = store.loadHistory(savedSession.profileId)
+            val hidden = store.loadCwHidden(savedSession.profileId)
+            downloadManager.refreshSavedDownloads(lib.catalog)
+            _ui.update {
+                it.copy(
+                    settings = settings,
+                    syncServerUrl = syncUrl,
+                    cloudConnected = syncUrl.isNotBlank(),
+                    localAccounts = localAccounts,
+                    profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) },
+                    activeProfile = savedSession.profile,
+                    activePinHash = savedSession.pinHash,
+                    sessionPersisted = true,
+                    currentTab = NavTab.Home,
+                    navBackStack = emptyList(),
+                    library = lib,
+                    history = hist,
+                    cwHidden = hidden
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                store.pruneOldState(savedSession.profileId)
+                if (syncUrl.isNotBlank()) {
+                    syncNow(silent = true)
+                    if (savedSession.profile.isAdmin) {
+                        refreshProfilesFromServer()
+                    }
+                }
+                enrichMissingMetadata()
+                refreshDiscoveryFeed()
+                refreshLatestEpisodes()
+                startPeriodicSync()
+            }
+        } else {
+            _ui.update {
+                it.copy(
+                    settings = settings,
+                    syncServerUrl = syncUrl,
+                    cloudConnected = syncUrl.isNotBlank(),
+                    localAccounts = localAccounts,
+                    profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) }
+                )
+            }
         }
-        refreshProfilesFromServer()
     }
 
     // --- Toast & Busy helpers ---
@@ -210,38 +250,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun selectProfileForPin(profile: PublicProfile?) {
-        _ui.update { it.copy(selectedLoginProfile = profile, errorToast = null) }
+    fun clearLoginError() {
+        _ui.update { it.copy(errorToast = null) }
     }
 
-    fun submitPin(profile: PublicProfile, pin: String) {
-        if (!isValidPin(pin)) {
-            showError("PIN must be 4 digits.")
+    fun submitLoginCredentials(username: String, pin: String, rememberMe: Boolean) {
+        val trimmedUser = username.trim()
+        val trimmedPin = pin.trim()
+        if (trimmedUser.isBlank() || !isValidPin(trimmedPin)) {
+            showError(SyncBackend.GENERIC_LOGIN_ERROR)
             return
         }
-        val pinHash = hashPin(profile.id, pin)
         val syncUrl = _ui.value.syncServerUrl
         viewModelScope.launch {
             val startedAt = System.currentTimeMillis()
-            _ui.update {
-                it.copy(
-                    selectedLoginProfile = null,
-                    loginLoading = LoginLoadingState(profile, "Verifying 4-digit PIN..."),
-                    errorToast = null
-                )
-            }
+            _ui.update { it.copy(loginBusy = true, errorToast = null) }
+
             val result = withContext(Dispatchers.IO) {
                 try {
                     if (syncUrl.isNotBlank()) {
-                        val remote = SyncBackend.loginRemote(syncUrl, profile.id, pinHash)
-                        // Persist verified pin hash locally
+                        val remote = SyncBackend.loginWithCredentials(syncUrl, trimmedUser, trimmedPin)
                         val accounts = store.loadAccounts().toMutableList()
-                        val idx = accounts.indexOfFirst { it.id == profile.id }
+                        val idx = accounts.indexOfFirst { it.id == remote.profile.id }
                         val updatedAcc = AccountProfile(
                             id = remote.profile.id,
                             name = remote.profile.name,
                             isAdmin = remote.profile.isAdmin,
-                            pinHash = pinHash,
+                            pinHash = remote.pinHash,
                             usingDefaultPin = remote.profile.usingDefaultPin,
                             avatar = remote.profile.avatar,
                             updatedAt = remote.profile.updatedAt
@@ -250,23 +285,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         store.saveAccounts(accounts)
 
                         _ui.update {
-                            it.copy(loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history..."))
+                            it.copy(
+                                loginBusy = false,
+                                loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history...")
+                            )
                         }
-                        SyncBackend.syncProfileBidirectional(store, syncUrl, remote.profile.id, pinHash, remote.state)
-                        Result.success(remote.profile)
+                        SyncBackend.syncProfileBidirectional(store, syncUrl, remote.profile.id, remote.pinHash, remote.state)
+                        Result.success(remote.profile to remote.pinHash)
                     } else {
-                        val local = store.loadAccounts().firstOrNull { it.id == profile.id }
-                            ?: throw IllegalStateException("Profile not found")
-                        if (local.pinHash != pinHash) throw IllegalArgumentException("Wrong 4-digit PIN.")
-                        Result.success(PublicProfile.fromAccount(local))
+                        val local = store.loadAccounts().firstOrNull {
+                            it.id.equals(trimmedUser, ignoreCase = true) ||
+                                it.name.trim().equals(trimmedUser, ignoreCase = true)
+                        } ?: throw SyncBackend.AuthFailedException(SyncBackend.GENERIC_LOGIN_ERROR)
+                        val pinHash = hashPin(local.id, trimmedPin)
+                        if (local.pinHash != pinHash) {
+                            throw SyncBackend.AuthFailedException(SyncBackend.GENERIC_LOGIN_ERROR)
+                        }
+                        Result.success(PublicProfile.fromAccount(local) to pinHash)
                     }
+                } catch (e: SyncBackend.AuthFailedException) {
+                    Result.failure(e)
                 } catch (e: Exception) {
-                    // Offline fallback against cached local PIN hash
-                    val local = store.loadAccounts().firstOrNull { it.id == profile.id }
-                    if (local != null && local.pinHash.isNotBlank() && local.pinHash == pinHash &&
-                        !(e.message?.contains("Wrong 4-digit PIN", ignoreCase = true) == true)
-                    ) {
-                        Result.success(PublicProfile.fromAccount(local))
+                    // Offline fallback against cached local account when server is unreachable
+                    val local = store.loadAccounts().firstOrNull {
+                        it.id.equals(trimmedUser, ignoreCase = true) ||
+                            it.name.trim().equals(trimmedUser, ignoreCase = true)
+                    }
+                    val pinHash = local?.let { hashPin(it.id, trimmedPin) }
+                    if (local != null && pinHash != null && local.pinHash.isNotBlank() && local.pinHash == pinHash) {
+                        Result.success(PublicProfile.fromAccount(local) to pinHash)
                     } else {
                         Result.failure(e)
                     }
@@ -274,27 +321,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             result.onFailure { err ->
+                val msg = if (err is SyncBackend.AuthFailedException) {
+                    SyncBackend.GENERIC_LOGIN_ERROR
+                } else {
+                    err.message?.ifBlank { null } ?: SyncBackend.GENERIC_LOGIN_ERROR
+                }
                 _ui.update {
                     it.copy(
+                        loginBusy = false,
                         loginLoading = null,
-                        selectedLoginProfile = profile,
-                        errorToast = err.message ?: "Login failed"
+                        errorToast = msg
                     )
                 }
-            }.onSuccess { loggedIn ->
+            }.onSuccess { (loggedIn, verifiedPinHash) ->
                 _ui.update {
-                    it.copy(loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true))
+                    it.copy(
+                        loginBusy = false,
+                        loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true)
+                    )
                 }
                 val elapsed = System.currentTimeMillis() - startedAt
-                if (elapsed < 750L) delay(750L - elapsed)
-                delay(420L)
-                enterLoggedInSession(loggedIn, pinHash)
+                if (elapsed < 650L) delay(650L - elapsed)
+                delay(320L)
+                enterLoggedInSession(loggedIn, verifiedPinHash, rememberMe)
             }
         }
     }
 
-    private fun enterLoggedInSession(profile: PublicProfile, pinHash: String) {
+    private fun enterLoggedInSession(profile: PublicProfile, pinHash: String, persistSession: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (persistSession) {
+                store.saveSession(SavedSession(profile.id, pinHash, profile))
+            } else {
+                store.clearSession()
+            }
             store.pruneOldState(profile.id)
             val lib = store.loadLibrary(profile.id)
             val hist = store.loadHistory(profile.id)
@@ -302,9 +362,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             downloadManager.refreshSavedDownloads(lib.catalog)
             _ui.update {
                 it.copy(
+                    loginBusy = false,
                     loginLoading = null,
                     activeProfile = profile,
                     activePinHash = pinHash,
+                    sessionPersisted = persistSession,
                     currentTab = NavTab.Home,
                     navBackStack = emptyList(),
                     library = lib,
@@ -313,6 +375,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     localAccounts = store.loadAccounts()
                 )
             }
+            if (profile.isAdmin && _ui.value.syncServerUrl.isNotBlank()) {
+                refreshProfilesFromServer()
+            }
             enrichMissingMetadata()
             refreshDiscoveryFeed()
             refreshLatestEpisodes()
@@ -320,28 +385,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun logout() {
+    fun logout(expiredMessage: String? = null) {
         periodicSyncJob?.cancel()
         val prof = _ui.value.activeProfile
         val pinHash = _ui.value.activePinHash
         val url = _ui.value.syncServerUrl
-        if (prof != null && pinHash.isNotBlank() && url.isNotBlank()) {
+        if (expiredMessage == null && prof != null && pinHash.isNotBlank() && url.isNotBlank()) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash, timeoutSec = 8) }
             }
         }
+        store.clearSession()
         _ui.update {
             it.copy(
                 activeProfile = null,
                 activePinHash = "",
+                sessionPersisted = false,
                 activeSession = null,
                 isPlayerFullscreen = false,
+                loginBusy = false,
+                loginLoading = null,
                 currentTab = NavTab.Home,
                 navBackStack = emptyList(),
-                latestEpisodes = emptyList()
+                latestEpisodes = emptyList(),
+                errorToast = expiredMessage
             )
         }
-        refreshProfilesFromServer()
     }
 
     private fun startPeriodicSync() {
@@ -385,8 +454,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         lastSyncMessage = "Synced (rev ${res.rev})"
                     )
                 }
+                val updatedProf = res.profile ?: _ui.value.activeProfile
+                if (_ui.value.sessionPersisted && updatedProf != null) {
+                    store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
+                }
                 if (!silent) showInfo("Synced with cloud (rev ${res.rev})")
             } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                val isAuthRejected = e is SyncBackend.AuthFailedException ||
+                    msg.contains("Unauthorized", ignoreCase = true) ||
+                    msg.contains("User not found", ignoreCase = true) ||
+                    msg.contains("Invalid username or password", ignoreCase = true)
+                if (isAuthRejected) {
+                    _ui.update { it.copy(isSyncing = false) }
+                    logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
+                    return@launch
+                }
                 _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
                 if (!silent) showError("Sync failed: ${e.message}")
             }
@@ -426,10 +509,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun navigateBackOneStep(): Boolean {
         val cur = _ui.value
         if (cur.activeProfile == null) {
-            if (cur.selectedLoginProfile != null) {
-                selectProfileForPin(null)
-                return true
-            }
             return false
         }
         if (cur.downloadModal != null) {
@@ -1366,6 +1445,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val updatedPubs = accounts.map { PublicProfile.fromAccount(it) }
+                val updatedActive = if (_ui.value.activeProfile?.id == targetProfileId) {
+                    _ui.value.activeProfile?.copy(avatar = avatarValue)
+                } else _ui.value.activeProfile
+                if (_ui.value.sessionPersisted && targetProfileId == active.id && updatedActive != null) {
+                    store.saveSession(SavedSession(updatedActive.id, pinHash, updatedActive))
+                }
                 _ui.update { cur ->
                     cur.copy(
                         localAccounts = accounts,
@@ -1464,6 +1549,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             store.saveAccounts(updatedAccounts)
+            val updatedProf = _ui.value.activeProfile?.copy(usingDefaultPin = false)
+            if (_ui.value.sessionPersisted && updatedProf != null) {
+                store.saveSession(SavedSession(updatedProf.id, newHash, updatedProf))
+            }
             _ui.update { cur ->
                 cur.copy(
                     localAccounts = updatedAccounts,
@@ -1499,6 +1588,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     showError("Saved locally, server sync failed: ${e.message}")
                     return@launch
+                }
+            }
+            if (_ui.value.sessionPersisted && userId == active.id) {
+                _ui.value.activeProfile?.copy(usingDefaultPin = false)?.let { updated ->
+                    store.saveSession(SavedSession(updated.id, newHash, updated))
                 }
             }
             _ui.update { cur ->

@@ -437,17 +437,6 @@ pub fn render_login_screen(
                     {
                         app.toggle_language();
                     }
-                    if sync_url.is_some()
-                        && ui
-                            .add(theme::secondary_button(icon_label(
-                                lang,
-                                icons::ARROWS_CLOCKWISE,
-                                t_raw(lang, "accounts.refresh_users"),
-                            )))
-                            .clicked()
-                    {
-                        app.refresh_remote_profiles_async(ctx.clone());
-                    }
                 },
             );
         });
@@ -460,315 +449,188 @@ pub fn render_login_screen(
         )
         .show(root_ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                let avail_h = ui.available_height();
+                let top_pad = ((avail_h - 420.0) * 0.35).max(20.0);
+                ui.add_space(top_pad);
                 ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-
-                    if let Some(selected_id) = app.login_selected_user_id.clone() {
-                        let Some(profile) = app.accounts.find(&selected_id).cloned() else {
-                            app.login_selected_user_id = None;
-                            return;
-                        };
-                        render_pin_entry_card(app, ui, ctx, &profile);
-                    } else {
-                        render_user_picker_grid(app, ui);
-                    }
+                    render_private_login_card(app, ui, ctx);
                 });
             });
         });
 }
 
-fn render_user_picker_grid(app: &mut AniGuiApp, ui: &mut egui::Ui) {
+fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
-    ui.label(
-        RichText::new(t(lang, "accounts.whos_watching"))
-            .size(32.0)
-            .strong()
-            .color(theme::TEXT_PRIMARY),
-    );
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(ui_wrapped(lang, t_raw(lang, "accounts.choose_profile"), 76))
-            .size(14.0)
-            .color(theme::TEXT_SECONDARY),
-    );
-    if app.sync_in_flight {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new(t(lang, "accounts.syncing_profiles"))
-                    .size(12.5)
-                    .color(theme::TEXT_SECONDARY),
-            );
-        });
-    }
-    ui.add_space(28.0);
-
-    let avail_w = ui.available_width().clamp(300.0, 920.0);
-    let profiles = app.accounts.profiles.clone();
-    let card_w = 168.0;
-    let gap = 16.0;
-    let cols = ((avail_w + gap) / (card_w + gap)).floor().clamp(1.0, 5.0) as usize;
-
-    ui.allocate_ui(Vec2::new(avail_w, 0.0), |ui| {
-        for chunk in profiles.chunks(cols) {
-            ui.horizontal(|ui| {
-                let row_w =
-                    chunk.len() as f32 * card_w + (chunk.len().saturating_sub(1)) as f32 * gap;
-                let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                if pad > 0.0 {
-                    ui.add_space(pad);
-                }
-                for (idx, profile) in chunk.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(gap);
-                    }
-                    let card_resp = theme::surface_card()
-                        .inner_margin(Margin::symmetric(14, 20))
-                        .show(ui, |ui| {
-                            ui.set_width(card_w - 28.0);
-                            ui.vertical_centered(|ui| {
-                                draw_profile_avatar(ui, &mut app.avatar_textures, profile, 92.0);
-                                ui.add_space(12.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(shape_for_egui(&profile.name))
-                                            .size(16.5)
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add_space(5.0);
-                                if profile.is_admin {
-                                    theme::pill_badge(
-                                        ui,
-                                        &icon_label(lang, icons::CROWN, t_raw(lang, "accounts.admin")),
-                                        theme::ACCENT_HOVER,
-                                        theme::ACCENT_SUBTLE,
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(t(lang, "accounts.pin_4_digit"))
-                                            .size(11.5)
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            });
-                        })
-                        .response
-                        .interact(Sense::click());
-
-                    if card_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_stroke(
-                            card_resp.rect,
-                            CornerRadius::same(8),
-                            Stroke::new(2.0, theme::ACCENT),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    if card_resp.clicked() {
-                        app.login_selected_user_id = Some(profile.id.clone());
-                        app.login_pin_input.clear();
-                        app.login_error = None;
-                        app.login_focus_pin = true;
-                    }
-                }
-            });
-            ui.add_space(gap);
-        }
-    });
-}
-
-fn render_pin_entry_card(
-    app: &mut AniGuiApp,
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    profile: &AccountProfile,
-) {
-    let lang = app.lang();
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.login_selected_user_id = None;
-        app.login_pin_input.clear();
-        app.login_error = None;
-        return;
-    }
+    let rtl = app.is_rtl();
+    let field_align = if rtl {
+        egui::Align::Max
+    } else {
+        egui::Align::Min
+    };
 
     theme::surface_card()
-        .inner_margin(Margin::symmetric(30, 26))
+        .inner_margin(Margin::symmetric(30, 28))
         .show(ui, |ui| {
-            ui.set_max_width(350.0);
+            let card_w = ui.available_width().clamp(260.0, 380.0);
+            ui.set_width(card_w);
+
+            // Header emblem + title
             ui.vertical_centered(|ui| {
-                draw_profile_avatar(ui, &mut app.avatar_textures, profile, 92.0);
-                ui.add_space(10.0);
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(icon_rect.center(), 32.0, theme::ACCENT_SUBTLE);
+                ui.painter().circle_stroke(
+                    icon_rect.center(),
+                    32.0,
+                    Stroke::new(1.5, theme::ACCENT),
+                );
+                ui.painter().text(
+                    icon_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icons::LOCK_KEY,
+                    egui::FontId::proportional(28.0),
+                    theme::ACCENT_HOVER,
+                );
+
+                ui.add_space(12.0);
                 ui.label(
-                    RichText::new(shape_for_egui(&profile.name))
+                    RichText::new(t(lang, "accounts.login_title"))
                         .size(22.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                if profile.is_admin {
-                    ui.add_space(4.0);
-                    theme::pill_badge(
-                        ui,
-                        &icon_label(lang, icons::CROWN, t_raw(lang, "accounts.admin_account")),
-                        theme::ACCENT_HOVER,
-                        theme::ACCENT_SUBTLE,
-                    );
-                }
-                ui.add_space(14.0);
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(t(lang, "accounts.enter_pin"))
-                        .size(13.0)
+                    RichText::new(ui_wrapped(lang, t_raw(lang, "accounts.login_subtitle"), 46))
+                        .size(12.5)
                         .color(theme::TEXT_SECONDARY),
                 );
-                ui.add_space(8.0);
-
-                // Visual 4-dot PIN progress indicator
-                ui.horizontal(|ui| {
-                    let dots_w = 4.0 * 16.0 + 3.0 * 12.0;
-                    let pad = ((ui.available_width() - dots_w) * 0.5).max(0.0);
-                    ui.add_space(pad);
-                    let filled_len = app.login_pin_input.len();
-                    for idx in 0..4 {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        if idx < filled_len {
-                            ui.painter().circle_filled(r.center(), 6.5, theme::ACCENT);
-                        } else {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                6.5,
-                                Stroke::new(1.5, theme::BORDER_STRONG),
-                            );
-                        }
-                        if idx < 3 {
-                            ui.add_space(6.0);
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-                let mut pin_just_edited = false;
-                let pin_resp = ui.add_sized(
-                    [160.0, 36.0],
-                    egui::TextEdit::singleline(&mut app.login_pin_input)
-                        .password(true)
-                        .horizontal_align(egui::Align::Center)
-                        .font(egui::FontId::monospace(20.0))
-                        .hint_text("••••"),
-                );
-                filter_pin_digits(&mut app.login_pin_input);
-                if pin_resp.changed() {
-                    pin_just_edited = true;
-                    app.login_error = None;
-                }
-
-                if app.login_focus_pin {
-                    pin_resp.request_focus();
-                    app.login_focus_pin = false;
-                }
-
-                if profile.using_default_pin {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Default Keera PIN: 0000 (change it in Users & Admin)")
-                            .size(11.5)
-                            .color(theme::BADGE_WARN),
-                    );
-                }
-
-                // Compact numeric keypad
-                ui.add_space(10.0);
-                for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
-                    ui.horizontal(|ui| {
-                        let row_w = 3.0 * 54.0 + 2.0 * 6.0;
-                        let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                        ui.add_space(pad);
-                        for digit in row {
-                            if ui
-                                .add_sized([54.0, 34.0], theme::secondary_button(digit))
-                                .clicked()
-                                && app.login_pin_input.len() < 4
-                            {
-                                app.login_pin_input.push_str(digit);
-                                pin_just_edited = true;
-                                app.login_error = None;
-                            }
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    let row_w = 3.0 * 54.0 + 2.0 * 6.0;
-                    let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                    ui.add_space(pad);
-                    if ui
-                        .add_sized([54.0, 34.0], theme::secondary_button(t(lang, "accounts.clr")))
-                        .clicked()
-                    {
-                        app.login_pin_input.clear();
-                    }
-                    if ui
-                        .add_sized([54.0, 34.0], theme::secondary_button("0"))
-                        .clicked()
-                        && app.login_pin_input.len() < 4
-                    {
-                        app.login_pin_input.push('0');
-                        pin_just_edited = true;
-                        app.login_error = None;
-                    }
-                    if ui
-                        .add_sized([54.0, 34.0], theme::secondary_button("⌫"))
-                        .clicked()
-                    {
-                        app.login_pin_input.pop();
-                    }
-                });
-
-                if let Some(ref err) = app.login_error {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(shape_for_egui(err))
-                            .size(12.5)
-                            .color(Color32::from_rgb(252, 165, 165)),
-                    );
-                }
-
-                ui.add_space(14.0);
-                let submit_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                    && app.login_pin_input.len() == 4;
-                let auto_submit = pin_just_edited && is_valid_pin(&app.login_pin_input);
-
-                ui.horizontal(|ui| {
-                    let row_w = 122.0 + 8.0 + 122.0;
-                    let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                    ui.add_space(pad);
-                    if ui
-                        .add_sized([122.0, 36.0], theme::secondary_button(t(lang, "common.back")))
-                        .clicked()
-                    {
-                        app.login_selected_user_id = None;
-                        app.login_pin_input.clear();
-                        app.login_error = None;
-                    }
-                    let login_btn = ui.add_enabled(
-                        !app.sync_in_flight && is_valid_pin(&app.login_pin_input),
-                        theme::primary_button(if app.sync_in_flight {
-                            t(lang, "accounts.signing_in")
-                        } else {
-                            t(lang, "accounts.sign_in")
-                        })
-                        .min_size(Vec2::new(122.0, 36.0)),
-                    );
-                    if login_btn.clicked()
-                        || ((submit_pressed || auto_submit) && !app.sync_in_flight)
-                    {
-                        let id = profile.id.clone();
-                        let pin = app.login_pin_input.clone();
-                        app.attempt_login(id, pin, ctx.clone());
-                    }
-                });
             });
+
+            ui.add_space(18.0);
+
+            // Username field
+            ui.with_layout(egui::Layout::top_down(field_align), |ui| {
+                ui.label(
+                    RichText::new(t(lang, "accounts.username_label"))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(4.0);
+            let user_resp = ui.add_sized(
+                [card_w, 36.0],
+                egui::TextEdit::singleline(&mut app.login_username_input)
+                    .margin(Margin::symmetric(10, 8))
+                    .hint_text(t(lang, "accounts.username_hint")),
+            );
+            if app.login_focus_username {
+                user_resp.request_focus();
+                app.login_focus_username = false;
+            }
+            if user_resp.changed() {
+                app.login_error = None;
+            }
+
+            ui.add_space(12.0);
+
+            // Password field + Show/Hide toggle
+            ui.with_layout(egui::Layout::top_down(field_align), |ui| {
+                ui.label(
+                    RichText::new(t(lang, "accounts.password_label"))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(4.0);
+            let toggle_w = 40.0;
+            let gap = 6.0;
+            let pass_w = (card_w - toggle_w - gap).max(120.0);
+            let mut pass_changed = false;
+            ui.horizontal(|ui| {
+                let pass_resp = ui.add_sized(
+                    [pass_w, 36.0],
+                    egui::TextEdit::singleline(&mut app.login_password_input)
+                        .password(!app.login_show_password)
+                        .margin(Margin::symmetric(10, 8))
+                        .hint_text(t(lang, "accounts.password_hint")),
+                );
+                if pass_resp.changed() {
+                    pass_changed = true;
+                }
+                let eye_icon = if app.login_show_password {
+                    icons::EYE_SLASH
+                } else {
+                    icons::EYE
+                };
+                let eye_tip = if app.login_show_password {
+                    t(lang, "accounts.hide_password")
+                } else {
+                    t(lang, "accounts.show_password")
+                };
+                if ui
+                    .add_sized([toggle_w, 36.0], theme::secondary_button(eye_icon))
+                    .on_hover_text(eye_tip)
+                    .clicked()
+                {
+                    app.login_show_password = !app.login_show_password;
+                }
+            });
+            if pass_changed {
+                app.login_error = None;
+            }
+
+            ui.add_space(12.0);
+
+            // Remember Me checkbox (checked by default)
+            ui.with_layout(egui::Layout::top_down(field_align), |ui| {
+                ui.checkbox(&mut app.login_remember_me, t(lang, "accounts.remember_me"));
+            });
+
+            if let Some(ref err) = app.login_error {
+                ui.add_space(10.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(56, 20, 26))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(153, 27, 27)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 22.0).max(120.0));
+                        ui.label(
+                            RichText::new(ui_text(lang, err))
+                                .size(12.5)
+                                .color(Color32::from_rgb(252, 165, 165)),
+                        );
+                    });
+            }
+
+            ui.add_space(16.0);
+
+            let can_submit = !app.sync_in_flight
+                && !app.login_username_input.trim().is_empty()
+                && !app.login_password_input.trim().is_empty();
+            let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter)) && can_submit;
+
+            let sign_in_label = if app.sync_in_flight {
+                t(lang, "accounts.signing_in")
+            } else {
+                icon_label(lang, icons::SIGN_IN, t_raw(lang, "accounts.sign_in"))
+            };
+            let sign_in_btn = ui.add_enabled(
+                can_submit,
+                theme::primary_button(sign_in_label).min_size(Vec2::new(card_w, 40.0)),
+            );
+            if app.sync_in_flight {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                });
+            }
+            if sign_in_btn.clicked() || enter_pressed {
+                app.attempt_login_credentials(ctx.clone());
+            }
         });
 }
 
@@ -969,6 +831,23 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
         }
         if submit_own_pin {
             app.change_own_pin_action(ctx.clone());
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        if ui
+            .add(
+                theme::secondary_button(icon_label(
+                    lang,
+                    icons::SIGN_OUT,
+                    t_raw(lang, "accounts.log_out"),
+                ))
+                .fill(Color32::from_rgb(76, 24, 30)),
+            )
+            .clicked()
+        {
+            app.switch_user_logout(ctx.clone());
         }
     });
 }

@@ -98,9 +98,6 @@ fun AniGuiRoot(
             LocalLayoutDirection provides layoutDir
         ) {
             if (ui.activeProfile == null) {
-                BackHandler(enabled = ui.selectedLoginProfile != null) {
-                    vm.selectProfileForPin(null)
-                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -111,9 +108,8 @@ fun AniGuiRoot(
                     LoginGateScreen(
                         ui = ui,
                         onToggleLanguage = { vm.toggleLanguage() },
-                        onRefreshUsers = { vm.refreshProfilesFromServer() },
-                        onSelectProfile = { vm.selectProfileForPin(it) },
-                        onSubmitPin = { p, pin -> vm.submitPin(p, pin) }
+                        onClearError = { vm.clearLoginError() },
+                        onSubmitCredentials = { u, p, rem -> vm.submitLoginCredentials(u, p, rem) }
                     )
                 }
                 return@CompositionLocalProvider
@@ -493,6 +489,7 @@ fun AniGuiRoot(
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
                             onSetLanguage = { vm.saveSettings(ui.settings.copy(language = it)) },
                             onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
+                            onLogout = { vm.logout() },
                             onAddUser = { n, p, av -> vm.adminAddUser(n, p, av) },
                             onRenameUser = { id, n -> vm.adminRenameUser(id, n) },
                             onSetUserPin = { id, p -> vm.adminSetUserPin(id, p) },
@@ -503,6 +500,7 @@ fun AniGuiRoot(
                             onPickPhoto = onPickAvatarPhoto,
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
                             onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
+                            onLogout = { vm.logout() },
                             onSaveSettings = { vm.saveSettings(it) },
                             onConnectSync = { vm.refreshProfilesFromServer(it) },
                             onSyncNow = { vm.syncNow(false) },

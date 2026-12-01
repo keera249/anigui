@@ -209,7 +209,20 @@ data class AppStrings(
     val brightness: String,
     val volume: String,
     val playbackSpeed: String,
-    val pressBackAgainToExit: String
+    val pressBackAgainToExit: String,
+    // Private Login & Persistent Session
+    val signInTitle: String,
+    val signInSubtitle: String,
+    val usernameLabel: String,
+    val usernameHint: String,
+    val passwordLabel: String,
+    val passwordHint: String,
+    val rememberMe: String,
+    val signIn: String,
+    val signingIn: String,
+    val invalidCredentials: String,
+    val sessionExpired: String,
+    val logOut: String
 )
 
 val EnglishStrings = AppStrings(
@@ -242,7 +255,7 @@ val EnglishStrings = AppStrings(
     usersAdmin = "Users & Admin",
     settings = "Settings",
     profile = "Profile",
-    switchUser = "Switch User",
+    switchUser = "Log Out",
     syncNow = "Sync",
     searchPlaceholder = "Search anime...",
     continueWatching = "Continue Watching",
@@ -407,7 +420,19 @@ val EnglishStrings = AppStrings(
     brightness = "Brightness",
     volume = "Volume",
     playbackSpeed = "Playback Speed",
-    pressBackAgainToExit = "Press back again to exit"
+    pressBackAgainToExit = "Press back again to exit",
+    signInTitle = "Sign In to Ani-GUI",
+    signInSubtitle = "Enter your username and 4-digit password to load your lists, collections, and watch progress.",
+    usernameLabel = "Username",
+    usernameHint = "Enter your username",
+    passwordLabel = "Password",
+    passwordHint = "4-digit password",
+    rememberMe = "Keep me logged in",
+    signIn = "Sign In",
+    signingIn = "Signing in...",
+    invalidCredentials = "Invalid username or password.",
+    sessionExpired = "Your session expired or password was changed. Please sign in again.",
+    logOut = "Log Out"
 )
 
 val ArabicStrings = AppStrings(
@@ -440,7 +465,7 @@ val ArabicStrings = AppStrings(
     usersAdmin = "المستخدمون والإدارة",
     settings = "الإعدادات",
     profile = "ملفي الشخصي",
-    switchUser = "تبديل المستخدم",
+    switchUser = "تسجيل الخروج",
     syncNow = "مزامنة",
     searchPlaceholder = "ابحث عن أنمي...",
     continueWatching = "متابعة المشاهدة",
@@ -605,7 +630,19 @@ val ArabicStrings = AppStrings(
     brightness = "السطوع",
     volume = "الصوت",
     playbackSpeed = "سرعة التشغيل",
-    pressBackAgainToExit = "اضغط رجوع مرة أخرى للخروج"
+    pressBackAgainToExit = "اضغط رجوع مرة أخرى للخروج",
+    signInTitle = "تسجيل الدخول إلى Ani-GUI",
+    signInSubtitle = "أدخل اسم المستخدم وكلمة المرور المكونة من 4 أرقام للوصول إلى قوائمك ومجموعاتك وسجل المشاهدة.",
+    usernameLabel = "اسم المستخدم",
+    usernameHint = "أدخل اسم المستخدم",
+    passwordLabel = "كلمة المرور",
+    passwordHint = "كلمة المرور (4 أرقام)",
+    rememberMe = "البقاء قيد تسجيل الدخول",
+    signIn = "تسجيل الدخول",
+    signingIn = "جارٍ تسجيل الدخول...",
+    invalidCredentials = "اسم المستخدم أو كلمة المرور غير صحيحة.",
+    sessionExpired = "انتهت صلاحية الجلسة أو تم تغيير كلمة المرور. يرجى تسجيل الدخول مجدداً.",
+    logOut = "تسجيل الخروج"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

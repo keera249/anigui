@@ -92,8 +92,12 @@ fun DetailsScreen(
 
     // Determine primary CTA episode (Resume / Play Next / Play Ep 1)
     val (primaryEp, primaryLabel) = remember(historyEntry, episodes, s) {
+        val cleanPos = historyEntry?.resume?.cleanPosStr()
         when {
-            historyEntry?.resume != null -> historyEntry.epNo to "${s.resumeEp} ${historyEntry.epNo} (${historyEntry.resume.posStr})"
+            historyEntry?.resume != null -> {
+                val suffix = if (cleanPos != null) " ($cleanPos)" else ""
+                historyEntry.epNo to "${s.resumeEp} ${historyEntry.epNo}$suffix"
+            }
             historyEntry != null && episodes.isNotEmpty() -> {
                 val idx = episodes.indexOf(historyEntry.epNo)
                 val next = if (idx >= 0 && idx < episodes.lastIndex) episodes[idx + 1] else historyEntry.epNo
@@ -599,7 +603,7 @@ fun DetailsScreen(
                                         isSelected -> "✓"
                                         isDownloading -> s.downloading
                                         isSaved -> s.offlineReady
-                                        isResumed -> historyEntry!!.resume!!.posStr
+                                        isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
                                         else -> s.play
                                     }
                                     Text(

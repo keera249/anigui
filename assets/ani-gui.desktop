@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Ani-GUI
+Name=E-MA
 GenericName=Anime Streamer & Downloader
 Comment=Linux Desktop GUI replica of edited ani-cli with Miruro & Arabic subtitles
 Exec=ani-gui

@@ -273,12 +273,17 @@ fn render_netflix_cw_card(
 
     let lang = app.lang();
     let sub_text = if let Some(ref r) = entry.resume {
+        let base_meta = if r.pos_str.trim().is_empty() {
+            format!("Ep {}", entry.ep_no)
+        } else {
+            format!("Ep {} · {}", entry.ep_no, r.pos_str.trim())
+        };
         match format_remaining_short(lang, r) {
             Some(rem) => ui_text(
                 lang,
-                &format!("{} · {rem}", ltr_iso(&format!("Ep {} · {}", entry.ep_no, r.pos_str))),
+                &format!("{} · {rem}", ltr_iso(&base_meta)),
             ),
-            None => format!("Ep {} · {}", entry.ep_no, r.pos_str),
+            None => base_meta,
         }
     } else if lang == AppLanguage::Arabic {
         ui_text(

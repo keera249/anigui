@@ -56,10 +56,11 @@ object ExternalApis {
         val rom = titleObj?.optString("romaji")?.takeIf { it != "null" }.orEmpty()
         val display = eng.ifBlank { rom.ifBlank { "Anime #$id" } }
         val coverObj = m.optJSONObject("coverImage")
-        val cover = safeAnilistImageUrl(
-            coverObj?.optString("extraLarge")?.takeIf { it != "null" && it.isNotBlank() }
-                ?: coverObj?.optString("large")?.takeIf { it != "null" && it.isNotBlank() }
-        )
+        val med = safeAnilistImageUrl(coverObj?.optString("medium")?.takeIf { it != "null" && it.isNotBlank() })
+        val large = safeAnilistImageUrl(coverObj?.optString("large")?.takeIf { it != "null" && it.isNotBlank() })
+        val xLarge = safeAnilistImageUrl(coverObj?.optString("extraLarge")?.takeIf { it != "null" && it.isNotBlank() })
+        val cover = large ?: med ?: xLarge
+        val mediumThumb = med ?: large ?: xLarge
         val banner = safeAnilistImageUrl(m.optString("bannerImage").takeIf { it != "null" && it.isNotBlank() })
         val genres = mutableListOf<String>()
         m.optJSONArray("genres")?.let { arr ->
@@ -76,6 +77,7 @@ object ExternalApis {
             romajiTitle = rom,
             format = m.optString("format", "").takeIf { it != "null" }.orEmpty(),
             coverUrl = cover,
+            mediumCoverUrl = mediumThumb,
             bannerUrl = banner,
             averageScore = if (m.isNull("averageScore")) null else m.optInt("averageScore"),
             episodesCount = if (m.isNull("episodes")) null else m.optInt("episodes"),
@@ -90,11 +92,11 @@ object ExternalApis {
         if (ids.isEmpty()) return emptyMap()
         val query = """
             query (${'$'}ids: [Int]) {
-              Page(page: 1, perPage: 25) {
+              Page(page: 1, perPage: 50) {
                 media(id_in: ${'$'}ids, type: ANIME) {
                   id
                   title { english romaji }
-                  coverImage { extraLarge large }
+                  coverImage { large medium extraLarge }
                   bannerImage
                   averageScore
                   format
@@ -108,7 +110,7 @@ object ExternalApis {
         """.trimIndent()
 
         val out = mutableMapOf<String, AnimeSearchResult>()
-        for (chunk in ids.chunked(25)) {
+        for (chunk in ids.chunked(50)) {
             val vars = JSONObject().put("ids", JSONArray(chunk))
             val data = runCatching { postAnilist(query, vars, 12) }.getOrNull() ?: continue
             val media = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
@@ -125,7 +127,7 @@ object ExternalApis {
         val fields = """
             id
             title { english romaji }
-            coverImage { extraLarge large }
+            coverImage { large medium }
             bannerImage
             averageScore
             format
@@ -177,7 +179,7 @@ object ExternalApis {
                 media(type: ANIME, isAdult: false, $filter) {
                   id
                   title { english romaji }
-                  coverImage { extraLarge large }
+                  coverImage { large medium }
                   bannerImage
                   averageScore
                   format

@@ -22,7 +22,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -38,7 +42,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import com.anigui.app.R
 import com.anigui.app.data.BUILTIN_AVATARS
 
 object AniColors {
@@ -146,6 +153,22 @@ fun StatusPill(
 }
 
 @Composable
+fun EmaBrandLogo(
+    size: Dp = 32.dp,
+    modifier: Modifier = Modifier
+) {
+    Image(
+        painter = painterResource(id = R.drawable.ema_brand_logo),
+        contentDescription = "E-MA",
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(8.dp))
+            .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(8.dp))
+    )
+}
+
+@Composable
 fun PosterCard(
     coverUrl: String?,
     title: String,
@@ -154,9 +177,15 @@ fun PosterCard(
     topBadgeColor: Color = AniColors.BgCanvas.copy(alpha = 0.88f),
     topBadgeTextColor: Color = AniColors.TextPrimary,
     bottomProgress: Float? = null,
+    compact: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     val clickMod = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
+    val reqWidth = if (compact) 180 else 360
+    val reqHeight = if (compact) 270 else 540
+    var imageLoaded by remember(coverUrl) { mutableStateOf(false) }
+
     Box(
         modifier = clickMod
             .aspectRatio(2f / 3f)
@@ -165,13 +194,25 @@ fun PosterCard(
             .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
     ) {
         if (!coverUrl.isNullOrBlank()) {
-            SubcomposeAsyncImage(
-                model = coverUrl,
+            if (!imageLoaded) {
+                PosterPlaceholder(title)
+            }
+            val request = remember(coverUrl, reqWidth, reqHeight) {
+                ImageRequest.Builder(context)
+                    .data(coverUrl)
+                    .size(reqWidth, reqHeight)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(120)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-                error = { PosterPlaceholder(title) },
-                loading = { PosterPlaceholder(title) }
+                onSuccess = { imageLoaded = true },
+                onError = { imageLoaded = false },
+                modifier = Modifier.fillMaxSize()
             )
         } else {
             PosterPlaceholder(title)

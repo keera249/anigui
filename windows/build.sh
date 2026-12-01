@@ -12,4 +12,4 @@ cp "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/ani-gui.exe" "$SCRIPT_DIR/bun
 
 echo "Packaging NSIS installer..."
 makensis "$SCRIPT_DIR/ani-gui.nsi"
-echo "Done: $SCRIPT_DIR/Ani-GUI-Setup-1.0.2.exe"
+echo "Done: $SCRIPT_DIR/Ani-GUI-Setup-1.0.3.exe"

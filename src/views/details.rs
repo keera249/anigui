@@ -598,7 +598,7 @@ fn render_episode_tile(
     } else if is_active_dl {
         (format!("{} {}", icons::ARROW_LINE_DOWN, t(lang, "dl.downloading")), theme::ACCENT_HOVER)
     } else if is_saved {
-        if let Some(r) = resume_info {
+        if let Some(r) = resume_info.filter(|r| !r.pos_str.trim().is_empty()) {
             (
                 ui_text(lang, &format!("{} {} · {}", icons::PLAY, t_raw(lang, "dl.offline_ready"), ltr_iso(&r.pos_str))),
                 theme::BADGE_ARABIC,
@@ -606,7 +606,7 @@ fn render_episode_tile(
         } else {
             (format!("{} {}", icons::PLAY, t(lang, "dl.offline_ready")), theme::BADGE_ARABIC)
         }
-    } else if let Some(r) = resume_info {
+    } else if let Some(r) = resume_info.filter(|r| !r.pos_str.trim().is_empty()) {
         (
             format!("{} {}", icons::PLAY, r.pos_str),
             Color32::from_rgb(255, 130, 138),

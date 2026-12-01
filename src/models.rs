@@ -364,7 +364,7 @@ pub fn default_download_dir() -> String {
             .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("Ani-GUI")
+            .join("E-MA")
             .to_string_lossy()
             .into_owned()
     })

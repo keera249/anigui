@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-VERSION="1.0.2"
+VERSION="1.0.3"
 ARCH="amd64"
 PKG_DIR="$SCRIPT_DIR/pkg"
 OUT_DEB="$SCRIPT_DIR/ani-gui_${VERSION}_${ARCH}.deb"
@@ -21,7 +21,10 @@ mkdir -p \
 install -Dm755 "$ROOT_DIR/target/release/ani-gui" "$PKG_DIR/usr/bin/ani-gui"
 
 ICON_NAME="multimedia-video-player"
-if python3 -c "from PIL import Image; Image.open('$ROOT_DIR/assets/ani-gui.ico').save('$PKG_DIR/usr/share/icons/hicolor/256x256/apps/ani-gui.png')" 2>/dev/null; then
+if [ -f "$ROOT_DIR/assets/ema_logo.png" ] && python3 -c "from PIL import Image; Image.open('$ROOT_DIR/assets/ema_logo.png').resize((256, 256)).save('$PKG_DIR/usr/share/icons/hicolor/256x256/apps/ani-gui.png')" 2>/dev/null; then
+    chmod 644 "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/ani-gui.png"
+    ICON_NAME="ani-gui"
+elif python3 -c "from PIL import Image; Image.open('$ROOT_DIR/assets/ani-gui.ico').save('$PKG_DIR/usr/share/icons/hicolor/256x256/apps/ani-gui.png')" 2>/dev/null; then
     chmod 644 "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/ani-gui.png"
     ICON_NAME="ani-gui"
 else

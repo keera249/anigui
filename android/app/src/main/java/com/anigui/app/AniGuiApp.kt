@@ -6,23 +6,28 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.anigui.app.data.HttpClient
+import okhttp3.Cache
 
 class AniGuiApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
+        val imageHttpClient = HttpClient.client.newBuilder()
+            .cache(Cache(cacheDir.resolve("poster_http_cache"), 120L * 1024L * 1024L))
+            .build()
         return ImageLoader.Builder(this)
-            .okHttpClient { HttpClient.client }
+            .okHttpClient { imageHttpClient }
+            .respectCacheHeaders(false)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(0.28)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("posters"))
-                    .maxSizeBytes(120L * 1024L * 1024L)
+                    .maxSizeBytes(160L * 1024L * 1024L)
                     .build()
             }
-            .crossfade(true)
+            .crossfade(120)
             .build()
     }
 }

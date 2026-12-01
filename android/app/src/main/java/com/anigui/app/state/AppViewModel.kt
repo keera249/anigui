@@ -5,8 +5,12 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.anigui.app.BuildConfig
 import com.anigui.app.data.*
+import com.anigui.app.ui.stringsFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -92,6 +96,7 @@ data class UiState(
 
     // Playback
     val activeSession: PlaybackSession? = null,
+    val miniPlayerActive: Boolean = false,
 
     // Downloads modal
     val downloadModal: DownloadQualityModalState? = null,
@@ -117,7 +122,8 @@ data class UiState(
 
     // Download Storage Directory (editable by all users)
     val downloadsPath: String = "",
-    val hasStorageAccess: Boolean = true
+    val hasStorageAccess: Boolean = true,
+    val storagePermissionPromptNonce: Int = 0
 ) {
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
@@ -137,6 +143,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var debouncedSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var subtitleBgJob: Job? = null
+    private var toastDismissJob: Job? = null
+    private var pendingDownloadRequest: Pair<AnimeSearchResult, List<String>>? = null
 
     init {
         val settings = store.loadSettings()
@@ -258,7 +266,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val launched = AppUpdater.installApk(appCtx, apkFile)
                     if (!launched) {
                         _ui.update { it.copy(pendingInstallApkPath = apkFile.absolutePath) }
-                        showInfo("Allow 'Install unknown apps' for Ani-GUI, then return to complete the update.")
+                        showInfo(stringsFor(_ui.value.settings.language).allowInstallUnknownApps)
                     }
                 }
             } catch (e: Exception) {
@@ -287,11 +295,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Toast & Busy helpers ---
-    fun dismissToast() = _ui.update { it.copy(infoToast = null, errorToast = null) }
+    fun dismissToast() {
+        toastDismissJob?.cancel()
+        toastDismissJob = null
+        _ui.update { it.copy(infoToast = null, errorToast = null) }
+    }
+
     fun showToastInfo(msg: String) = showInfo(msg)
     fun showToastError(msg: String) = showError(msg)
-    private fun showInfo(msg: String) = _ui.update { it.copy(infoToast = msg, errorToast = null) }
-    private fun showError(msg: String) = _ui.update { it.copy(errorToast = msg, infoToast = null) }
+
+    private fun scheduleToastAutoDismiss() {
+        toastDismissJob?.cancel()
+        toastDismissJob = viewModelScope.launch {
+            delay(3000L)
+            _ui.update { it.copy(infoToast = null, errorToast = null) }
+        }
+    }
+
+    private fun showInfo(msg: String) {
+        _ui.update { it.copy(infoToast = msg, errorToast = null) }
+        scheduleToastAutoDismiss()
+    }
+
+    private fun showError(msg: String) {
+        _ui.update { it.copy(errorToast = msg, infoToast = null) }
+        scheduleToastAutoDismiss()
+    }
 
     // --- Language & Settings ---
     fun toggleLanguage() {
@@ -316,6 +345,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { dir.mkdirs() }
         }
         _ui.update { it.copy(downloadsPath = dir.absolutePath, hasStorageAccess = access) }
+    }
+
+    /** Called when returning from the system storage permission / SAF folder picker flow. */
+    fun onStoragePermissionCompleted() {
+        refreshStorageState()
+        val pending = pendingDownloadRequest ?: return
+        pendingDownloadRequest = null
+        if (_ui.value.hasStorageAccess) {
+            downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
+            openDownloadQualityModal(pending.first, pending.second)
+        } else {
+            showError(stringsFor(_ui.value.settings.language).storagePermissionNeeded)
+        }
     }
 
     fun setCustomDownloadDir(rawPath: String) {
@@ -574,6 +616,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 activePinHash = "",
                 sessionPersisted = false,
                 activeSession = null,
+                miniPlayerActive = false,
                 isPlayerFullscreen = false,
                 loginBusy = false,
                 loginLoading = null,
@@ -660,11 +703,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigate(tab: NavTab) {
+        val leavingSearchArea = tab != NavTab.Home && tab != NavTab.Search
+        if (leavingSearchArea) {
+            autocompleteJob?.cancel()
+        }
         _ui.update { cur ->
             cur.copy(
                 navBackStack = pushTabOntoBackStack(cur, tab),
                 currentTab = tab,
                 showAutocomplete = false,
+                autocompleteResults = if (leavingSearchArea) emptyList() else cur.autocompleteResults,
                 isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen
             )
         }
@@ -713,7 +761,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val prev = remaining.removeAt(remaining.lastIndex)
                 if (prev == cur.currentTab) continue
                 if (prev == NavTab.Details && cur.detailsAnime == null) continue
-                if (prev == NavTab.NowPlaying && cur.activeSession == null) continue
+                if (prev == NavTab.NowPlaying && (cur.activeSession == null || !cur.miniPlayerActive)) continue
                 _ui.update {
                     it.copy(
                         currentTab = prev,
@@ -743,6 +791,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(isPlayerFullscreen = fs) }
     }
 
+    fun updateSessionPositionMs(posMs: Long) {
+        val safeMs = posMs.coerceAtLeast(0L)
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(initialSeekMs = safeMs))
+        }
+    }
+
+    fun setMiniPlayerActive(active: Boolean) {
+        _ui.update { cur ->
+            if (cur.activeSession == null && active) cur else cur.copy(miniPlayerActive = active)
+        }
+    }
+
+    private fun prefetchPosters(items: List<AnimeSearchResult>, maxItems: Int = 24) {
+        val appCtx = getApplication<Application>()
+        val loader = Coil.imageLoader(appCtx)
+        items.asSequence()
+            .mapNotNull { it.thumbnailUrl() }
+            .distinct()
+            .take(maxItems)
+            .forEach { url ->
+                loader.enqueue(
+                    ImageRequest.Builder(appCtx)
+                        .data(url)
+                        .size(360, 540)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .build()
+                )
+            }
+    }
+
     // --- Metadata Enrichment & Continue Watching ---
     private fun enrichMissingMetadata() {
         val prof = _ui.value.activeProfile ?: return
@@ -763,6 +844,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val nextLib = lib.copy(catalog = updatedCat)
             store.saveLibrary(prof.id, nextLib)
             _ui.update { it.copy(library = nextLib) }
+            prefetchPosters(updatedCat.values.toList(), maxItems = 36)
             downloadManager.refreshSavedDownloads(updatedCat)
         }
     }
@@ -891,7 +973,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val meta = ExternalApis.fetchAnilistMetadataBatch(list.map { it.anilistId })
                 list.map { item -> meta[item.anilistId]?.let { item.mergeWith(it) } ?: item }
             }.getOrDefault(emptyList())
-            _ui.update { it.copy(autocompleteResults = res, showAutocomplete = res.isNotEmpty()) }
+            prefetchPosters(res, maxItems = 6)
+            _ui.update { cur ->
+                val allowShow = res.isNotEmpty() && (cur.currentTab == NavTab.Home || cur.currentTab == NavTab.Search)
+                cur.copy(autocompleteResults = if (allowShow) res else emptyList(), showAutocomplete = allowShow)
+            }
         }
     }
 
@@ -911,6 +997,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val raw = MiruroClient.search(_ui.value.settings.miruroBase, q, _ui.value.settings.exactMatch)
                 val meta = ExternalApis.fetchAnilistMetadataBatch(raw.map { it.anilistId })
                 val enriched = raw.map { r -> meta[r.anilistId]?.let { r.mergeWith(it) } ?: r }
+                prefetchPosters(enriched, maxItems = 30)
                 _ui.update { it.copy(searchResults = enriched, busyMessage = null) }
             } catch (e: Exception) {
                 _ui.update { it.copy(busyMessage = null, searchResults = emptyList()) }
@@ -923,6 +1010,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(busyMessage = "Loading Discover...") }
             val feed = runCatching { ExternalApis.fetchDiscoveryFeed() }.getOrDefault(DiscoveryFeed())
+            prefetchPosters(feed.latest + feed.trending + feed.topRated, maxItems = 30)
             _ui.update { it.copy(discoveryFeed = feed, busyMessage = null) }
         }
     }
@@ -939,6 +1027,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val (items, hasMore) = runCatching { ExternalApis.fetchDiscoveryCategoryPage(cat, 1, 24) }
                 .getOrDefault(emptyList<AnimeSearchResult>() to false)
+            prefetchPosters(items, maxItems = 24)
             _ui.update {
                 it.copy(
                     expandedDiscoveryItems = items,
@@ -1292,7 +1381,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                 subDelayMs = if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
             )
-            _ui.update { it.copy(activeSession = session, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
+            _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
         }
     }
 
@@ -1357,7 +1446,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                     subDelayMs = if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
                 )
-                _ui.update { it.copy(activeSession = session, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
+                _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
 
                 // Background AniSkip v2 enrichment
                 if (resolved.malId.isNotBlank()) {
@@ -1453,13 +1542,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissMiniPlayer() {
-        _ui.update { it.copy(activeSession = null, isPlayerFullscreen = false) }
+        _ui.update { it.copy(activeSession = null, miniPlayerActive = false, isPlayerFullscreen = false) }
     }
 
     fun onSaveResumePosition(posSecs: Double, durSecs: Double, ended: Boolean) {
         val prof = _ui.value.activeProfile ?: return
         val s = _ui.value.activeSession ?: return
         if (s.anime.anilistId.isBlank()) return
+        val safePosSecs = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
+        val safeDurSecs = if (durSecs.isFinite() && durSecs > 0.0) durSecs else 0.0
+        _ui.update { cur ->
+            val curSess = cur.activeSession ?: return@update cur
+            if (curSess.anime.anilistId == s.anime.anilistId && curSess.episode == s.episode) {
+                cur.copy(
+                    activeSession = curSess.copy(
+                        initialSeekMs = if (ended) 0L else (safePosSecs * 1000.0).toLong()
+                    ),
+                    miniPlayerActive = if (ended) false else cur.miniPlayerActive
+                )
+            } else cur
+        }
         viewModelScope.launch(Dispatchers.IO) {
             if (ended) {
                 store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
@@ -1469,8 +1571,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val entry = store.loadHistory(prof.id).firstOrNull { it.anilistId == s.anime.anilistId }
                     if (entry != null) store.hideFromContinueWatching(prof.id, entry)
                 }
-            } else {
-                store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, posSecs, durSecs)
+            } else if (safeDurSecs > 0.0) {
+                store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, safePosSecs, safeDurSecs)
             }
             _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
             scheduleDebouncedSync()
@@ -1480,6 +1582,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // --- Pre-Download Quality & Size Preview Modal ---
     fun openDownloadQualityModal(anime: AnimeSearchResult, episodes: List<String>) {
         if (episodes.isEmpty()) return
+        if (!store.hasStorageAccessFor()) {
+            pendingDownloadRequest = anime to episodes
+            _ui.update {
+                it.copy(
+                    hasStorageAccess = false,
+                    storagePermissionPromptNonce = it.storagePermissionPromptNonce + 1
+                )
+            }
+            showInfo(stringsFor(_ui.value.settings.language).storagePermissionNeeded)
+            return
+        }
         _ui.update {
             it.copy(
                 downloadModal = DownloadQualityModalState(
@@ -1545,6 +1658,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun confirmStartDownloads() {
         val m = _ui.value.downloadModal ?: return
+        if (!store.hasStorageAccessFor()) {
+            pendingDownloadRequest = m.anime to m.episodes
+            _ui.update {
+                it.copy(
+                    downloadModal = null,
+                    hasStorageAccess = false,
+                    storagePermissionPromptNonce = it.storagePermissionPromptNonce + 1
+                )
+            }
+            showInfo(stringsFor(_ui.value.settings.language).storagePermissionNeeded)
+            return
+        }
         val settings = _ui.value.settings
         _ui.update { it.copy(downloadModal = null) }
         if (m.episodes.size == 1) {

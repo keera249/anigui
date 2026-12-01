@@ -164,6 +164,8 @@ fun NowPlayingScreen(
     onToggleCaptions: () -> Unit,
     onSetSpeed: (Float) -> Unit,
     onSaveResume: (posSecs: Double, durSecs: Double, ended: Boolean) -> Unit,
+    onPlaybackStateActive: (Boolean) -> Unit,
+    onUpdatePositionMs: (Long) -> Unit,
     onOpenDetails: () -> Unit,
     onDownloadCurrent: () -> Unit
 ) {
@@ -287,26 +289,40 @@ fun NowPlayingScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                val st = exoPlayer.playbackState
+                onPlaybackStateActive(playing || st == Player.STATE_READY || st == Player.STATE_BUFFERING)
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                onUpdatePositionMs(pos)
                 if (!playing && exoPlayer.duration > 0L) {
-                    onSaveResume(exoPlayer.currentPosition / 1000.0, exoPlayer.duration / 1000.0, false)
+                    onSaveResume(pos / 1000.0, exoPlayer.duration / 1000.0, false)
                 }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_ENDED && exoPlayer.duration > 0L) {
-                    onSaveResume(exoPlayer.duration / 1000.0, exoPlayer.duration / 1000.0, true)
+                when (state) {
+                    Player.STATE_READY -> onPlaybackStateActive(true)
+                    Player.STATE_ENDED -> {
+                        onPlaybackStateActive(false)
+                        if (exoPlayer.duration > 0L) {
+                            onSaveResume(exoPlayer.duration / 1000.0, exoPlayer.duration / 1000.0, true)
+                        }
+                    }
+                    Player.STATE_IDLE -> onPlaybackStateActive(false)
                 }
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 playerError = error.localizedMessage ?: "Stream playback error"
+                onPlaybackStateActive(false)
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
-            val pos = exoPlayer.currentPosition / 1000.0
+            val posMsNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val pos = posMsNow / 1000.0
             val dur = exoPlayer.duration.coerceAtLeast(0L) / 1000.0
+            onUpdatePositionMs(posMsNow)
             if (dur > 0.0) onSaveResume(pos, dur, false)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
@@ -864,7 +880,17 @@ fun NowPlayingScreen(
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { if (isFullscreen) onToggleFullscreen() else onBack() }) {
+                        IconButton(
+                            onClick = {
+                                val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                val curDur = exoPlayer.duration.coerceAtLeast(0L)
+                                onUpdatePositionMs(curPos)
+                                if (curDur > 0L) {
+                                    onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+                                }
+                                if (isFullscreen) onToggleFullscreen() else onBack()
+                            }
+                        ) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = Color.White)
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -1064,7 +1090,18 @@ fun NowPlayingScreen(
                                     Icon(Icons.Default.AspectRatio, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
                                 // Rotate / Fullscreen toggle
-                                IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+                                IconButton(
+                                    onClick = {
+                                        val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                        val curDur = exoPlayer.duration.coerceAtLeast(0L)
+                                        onUpdatePositionMs(curPos)
+                                        if (curDur > 0L) {
+                                            onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+                                        }
+                                        onToggleFullscreen()
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
                                     Icon(
                                         if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation,
                                         contentDescription = null,
@@ -1205,57 +1242,74 @@ fun NowPlayingScreen(
         }
     }
 
-    if (isFullscreen) {
-        MxVideoViewport(modifier = Modifier.fillMaxSize())
-        return
+    val portraitScrollState = rememberScrollState()
+    val toggleFullscreenPreservingPos: () -> Unit = {
+        val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val curDur = exoPlayer.duration.coerceAtLeast(0L)
+        onUpdatePositionMs(curPos)
+        if (curDur > 0L) {
+            onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+        }
+        onToggleFullscreen()
     }
 
-    // Portrait / Standard Now Playing Screen (MX-Inspired Video Viewport + Session Info, Subtitle Settings, Sources & Debug)
+    // Keep MxVideoViewport at the same slot in both Fullscreen & Portrait so the ExoPlayer surface never recreates or loses position
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AniColors.BgCanvas)
-            .verticalScroll(rememberScrollState())
+        modifier = if (isFullscreen) {
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        } else {
+            Modifier
+                .fillMaxSize()
+                .background(AniColors.BgCanvas)
+                .verticalScroll(portraitScrollState)
+        }
     ) {
         MxVideoViewport(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
+            modifier = if (isFullscreen) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+            }
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Session Info Card
+        if (!isFullscreen) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                // Session Info Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        session.anime.title,
-                        color = AniColors.TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.5.sp,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.Fullscreen, null, tint = Color(0xFF38BDF8))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            session.anime.title,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.5.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        IconButton(onClick = toggleFullscreenPreservingPos, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Default.Fullscreen, null, tint = Color(0xFF38BDF8))
+                        }
                     }
-                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -1446,6 +1500,7 @@ fun NowPlayingScreen(
                     }
                 }
             }
+        }
         }
     }
 }

@@ -102,9 +102,9 @@ fun LoginGateScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Movie, null, tint = AniColors.Accent, modifier = Modifier.size(24.dp))
+                EmaBrandLogo(size = 28.dp)
                 Spacer(Modifier.width(8.dp))
-                Text("ANI-GUI", color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 19.sp)
+                Text("E-MA", color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 19.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusPill(
@@ -135,17 +135,8 @@ fun LoginGateScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Brand Lock Emblem
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(AniColors.AccentSubtle)
-                        .border(1.5.dp, AniColors.Accent, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Lock, null, tint = AniColors.AccentHover, modifier = Modifier.size(30.dp))
-                }
+                // E-MA Brand Emblem
+                EmaBrandLogo(size = 68.dp)
 
                 Text(
                     s.signInTitle,

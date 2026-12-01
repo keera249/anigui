@@ -1180,6 +1180,11 @@ class DownloadManager(private val store: Store) {
             }
         }
         scan(store.downloadsDir, 0)
+        // Also pick up any previously saved episodes inside legacy Downloads/Ani-GUI when using the default folder.
+        val legacyDir = store.defaultPublicDownloadsDir().parentFile?.let { File(it, "Ani-GUI") }
+        if (legacyDir != null && legacyDir.absolutePath != store.downloadsDir.absolutePath && legacyDir.exists()) {
+            scan(legacyDir, 0)
+        }
         val sorted = byPath.values.sortedWith(compareBy<SavedDownload> { it.title }.thenBy { it.episode.toDoubleOrNull() ?: 0.0 })
         store.saveSavedDownloadsManifest(sorted)
         _savedDownloads.value = sorted

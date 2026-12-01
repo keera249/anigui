@@ -4419,7 +4419,7 @@ impl AniGuiApp {
                 ui.set_max_width(ui.available_width());
                 let draw_brand_and_search = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
                     ui.label(
-                        RichText::new(format!("{} ANI-GUI", icons::FILM_STRIP))
+                        RichText::new(format!("{} E-MA", icons::FILM_STRIP))
                             .size(17.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
@@ -5541,7 +5541,7 @@ fn install_desktop_entry() -> anyhow::Result<PathBuf> {
     let content = format!(
         "[Desktop Entry]\n\
 Type=Application\n\
-Name=Ani-GUI\n\
+Name=E-MA\n\
 GenericName=Anime Streamer & Downloader\n\
 Comment=Linux Desktop GUI replica of edited ani-cli with Miruro & Arabic subtitles\n\
 Exec=\"{}\"\n\
@@ -5898,7 +5898,7 @@ mod tests {
                     )
                     .show(root_ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("ANI-GUI");
+                            ui.label("E-MA");
                             ui.add_sized([220.0, 28.0], egui::TextEdit::singleline(&mut String::new()));
                             let _ = ui.button("Search");
                             ui.with_layout(
@@ -6409,9 +6409,9 @@ mod tests {
     #[test]
     fn default_download_dir_uses_ani_gui_subfolder_and_allows_non_admin_custom_path() {
         let def = PathBuf::from(default_download_dir());
-        assert_eq!(def.file_name().and_then(|s| s.to_str()), Some("Ani-GUI"));
+        assert_eq!(def.file_name().and_then(|s| s.to_str()), Some("E-MA"));
         if let Some(legacy) = legacy_plain_download_dir() {
-            assert_eq!(def, PathBuf::from(legacy).join("Ani-GUI"));
+            assert_eq!(def, PathBuf::from(legacy).join("E-MA"));
         }
 
         let tmp = std::env::temp_dir().join(format!("ani_gui_dl_dir_test_{}", std::process::id()));

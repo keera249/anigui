@@ -56,6 +56,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -130,6 +132,20 @@ fun AniGuiRoot(
                 return@CompositionLocalProvider
             }
 
+            val focusManager = LocalFocusManager.current
+            LaunchedEffect(ui.storagePermissionPromptNonce) {
+                if (ui.storagePermissionPromptNonce > 0) {
+                    onRequestStorageAccess()
+                }
+            }
+            val showSearchHeader = ui.currentTab == NavTab.Home || ui.currentTab == NavTab.Search
+            LaunchedEffect(ui.currentTab) {
+                if (!showSearchHeader) {
+                    focusManager.clearFocus(force = true)
+                    vm.hideAutocomplete()
+                }
+            }
+
             // System Back Button: navigate back one step instead of quitting immediately
             BackHandler(enabled = true) {
                 if (!vm.navigateBackOneStep()) {
@@ -143,33 +159,7 @@ fun AniGuiRoot(
                 }
             }
 
-            // Fullscreen Player Mode
-            if (ui.currentTab == NavTab.NowPlaying && ui.activeSession != null && ui.isPlayerFullscreen) {
-                val sess = ui.activeSession!!
-                NowPlayingScreen(
-                    session = sess,
-                    settings = ui.settings,
-                    isFullscreen = true,
-                    onUpdateSettings = { vm.saveSettings(it) },
-                    onToggleFullscreen = { vm.setPlayerFullscreen(false) },
-                    onBack = { vm.setPlayerFullscreen(false) },
-                    onPrevEpisode = { vm.switchSessionEpisode(-1) },
-                    onNextEpisode = { vm.switchSessionEpisode(1) },
-                    onSelectCandidate = { vm.selectStreamCandidate(it) },
-                    onAdjustSubDelay = { vm.adjustSubDelay(it) },
-                    onResetSubDelay = { vm.resetSubDelay() },
-                    onToggleCaptions = { vm.toggleCaptions() },
-                    onSetSpeed = { vm.setPlaybackSpeed(it) },
-                    onSaveResume = { p, d, end -> vm.onSaveResumePosition(p, d, end) },
-                    onOpenDetails = {
-                        vm.setPlayerFullscreen(false)
-                        vm.openAnimeDetails(sess.anime, NavTab.Home)
-                    },
-                    onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) }
-                )
-                return@CompositionLocalProvider
-            }
-
+            val inFullscreenPlayer = ui.currentTab == NavTab.NowPlaying && ui.activeSession != null && ui.isPlayerFullscreen
             var moreMenuOpen by remember { mutableStateOf(false) }
             val activeDlCount = activeJobs.count { it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued }
             val isAdmin = ui.activeProfile?.isAdmin == true
@@ -177,152 +167,191 @@ fun AniGuiRoot(
             Scaffold(
                 containerColor = AniColors.BgCanvas,
                 topBar = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(AniColors.BgSurface)
-                            .statusBarsPadding()
-                            .border(1.dp, AniColors.BorderSubtle)
-                    ) {
-                        UpdateNotificationBanner(
-                            ui = ui,
-                            onUpdateNow = { vm.startAppSelfUpdate() },
-                            onDismiss = { vm.dismissUpdateBanner() }
-                        )
-                        Row(
+                    if (!inFullscreenPlayer) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                .background(AniColors.BgSurface)
+                                .statusBarsPadding()
+                                .border(1.dp, AniColors.BorderSubtle)
                         ) {
-                            OutlinedTextField(
-                                value = ui.searchQuery,
-                                onValueChange = { vm.onSearchQueryChanged(it) },
-                                placeholder = { Text(strings.searchPlaceholder, color = AniColors.TextMuted, fontSize = 12.5.sp) },
-                                singleLine = true,
-                                trailingIcon = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (ui.searchQuery.isNotEmpty()) {
-                                            IconButton(onClick = { vm.onSearchQueryChanged("") }, modifier = Modifier.size(30.dp)) {
-                                                Icon(Icons.Default.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
-                                            }
-                                        }
-                                        IconButton(onClick = { vm.executeSearch() }, modifier = Modifier.size(32.dp)) {
-                                            Icon(Icons.Default.Search, null, tint = AniColors.AccentHover, modifier = Modifier.size(19.dp))
-                                        }
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { vm.executeSearch() }),
-                                colors = aniTextFieldColors(),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
+                            UpdateNotificationBanner(
+                                ui = ui,
+                                onUpdateNow = { vm.startAppSelfUpdate() },
+                                onDismiss = { vm.dismissUpdateBanner() }
                             )
-
-                            if (ui.isSyncing || ui.busyMessage != null) {
-                                CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                            } else if (ui.syncServerUrl.isNotBlank()) {
-                                IconButton(onClick = { vm.syncNow(false) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Default.CloudSync, strings.syncNow, tint = AniColors.BadgeArabic, modifier = Modifier.size(20.dp))
-                                }
-                            }
-
-                            // Profile Pill
-                            ui.activeProfile?.let { prof ->
-                                AvatarCircle(
-                                    avatar = prof.avatar,
-                                    name = prof.name,
-                                    isAdmin = prof.isAdmin,
-                                    size = 32.dp,
-                                    modifier = Modifier.clickable {
-                                        vm.navigate(if (prof.isAdmin) NavTab.Users else NavTab.Settings)
-                                    }
-                                )
-                            }
-
-                            // Overflow / More Drawer Menu (Collections, Schedule, Users/Admin, Settings, Language, Switch User)
-                            Box {
-                                IconButton(onClick = { moreMenuOpen = true }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Default.Menu, null, tint = AniColors.TextPrimary)
-                                }
-                                DropdownMenu(
-                                    expanded = moreMenuOpen,
-                                    onDismissRequest = { moreMenuOpen = false },
-                                    modifier = Modifier.background(AniColors.BgElevated)
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text(strings.collections, color = AniColors.TextPrimary) },
-                                        leadingIcon = { Icon(Icons.Default.Bookmark, null, tint = AniColors.BadgeArabic) },
-                                        onClick = { moreMenuOpen = false; vm.navigate(NavTab.Collections) }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(strings.schedule, color = AniColors.TextPrimary) },
-                                        leadingIcon = { Icon(Icons.Default.Schedule, null, tint = AniColors.BadgeWarn) },
-                                        onClick = { moreMenuOpen = false; vm.navigate(NavTab.Schedule) }
-                                    )
-                                    if (isAdmin) {
-                                        DropdownMenuItem(
-                                            text = { Text(strings.usersAdmin, color = AniColors.TextPrimary) },
-                                            leadingIcon = { Icon(Icons.Default.Group, null, tint = AniColors.AccentHover) },
-                                            onClick = { moreMenuOpen = false; vm.navigate(NavTab.Users) }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(strings.settings, color = AniColors.TextPrimary) },
-                                            leadingIcon = { Icon(Icons.Default.Settings, null, tint = AniColors.TextSecondary) },
-                                            onClick = { moreMenuOpen = false; vm.navigate(NavTab.Settings) }
-                                        )
-                                    } else {
-                                        DropdownMenuItem(
-                                            text = { Text(strings.profile, color = AniColors.TextPrimary) },
-                                            leadingIcon = { Icon(Icons.Default.Person, null, tint = AniColors.TextSecondary) },
-                                            onClick = { moreMenuOpen = false; vm.navigate(NavTab.Settings) }
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text(if (strings.isArabic) "English" else "العربية", color = AniColors.TextPrimary) },
-                                        leadingIcon = { Icon(Icons.Default.Language, null, tint = AniColors.TextSecondary) },
-                                        onClick = { moreMenuOpen = false; vm.toggleLanguage() }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(strings.switchUser, color = AniColors.ErrorText) },
-                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, null, tint = AniColors.ErrorText) },
-                                        onClick = { moreMenuOpen = false; vm.logout() }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Autocomplete Dropdown
-                        if (ui.showAutocomplete && ui.autocompleteResults.isNotEmpty()) {
-                            Column(
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(AniColors.BgElevated)
-                                    .border(1.dp, AniColors.BorderStrong)
-                                    .padding(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                ui.autocompleteResults.forEach { item ->
-                                    Row(
+                                if (showSearchHeader) {
+                                    OutlinedTextField(
+                                        value = ui.searchQuery,
+                                        onValueChange = { vm.onSearchQueryChanged(it) },
+                                        placeholder = { Text(strings.searchPlaceholder, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                                        singleLine = true,
+                                        trailingIcon = {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (ui.searchQuery.isNotEmpty()) {
+                                                    IconButton(onClick = { vm.onSearchQueryChanged("") }, modifier = Modifier.size(30.dp)) {
+                                                        Icon(Icons.Default.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                                    }
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        focusManager.clearFocus(force = true)
+                                                        vm.executeSearch()
+                                                    },
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Search, null, tint = AniColors.AccentHover, modifier = Modifier.size(19.dp))
+                                                }
+                                            }
+                                        },
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                        keyboardActions = KeyboardActions(
+                                            onSearch = {
+                                                focusManager.clearFocus(force = true)
+                                                vm.executeSearch()
+                                            }
+                                        ),
+                                        colors = aniTextFieldColors(),
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable { vm.openAnimeDetails(item, ui.currentTab) }
-                                            .padding(6.dp),
+                                            .weight(1f)
+                                            .height(50.dp)
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        PosterCard(coverUrl = item.coverUrl, title = item.title, modifier = Modifier.width(34.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(item.title, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            val meta = listOfNotNull(
-                                                item.format.takeIf { it.isNotBlank() },
-                                                item.seasonYear?.toString(),
-                                                item.averageScore?.let { "★ $it%" }
-                                            ).joinToString(" · ")
-                                            if (meta.isNotBlank()) Text(meta, color = AniColors.TextSecondary, fontSize = 11.sp)
+                                        EmaBrandLogo(size = 28.dp)
+                                        Text(
+                                            strings.appName,
+                                            color = AniColors.TextPrimary,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 17.sp,
+                                            letterSpacing = 0.5.sp
+                                        )
+                                    }
+                                }
+
+                                if (ui.isSyncing || ui.busyMessage != null) {
+                                    CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                } else if (ui.syncServerUrl.isNotBlank()) {
+                                    IconButton(onClick = { vm.syncNow(false) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.CloudSync, strings.syncNow, tint = AniColors.BadgeArabic, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+
+                                // Profile Pill
+                                ui.activeProfile?.let { prof ->
+                                    AvatarCircle(
+                                        avatar = prof.avatar,
+                                        name = prof.name,
+                                        isAdmin = prof.isAdmin,
+                                        size = 32.dp,
+                                        modifier = Modifier.clickable {
+                                            focusManager.clearFocus(force = true)
+                                            vm.navigate(if (prof.isAdmin) NavTab.Users else NavTab.Settings)
+                                        }
+                                    )
+                                }
+
+                                // Overflow / More Drawer Menu (Collections, Schedule, Users/Admin, Settings, Language, Switch User)
+                                Box {
+                                    IconButton(onClick = { moreMenuOpen = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.Menu, null, tint = AniColors.TextPrimary)
+                                    }
+                                    DropdownMenu(
+                                        expanded = moreMenuOpen,
+                                        onDismissRequest = { moreMenuOpen = false },
+                                        modifier = Modifier.background(AniColors.BgElevated)
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text(strings.collections, color = AniColors.TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.Bookmark, null, tint = AniColors.BadgeArabic) },
+                                            onClick = { moreMenuOpen = false; vm.navigate(NavTab.Collections) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(strings.schedule, color = AniColors.TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.Schedule, null, tint = AniColors.BadgeWarn) },
+                                            onClick = { moreMenuOpen = false; vm.navigate(NavTab.Schedule) }
+                                        )
+                                        if (isAdmin) {
+                                            DropdownMenuItem(
+                                                text = { Text(strings.usersAdmin, color = AniColors.TextPrimary) },
+                                                leadingIcon = { Icon(Icons.Default.Group, null, tint = AniColors.AccentHover) },
+                                                onClick = { moreMenuOpen = false; vm.navigate(NavTab.Users) }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text(strings.settings, color = AniColors.TextPrimary) },
+                                                leadingIcon = { Icon(Icons.Default.Settings, null, tint = AniColors.TextSecondary) },
+                                                onClick = { moreMenuOpen = false; vm.navigate(NavTab.Settings) }
+                                            )
+                                        } else {
+                                            DropdownMenuItem(
+                                                text = { Text(strings.profile, color = AniColors.TextPrimary) },
+                                                leadingIcon = { Icon(Icons.Default.Person, null, tint = AniColors.TextSecondary) },
+                                                onClick = { moreMenuOpen = false; vm.navigate(NavTab.Settings) }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text(if (strings.isArabic) "English" else "العربية", color = AniColors.TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.Language, null, tint = AniColors.TextSecondary) },
+                                            onClick = { moreMenuOpen = false; vm.toggleLanguage() }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(strings.switchUser, color = AniColors.ErrorText) },
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, null, tint = AniColors.ErrorText) },
+                                            onClick = { moreMenuOpen = false; vm.logout() }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Autocomplete Dropdown (only rendered on Search / Home tabs)
+                            if (showSearchHeader && ui.showAutocomplete && ui.autocompleteResults.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(AniColors.BgElevated)
+                                        .border(1.dp, AniColors.BorderStrong)
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    ui.autocompleteResults.forEach { item ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    focusManager.clearFocus(force = true)
+                                                    vm.openAnimeDetails(item, ui.currentTab)
+                                                }
+                                                .padding(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            PosterCard(
+                                                coverUrl = item.thumbnailUrl(),
+                                                title = item.title,
+                                                compact = true,
+                                                modifier = Modifier.width(34.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(item.title, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                val meta = listOfNotNull(
+                                                    item.format.takeIf { it.isNotBlank() },
+                                                    item.seasonYear?.toString(),
+                                                    item.averageScore?.let { "★ $it%" }
+                                                ).joinToString(" · ")
+                                                if (meta.isNotBlank()) Text(meta, color = AniColors.TextSecondary, fontSize = 11.sp)
+                                            }
                                         }
                                     }
                                 }
@@ -331,107 +360,121 @@ fun AniGuiRoot(
                     }
                 },
                 bottomBar = {
-                    Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
-                        // Persistent Mini-Player Bar
-                        if (ui.activeSession != null && ui.currentTab != NavTab.NowPlaying) {
-                            val sess = ui.activeSession!!
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(AniColors.BgElevated)
-                                    .border(1.dp, AniColors.Accent.copy(alpha = 0.6f))
-                                    .clickable { vm.navigate(NavTab.NowPlaying) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                PosterCard(coverUrl = sess.anime.coverUrl, title = sess.anime.title, modifier = Modifier.width(30.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(sess.anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${strings.episodeShort} ${sess.episode}", color = AniColors.AccentHover, fontSize = 11.sp)
-                                }
-                                IconButton(onClick = { vm.switchSessionEpisode(-1) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Default.SkipPrevious, null, tint = AniColors.TextPrimary)
-                                }
-                                IconButton(onClick = { vm.switchSessionEpisode(1) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Default.SkipNext, null, tint = AniColors.TextPrimary)
-                                }
-                                IconButton(onClick = { vm.dismissMiniPlayer() }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Default.Close, null, tint = AniColors.TextSecondary)
-                                }
-                            }
-                        }
-
-                        // Status / Error Toast Banner
-                        val toastText = ui.errorToast ?: ui.infoToast
-                        if (!toastText.isNullOrBlank()) {
-                            val isErr = ui.errorToast != null
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isErr) AniColors.AccentSubtle else AniColors.BgSurface)
-                                    .border(1.dp, if (isErr) AniColors.Accent else AniColors.BorderSubtle)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    toastText,
-                                    color = if (isErr) AniColors.ErrorText else AniColors.BadgeArabic,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    strings.dismiss,
-                                    color = AniColors.TextPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.5.sp,
+                    if (!inFullscreenPlayer) {
+                        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+                            // Mini-Player Bar (shown only while media is actively playing or paused in this session)
+                            if (ui.activeSession != null && ui.miniPlayerActive && ui.currentTab != NavTab.NowPlaying) {
+                                val sess = ui.activeSession!!
+                                Row(
                                     modifier = Modifier
-                                        .clickable { vm.dismissToast() }
-                                        .padding(start = 10.dp)
-                                )
+                                        .fillMaxWidth()
+                                        .background(AniColors.BgElevated)
+                                        .border(1.dp, AniColors.Accent.copy(alpha = 0.6f))
+                                        .clickable { vm.navigate(NavTab.NowPlaying) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    PosterCard(
+                                        coverUrl = sess.anime.thumbnailUrl(),
+                                        title = sess.anime.title,
+                                        compact = true,
+                                        modifier = Modifier.width(30.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(sess.anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${strings.episodeShort} ${sess.episode}", color = AniColors.AccentHover, fontSize = 11.sp)
+                                    }
+                                    IconButton(onClick = { vm.switchSessionEpisode(-1) }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Default.SkipPrevious, null, tint = AniColors.TextPrimary)
+                                    }
+                                    IconButton(onClick = { vm.switchSessionEpisode(1) }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Default.SkipNext, null, tint = AniColors.TextPrimary)
+                                    }
+                                    IconButton(onClick = { vm.dismissMiniPlayer() }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Default.Close, null, tint = AniColors.TextSecondary)
+                                    }
+                                }
                             }
-                        }
 
-                        // Bottom Navigation Bar (5 core tabs + Collections/Schedule/Admin/Settings via menu)
-                        NavigationBar(containerColor = AniColors.BgSurface, tonalElevation = 0.dp) {
-                            val navItems = listOf(
-                                Triple(NavTab.Home, strings.home, Icons.Default.Home),
-                                Triple(NavTab.Search, strings.search, Icons.Default.Explore),
-                                Triple(NavTab.Lists, strings.lists, Icons.AutoMirrored.Filled.List),
-                                Triple(NavTab.Collections, strings.collections, Icons.Default.Bookmark),
-                                Triple(
-                                    NavTab.Downloads,
-                                    if (activeDlCount > 0) "${strings.downloads} ($activeDlCount↓)" else strings.downloads,
-                                    Icons.Default.Download
-                                )
-                            )
-                            for ((tab, label, icon) in navItems) {
-                                val selected = ui.currentTab == tab
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { vm.navigate(tab) },
-                                    icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = AniColors.AccentHover,
-                                        selectedTextColor = AniColors.AccentHover,
-                                        unselectedIconColor = AniColors.TextSecondary,
-                                        unselectedTextColor = AniColors.TextSecondary,
-                                        indicatorColor = AniColors.AccentSubtle
+                            // Status / Error Toast Banner (auto-dismissed after 3s)
+                            val toastText = ui.errorToast ?: ui.infoToast
+                            if (!toastText.isNullOrBlank()) {
+                                val isErr = ui.errorToast != null
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(if (isErr) AniColors.AccentSubtle else AniColors.BgSurface)
+                                        .border(1.dp, if (isErr) AniColors.Accent else AniColors.BorderSubtle)
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        toastText,
+                                        color = if (isErr) AniColors.ErrorText else AniColors.BadgeArabic,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        strings.dismiss,
+                                        color = AniColors.TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.5.sp,
+                                        modifier = Modifier
+                                            .clickable { vm.dismissToast() }
+                                            .padding(start = 10.dp)
+                                    )
+                                }
+                            }
+
+                            // Bottom Navigation Bar (5 core tabs + Collections/Schedule/Admin/Settings via menu)
+                            NavigationBar(containerColor = AniColors.BgSurface, tonalElevation = 0.dp) {
+                                val navItems = listOf(
+                                    Triple(NavTab.Home, strings.home, Icons.Default.Home),
+                                    Triple(NavTab.Search, strings.search, Icons.Default.Explore),
+                                    Triple(NavTab.Lists, strings.lists, Icons.AutoMirrored.Filled.List),
+                                    Triple(NavTab.Collections, strings.collections, Icons.Default.Bookmark),
+                                    Triple(
+                                        NavTab.Downloads,
+                                        if (activeDlCount > 0) "${strings.downloads} ($activeDlCount↓)" else strings.downloads,
+                                        Icons.Default.Download
                                     )
                                 )
+                                for ((tab, label, icon) in navItems) {
+                                    val selected = ui.currentTab == tab
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = {
+                                            focusManager.clearFocus(force = true)
+                                            vm.navigate(tab)
+                                        },
+                                        icon = { Icon(icon, contentDescription = label) },
+                                        label = { Text(label, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = AniColors.AccentHover,
+                                            selectedTextColor = AniColors.AccentHover,
+                                            unselectedIconColor = AniColors.TextSecondary,
+                                            unselectedTextColor = AniColors.TextSecondary,
+                                            indicatorColor = AniColors.AccentSubtle
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
                 }
             ) { padding ->
                 Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding)
+                    modifier = if (inFullscreenPlayer) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .fillMaxSize()
+                            .padding(padding)
+                    }
                 ) {
                     when (ui.currentTab) {
                         NavTab.Home -> HomeScreen(
@@ -543,10 +586,16 @@ fun AniGuiRoot(
                                 NowPlayingScreen(
                                     session = sess,
                                     settings = ui.settings,
-                                    isFullscreen = false,
+                                    isFullscreen = ui.isPlayerFullscreen,
                                     onUpdateSettings = { vm.saveSettings(it) },
-                                    onToggleFullscreen = { vm.setPlayerFullscreen(true) },
-                                    onBack = { vm.navigateBackOneStep() },
+                                    onToggleFullscreen = { vm.setPlayerFullscreen(!ui.isPlayerFullscreen) },
+                                    onBack = {
+                                        if (ui.isPlayerFullscreen) {
+                                            vm.setPlayerFullscreen(false)
+                                        } else {
+                                            vm.navigateBackOneStep()
+                                        }
+                                    },
                                     onPrevEpisode = { vm.switchSessionEpisode(-1) },
                                     onNextEpisode = { vm.switchSessionEpisode(1) },
                                     onSelectCandidate = { vm.selectStreamCandidate(it) },
@@ -555,7 +604,12 @@ fun AniGuiRoot(
                                     onToggleCaptions = { vm.toggleCaptions() },
                                     onSetSpeed = { vm.setPlaybackSpeed(it) },
                                     onSaveResume = { p, d, end -> vm.onSaveResumePosition(p, d, end) },
-                                    onOpenDetails = { vm.openAnimeDetails(sess.anime, NavTab.Home) },
+                                    onPlaybackStateActive = { active -> vm.setMiniPlayerActive(active) },
+                                    onUpdatePositionMs = { posMs -> vm.updateSessionPositionMs(posMs) },
+                                    onOpenDetails = {
+                                        vm.setPlayerFullscreen(false)
+                                        vm.openAnimeDetails(sess.anime, NavTab.Home)
+                                    },
                                     onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) }
                                 )
                             } else {

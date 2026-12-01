@@ -294,6 +294,7 @@ data class AnimeSearchResult(
     val romajiTitle: String = "",
     val format: String = "",
     val coverUrl: String? = null,
+    val mediumCoverUrl: String? = null,
     val bannerUrl: String? = null,
     val averageScore: Int? = null,
     val episodesCount: Int? = null,
@@ -301,6 +302,9 @@ data class AnimeSearchResult(
     val genres: List<String> = emptyList(),
     val description: String = ""
 ) {
+    /** Medium-resolution thumbnail URL optimized for fast list/grid/autocomplete rendering. */
+    fun thumbnailUrl(): String? = mediumCoverUrl?.ifBlank { null } ?: coverUrl?.ifBlank { null }
+
     fun mergeWith(other: AnimeSearchResult): AnimeSearchResult = AnimeSearchResult(
         animeId = if (other.miruroId.isNotBlank() && miruroId.isBlank()) other.animeId else animeId.ifBlank { other.animeId },
         anilistId = anilistId.ifBlank { other.anilistId },
@@ -311,6 +315,7 @@ data class AnimeSearchResult(
         romajiTitle = romajiTitle.ifBlank { other.romajiTitle },
         format = format.ifBlank { other.format },
         coverUrl = coverUrl?.ifBlank { null } ?: other.coverUrl?.ifBlank { null },
+        mediumCoverUrl = mediumCoverUrl?.ifBlank { null } ?: other.mediumCoverUrl?.ifBlank { null },
         bannerUrl = bannerUrl?.ifBlank { null } ?: other.bannerUrl?.ifBlank { null },
         averageScore = averageScore ?: other.averageScore,
         episodesCount = episodesCount ?: other.episodesCount,
@@ -329,6 +334,7 @@ data class AnimeSearchResult(
         put("romaji_title", romajiTitle)
         put("format", format)
         put("cover_url", coverUrl ?: JSONObject.NULL)
+        put("medium_cover_url", mediumCoverUrl ?: JSONObject.NULL)
         put("banner_url", bannerUrl ?: JSONObject.NULL)
         put("average_score", averageScore ?: JSONObject.NULL)
         put("episodes_count", episodesCount ?: JSONObject.NULL)
@@ -361,6 +367,7 @@ data class AnimeSearchResult(
                 romajiTitle = o.optString("romaji_title", ""),
                 format = o.optString("format", ""),
                 coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
+                mediumCoverUrl = if (o.isNull("medium_cover_url")) null else o.optString("medium_cover_url").ifBlank { null },
                 bannerUrl = if (o.isNull("banner_url")) null else o.optString("banner_url").ifBlank { null },
                 averageScore = if (o.isNull("average_score")) null else o.optInt("average_score"),
                 episodesCount = if (o.isNull("episodes_count")) null else o.optInt("episodes_count"),
@@ -402,17 +409,39 @@ data class StreamCandidate(
     }
 }
 
+private val VALID_POS_REGEX = Regex("""^\d{1,3}:\d{2}(:\d{2})?$""")
+
+/**
+ * Returns a clean MM:SS or H:MM:SS timestamp for resume metadata, stripping malformed
+ * placeholders such as `--:-5-` and falling back to [posSecs] when valid.
+ */
+fun sanitizeResumePosStr(raw: String, posSecs: Double): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isNotEmpty() && VALID_POS_REGEX.matches(trimmed)) {
+        return trimmed
+    }
+    if (posSecs.isFinite() && posSecs > 0.0) {
+        return formatTimeMmSs(posSecs)
+    }
+    return null
+}
+
 data class ResumeInfo(
     val posSecs: Double,
     val durationSecs: Double,
     val savedAt: Long,
     val posStr: String
 ) {
+    fun cleanPosStr(): String? = sanitizeResumePosStr(posStr, posSecs)
+
     fun fraction(): Float =
-        if (durationSecs > 0.0) (posSecs / durationSecs).toFloat().coerceIn(0f, 1f) else 0f
+        if (durationSecs > 0.0 && posSecs.isFinite()) (posSecs.coerceAtLeast(0.0) / durationSecs).toFloat().coerceIn(0f, 1f) else 0f
 
     fun remainingMinutes(): Int =
-        if (durationSecs > posSecs) ((durationSecs - posSecs) / 60.0).toInt().coerceAtLeast(1) else 0
+        if (durationSecs.isFinite() && durationSecs > 0.0) {
+            val safePos = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
+            if (durationSecs > safePos) ((durationSecs - safePos) / 60.0).toInt().coerceAtLeast(1) else 0
+        } else 0
 }
 
 data class WatchHistoryEntry(

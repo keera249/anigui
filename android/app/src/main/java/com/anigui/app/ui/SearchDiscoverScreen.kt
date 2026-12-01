@@ -278,7 +278,7 @@ fun AnimePosterTile(
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         PosterCard(
-            coverUrl = anime.coverUrl,
+            coverUrl = anime.thumbnailUrl(),
             title = anime.title,
             topBadge = anime.averageScore?.let { "★ $it%" },
             onClick = onClick

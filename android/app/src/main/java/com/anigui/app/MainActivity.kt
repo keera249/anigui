@@ -41,16 +41,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private val legacyStoragePermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        vm.refreshStorageState()
+        vm.onStoragePermissionCompleted()
     }
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
             val resolved = resolveTreeUriToFilePath(uri)
             if (!resolved.isNullOrBlank()) {
                 vm.setCustomDownloadDir(resolved)
                 if (!vm.store.hasStorageAccessFor(File(resolved))) {
                     requestStorageAccess()
+                } else {
+                    vm.onStoragePermissionCompleted()
                 }
             } else {
                 vm.showToastError("Unsupported folder URI — enter a path manually.")
@@ -82,8 +90,10 @@ class MainActivity : ComponentActivity() {
                 runCatching { startActivity(intent) }.onFailure {
                     runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
                 }
+            } else if (!vm.store.hasStorageAccessFor()) {
+                folderPicker.launch(null)
             } else {
-                vm.refreshStorageState()
+                vm.onStoragePermissionCompleted()
             }
         } else {
             legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -120,7 +130,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.refreshStorageState()
+        vm.onStoragePermissionCompleted()
         vm.resumePendingApkInstall()
         vm.syncNow(silent = true)
     }

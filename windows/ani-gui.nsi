@@ -1,13 +1,13 @@
 !include "MUI2.nsh"
 
-!define APP_NAME "Ani-GUI"
-!define APP_VERSION "1.0.2"
+!define APP_NAME "E-MA"
+!define APP_VERSION "1.0.3"
 !define APP_EXE "ani-gui.exe"
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ani-GUI"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\E-MA"
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "Ani-GUI-Setup-${APP_VERSION}.exe"
-InstallDir "$PROGRAMFILES64\Ani-GUI"
+InstallDir "$PROGRAMFILES64\E-MA"
 InstallDirRegKey HKLM "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
@@ -29,7 +29,7 @@ Unicode true
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Ani-GUI (App + mpv + yt-dlp + ffmpeg)" SecMain
+Section "E-MA (App + mpv + yt-dlp + ffmpeg)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
 

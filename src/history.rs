@@ -160,12 +160,50 @@ pub fn read_resume_info_in(rdir: &Path, anilist_id: &str, ep_no: &str) -> Option
         return None;
     }
 
+    let safe_pos = if pos_secs.is_finite() && pos_secs > 0.0 {
+        pos_secs
+    } else {
+        0.0
+    };
+    let clean_pos_str = sanitize_resume_pos_str(&pos_str, safe_pos);
+
     Some(ResumeInfo {
-        pos_secs,
-        duration_secs,
+        pos_secs: safe_pos,
+        duration_secs: if duration_secs.is_finite() && duration_secs > 0.0 {
+            duration_secs
+        } else {
+            0.0
+        },
         saved_at,
-        pos_str,
+        pos_str: clean_pos_str,
     })
+}
+
+fn sanitize_resume_pos_str(raw: &str, pos_secs: f64) -> String {
+    let trimmed = raw.trim();
+    let valid_parts: Vec<&str> = trimmed.split(':').collect();
+    let is_valid = (valid_parts.len() == 2 || valid_parts.len() == 3)
+        && !valid_parts[0].is_empty()
+        && valid_parts[0].bytes().all(|b| b.is_ascii_digit())
+        && valid_parts[1..]
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()));
+    if is_valid {
+        return trimmed.to_string();
+    }
+    if pos_secs.is_finite() && pos_secs > 0.0 {
+        let total = pos_secs.floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
+        }
+    } else {
+        String::new()
+    }
 }
 
 /// Replicates `prune_old_state` from edited `ani-cli` (lines 424–458).
@@ -837,5 +875,13 @@ mod tests {
         assert!(!is_entry_hidden_from_cw(&backend_ep9[0], &hidden_map_after));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_malformed_resume_pos_str_strips_broken_placeholders() {
+        assert_eq!(sanitize_resume_pos_str("--:-5-", 0.0), "");
+        assert_eq!(sanitize_resume_pos_str("--:-5-", 125.0), "02:05");
+        assert_eq!(sanitize_resume_pos_str("11:36", 696.0), "11:36");
+        assert_eq!(sanitize_resume_pos_str("1:02:03", 3723.0), "1:02:03");
     }
 }

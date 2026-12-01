@@ -297,17 +297,22 @@ fn main() -> anyhow::Result<()> {
         select_nth: args.select_nth,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("E-MA")
+        .with_app_id("ani-gui")
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([480.0, 420.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ema_logo.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Ani-GUI")
-            .with_app_id("ani-gui")
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([480.0, 420.0]),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
-        "Ani-GUI",
+        "E-MA",
         native_options,
         Box::new(move |cc| Ok(Box::new(AniGuiApp::new(cc, settings, startup)))),
     )

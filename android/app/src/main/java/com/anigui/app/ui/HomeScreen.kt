@@ -38,17 +38,21 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.LatestEpisodeAlert
 import com.anigui.app.data.WatchHistoryEntry
@@ -251,9 +255,20 @@ private fun ContinueWatchingCard(
                 .aspectRatio(2f / 3f)
                 .background(AniColors.BgElevated)
         ) {
-            if (!anime.coverUrl.isNullOrBlank()) {
-                SubcomposeAsyncImage(
-                    model = anime.coverUrl,
+            val thumbUrl = anime.thumbnailUrl()
+            val ctx = LocalContext.current
+            if (!thumbUrl.isNullOrBlank()) {
+                val imgReq = remember(thumbUrl) {
+                    ImageRequest.Builder(ctx)
+                        .data(thumbUrl)
+                        .size(360, 540)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .crossfade(120)
+                        .build()
+                }
+                AsyncImage(
+                    model = imgReq,
                     contentDescription = entry.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -335,7 +350,10 @@ private fun ContinueWatchingCard(
                 overflow = TextOverflow.Ellipsis
             )
             val sub = if (entry.resume != null) {
-                "${s.episodeShort} ${entry.epNo} · ${entry.resume.posStr} · ${entry.resume.remainingMinutes()}${s.leftMin}"
+                val posLabel = entry.resume.cleanPosStr()
+                val remMins = entry.resume.remainingMinutes()
+                val remLabel = if (remMins > 0) "$remMins${s.leftMin}" else null
+                listOfNotNull("${s.episodeShort} ${entry.epNo}", posLabel, remLabel).joinToString(" · ")
             } else {
                 "${s.episodeShort} ${entry.epNo} · ${s.playNext}"
             }
@@ -365,7 +383,7 @@ private fun LatestEpisodeCard(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         PosterCard(
-            coverUrl = alert.anime.coverUrl,
+            coverUrl = alert.anime.thumbnailUrl(),
             title = alert.anime.title,
             topBadge = badge,
             topBadgeColor = if (alert.hasNew) AniColors.Accent else AniColors.BgCanvas.copy(alpha = 0.88f),

@@ -326,7 +326,7 @@ pub fn render_login_loading_screen(
 
                 ui.add_space(6.0);
                 let subtitle = if is_ready {
-                    "Profile ready — opening Ani-GUI..."
+                    "Profile ready — opening E-MA..."
                 } else if elapsed < 0.35 {
                     "Verifying 4-digit PIN..."
                 } else {
@@ -399,7 +399,7 @@ pub fn render_login_screen(
                 rtl,
                 |ui| {
                     ui.label(
-                        RichText::new(format!("{} ANI-GUI", icons::FILM_STRIP))
+                        RichText::new(format!("{} E-MA", icons::FILM_STRIP))
                             .size(18.0)
                             .strong()
                             .color(theme::TEXT_PRIMARY),

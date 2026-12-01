@@ -192,7 +192,7 @@ fun ListsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         PosterCard(
-                            coverUrl = anime.coverUrl,
+                            coverUrl = anime.thumbnailUrl(),
                             title = anime.title,
                             topBadge = anime.averageScore?.let { "★ $it%" },
                             onClick = { onOpenDetails(anime) }
@@ -392,7 +392,7 @@ fun CollectionsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         PosterCard(
-                            coverUrl = anime.coverUrl,
+                            coverUrl = anime.thumbnailUrl(),
                             title = anime.title,
                             topBadge = statusBadge,
                             onClick = { onOpenDetails(anime) }

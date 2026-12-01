@@ -56,8 +56,8 @@ class Store(private val context: Context) {
     val subsCacheDir: File = File(context.cacheDir, "subs-ar").apply { mkdirs() }
 
     /**
-     * Default download location creates an `Ani-GUI` folder inside the public system Downloads
-     * directory (e.g., `/storage/emulated/0/Download/Ani-GUI`), falling back to app-external
+     * Default download location creates an `E-MA` folder inside the public system Downloads
+     * directory (e.g., `/storage/emulated/0/Download/E-MA`), falling back to app-external
      * Downloads if shared storage is unavailable on the device.
      */
     fun defaultPublicDownloadsDir(): File {
@@ -67,7 +67,7 @@ class Store(private val context: Context) {
         ) ?: context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
             ?: context.getExternalFilesDir(null)
             ?: context.filesDir
-        return File(sysDl, "Ani-GUI")
+        return File(sysDl, "E-MA")
     }
 
     val downloadsDir: File
@@ -325,16 +325,21 @@ class Store(private val context: Context) {
             }
         }
         if (pos <= 0.0 && dur <= 0.0) return null
-        return ResumeInfo(pos, dur, savedAt, posStr.ifBlank { formatTimeMmSs(pos) })
+        val safePos = if (pos.isFinite() && pos > 0.0) pos else 0.0
+        val cleanStr = sanitizeResumePosStr(posStr, safePos).orEmpty()
+        return ResumeInfo(safePos, dur.coerceAtLeast(0.0), savedAt, cleanStr)
     }
 
-    fun formatResumeConf(posSecs: Double, durationSecs: Double, savedAt: Long = nowUnix()): String =
-        buildString {
-            appendLine("pos=%.2f".format(java.util.Locale.US, posSecs))
-            appendLine("duration=%.2f".format(java.util.Locale.US, durationSecs))
+    fun formatResumeConf(posSecs: Double, durationSecs: Double, savedAt: Long = nowUnix()): String {
+        val safePos = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
+        val safeDur = if (durationSecs.isFinite() && durationSecs > 0.0) durationSecs else 0.0
+        return buildString {
+            appendLine("pos=%.2f".format(java.util.Locale.US, safePos))
+            appendLine("duration=%.2f".format(java.util.Locale.US, safeDur))
             appendLine("saved_at=$savedAt")
-            appendLine("pos_str=${formatTimeMmSs(posSecs)}")
+            appendLine("pos_str=${formatTimeMmSs(safePos)}")
         }
+    }
 
     fun loadResumeFor(profileId: String, anilistId: String, epNo: String): ResumeInfo? {
         val f = File(resumeDir(profileId), resumeKey(anilistId, epNo))

@@ -322,7 +322,14 @@ pub fn fetch_anilist_discovery_category_page(
 fn is_franchise_relation_type(rel: &str) -> bool {
     matches!(
         rel,
-        "PREQUEL" | "SEQUEL" | "PARENT" | "SIDE_STORY" | "SUMMARY" | "SPIN_OFF" | "ALTERNATIVE"
+        "PREQUEL"
+            | "SEQUEL"
+            | "PARENT"
+            | "SIDE_STORY"
+            | "SUMMARY"
+            | "SPIN_OFF"
+            | "ALTERNATIVE"
+            | "COMPILATION"
     )
 }
 
@@ -412,14 +419,15 @@ pub fn sort_franchise_chronologically(entries: &mut [FranchiseEntry]) {
     });
 }
 
-/// Fetches related seasons, movies, OVAs, and specials for an AniList anime ID (up to 2 hops
-/// across main chain links) and sorts them strictly in chronological release-date order.
-pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
+/// Fetches related seasons, movies, OVAs, and specials for an AniList anime ID (walking the
+/// PREQUEL/SEQUEL/PARENT chain iteratively across multiple hops) and sorts them chronologically.
+/// Returns `None` if the root request failed so transient errors aren't cached as empty.
+pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> {
     let Ok(numeric_id) = anilist_id.trim().parse::<i64>() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if numeric_id <= 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let query_root = "query ($id: Int) {
@@ -455,26 +463,32 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
         }
       }
     }";
-    let Ok(resp) = http_post_json(
+    let resp = http_post_json(
         ANILIST_GRAPHQL,
         &serde_json::json!({ "query": query_root, "variables": { "id": numeric_id } }),
         &[],
         12,
-    ) else {
-        return Vec::new();
-    };
+    )
+    .ok()?;
 
-    let Some(root) = resp.pointer("/data/Media") else {
-        return Vec::new();
-    };
+    let root = resp.pointer("/data/Media")?;
+    if root.is_null() {
+        return None;
+    }
 
     let mut map: HashMap<String, FranchiseEntry> = HashMap::new();
+    let mut visited: HashSet<i64> = HashSet::new();
+    visited.insert(numeric_id);
+
     if let Some(root_entry) = parse_franchise_node(root, "CURRENT") {
         map.insert(root_entry.anilist_id.clone(), root_entry);
     }
 
-    let mut hop_ids: Vec<i64> = Vec::new();
-    if let Some(edges) = root.pointer("/relations/edges").and_then(|v| v.as_array()) {
+    let mut frontier: Vec<i64> = Vec::new();
+    let collect_edges = |edges: &[serde_json::Value],
+                             map: &mut HashMap<String, FranchiseEntry>,
+                             visited: &mut HashSet<i64>,
+                             next_frontier: &mut Vec<i64>| {
         for edge in edges {
             let rel = edge
                 .get("relationType")
@@ -487,8 +501,8 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
                 if let Some(entry) = parse_franchise_node(node, rel) {
                     if matches!(rel, "PREQUEL" | "SEQUEL" | "PARENT") {
                         if let Ok(nid) = entry.anilist_id.parse::<i64>() {
-                            if nid != numeric_id && !hop_ids.contains(&nid) {
-                                hop_ids.push(nid);
+                            if visited.insert(nid) && !next_frontier.contains(&nid) {
+                                next_frontier.push(nid);
                             }
                         }
                     }
@@ -496,62 +510,58 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
                 }
             }
         }
+    };
+
+    if let Some(edges) = root.pointer("/relations/edges").and_then(|v| v.as_array()) {
+        collect_edges(edges, &mut map, &mut visited, &mut frontier);
     }
 
-    // Second-hop batched lookup along PREQUEL/SEQUEL/PARENT links to capture full multi-season chains
-    if !hop_ids.is_empty() {
-        hop_ids.truncate(12);
-        let query_hop = "query ($ids: [Int]) {
-          Page(page: 1, perPage: 25) {
-            media(id_in: $ids, type: ANIME) {
-              relations {
-                edges {
-                  relationType
-                  node {
-                    id
-                    type
-                    title { english romaji }
-                    coverImage { extraLarge large }
-                    averageScore
-                    format
-                    episodes
-                    seasonYear
-                    startDate { year month day }
-                    genres
-                    description(asHtml: false)
-                  }
-                }
+    let query_hop = "query ($ids: [Int]) {
+      Page(page: 1, perPage: 25) {
+        media(id_in: $ids, type: ANIME) {
+          relations {
+            edges {
+              relationType
+              node {
+                id
+                type
+                title { english romaji }
+                coverImage { extraLarge large }
+                averageScore
+                format
+                episodes
+                seasonYear
+                startDate { year month day }
+                genres
+                description(asHtml: false)
               }
             }
           }
-        }";
-        if let Ok(hop_resp) = http_post_json(
+        }
+      }
+    }";
+
+    // Iterative BFS along PREQUEL/SEQUEL/PARENT links (up to 6 hops, max ~60 entries)
+    for _ in 0..6 {
+        if frontier.is_empty() || map.len() >= 60 {
+            break;
+        }
+        let batch: Vec<i64> = frontier.drain(..frontier.len().min(25)).collect();
+        let Ok(hop_resp) = http_post_json(
             ANILIST_GRAPHQL,
-            &serde_json::json!({ "query": query_hop, "variables": { "ids": hop_ids } }),
+            &serde_json::json!({ "query": query_hop, "variables": { "ids": batch } }),
             &[],
             12,
-        ) {
-            if let Some(media) = hop_resp
-                .pointer("/data/Page/media")
-                .and_then(|v| v.as_array())
-            {
-                for m in media {
-                    if let Some(edges) = m.pointer("/relations/edges").and_then(|v| v.as_array()) {
-                        for edge in edges {
-                            let rel = edge
-                                .get("relationType")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if !is_franchise_relation_type(rel) {
-                                continue;
-                            }
-                            if let Some(node) = edge.get("node") {
-                                if let Some(entry) = parse_franchise_node(node, rel) {
-                                    map.entry(entry.anilist_id.clone()).or_insert(entry);
-                                }
-                            }
-                        }
-                    }
+        ) else {
+            break;
+        };
+        if let Some(media) = hop_resp
+            .pointer("/data/Page/media")
+            .and_then(|v| v.as_array())
+        {
+            for m in media {
+                if let Some(edges) = m.pointer("/relations/edges").and_then(|v| v.as_array()) {
+                    collect_edges(edges, &mut map, &mut visited, &mut frontier);
                 }
             }
         }
@@ -559,7 +569,7 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Vec<FranchiseEntry> {
 
     let mut out: Vec<FranchiseEntry> = map.into_values().collect();
     sort_franchise_chronologically(&mut out);
-    out
+    Some(out)
 }
 
 pub fn merge_metadata_into_anime(anime: &mut AnimeSearchResult, meta: &AniListMetadata) {

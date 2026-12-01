@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1031,12 +1031,57 @@ fn parse_ytdlp_progress_line(line: &str) -> Option<(u64, Option<u64>, f64)> {
         return None;
     }
     let dl = parse_opt_f64(parts[0]).unwrap_or(0.0).max(0.0) as u64;
-    let total = parse_opt_f64(parts[1])
+    let mut total = parse_opt_f64(parts[1])
         .or_else(|| parse_opt_f64(parts[2]))
         .map(|v| v.max(0.0) as u64)
         .filter(|&v| v > 0);
+    if total.is_none() && dl > 0 && parts.len() >= 6 {
+        if let (Some(frag_idx), Some(frag_cnt)) = (parse_opt_f64(parts[4]), parse_opt_f64(parts[5])) {
+            if frag_idx >= 1.0 && frag_cnt >= frag_idx {
+                let est = ((dl as f64) * (frag_cnt / frag_idx)).round().max(dl as f64) as u64;
+                if est > 0 {
+                    total = Some(est);
+                }
+            }
+        }
+    }
     let speed = parse_opt_f64(parts[3]).unwrap_or(0.0).max(0.0);
     Some((dl, total, speed))
+}
+
+fn parse_ffmpeg_duration_us(line: &str) -> Option<u64> {
+    let after = line.split("Duration:").nth(1)?;
+    let time_tok = after.split(',').next()?.trim();
+    if time_tok.is_empty() || time_tok.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let mut parts = time_tok.split(':');
+    let hours: f64 = parts.next()?.trim().parse().ok()?;
+    let mins: f64 = parts.next()?.trim().parse().ok()?;
+    let secs: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let total_secs = hours * 3600.0 + mins * 60.0 + secs;
+    if total_secs > 0.0 {
+        Some((total_secs * 1_000_000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
+fn estimate_ffmpeg_total_bytes(
+    downloaded_bytes: u64,
+    out_time_us: u64,
+    duration_us: u64,
+) -> Option<u64> {
+    if downloaded_bytes == 0 || duration_us == 0 || out_time_us < 1_000_000 {
+        return None;
+    }
+    let est = ((downloaded_bytes as f64) * (duration_us as f64 / out_time_us as f64))
+        .round()
+        .max(downloaded_bytes as f64) as u64;
+    (est > 0).then_some(est)
 }
 
 pub fn download_episode_with_progress(
@@ -1117,7 +1162,7 @@ pub fn download_episode_with_progress(
                 "--newline",
                 "--progress",
                 "--progress-template",
-                "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+                "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
                 "--no-skip-unavailable-fragments",
                 "--fragment-retries",
                 "infinite",
@@ -1210,7 +1255,7 @@ pub fn download_episode_with_progress(
         }
         cmd.args([
             "-loglevel",
-            "error",
+            "info",
             "-nostats",
             "-progress",
             "pipe:1",
@@ -1233,17 +1278,33 @@ pub fn download_episode_with_progress(
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
             .map_err(|e| DownloadFailure::Error(format!("Failed running ffmpeg: {e}")))?;
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         control.set_child(Some(child));
+
+        let duration_us = Arc::new(AtomicU64::new(0));
+        let duration_us_err = Arc::clone(&duration_us);
+        let err_handle = stderr.map(|err_pipe| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(dur) = parse_ffmpeg_duration_us(&line) {
+                        duration_us_err.fetch_max(dur, Ordering::Relaxed);
+                    }
+                }
+            })
+        });
 
         let mut prev_bytes = 0u64;
         let mut prev_t = Instant::now();
         let mut smoothed_speed = 0.0_f64;
+        let mut last_sz: Option<u64> = None;
+        let mut last_out_time_us: u64 = 0;
 
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
@@ -1251,24 +1312,43 @@ pub fn download_episode_with_progress(
                 if control.is_cancelled() || control.is_paused() {
                     break;
                 }
-                if let Some(sz) = line
-                    .strip_prefix("total_size=")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    let dt = prev_t.elapsed().as_secs_f64();
-                    if dt >= 0.25 {
-                        let inst = sz.saturating_sub(prev_bytes) as f64 / dt;
-                        smoothed_speed = if smoothed_speed <= 1.0 {
-                            inst
-                        } else {
-                            smoothed_speed * 0.65 + inst * 0.35
-                        };
-                        prev_bytes = sz;
-                        prev_t = Instant::now();
-                        control.set_progress(sz, None, smoothed_speed);
+                let trimmed = line.trim();
+                if let Some(val) = trimmed.strip_prefix("total_size=") {
+                    if let Ok(sz) = val.trim().parse::<u64>() {
+                        last_sz = Some(sz);
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("out_time_us=") {
+                    if let Ok(us) = val.trim().parse::<u64>() {
+                        last_out_time_us = us;
+                    }
+                } else if trimmed.starts_with("progress=") {
+                    let sz = last_sz.or_else(|| std::fs::metadata(&part_mp4).ok().map(|m| m.len()));
+                    if let Some(sz) = sz {
+                        let dt = prev_t.elapsed().as_secs_f64();
+                        if dt >= 0.25 || trimmed == "progress=end" {
+                            let inst = if dt > 0.0 {
+                                sz.saturating_sub(prev_bytes) as f64 / dt
+                            } else {
+                                0.0
+                            };
+                            smoothed_speed = if smoothed_speed <= 1.0 {
+                                inst
+                            } else {
+                                smoothed_speed * 0.65 + inst * 0.35
+                            };
+                            prev_bytes = sz;
+                            prev_t = Instant::now();
+                            let dur = duration_us.load(Ordering::Relaxed);
+                            let est_total = estimate_ffmpeg_total_bytes(sz, last_out_time_us, dur);
+                            control.set_progress(sz, est_total, smoothed_speed);
+                        }
                     }
                 }
             }
+        }
+
+        if let Some(h) = err_handle {
+            let _ = h.join();
         }
 
         let status = {
@@ -1563,5 +1643,26 @@ mod tests {
         assert!(!cancel_dir.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_ytdlp_and_ffmpeg_total_size_estimates() {
+        // Explicit total_bytes
+        assert_eq!(
+            parse_ytdlp_progress_line("ANI_PROG:1048576|10485760|NA|524288.0|1|10"),
+            Some((1_048_576, Some(10_485_760), 524_288.0))
+        );
+        // Fragment fallback when both total_bytes and total_bytes_estimate are NA
+        assert_eq!(
+            parse_ytdlp_progress_line("ANI_PROG:5000000|NA|NA|1250000.0|2|10"),
+            Some((5_000_000, Some(25_000_000), 1_250_000.0))
+        );
+        // ffmpeg Duration parsing and total size estimation
+        let dur = parse_ffmpeg_duration_us("  Duration: 00:24:00.50, start: 0.000000, bitrate: 1500 kb/s")
+            .expect("should parse ffmpeg duration");
+        assert_eq!(dur, 1_440_500_000);
+        assert_eq!(parse_ffmpeg_duration_us("  Duration: N/A, bitrate: N/A"), None);
+        let est = estimate_ffmpeg_total_bytes(25_000_000, 144_050_000, dur).unwrap();
+        assert_eq!(est, 250_000_000);
     }
 }

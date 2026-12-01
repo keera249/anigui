@@ -50,29 +50,33 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.with_layout(header_layout, |ui| {
-        if ui
-            .add(theme::secondary_button(icon_label(
-                lang,
-                if rtl { icons::ARROW_RIGHT } else { icons::ARROW_LEFT },
-                t_raw(lang, "common.back"),
-            )))
-            .clicked()
-        {
-            app.tab = if app.selected_anime.is_some() {
-                NavTab::Details
-            } else {
-                NavTab::Home
-            };
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(t(lang, "np.title"))
-                .size(20.0)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-    });
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 32.0),
+        header_layout,
+        |ui| {
+            if ui
+                .add(theme::secondary_button(icon_label(
+                    lang,
+                    if rtl { icons::ARROW_RIGHT } else { icons::ARROW_LEFT },
+                    t_raw(lang, "common.back"),
+                )))
+                .clicked()
+            {
+                app.tab = if app.selected_anime.is_some() {
+                    NavTab::Details
+                } else {
+                    NavTab::Home
+                };
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t(lang, "np.title"))
+                    .size(20.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+        },
+    );
     ui.add_space(12.0);
 
     let Some(session) = app.active_session.clone() else {

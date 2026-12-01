@@ -1,5 +1,7 @@
 /target/
 *.pdb
+*.deb
+linux/pkg/
 windows/Ani-GUI-Setup-*.exe
 windows/*.zip
 windows/bundle/*.exe

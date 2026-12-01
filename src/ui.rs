@@ -170,7 +170,7 @@ enum WorkerEvent {
     },
     FranchiseLoaded {
         root_anilist_id: String,
-        entries: Vec<FranchiseEntry>,
+        entries: Option<Vec<FranchiseEntry>>,
     },
     HistoryEpisodesChecked {
         anilist_id: String,
@@ -1561,28 +1561,7 @@ impl AniGuiApp {
             anime.title = entry.title.clone();
         }
         if anime.miruro_id.is_empty() {
-            self.busy_message = Some(format!("Resolving '{}' on Miruro...", entry.title));
-            let base = self.settings.miruro_base.clone();
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let Ok(list) = miruro_search(&entry.title, false, &base) else {
-                    return;
-                };
-                let matched = list
-                    .iter()
-                    .find(|a| extract_anilist_id(&a.anime_id) == entry.anilist_id)
-                    .cloned()
-                    .or_else(|| list.into_iter().next());
-                if let Some(a) = matched {
-                    let eps = miruro_episodes(&a.anime_id, &base).map_err(|e| e.to_string());
-                    let _ = tx.send(WorkerEvent::EpisodesLoaded {
-                        anime: a,
-                        episodes: eps,
-                        open_details: true,
-                    });
-                    ctx.request_repaint();
-                }
-            });
+            self.open_anime_details(anime, None, ctx);
         } else {
             self.open_anime_details(anime, None, ctx);
         }
@@ -1595,25 +1574,33 @@ impl AniGuiApp {
         let base = self.settings.miruro_base.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let resolved_anime = if anime.miruro_id.is_empty() {
-                miruro_search(&anime.title, false, &base)
-                    .ok()
-                    .and_then(|list| {
-                        list.iter()
-                            .find(|a| extract_anilist_id(&a.anime_id) == anime.anilist_id)
-                            .cloned()
-                            .or_else(|| list.into_iter().next())
-                    })
-                    .unwrap_or(anime)
+            if anime.miruro_id.is_empty() {
+                match resolve_miruro_anime_by_anilist_id(&anime, &base) {
+                    Ok(resolved) => {
+                        let res = miruro_episodes(&resolved.anime_id, &base)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                            anime: resolved,
+                            episodes: res,
+                            open_details: true,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                            anime,
+                            episodes: Err(err),
+                            open_details: true,
+                        });
+                    }
+                }
             } else {
-                anime
-            };
-            let res = miruro_episodes(&resolved_anime.anime_id, &base).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::EpisodesLoaded {
-                anime: resolved_anime,
-                episodes: res,
-                open_details: true,
-            });
+                let res = miruro_episodes(&anime.anime_id, &base).map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::EpisodesLoaded {
+                    anime,
+                    episodes: res,
+                    open_details: true,
+                });
+            }
             ctx.request_repaint();
         });
     }
@@ -3096,36 +3083,38 @@ impl AniGuiApp {
                     if self.franchise_loading_id.as_deref() == Some(root_anilist_id.as_str()) {
                         self.franchise_loading_id = None;
                     }
-                    let mut images_to_fetch: Vec<(String, Option<String>)> = Vec::new();
-                    for fe in &entries {
-                        let as_res = fe.to_anime_search_result();
-                        self.library.upsert_anime(&as_res);
-                        if !self.posters.try_load_from_disk(ctx, &fe.anilist_id)
-                            && fe.cover_url.is_some()
-                            && !self.posters.inflight.contains(&fe.anilist_id)
-                        {
-                            self.posters.inflight.insert(fe.anilist_id.clone());
-                            images_to_fetch.push((fe.anilist_id.clone(), fe.cover_url.clone()));
-                        }
-                        self.franchise_cache
-                            .insert(fe.anilist_id.clone(), entries.clone());
-                    }
-                    self.franchise_cache.insert(root_anilist_id, entries);
-                    let _ = self.library.save();
-                    if !images_to_fetch.is_empty() {
-                        let tx = self.tx.clone();
-                        let ctx_c = ctx.clone();
-                        thread::spawn(move || {
-                            for (id, url) in images_to_fetch {
-                                let img = load_or_fetch_poster_bytes(&id, url.as_deref())
-                                    .and_then(|b| decode_poster_color_image(&b));
-                                let _ = tx.send(WorkerEvent::PosterDecoded {
-                                    anilist_id: id,
-                                    image: img,
-                                });
-                                ctx_c.request_repaint();
+                    if let Some(entries) = entries {
+                        let mut images_to_fetch: Vec<(String, Option<String>)> = Vec::new();
+                        for fe in &entries {
+                            let as_res = fe.to_anime_search_result();
+                            self.library.upsert_anime(&as_res);
+                            if !self.posters.try_load_from_disk(ctx, &fe.anilist_id)
+                                && fe.cover_url.is_some()
+                                && !self.posters.inflight.contains(&fe.anilist_id)
+                            {
+                                self.posters.inflight.insert(fe.anilist_id.clone());
+                                images_to_fetch.push((fe.anilist_id.clone(), fe.cover_url.clone()));
                             }
-                        });
+                            self.franchise_cache
+                                .insert(fe.anilist_id.clone(), entries.clone());
+                        }
+                        self.franchise_cache.insert(root_anilist_id, entries);
+                        let _ = self.library.save();
+                        if !images_to_fetch.is_empty() {
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            thread::spawn(move || {
+                                for (id, url) in images_to_fetch {
+                                    let img = load_or_fetch_poster_bytes(&id, url.as_deref())
+                                        .and_then(|b| decode_poster_color_image(&b));
+                                    let _ = tx.send(WorkerEvent::PosterDecoded {
+                                        anilist_id: id,
+                                        image: img,
+                                    });
+                                    ctx_c.request_repaint();
+                                }
+                            });
+                        }
                     }
                 }
                 WorkerEvent::HistoryEpisodesChecked {
@@ -4578,6 +4567,114 @@ fn compute_tracked_latest_ids(
     out
 }
 
+fn miruro_search_query_variants(anime: &AnimeSearchResult) -> Vec<String> {
+    let mut queries: Vec<String> = Vec::new();
+    let mut push_q = |q: &str| {
+        let t = q.trim();
+        if !t.is_empty() && !queries.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            queries.push(t.to_string());
+        }
+    };
+
+    push_q(&anime.title);
+    if let Some(ref eng) = anime.english_title {
+        push_q(eng);
+    }
+    if let Some(ref rom) = anime.romaji_title {
+        push_q(rom);
+    }
+    let raw_titles = [
+        Some(anime.title.as_str()),
+        anime.english_title.as_deref(),
+        anime.romaji_title.as_deref(),
+    ];
+    for t in raw_titles.into_iter().flatten() {
+        for sep in [": ", " - "] {
+            if let Some((prefix, _)) = t.split_once(sep) {
+                if prefix.trim().chars().count() >= 4 {
+                    push_q(prefix);
+                }
+            }
+        }
+    }
+    queries
+}
+
+fn merge_resolved_miruro_anime(
+    mut matched: AnimeSearchResult,
+    source: &AnimeSearchResult,
+) -> AnimeSearchResult {
+    if matched.cover_url.is_none() {
+        matched.cover_url = source.cover_url.clone();
+    }
+    if matched.banner_url.is_none() {
+        matched.banner_url = source.banner_url.clone();
+    }
+    if matched.description.is_none() {
+        matched.description = source.description.clone();
+    }
+    if matched.score.is_none() {
+        matched.score = source.score;
+    }
+    if matched.genres.is_empty() {
+        matched.genres = source.genres.clone();
+    }
+    if matched.season_year.is_none() {
+        matched.season_year = source.season_year;
+    }
+    if matched.total_episodes.is_none() {
+        matched.total_episodes = source.total_episodes;
+    }
+    if matched.format.is_none() {
+        matched.format = source.format.clone();
+    }
+    if matched.english_title.is_none() {
+        matched.english_title = source.english_title.clone();
+    }
+    if matched.romaji_title.is_none() {
+        matched.romaji_title = source.romaji_title.clone();
+    }
+    matched
+}
+
+fn resolve_miruro_anime_by_anilist_id(
+    anime: &AnimeSearchResult,
+    base: &str,
+) -> Result<AnimeSearchResult, String> {
+    let target_al = extract_anilist_id(&anime.anilist_id);
+    let queries = miruro_search_query_variants(anime);
+    let mut last_err: Option<String> = None;
+
+    for q in &queries {
+        match miruro_search(q, false, base) {
+            Ok(list) => {
+                if !target_al.is_empty() {
+                    if let Some(found) = list
+                        .into_iter()
+                        .find(|a| extract_anilist_id(&a.anime_id) == target_al)
+                    {
+                        return Ok(merge_resolved_miruro_anime(found, anime));
+                    }
+                } else if let Some(first) = list.into_iter().next() {
+                    return Ok(merge_resolved_miruro_anime(first, anime));
+                }
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(format!("Failed searching Miruro for '{}': {err}", anime.title))
+    } else {
+        Err(format!(
+            "Could not find '{}' on Miruro (it may not be released or indexed yet).",
+            anime.title
+        ))
+    }
+}
+
 fn downloads_contain_active_episode(
     downloads: &[DownloadItem],
     anilist_id: &str,
@@ -4622,6 +4719,37 @@ mod tests {
 
         let tracked = compute_tracked_latest_ids(&history, &watching, &collections);
         assert_eq!(tracked, vec!["101", "202", "303", "404"]);
+    }
+
+    #[test]
+    fn generates_deduplicated_miruro_search_variants_for_franchise_entries() {
+        let anime = AnimeSearchResult {
+            anime_id: "176496::".to_string(),
+            anilist_id: "176496".to_string(),
+            miruro_id: String::new(),
+            mal_id: String::new(),
+            title: "Solo Leveling Season 2: Arise from the Shadow".to_string(),
+            english_title: Some("Solo Leveling Season 2: Arise from the Shadow".to_string()),
+            romaji_title: Some("Ore dake Level Up na Ken: Arise from the Shadow".to_string()),
+            format: Some("TV".to_string()),
+            cover_url: Some("https://s4.anilist.co/file/cover.jpg".to_string()),
+            banner_url: None,
+            score: Some(87),
+            total_episodes: Some(13),
+            season_year: Some(2025),
+            genres: vec!["Action".to_string()],
+            description: Some("Desc".to_string()),
+        };
+        let variants = miruro_search_query_variants(&anime);
+        assert_eq!(
+            variants,
+            vec![
+                "Solo Leveling Season 2: Arise from the Shadow",
+                "Ore dake Level Up na Ken: Arise from the Shadow",
+                "Solo Leveling Season 2",
+                "Ore dake Level Up na Ken",
+            ]
+        );
     }
 
     #[test]
@@ -4704,5 +4832,108 @@ mod tests {
         assert_eq!(saved[0].episode, "2");
         assert!(downloads_contain_active_episode(&active, "101", "Solo Leveling", "4"));
         assert!(downloads_contain_active_episode(&active, "101", "Solo Leveling", "5"));
+    }
+
+    #[test]
+    fn header_rows_and_panels_have_no_vertical_gap() {
+        let ctx = egui::Context::default();
+        theme::apply_cinematic_theme(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut panel_top_y = 0.0_f32;
+        let mut header_h_ltr = 0.0_f32;
+        let mut header_h_rtl = 0.0_f32;
+        let mut first_label_y = 0.0_f32;
+
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_input.clone(), |root_ui| {
+                egui::Panel::top("test_top_header")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::BG_SURFACE)
+                            .inner_margin(Margin::symmetric(14, 10)),
+                    )
+                    .show(root_ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("ANI-GUI");
+                            ui.add_sized([220.0, 28.0], egui::TextEdit::singleline(&mut String::new()));
+                            let _ = ui.button("Search");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let _ = ui.button("EN");
+                                    let _ = ui.button("Switch");
+                                },
+                            );
+                        });
+                    });
+                egui::Panel::left("test_rail")
+                    .resizable(false)
+                    .exact_size(182.0)
+                    .show(root_ui, |ui| {
+                        let _ = ui.button("Home");
+                    });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme::BG_CANVAS)
+                            .inner_margin(Margin::symmetric(18, 16)),
+                    )
+                    .show(root_ui, |ui| {
+                        panel_top_y = ui.cursor().top();
+                        let r1 = ui.scope(|ui| {
+                            theme::header_row_dir(
+                                ui,
+                                false,
+                                |ui| theme::section_title_dir(ui, false, "DISCOVER", "Browse"),
+                                |ui| {
+                                    let _ = ui.button("Refresh");
+                                },
+                            );
+                        });
+                        header_h_ltr = r1.response.rect.height();
+                        let lbl = ui.label("After header");
+                        first_label_y = lbl.rect.top();
+
+                        let r2 = ui.scope(|ui| {
+                            theme::header_row_dir(
+                                ui,
+                                true,
+                                |ui| theme::section_title_dir(ui, true, "اكتشف", "تصفح"),
+                                |ui| {
+                                    let _ = ui.button("تحديث");
+                                },
+                            );
+                        });
+                        header_h_rtl = r2.response.rect.height();
+                    });
+            });
+            out.textures_delta.clear();
+        }
+        eprintln!("panel_top_y={panel_top_y}, header_h_ltr={header_h_ltr}, header_h_rtl={header_h_rtl}, first_label_y={first_label_y}");
+
+        assert!(
+            panel_top_y < 80.0,
+            "CentralPanel top should start right below top bar, got {panel_top_y}"
+        );
+        assert!(
+            header_h_ltr < 80.0,
+            "LTR header_row_dir should be compact, got {header_h_ltr}"
+        );
+        assert!(
+            header_h_rtl < 80.0,
+            "RTL header_row_dir should be compact, got {header_h_rtl}"
+        );
+        assert!(
+            first_label_y - panel_top_y < 90.0,
+            "Content after header should sit near top, gap was {}",
+            first_label_y - panel_top_y
+        );
     }
 }

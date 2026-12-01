@@ -149,10 +149,23 @@ fn render_franchise_selector(
         let drop_w = anchor.width().max(420.0).min(520.0).min(max_screen_w);
         let min_x = screen_rect.left() + 8.0;
         let max_x = (screen_rect.right() - drop_w - 30.0).max(min_x);
-        let drop_pos = Pos2::new(anchor.left().clamp(min_x, max_x), anchor.bottom() + 6.0);
+        let drop_x = anchor.left().clamp(min_x, max_x);
 
+        let space_below = (screen_rect.bottom() - anchor.bottom() - 16.0).max(0.0);
+        let space_above = (anchor.top() - screen_rect.top() - 16.0).max(0.0);
+        let open_above = space_below < 220.0 && space_above > space_below;
+        let avail_h = if open_above { space_above } else { space_below };
+        let scroll_max_h = (avail_h - 60.0).clamp(140.0, 360.0);
+        let (drop_pos, drop_pivot) = if open_above {
+            (Pos2::new(drop_x, (anchor.top() - 6.0).max(screen_rect.top() + 8.0)), Align2::LEFT_BOTTOM)
+        } else {
+            (Pos2::new(drop_x, (anchor.bottom() + 6.0).min(screen_rect.bottom() - 80.0)), Align2::LEFT_TOP)
+        };
+
+        let mut close_clicked = false;
         let area_resp = egui::Area::new(egui::Id::new(("det_franchise_dropdown", &anime.anilist_id)))
             .order(egui::Order::Foreground)
+            .pivot(drop_pivot)
             .fixed_pos(drop_pos)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -172,8 +185,26 @@ fn render_franchise_selector(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(icons::X.to_string())
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                    let count_lbl = if lang == AppLanguage::Arabic {
+                                        ui_text(lang, &format!("{} أجزاء", ltr_iso(&entries.len().to_string())))
+                                    } else {
+                                        format!("{} entries", entries.len())
+                                    };
                                     ui.label(
-                                        RichText::new(format!("{} entries", entries.len()))
+                                        RichText::new(count_lbl)
                                             .size(11.0)
                                             .color(theme::TEXT_MUTED),
                                     );
@@ -184,17 +215,36 @@ fn render_franchise_selector(
 
                         egui::ScrollArea::vertical()
                             .id_salt(("det_franchise_list_scroll", &anime.anilist_id))
-                            .max_height(340.0)
+                            .max_height(scroll_max_h)
                             .show(ui, |ui| {
                                 for (idx, item) in entries.iter().enumerate() {
                                     let is_cur = item.anilist_id == anime.anilist_id;
+                                    let row_id = ui.make_persistent_id((
+                                        "det_fr_row",
+                                        &anime.anilist_id,
+                                        &item.anilist_id,
+                                    ));
+                                    let hover_id = ui.make_persistent_id((
+                                        "det_fr_row_hover",
+                                        &anime.anilist_id,
+                                        &item.anilist_id,
+                                    ));
+                                    let was_hovered = ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<bool>(hover_id))
+                                        .unwrap_or(false);
+
                                     let row_bg = if is_cur {
                                         Color32::from_rgb(44, 22, 28)
+                                    } else if was_hovered {
+                                        Color32::from_rgb(36, 39, 54)
                                     } else {
                                         Color32::from_rgb(24, 26, 35)
                                     };
                                     let row_stroke = if is_cur {
                                         Stroke::new(1.2, NETFLIX_RED)
+                                    } else if was_hovered {
+                                        Stroke::new(1.1, Color32::from_rgb(112, 118, 148))
                                     } else {
                                         Stroke::new(1.0, Color32::from_rgb(42, 44, 58))
                                     };
@@ -204,7 +254,7 @@ fn render_franchise_selector(
                                         .inner_margin(Margin::same(8))
                                         .stroke(row_stroke);
 
-                                    let item_resp = row_frame
+                                    let frame_resp = row_frame
                                         .show(ui, |ui| {
                                             ui.set_width((drop_w - 22.0).max(200.0));
                                             ui.horizontal(|ui| {
@@ -253,9 +303,14 @@ fn render_franchise_selector(
                                                             );
                                                         }
                                                         if is_cur {
+                                                            let viewing_lbl = if lang == AppLanguage::Arabic {
+                                                                ui_text(lang, "الحالي")
+                                                            } else {
+                                                                "Viewing".to_string()
+                                                            };
                                                             theme::pill_badge(
                                                                 ui,
-                                                                "Viewing",
+                                                                &viewing_lbl,
                                                                 Color32::WHITE,
                                                                 NETFLIX_RED,
                                                             );
@@ -264,9 +319,10 @@ fn render_franchise_selector(
                                                 });
                                             });
                                         })
-                                        .response
-                                        .interact(Sense::click());
+                                        .response;
 
+                                    let item_resp = ui.interact(frame_resp.rect, row_id, Sense::click());
+                                    ui.ctx().data_mut(|d| d.insert_temp(hover_id, item_resp.hovered()));
                                     if item_resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
@@ -286,7 +342,9 @@ fn render_franchise_selector(
                     });
             });
 
-        if ctx.input(|i| i.pointer.any_click()) {
+        if close_clicked {
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+        } else if ctx.input(|i| i.pointer.any_click()) {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                 if !area_resp.response.rect.contains(pos) && !anchor.contains(pos) {
                     ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
@@ -1254,20 +1312,13 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.horizontal_wrapped(|ui| draw_ep_title(ui, ep_len));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| draw_ep_controls(ui, app, &mut select_mode));
-                    } else if rtl {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_ep_title(ui, ep_len);
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                draw_ep_controls(ui, app, &mut select_mode);
-                            });
-                        });
                     } else {
-                        ui.horizontal(|ui| {
-                            draw_ep_title(ui, ep_len);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                draw_ep_controls(ui, app, &mut select_mode);
-                            });
-                        });
+                        theme::header_row_dir(
+                            ui,
+                            rtl,
+                            |ui| draw_ep_title(ui, ep_len),
+                            |ui| draw_ep_controls(ui, app, &mut select_mode),
+                        );
                     }
 
                     // Multi-select download bar (when Select Multiple is active)

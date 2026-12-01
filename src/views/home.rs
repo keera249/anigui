@@ -475,7 +475,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     egui::Layout::left_to_right(egui::Align::Center)
                 };
-                ui.with_layout(row_layout, |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(home_avail_w, 30.0), row_layout, |ui| {
                     draw_cw_title(ui, cw_len);
                     draw_cw_controls(ui, app);
                 });

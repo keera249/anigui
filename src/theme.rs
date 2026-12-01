@@ -135,20 +135,11 @@ pub fn header_row_dir(
     draw_primary: impl FnOnce(&mut egui::Ui),
     draw_secondary: impl FnOnce(&mut egui::Ui),
 ) {
-    let layout = if rtl {
-        egui::Layout::right_to_left(egui::Align::Center)
+    if rtl {
+        egui::Sides::new().show(ui, draw_secondary, draw_primary);
     } else {
-        egui::Layout::left_to_right(egui::Align::Center)
-    };
-    let opposite = if rtl {
-        egui::Layout::left_to_right(egui::Align::Center)
-    } else {
-        egui::Layout::right_to_left(egui::Align::Center)
-    };
-    ui.with_layout(layout, |ui| {
-        draw_primary(ui);
-        ui.with_layout(opposite, draw_secondary);
-    });
+        egui::Sides::new().show(ui, draw_primary, draw_secondary);
+    }
 }
 
 /// Computes `(columns, inner_card_width)` so multi-column card grids fit `avail_w`

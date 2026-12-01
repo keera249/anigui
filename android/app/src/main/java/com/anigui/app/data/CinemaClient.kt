@@ -1,5 +1,6 @@
 package com.anigui.app.data
 
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -131,8 +132,10 @@ object CinemaClient {
         } else {
             "$CINEMETA_BASE/catalog/${typeStr(kind)}/${catalogId(category)}/skip=$skip.json"
         }
-        val (_, text) = HttpClient.getText(url, timeoutSec = 12)
-        val metas = JSONObject(text).optJSONArray("metas") ?: return emptyList<AnimeSearchResult>() to false
+        val text = runCatching { HttpClient.getText(url, timeoutSec = 12) }.getOrNull()
+            ?: return emptyList<AnimeSearchResult>() to false
+        val metas = runCatching { JSONObject(text).optJSONArray("metas") }.getOrNull()
+            ?: return emptyList<AnimeSearchResult>() to false
         val out = mutableListOf<AnimeSearchResult>()
         val seen = mutableSetOf<String>()
         for (i in 0 until metas.length()) {
@@ -157,8 +160,7 @@ object CinemaClient {
     private fun searchType(query: String, kind: MediaKind): List<AnimeSearchResult> {
         val enc = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
         val url = "$CINEMETA_BASE/catalog/${typeStr(kind)}/top/search=$enc.json"
-        val (code, text) = HttpClient.getText(url, timeoutSec = 12)
-        if (code != 200) return emptyList()
+        val text = runCatching { HttpClient.getText(url, timeoutSec = 12) }.getOrNull() ?: return emptyList()
         val metas = runCatching { JSONObject(text).optJSONArray("metas") }.getOrNull() ?: return emptyList()
         val out = mutableListOf<AnimeSearchResult>()
         for (i in 0 until metas.length()) {
@@ -173,8 +175,10 @@ object CinemaClient {
         if (clean.isBlank()) return@coroutineScope emptyList()
         val wantMovie = filter == MediaFilter.All || filter == MediaFilter.Movie
         val wantSeries = filter == MediaFilter.All || filter == MediaFilter.Series
-        val mDef = if (wantMovie) async { runCatching { searchType(clean, MediaKind.Movie) }.getOrDefault(emptyList()) } else null
-        val sDef = if (wantSeries) async { runCatching { searchType(clean, MediaKind.Series) }.getOrDefault(emptyList()) } else null
+        val mDef: Deferred<List<AnimeSearchResult>>? =
+            if (wantMovie) async { runCatching { searchType(clean, MediaKind.Movie) }.getOrDefault(emptyList()) } else null
+        val sDef: Deferred<List<AnimeSearchResult>>? =
+            if (wantSeries) async { runCatching { searchType(clean, MediaKind.Series) }.getOrDefault(emptyList()) } else null
         val mList = mDef?.await().orEmpty()
         val sList = sDef?.await().orEmpty()
         val out = mutableListOf<AnimeSearchResult>()
@@ -189,8 +193,7 @@ object CinemaClient {
 
     private fun resolveTmdbViaImdb(imdbId: String, kind: MediaKind): String? {
         val url = "$TMDB_PROXY_BASE/find/$imdbId?external_source=imdb_id"
-        val (code, text) = runCatching { HttpClient.getText(url, timeoutSec = 8) }.getOrNull() ?: return null
-        if (code != 200) return null
+        val text = runCatching { HttpClient.getText(url, timeoutSec = 8) }.getOrNull() ?: return null
         val key = if (kind == MediaKind.Movie) "movie_results" else "tv_results"
         val arr = runCatching { JSONObject(text).optJSONArray(key) }.getOrNull() ?: return null
         val first = arr.optJSONObject(0) ?: return null
@@ -200,8 +203,7 @@ object CinemaClient {
 
     fun fetchMeta(imdbId: String, kind: MediaKind): Pair<AnimeSearchResult, List<SeriesEpisodeMeta>>? {
         val url = "$CINEMETA_BASE/meta/${typeStr(kind)}/$imdbId.json"
-        val (code, text) = runCatching { HttpClient.getText(url, timeoutSec = 12) }.getOrNull() ?: return null
-        if (code != 200) return null
+        val text = runCatching { HttpClient.getText(url, timeoutSec = 12) }.getOrNull() ?: return null
         val meta = runCatching { JSONObject(text).optJSONObject("meta") }.getOrNull() ?: return null
         var item = parseCinemetaItem(meta, kind) ?: return null
         if (item.tmdbId.isNullOrBlank()) {
@@ -280,16 +282,14 @@ object CinemaClient {
             val e = episode ?: 1
             "$VIXSRC_BASE/api/tv/$tmdbId/$s/$e" to "$VIXSRC_BASE/tv/$tmdbId/$s/$e"
         }
-        val (c1, apiText) = runCatching { HttpClient.getText(apiUrl, mapOf("Referer" to refPage), 10) }.getOrNull()
+        val apiText = runCatching { HttpClient.getText(apiUrl, mapOf("Referer" to refPage), 10) }.getOrNull()
             ?: return emptyList()
-        if (c1 != 200) return emptyList()
         val rawSrc = runCatching { JSONObject(apiText).optString("src", "") }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: return emptyList()
         val embedUrl = if (rawSrc.startsWith("http")) rawSrc else "$VIXSRC_BASE$rawSrc"
 
-        val (c2, embedHtml) = runCatching { HttpClient.getText(embedUrl, mapOf("Referer" to refPage), 10) }.getOrNull()
+        val embedHtml = runCatching { HttpClient.getText(embedUrl, mapOf("Referer" to refPage), 10) }.getOrNull()
             ?: return emptyList()
-        if (c2 != 200) return emptyList()
 
         val basePl = Regex("""url:\s*'([^']+)'""").find(embedHtml)?.groupValues?.getOrNull(1) ?: return emptyList()
         val token = Regex("""'token':\s*'([^']+)'""").find(embedHtml)?.groupValues?.getOrNull(1) ?: return emptyList()
@@ -297,10 +297,9 @@ object CinemaClient {
         val sep = if (basePl.contains("?")) "&" else "?"
         val plUrl = "$basePl${sep}token=$token&expires=$expires&lang=en"
 
-        val (c3, m3u8) = runCatching {
+        val m3u8 = runCatching {
             HttpClient.getText(plUrl, mapOf("Referer" to embedUrl, "Origin" to VIXSRC_BASE), 10)
         }.getOrNull() ?: return emptyList()
-        if (c3 != 200) return emptyList()
 
         val subRef = parseM3u8SubtitleRef(m3u8, plUrl)
         val (audioUrl, variants) = MiruroClient.parseM3u8(m3u8, plUrl)
@@ -332,10 +331,9 @@ object CinemaClient {
             val e = episode ?: 1
             "$VIDSRC_BUZZ_BASE/embed/tv/$embedId/$s/$e"
         }
-        val (c1, html) = runCatching {
+        val html = runCatching {
             HttpClient.getText(embedUrl, mapOf("Referer" to "https://www.2embed.cc/"), 10)
         }.getOrNull() ?: return@coroutineScope emptyList()
-        if (c1 != 200) return@coroutineScope emptyList()
 
         val marker = "var Q = "
         val idx = html.indexOf(marker)
@@ -371,9 +369,8 @@ object CinemaClient {
 
         val subDef = async {
             val subsUrl = "$VIDSRC_BUZZ_BASE/pl/api.php?a=subs&type=${typeStr(kind)}&id=$qIdEnc&s=$sNum&e=$eNum&t=$tokEnc"
-            val (sc, stxt) = runCatching { HttpClient.getText(subsUrl, mapOf("Referer" to embedUrl), 8) }.getOrNull()
+            val stxt = runCatching { HttpClient.getText(subsUrl, mapOf("Referer" to embedUrl), 8) }.getOrNull()
                 ?: return@async RawSubtitleRef.None
-            if (sc != 200) return@async RawSubtitleRef.None
             val arr = runCatching { JSONObject(stxt).optJSONArray("subs") }.getOrNull() ?: return@async RawSubtitleRef.None
             var arUrl: String? = null
             var enUrl: String? = null
@@ -403,9 +400,8 @@ object CinemaClient {
         val resolvedStreams = servers.map { (srvName, sref) ->
             async {
                 val playUrl = "$VIDSRC_BUZZ_BASE/pl/api.php?a=play&ref=${URLEncoder.encode(sref, "UTF-8")}&t=$tokEnc"
-                val (pc, ptxt) = runCatching { HttpClient.getText(playUrl, mapOf("Referer" to embedUrl), 7) }.getOrNull()
+                val ptxt = runCatching { HttpClient.getText(playUrl, mapOf("Referer" to embedUrl), 7) }.getOrNull()
                     ?: return@async null
-                if (pc != 200) return@async null
                 val rawU = runCatching { JSONObject(ptxt).optString("url", "") }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: return@async null
                 val fullU = if (rawU.startsWith("http")) rawU else "$VIDSRC_BUZZ_BASE$rawU"
@@ -416,11 +412,10 @@ object CinemaClient {
         val subRef = subDef.await()
         val out = mutableListOf<StreamCandidate>()
         for ((srvName, streamUrl) in resolvedStreams) {
-            val m3u8Res = runCatching {
+            val m3u8 = runCatching {
                 HttpClient.getText(streamUrl, mapOf("Referer" to embedUrl, "Origin" to VIDSRC_BUZZ_BASE), 7)
             }.getOrNull()
-            if (m3u8Res != null && m3u8Res.first == 200 && m3u8Res.second.contains("#EXTM3U")) {
-                val m3u8 = m3u8Res.second
+            if (m3u8 != null && m3u8.contains("#EXTM3U")) {
                 val (audioUrl, variants) = MiruroClient.parseM3u8(m3u8, streamUrl)
                 val m3u8Sub = parseM3u8SubtitleRef(m3u8, streamUrl)
                 val chosenSub = when {

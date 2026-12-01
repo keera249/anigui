@@ -11,6 +11,7 @@ import coil.request.ImageRequest
 import com.anigui.app.BuildConfig
 import com.anigui.app.data.*
 import com.anigui.app.ui.stringsFor
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -1003,7 +1004,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val wantCinema = filter == MediaFilter.All || filter == MediaFilter.Movie || filter == MediaFilter.Series
         val miruroBase = _ui.value.settings.miruroBase
 
-        val animeDef = if (wantAnime) {
+        val animeDef: Deferred<List<AnimeSearchResult>>? = if (wantAnime) {
             async {
                 runCatching {
                     var list = MiruroClient.search(miruroBase, q, exactMatch)
@@ -1014,7 +1015,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         } else null
 
-        val cinemaDef = if (wantCinema) {
+        val cinemaDef: Deferred<List<AnimeSearchResult>>? = if (wantCinema) {
             async {
                 val cf = when (filter) {
                     MediaFilter.Movie -> MediaFilter.Movie

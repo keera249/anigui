@@ -242,7 +242,10 @@ data class AppStrings(
     val grantStorageAccess: String,
     val storagePermissionNeeded: String,
     val startingEpisode: String,
-    val episodeStarted: String
+    val episodeStarted: String,
+    val selectMode: String,
+    val deleteSelectedCount: String,
+    val clearSelection: String
 )
 
 val EnglishStrings = AppStrings(
@@ -471,7 +474,10 @@ val EnglishStrings = AppStrings(
     grantStorageAccess = "Grant Folder Access",
     storagePermissionNeeded = "Allow file storage access so Ani-GUI can save episodes to the Downloads or custom folder.",
     startingEpisode = "Starting Ep",
-    episodeStarted = "Episode Started"
+    episodeStarted = "Episode Started",
+    selectMode = "Select",
+    deleteSelectedCount = "Delete Selected",
+    clearSelection = "Clear"
 )
 
 val ArabicStrings = AppStrings(
@@ -700,7 +706,10 @@ val ArabicStrings = AppStrings(
     grantStorageAccess = "منح صلاحية التخزين",
     storagePermissionNeeded = "امنح صلاحية الوصول للملفات ليتمكن Ani-GUI من الحفظ في مجلد التنزيلات أو المجلد المختار.",
     startingEpisode = "جارٍ تشغيل الحلقة",
-    episodeStarted = "بدأت الحلقة"
+    episodeStarted = "بدأت الحلقة",
+    selectMode = "تحديد",
+    deleteSelectedCount = "حذف المحدد",
+    clearSelection = "إلغاء التحديد"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

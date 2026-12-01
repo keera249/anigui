@@ -1194,13 +1194,23 @@ class DownloadManager(private val store: Store) {
         }
     }
 
-    fun deleteSavedDownload(item: SavedDownload) {
+    private fun removeSavedItemFiles(item: SavedDownload) {
         runCatching { File(item.videoPath).delete() }
         item.audioPath?.let { runCatching { File(it).delete() } }
         item.subtitlePath?.let { runCatching { File(it).delete() } }
         item.sidecarPath?.let { runCatching { File(it).delete() } }
+    }
+
+    fun deleteSavedDownload(item: SavedDownload) {
+        deleteSavedDownloads(listOf(item))
+    }
+
+    fun deleteSavedDownloads(items: List<SavedDownload>) {
+        if (items.isEmpty()) return
+        val targetPaths = items.mapTo(HashSet()) { it.videoPath }
+        items.forEach { removeSavedItemFiles(it) }
         _savedDownloads.update { cur ->
-            val next = cur.filterNot { it.videoPath == item.videoPath }
+            val next = cur.filterNot { it.videoPath in targetPaths }
             store.saveSavedDownloadsManifest(next)
             next
         }

@@ -314,6 +314,8 @@ pub struct AniGuiApp {
     pub downloads: Vec<DownloadItem>,
     pub saved_downloads: Vec<SavedDownload>,
     pub next_download_id: u64,
+    pub downloads_select_mode: bool,
+    pub selected_saved_downloads: HashSet<PathBuf>,
     pub download_prompt: Option<DownloadQualityPrompt>,
     pub countdown_query: String,
     pub countdowns: Vec<NextEpisodeCountdown>,
@@ -467,6 +469,8 @@ impl AniGuiApp {
             downloads: Vec::new(),
             saved_downloads,
             next_download_id: 1,
+            downloads_select_mode: false,
+            selected_saved_downloads: HashSet::new(),
             download_prompt: None,
             countdown_query: String::new(),
             countdowns: Vec::new(),
@@ -2258,12 +2262,39 @@ impl AniGuiApp {
     }
 
     pub fn delete_saved_download(&mut self, video_path: &Path) {
+        self.selected_saved_downloads.remove(video_path);
         match remove_saved_download(&mut self.saved_downloads, video_path) {
             Ok(()) => self.set_status(
                 format!("Deleted saved file: {}", video_path.display()),
                 false,
             ),
             Err(e) => self.set_status(format!("Failed deleting file: {e}"), true),
+        }
+    }
+
+    pub fn delete_saved_downloads_batch(&mut self, video_paths: &[PathBuf]) {
+        if video_paths.is_empty() {
+            return;
+        }
+        let mut deleted = 0usize;
+        let mut first_err: Option<String> = None;
+        for path in video_paths {
+            self.selected_saved_downloads.remove(path);
+            match remove_saved_download(&mut self.saved_downloads, path) {
+                Ok(()) => deleted += 1,
+                Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                Err(_) => {}
+            }
+        }
+        self.downloads_select_mode = false;
+        self.selected_saved_downloads.clear();
+        if let Some(err) = first_err {
+            self.set_status(
+                format!("Deleted {deleted} episode(s), error on remaining: {err}"),
+                true,
+            );
+        } else {
+            self.set_status(format!("Deleted {deleted} saved episode(s)."), false);
         }
     }
 
@@ -6122,6 +6153,8 @@ mod tests {
             downloads: vec![active_dl],
             saved_downloads: vec![saved_dl],
             next_download_id: 2,
+            downloads_select_mode: false,
+            selected_saved_downloads: HashSet::new(),
             download_prompt: None,
             countdown_query: String::new(),
             countdowns: Vec::new(),
@@ -6393,6 +6426,45 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.download_dir, custom_dir.to_string_lossy());
         assert!(decoded.download_dir_customized);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_delete_saved_downloads_removes_selected_files_and_keeps_others() {
+        let tmp = std::env::temp_dir().join(format!("ani_gui_batch_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mk_saved = |ep: &str| {
+            let vp = tmp.join(format!("Episode {ep}.mp4"));
+            let sp = tmp.join(format!("Episode {ep}.srt"));
+            std::fs::write(&vp, b"video").unwrap();
+            std::fs::write(&sp, b"1\n00:00:01,000 --> 00:00:02,000\ns\n").unwrap();
+            SavedDownload {
+                anime_id: "al::1".to_string(),
+                anilist_id: "1".to_string(),
+                title: "Test Show".to_string(),
+                episode: ep.to_string(),
+                video_path: vp,
+                subtitle_path: Some(sp),
+                downloaded_at: 1_700_000_000,
+                file_size_bytes: 5,
+                season_name: "Season 1".to_string(),
+                skip_times: String::new(),
+                duration_secs: None,
+                mal_id: String::new(),
+            }
+        };
+
+        let mut list = vec![mk_saved("01"), mk_saved("02"), mk_saved("03")];
+        remove_saved_download(&mut list, &tmp.join("Episode 01.mp4")).unwrap();
+        remove_saved_download(&mut list, &tmp.join("Episode 03.mp4")).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].episode, "02");
+        assert!(!tmp.join("Episode 01.mp4").exists());
+        assert!(tmp.join("Episode 02.mp4").exists());
+        assert!(!tmp.join("Episode 03.mp4").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -75,6 +75,10 @@ fun MyProfileCard(
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onSaveDownloadDir: (String) -> Unit,
+    onBrowseDownloadFolder: () -> Unit,
+    onResetDownloadFolder: () -> Unit,
+    onGrantStorageAccess: () -> Unit,
     onCheckUpdates: () -> Unit,
     onLogout: () -> Unit
 ) {
@@ -235,6 +239,14 @@ fun MyProfileCard(
                 )
             }
         }
+        DownloadFolderCard(
+            downloadsPath = ui.downloadsPath,
+            hasStorageAccess = ui.hasStorageAccess,
+            onSaveDownloadDir = onSaveDownloadDir,
+            onBrowseDownloadFolder = onBrowseDownloadFolder,
+            onResetDownloadFolder = onResetDownloadFolder,
+            onGrantStorageAccess = onGrantStorageAccess
+        )
         OutlinedButton(
             onClick = onLogout,
             modifier = Modifier.fillMaxWidth()
@@ -254,6 +266,10 @@ fun UsersAdminScreen(
     onSetAvatar: (String, String?) -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onChangeOwnPin: (String, String, String, () -> Unit) -> Unit,
+    onSaveDownloadDir: (String) -> Unit,
+    onBrowseDownloadFolder: () -> Unit,
+    onResetDownloadFolder: () -> Unit,
+    onGrantStorageAccess: () -> Unit,
     onCheckUpdates: () -> Unit,
     onLogout: () -> Unit,
     onAddUser: (String, String, String?) -> Unit,
@@ -276,7 +292,19 @@ fun UsersAdminScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        MyProfileCard(ui, onPickPhoto, onSetAvatar, onSetLanguage, onChangeOwnPin, onCheckUpdates, onLogout)
+        MyProfileCard(
+            ui = ui,
+            onPickPhoto = onPickPhoto,
+            onSetAvatar = onSetAvatar,
+            onSetLanguage = onSetLanguage,
+            onChangeOwnPin = onChangeOwnPin,
+            onSaveDownloadDir = onSaveDownloadDir,
+            onBrowseDownloadFolder = onBrowseDownloadFolder,
+            onResetDownloadFolder = onResetDownloadFolder,
+            onGrantStorageAccess = onGrantStorageAccess,
+            onCheckUpdates = onCheckUpdates,
+            onLogout = onLogout
+        )
 
         if (!isAdmin) return
 
@@ -506,16 +534,12 @@ fun SettingsScreen(
                 onSetAvatar = onSetAvatar,
                 onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
                 onChangeOwnPin = onChangeOwnPin,
-                onCheckUpdates = onCheckUpdates,
-                onLogout = onLogout
-            )
-            DownloadFolderCard(
-                downloadsPath = ui.downloadsPath,
-                hasStorageAccess = ui.hasStorageAccess,
                 onSaveDownloadDir = onSaveDownloadDir,
                 onBrowseDownloadFolder = onBrowseDownloadFolder,
                 onResetDownloadFolder = onResetDownloadFolder,
-                onGrantStorageAccess = onGrantStorageAccess
+                onGrantStorageAccess = onGrantStorageAccess,
+                onCheckUpdates = onCheckUpdates,
+                onLogout = onLogout
             )
             SubtitleSettingsCard(
                 settings = ui.settings,
@@ -610,16 +634,6 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.saveSettings) }
         }
-
-        // Download Folder (editable by anyone)
-        DownloadFolderCard(
-            downloadsPath = ui.downloadsPath,
-            hasStorageAccess = ui.hasStorageAccess,
-            onSaveDownloadDir = onSaveDownloadDir,
-            onBrowseDownloadFolder = onBrowseDownloadFolder,
-            onResetDownloadFolder = onResetDownloadFolder,
-            onGrantStorageAccess = onGrantStorageAccess
-        )
 
         // Subtitle Appearance Settings (no background by default, customizable)
         SubtitleSettingsCard(

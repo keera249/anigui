@@ -947,6 +947,11 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                 .filter(|s| !app.is_episode_actively_downloading(&s.anilist_id, &s.title, &s.episode))
                 .cloned()
                 .collect();
+            let valid_paths: std::collections::HashSet<&PathBuf> =
+                saved_list.iter().map(|s| &s.video_path).collect();
+            app.selected_saved_downloads
+                .retain(|p| valid_paths.contains(p));
+
             let saved_hdr = ui_text(
                 lang,
                 &format!(
@@ -955,15 +960,102 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                     ltr_iso(&saved_list.len().to_string())
                 ),
             );
-            ui.label(
-                RichText::new(saved_hdr)
-                    .size(11.5)
-                    .strong()
-                    .color(theme::BADGE_ARABIC),
-            );
+            let confirm_batch_id = ui.make_persistent_id("downloads_confirm_batch_delete");
+            let confirm_batch = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(confirm_batch_id))
+                .unwrap_or(false);
+            let mut next_confirm_batch = confirm_batch;
+            let mut do_batch_delete = false;
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(saved_hdr)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::BADGE_ARABIC),
+                );
+                if !saved_list.is_empty() {
+                    ui.add_space(8.0);
+                    let sel_btn = if app.downloads_select_mode {
+                        theme::primary_button(t(lang, "common.cancel"))
+                    } else {
+                        theme::secondary_button(icon_label(
+                            lang,
+                            icons::CHECK_SQUARE,
+                            t_raw(lang, "dl.select_btn"),
+                        ))
+                    };
+                    if ui.add(sel_btn).clicked() {
+                        app.downloads_select_mode = !app.downloads_select_mode;
+                        if !app.downloads_select_mode {
+                            app.selected_saved_downloads.clear();
+                        }
+                        next_confirm_batch = false;
+                    }
+                    if app.downloads_select_mode {
+                        if ui
+                            .add(theme::secondary_button(t(lang, "dl.select_all")))
+                            .clicked()
+                        {
+                            for s in &saved_list {
+                                app.selected_saved_downloads.insert(s.video_path.clone());
+                            }
+                            next_confirm_batch = false;
+                        }
+                        if !app.selected_saved_downloads.is_empty() {
+                            if ui
+                                .add(theme::secondary_button(t(lang, "dl.clear_sel")))
+                                .clicked()
+                            {
+                                app.selected_saved_downloads.clear();
+                                next_confirm_batch = false;
+                            }
+                            let sel_cnt = app.selected_saved_downloads.len();
+                            if confirm_batch {
+                                if ui
+                                    .add(
+                                        theme::primary_button(format!(
+                                            "{} {} ({sel_cnt})",
+                                            icons::TRASH,
+                                            t_raw(lang, "common.confirm")
+                                        ))
+                                        .fill(Color32::from_rgb(160, 32, 42)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_batch_delete = true;
+                                    next_confirm_batch = false;
+                                }
+                            } else if ui
+                                .add(
+                                    theme::primary_button(format!(
+                                        "{} {} ({sel_cnt})",
+                                        icons::TRASH,
+                                        t_raw(lang, "dl.delete_selected")
+                                    ))
+                                    .fill(Color32::from_rgb(120, 28, 36)),
+                                )
+                                .clicked()
+                            {
+                                next_confirm_batch = true;
+                            }
+                        }
+                    }
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(confirm_batch_id, next_confirm_batch));
             ui.add_space(6.0);
 
+            if do_batch_delete {
+                let targets: Vec<PathBuf> =
+                    app.selected_saved_downloads.iter().cloned().collect();
+                app.delete_saved_downloads_batch(&targets);
+            }
+
             if saved_list.is_empty() {
+                app.downloads_select_mode = false;
+                app.selected_saved_downloads.clear();
                 theme::surface_card().show(ui, |ui| {
                     ui.label(
                         RichText::new(t(lang, "dl.empty_saved"))
@@ -980,6 +1072,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
 
                 for item in saved_list {
                     let is_confirming = confirm_path.as_ref() == Some(&item.video_path);
+                    let mut is_selected = app.selected_saved_downloads.contains(&item.video_path);
                     let fname = item
                         .video_path
                         .file_name()
@@ -988,11 +1081,21 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                         .to_string();
                     let size_str = format_file_size(item.file_size_bytes);
 
-                    theme::surface_card().show(ui, |ui| {
+                    let card = if app.downloads_select_mode && is_selected {
+                        theme::surface_card().stroke(egui::Stroke::new(1.5, theme::ACCENT))
+                    } else {
+                        theme::surface_card()
+                    };
+                    card.show(ui, |ui| {
                         let row_w = ui.available_width();
                         let stack_actions = row_w < 560.0;
-                        let draw_info = |ui: &mut egui::Ui| {
+                        let select_mode = app.downloads_select_mode;
+                        let draw_info = |ui: &mut egui::Ui, sel_ref: &mut bool| {
                             ui.horizontal(|ui| {
+                                if select_mode {
+                                    ui.checkbox(sel_ref, "");
+                                    ui.add_space(4.0);
+                                }
                                 if !item.anilist_id.is_empty() {
                                     let _ = draw_poster_2_3(
                                         ui,
@@ -1127,16 +1230,28 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                         };
 
                         if stack_actions {
-                            draw_info(ui);
+                            draw_info(ui, &mut is_selected);
                             ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| render_btns(ui, false));
+                            if !app.downloads_select_mode {
+                                ui.horizontal_wrapped(|ui| render_btns(ui, false));
+                            }
                         } else {
                             ui.horizontal(|ui| {
-                                draw_info(ui);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    render_btns(ui, true);
-                                });
+                                draw_info(ui, &mut is_selected);
+                                if !app.downloads_select_mode {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        render_btns(ui, true);
+                                    });
+                                }
                             });
+                        }
+
+                        if app.downloads_select_mode {
+                            if is_selected {
+                                app.selected_saved_downloads.insert(item.video_path.clone());
+                            } else {
+                                app.selected_saved_downloads.remove(&item.video_path);
+                            }
                         }
 
                         if do_play {

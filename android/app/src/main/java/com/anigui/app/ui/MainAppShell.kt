@@ -485,12 +485,6 @@ fun AniGuiRoot(
                         NavTab.Downloads -> DownloadsScreen(
                             activeJobs = activeJobs,
                             savedDownloads = savedDownloads,
-                            downloadsPath = ui.downloadsPath.ifBlank { vm.store.downloadsDir.absolutePath },
-                            hasStorageAccess = ui.hasStorageAccess,
-                            onSaveDownloadDir = { vm.setCustomDownloadDir(it) },
-                            onBrowseDownloadFolder = onPickDownloadFolder,
-                            onResetDownloadFolder = { vm.resetDownloadDir() },
-                            onGrantStorageAccess = onRequestStorageAccess,
                             onScanFolder = { vm.downloadManager.refreshSavedDownloads(ui.library.catalog) },
                             onDismissFailed = { vm.downloadManager.dismissFailed() },
                             onPause = { vm.downloadManager.pause(it) },
@@ -502,7 +496,8 @@ fun AniGuiRoot(
                                     ?: AnimeSearchResult(saved.animeId.ifBlank { "${saved.anilistId}::${saved.malId}" }, saved.anilistId, malId = saved.malId, title = saved.title, coverUrl = saved.coverUrl)
                                 vm.openAnimeDetails(cat, NavTab.Downloads)
                             },
-                            onDeleteSaved = { vm.downloadManager.deleteSavedDownload(it) }
+                            onDeleteSaved = { vm.downloadManager.deleteSavedDownload(it) },
+                            onDeleteSavedBatch = { vm.downloadManager.deleteSavedDownloads(it) }
                         )
                         NavTab.Schedule -> ScheduleScreen(
                             ui = ui,
@@ -514,6 +509,10 @@ fun AniGuiRoot(
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
                             onSetLanguage = { vm.saveSettings(ui.settings.copy(language = it)) },
                             onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
+                            onSaveDownloadDir = { vm.setCustomDownloadDir(it) },
+                            onBrowseDownloadFolder = onPickDownloadFolder,
+                            onResetDownloadFolder = { vm.resetDownloadDir() },
+                            onGrantStorageAccess = onRequestStorageAccess,
                             onCheckUpdates = { vm.checkForAppUpdates(manual = true) },
                             onLogout = { vm.logout() },
                             onAddUser = { n, p, av -> vm.adminAddUser(n, p, av) },

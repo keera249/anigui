@@ -151,9 +151,11 @@ enum WorkerEvent {
     },
     DownloadStarted {
         id: u64,
+        gen_id: u64,
     },
     DownloadFinished {
         id: u64,
+        gen_id: u64,
         result: Result<DownloadArtifact, DownloadFailure>,
     },
     OfflinePlaySaved {
@@ -2485,6 +2487,15 @@ impl AniGuiApp {
             self.set_status(msg, false);
             return;
         }
+        if let Some(paused_id) = self
+            .downloads
+            .iter()
+            .find(|d| same_ep(d) && matches!(d.status, DownloadStatus::Paused))
+            .map(|d| d.id)
+        {
+            self.resume_download(paused_id, ctx);
+            return;
+        }
         self.downloads
             .retain(|d| !(same_ep(d) && matches!(d.status, DownloadStatus::Failed(_))));
 
@@ -2493,6 +2504,7 @@ impl AniGuiApp {
         let dl_dir = PathBuf::from(&self.settings.download_dir);
         let part_dir = active_staging_root(&dl_dir).join(format!("job_{id}"));
         let control = DownloadControl::new(part_dir);
+        let gen_id = control.begin_generation();
         if let Some(est) = pre_estimated_total {
             control.set_total_if_missing(est);
         }
@@ -2530,29 +2542,38 @@ impl AniGuiApp {
             format!("Queued {} Episode {} ({})...", anime.title, ep_no, display_q)
         };
         self.set_status(status_msg, false);
-        self.spawn_download_worker(item, quality_pref, ctx);
+        self.spawn_download_worker(item, quality_pref, gen_id, ctx);
     }
 
     fn spawn_download_worker(
         &self,
         item: DownloadItem,
         quality_pref: String,
+        gen_id: u64,
         ctx: egui::Context,
     ) {
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         let sem = Arc::clone(download_slot_semaphore());
         thread::spawn(move || {
+            let _worker_guard = item.control.acquire_worker_guard();
+            if item.control.is_stale_generation(gen_id) {
+                return;
+            }
             {
                 let (lock, cvar) = &*sem;
                 let mut active = lock.lock().unwrap();
-                while *active >= 3 && !item.control.is_cancelled() && !item.control.is_paused() {
+                while *active >= 3 && !item.control.should_stop_for_generation(gen_id) {
                     active = cvar.wait_timeout(active, Duration::from_millis(250)).unwrap().0;
+                }
+                if item.control.is_stale_generation(gen_id) {
+                    return;
                 }
                 if item.control.is_cancelled() {
                     cleanup_staging_dir(&item.control.part_dir);
                     let _ = tx.send(WorkerEvent::DownloadFinished {
                         id: item.id,
+                        gen_id,
                         result: Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled)),
                     });
                     ctx.request_repaint();
@@ -2561,6 +2582,7 @@ impl AniGuiApp {
                 if item.control.is_paused() {
                     let _ = tx.send(WorkerEvent::DownloadFinished {
                         id: item.id,
+                        gen_id,
                         result: Err(DownloadFailure::Stopped(DownloadStopReason::Paused)),
                     });
                     ctx.request_repaint();
@@ -2569,7 +2591,7 @@ impl AniGuiApp {
                 *active += 1;
             }
 
-            let _ = tx.send(WorkerEvent::DownloadStarted { id: item.id });
+            let _ = tx.send(WorkerEvent::DownloadStarted { id: item.id, gen_id });
             ctx.request_repaint();
 
             let outcome = (|| -> Result<DownloadArtifact, DownloadFailure> {
@@ -2580,7 +2602,7 @@ impl AniGuiApp {
                             cleanup_staging_dir(&item.control.part_dir);
                             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
                         }
-                        if item.control.is_paused() {
+                        if item.control.is_paused() || item.control.is_stale_generation(gen_id) {
                             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
                         }
                         if reset_before_first || attempt_idx > 0 {
@@ -2633,6 +2655,10 @@ impl AniGuiApp {
                     }
                 }
 
+                if item.control.is_stale_generation(gen_id) {
+                    return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
+                }
+
                 let list = match miruro_media(
                     &item.anime.anime_id,
                     &item.episode,
@@ -2674,11 +2700,14 @@ impl AniGuiApp {
                 *active = active.saturating_sub(1);
                 cvar.notify_one();
             }
-            let _ = tx.send(WorkerEvent::DownloadFinished {
-                id: item.id,
-                result: outcome,
-            });
-            ctx.request_repaint();
+            if !item.control.is_stale_generation(gen_id) {
+                let _ = tx.send(WorkerEvent::DownloadFinished {
+                    id: item.id,
+                    gen_id,
+                    result: outcome,
+                });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -2686,16 +2715,17 @@ impl AniGuiApp {
         if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
             item.control.request_pause();
             item.status = DownloadStatus::Paused;
+            download_slot_semaphore().1.notify_all();
         }
     }
 
     pub fn resume_download(&mut self, id: u64, ctx: egui::Context) {
         if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
-            item.control.clear_pause();
+            let gen_id = item.control.begin_generation();
             item.status = DownloadStatus::Queued;
             let q = item.quality.clone();
             let cloned = item.clone();
-            self.spawn_download_worker(cloned, q, ctx);
+            self.spawn_download_worker(cloned, q, gen_id, ctx);
         }
     }
 
@@ -2703,6 +2733,7 @@ impl AniGuiApp {
         if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
             let item = self.downloads.remove(pos);
             item.control.request_cancel();
+            download_slot_semaphore().1.notify_all();
             self.refresh_saved_downloads();
         }
     }
@@ -3317,18 +3348,24 @@ impl AniGuiApp {
                         }
                     }
                 }
-                WorkerEvent::DownloadStarted { id } => {
+                WorkerEvent::DownloadStarted { id, gen_id } => {
                     if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
-                        if !item.control.is_cancelled() && !item.control.is_paused() {
+                        if item.control.current_generation() == gen_id
+                            && !item.control.is_cancelled()
+                            && !item.control.is_paused()
+                        {
                             item.status = DownloadStatus::Downloading;
                         }
                     }
                 }
-                WorkerEvent::DownloadFinished { id, result } => {
+                WorkerEvent::DownloadFinished { id, gen_id, result } => {
                     let mut banner = None;
                     let mut saved_entry = None;
                     let mut remove_idx = None;
                     if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
+                        if self.downloads[pos].control.current_generation() != gen_id {
+                            continue;
+                        }
                         match result {
                             Ok(artifact) => {
                                 let item = &self.downloads[pos];

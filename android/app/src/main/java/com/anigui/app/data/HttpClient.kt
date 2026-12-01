@@ -13,9 +13,13 @@ object HttpClient {
     const val SYNC_UA = "ani-gui-sync/1.0"
 
     val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        })
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -30,20 +34,28 @@ object HttpClient {
     fun getBytes(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        timeoutSec: Long = 12,
-        userAgent: String = CHROME_UA
+        timeoutSec: Long = 15,
+        userAgent: String = CHROME_UA,
+        rangeHeader: String? = null
     ): ByteArray {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
+        if (!rangeHeader.isNullOrBlank()) {
+            reqBuilder.header("Range", rangeHeader)
+        }
         headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
         clientWithTimeout(minOf(timeoutSec, 12L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code} for $url")
             }
+            val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
             val bytes = resp.body?.bytes() ?: ByteArray(0)
-            if (bytes.size > 32 * 1024 * 1024) {
-                throw IOException("Response exceeds 32 MiB cap")
+            if (bytes.size > 64 * 1024 * 1024) {
+                throw IOException("Response exceeds 64 MiB cap")
+            }
+            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+                throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
             }
             val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
             if (preview.contains("<title>just a moment")) {

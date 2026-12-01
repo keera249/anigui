@@ -689,8 +689,11 @@ pub struct DownloadControl {
     pub part_dir: PathBuf,
     pub pause_requested: AtomicBool,
     pub cancel_requested: AtomicBool,
+    pub authoritative_total: AtomicBool,
+    pub active_generation: AtomicU64,
     pub progress: Mutex<DownloadProgressSnapshot>,
     child_process: Mutex<Option<Child>>,
+    worker_lock: Mutex<()>,
 }
 
 impl DownloadControl {
@@ -699,9 +702,43 @@ impl DownloadControl {
             part_dir,
             pause_requested: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            authoritative_total: AtomicBool::new(false),
+            active_generation: AtomicU64::new(0),
             progress: Mutex::new(DownloadProgressSnapshot::default()),
             child_process: Mutex::new(None),
+            worker_lock: Mutex::new(()),
         })
+    }
+
+    /// Starts a new worker generation, clearing any pending pause flag and zeroing live speed.
+    /// Older worker generations still winding down will observe `is_stale_generation(gen)` and
+    /// exit immediately without mutating shared staging state or reporting stale UI events.
+    pub fn begin_generation(&self) -> u64 {
+        let next_gen = self.active_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pause_requested.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.progress.lock() {
+            g.speed_bytes_per_sec = 0.0;
+        }
+        next_gen
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.active_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn is_stale_generation(&self, gen_id: u64) -> bool {
+        self.current_generation() != gen_id
+    }
+
+    pub fn should_stop_for_generation(&self, gen_id: u64) -> bool {
+        self.is_cancelled() || self.is_paused() || self.is_stale_generation(gen_id)
+    }
+
+    pub fn acquire_worker_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.worker_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     pub fn snapshot(&self) -> DownloadProgressSnapshot {
@@ -714,8 +751,12 @@ impl DownloadControl {
     pub fn set_progress(&self, downloaded: u64, total: Option<u64>, speed: f64) {
         if let Ok(mut g) = self.progress.lock() {
             g.downloaded_bytes = downloaded;
-            if total.is_some() {
-                g.total_bytes = total;
+            if let Some(t) = total.filter(|&v| v > 0) {
+                g.total_bytes = Some(t.max(downloaded));
+            } else if let Some(prev) = g.total_bytes
+                && downloaded > prev
+            {
+                g.total_bytes = Some(downloaded);
             }
             g.speed_bytes_per_sec = speed;
         }
@@ -725,14 +766,32 @@ impl DownloadControl {
         if total == 0 {
             return;
         }
+        self.authoritative_total.store(true, Ordering::Release);
         if let Ok(mut g) = self.progress.lock() {
             if g.total_bytes.is_none_or(|t| t == 0) {
-                g.total_bytes = Some(total);
+                g.total_bytes = Some(total.max(g.downloaded_bytes));
             }
         }
     }
 
+    /// Records a measured total byte size (e.g. from HLS playlist probe or HTTP Content-Length),
+    /// replacing any earlier rough heuristic estimate while keeping `total_bytes >= downloaded_bytes`.
+    pub fn set_measured_total(&self, total: u64) {
+        if total == 0 {
+            return;
+        }
+        self.authoritative_total.store(true, Ordering::Release);
+        if let Ok(mut g) = self.progress.lock() {
+            g.total_bytes = Some(total.max(g.downloaded_bytes));
+        }
+    }
+
+    pub fn has_authoritative_total(&self) -> bool {
+        self.authoritative_total.load(Ordering::Acquire)
+    }
+
     pub fn reset_progress(&self) {
+        self.authoritative_total.store(false, Ordering::Release);
         if let Ok(mut g) = self.progress.lock() {
             *g = DownloadProgressSnapshot::default();
         }
@@ -1078,6 +1137,46 @@ fn fetch_resolved_hls_playlist(
     Some((playlist_url.to_string(), text))
 }
 
+/// Selects representative interior segment indices for HLS bitrate/size estimation,
+/// avoiding segment 0 (intro) and the final segment (often a short trailing partial).
+fn select_hls_sample_indices(total_segs: usize) -> Vec<usize> {
+    if total_segs == 0 {
+        return Vec::new();
+    }
+    if total_segs <= 8 {
+        return (0..total_segs).collect();
+    }
+    let mut out = Vec::with_capacity(5);
+    for num in 1..=5 {
+        let idx = ((num * total_segs) / 6).min(total_segs - 2).max(1);
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Estimates total playlist size from sampled segment sizes, using `#EXTINF` durations when available.
+fn extrapolate_hls_total_bytes(
+    init_bytes: u64,
+    samples: &[(u64, f64)],
+    total_segs: usize,
+    total_duration_secs: f64,
+) -> Option<u64> {
+    if samples.is_empty() || total_segs == 0 {
+        return None;
+    }
+    let sum_bytes: u64 = samples.iter().map(|(b, _)| *b).sum();
+    let sum_dur: f64 = samples.iter().map(|(_, d)| *d).sum();
+    let body_bytes = if total_duration_secs > 0.0 && sum_dur > 0.0 && samples.iter().all(|(_, d)| *d > 0.0) {
+        ((sum_bytes as f64 / sum_dur) * total_duration_secs).round() as u64
+    } else {
+        ((sum_bytes as f64 / samples.len() as f64) * total_segs as f64).round() as u64
+    };
+    let est = init_bytes.saturating_add(body_bytes);
+    (est > 0).then_some(est)
+}
+
 fn parse_hls_playlist_total_bytes(
     agent: &ureq::Agent,
     playlist_url: &str,
@@ -1087,7 +1186,9 @@ fn parse_hls_playlist_total_bytes(
 
     let mut byterange_total = 0u64;
     let mut has_byterange = false;
-    let mut segment_urls: Vec<String> = Vec::new();
+    let mut segment_entries: Vec<(String, f64)> = Vec::new();
+    let mut pending_extinf_secs: f64 = 0.0;
+    let mut total_duration_secs: f64 = 0.0;
     let mut init_url: Option<String> = None;
 
     for raw_line in text.lines() {
@@ -1095,7 +1196,15 @@ fn parse_hls_playlist_total_bytes(
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let dur = rest
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&d| d > 0.0)
+                .unwrap_or(0.0);
+            pending_extinf_secs = dur;
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             let len_str = rest.split('@').next().unwrap_or("").trim();
             if let Ok(len) = len_str.parse::<u64>() {
                 byterange_total += len;
@@ -1108,15 +1217,11 @@ fn parse_hls_playlist_total_bytes(
                 }
             }
         } else if !line.starts_with('#') {
-            segment_urls.push(resolve_m3u8_url(line, &resolved_url));
+            let dur = pending_extinf_secs;
+            pending_extinf_secs = 0.0;
+            total_duration_secs += dur;
+            segment_entries.push((resolve_m3u8_url(line, &resolved_url), dur));
         }
-    }
-
-    if has_byterange && byterange_total > 0 {
-        return Some(byterange_total);
-    }
-    if segment_urls.is_empty() {
-        return None;
     }
 
     let init_bytes = init_url
@@ -1124,45 +1229,29 @@ fn parse_hls_playlist_total_bytes(
         .and_then(|u| probe_content_length_head(agent, u, candidate))
         .unwrap_or(0);
 
-    let total_segs = segment_urls.len();
-    if total_segs <= 12 {
-        let mut sum = init_bytes;
-        let mut ok_count = 0usize;
-        for seg in &segment_urls {
-            if let Some(len) = probe_content_length_head(agent, seg, candidate) {
-                sum += len;
-                ok_count += 1;
-            }
-        }
-        if ok_count > 0 {
-            let avg = (sum - init_bytes) / ok_count as u64;
-            return Some(init_bytes + avg * total_segs as u64);
-        }
+    if has_byterange && byterange_total > 0 {
+        return Some(init_bytes.saturating_add(byterange_total));
+    }
+    if segment_entries.is_empty() {
         return None;
     }
 
-    let sample_indices = [0, total_segs / 3, (2 * total_segs) / 3, total_segs - 1];
-    let mut sample_sum = 0u64;
-    let mut sample_cnt = 0u64;
+    let sample_indices = select_hls_sample_indices(segment_entries.len());
+    let mut samples: Vec<(u64, f64)> = Vec::with_capacity(sample_indices.len());
     for idx in sample_indices {
-        if let Some(len) = probe_content_length_head(agent, &segment_urls[idx], candidate) {
-            sample_sum += len;
-            sample_cnt += 1;
+        let (ref seg_url, dur) = segment_entries[idx];
+        if let Some(len) = probe_content_length_head(agent, seg_url, candidate) {
+            samples.push((len, dur));
         }
     }
-    if sample_cnt > 0 {
-        let est = init_bytes + ((sample_sum as f64 / sample_cnt as f64) * total_segs as f64).round() as u64;
-        (est > 0).then_some(est)
-    } else {
-        None
-    }
+    extrapolate_hls_total_bytes(init_bytes, &samples, segment_entries.len(), total_duration_secs)
 }
 
 fn estimate_hls_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
     let agent = ureq::AgentBuilder::new()
         .redirects(8)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(4))
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(6))
         .user_agent(DEFAULT_USER_AGENT)
         .build();
     let video_est = parse_hls_playlist_total_bytes(&agent, &candidate.video_url, candidate)?;
@@ -1183,8 +1272,8 @@ pub fn estimate_candidate_total_bytes(candidate: &StreamCandidate) -> Option<u64
     }
     let agent = ureq::AgentBuilder::new()
         .redirects(8)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(4))
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(6))
         .user_agent(DEFAULT_USER_AGENT)
         .build();
     let video_bytes = probe_content_length_head(&agent, &candidate.video_url, candidate)?;
@@ -1199,19 +1288,17 @@ pub fn estimate_candidate_total_bytes(candidate: &StreamCandidate) -> Option<u64
 fn spawn_hls_size_probe(
     candidate: &StreamCandidate,
     control: &Arc<DownloadControl>,
-    has_measured_total: &Arc<AtomicBool>,
+    gen_id: u64,
 ) {
     let cand_c = candidate.clone();
     let ctl_c = Arc::clone(control);
-    let flag_c = Arc::clone(has_measured_total);
     std::thread::spawn(move || {
-        if ctl_c.is_cancelled() || ctl_c.is_paused() {
+        if ctl_c.should_stop_for_generation(gen_id) {
             return;
         }
         if let Some(hls_est) = estimate_hls_total_bytes(&cand_c) {
-            if !ctl_c.is_cancelled() && !ctl_c.is_paused() && hls_est > 0 {
-                flag_c.store(true, Ordering::Release);
-                ctl_c.set_total_if_missing(hls_est);
+            if !ctl_c.should_stop_for_generation(gen_id) && hls_est > 0 {
+                ctl_c.set_measured_total(hls_est);
             }
         }
     });
@@ -1221,9 +1308,10 @@ fn download_direct_mp4_resumable(
     candidate: &StreamCandidate,
     part_mp4: &Path,
     control: &DownloadControl,
+    gen_id: u64,
 ) -> std::result::Result<(), DownloadFailure> {
     const MAX_RETRIES: u32 = 5;
-    const STALL_TIMEOUT_SECS: u64 = 15;
+    const STALL_TIMEOUT_SECS: u64 = 20;
 
     let agent = ureq::AgentBuilder::new()
         .redirects(8)
@@ -1240,13 +1328,13 @@ fn download_direct_mp4_resumable(
             cleanup_staging_dir(&control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if control.is_paused() {
+        if control.is_paused() || control.is_stale_generation(gen_id) {
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
 
         if attempt > 0 {
             let backoff = Duration::from_secs(1u64 << (attempt - 1).min(4));
-            if !sleep_interruptible(control, backoff) {
+            if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 if control.is_cancelled() {
                     cleanup_staging_dir(&control.part_dir);
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
@@ -1260,6 +1348,7 @@ fn download_direct_mp4_resumable(
             && existing_bytes >= tot
             && tot > 0
         {
+            control.set_measured_total(tot);
             control.set_progress(existing_bytes, Some(tot), 0.0);
             return Ok(());
         }
@@ -1276,6 +1365,7 @@ fn download_direct_mp4_resumable(
                 if let Some(tot) = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate))
                     && existing_bytes == tot
                 {
+                    control.set_measured_total(tot);
                     control.set_progress(existing_bytes, Some(tot), 0.0);
                     return Ok(());
                 }
@@ -1289,7 +1379,7 @@ fn download_direct_mp4_resumable(
                     }
                 }
             }
-            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410) => {
+            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410 | 451) => {
                 return Err(DownloadFailure::Error(format!("Direct HTTP status {code}")));
             }
             Err(e) => {
@@ -1323,8 +1413,12 @@ fn download_direct_mp4_resumable(
         if total_bytes.is_none() {
             total_bytes = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate));
         }
-        if total_bytes.is_some() {
-            known_total = total_bytes;
+        if let Some(tot) = total_bytes.filter(|&t| t > 0) {
+            known_total = Some(known_total.map_or(tot, |k| k.max(tot)));
+            if let Some(kt) = known_total {
+                control.set_measured_total(kt);
+                total_bytes = Some(kt);
+            }
         }
 
         if existing_bytes > 0 && total_bytes == Some(existing_bytes) {
@@ -1361,7 +1455,7 @@ fn download_direct_mp4_resumable(
                 cleanup_staging_dir(&control.part_dir);
                 return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
             }
-            if control.is_paused() {
+            if control.is_paused() || control.is_stale_generation(gen_id) {
                 let _ = file.flush();
                 return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
             }
@@ -1397,7 +1491,7 @@ fn download_direct_mp4_resumable(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     if last_data_at.elapsed() >= Duration::from_secs(STALL_TIMEOUT_SECS) {
-                        last_err = "Stream stalled (15s watchdog)".to_string();
+                        last_err = "Stream stalled (20s watchdog)".to_string();
                         need_retry = true;
                         break;
                     }
@@ -1409,7 +1503,7 @@ fn download_direct_mp4_resumable(
                         cleanup_staging_dir(&control.part_dir);
                         return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
                     }
-                    if control.is_paused() {
+                    if control.is_paused() || control.is_stale_generation(gen_id) {
                         let _ = file.flush();
                         return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
                     }
@@ -1536,7 +1630,7 @@ struct DownloadJobContext<'a> {
     mal_id: &'a str,
     settings: &'a AppSettings,
     control: &'a Arc<DownloadControl>,
-    has_measured_total: &'a Arc<AtomicBool>,
+    gen_id: u64,
 }
 
 fn finish_staged_download_job(
@@ -1571,6 +1665,7 @@ fn build_ffmpeg_download_args(
     candidate: &StreamCandidate,
     out_mp4: &Path,
     extra_flags: &str,
+    allow_extension_picky: bool,
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
     let origin_hdr = if candidate.origin.is_empty() {
@@ -1579,7 +1674,7 @@ fn build_ffmpeg_download_args(
         format!("Origin: {}\r\n", candidate.origin)
     };
     let append_net_flags = |list: &mut Vec<String>| {
-        if candidate.is_hls {
+        if candidate.is_hls && allow_extension_picky {
             list.extend(["-extension_picky".to_string(), "0".to_string()]);
         }
         // NOTE: Do NOT enable `-reconnect_at_eof 1` here — HLS playlists and chunked
@@ -1646,12 +1741,12 @@ fn download_via_ytdlp(
             cleanup_staging_dir(&ctx.control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if ctx.control.is_paused() {
+        if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
             let backoff = Duration::from_secs(1u64 << (attempt - 1).min(3));
-            if !sleep_interruptible(ctx.control, backoff) {
+            if !sleep_interruptible(ctx.control, backoff) || ctx.control.is_stale_generation(ctx.gen_id) {
                 if ctx.control.is_cancelled() {
                     cleanup_staging_dir(&ctx.control.part_dir);
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
@@ -1736,22 +1831,17 @@ fn download_via_ytdlp(
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if ctx.control.is_cancelled() || ctx.control.is_paused() {
+                if ctx.control.should_stop_for_generation(ctx.gen_id) {
+                    ctx.control.kill_active_child();
                     break;
                 }
                 if let Some((dl, tot, spd)) = parse_ytdlp_progress_line(&line) {
-                    let pass_tot = if ctx.has_measured_total.load(Ordering::Acquire) {
-                        tot.filter(|&t| t >= dl && dl > 0)
-                            .and_then(|_| None) // keep measured HLS total unless exceeded
+                    let pass_tot = if ctx.control.has_authoritative_total() {
+                        None
                     } else {
                         tot
                     };
                     ctx.control.set_progress(dl, pass_tot, spd);
-                    if let Some(cur_t) = ctx.control.snapshot().total_bytes {
-                        if dl > cur_t {
-                            ctx.control.set_progress(dl, Some(dl), spd);
-                        }
-                    }
                 }
             }
         }
@@ -1772,7 +1862,7 @@ fn download_via_ytdlp(
             cleanup_staging_dir(&ctx.control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if ctx.control.is_paused() {
+        if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
         if status.is_some_and(|s| s.success()) && staged_mp4.is_file() {
@@ -1802,19 +1892,20 @@ fn download_via_ffmpeg(
 ) -> std::result::Result<DownloadArtifact, DownloadFailure> {
     let part_mp4 = ctx.control.part_dir.join(format!("{}.mp4.part", ctx.safe_stem));
     let mut last_err = String::from("ffmpeg download failed");
+    let mut allow_extension_picky = true;
 
     for attempt in 0..5u32 {
         if ctx.control.is_cancelled() {
             cleanup_staging_dir(&ctx.control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if ctx.control.is_paused() {
+        if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
             let _ = std::fs::remove_file(&part_mp4);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
             let backoff = Duration::from_secs(1u64 << (attempt - 1).min(3));
-            if !sleep_interruptible(ctx.control, backoff) {
+            if !sleep_interruptible(ctx.control, backoff) || ctx.control.is_stale_generation(ctx.gen_id) {
                 if ctx.control.is_cancelled() {
                     cleanup_staging_dir(&ctx.control.part_dir);
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
@@ -1831,6 +1922,7 @@ fn download_via_ffmpeg(
             ctx.candidate,
             &part_mp4,
             &ctx.settings.player_extra_flags,
+            allow_extension_picky,
         ));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1847,6 +1939,8 @@ fn download_via_ffmpeg(
         let duration_us_err = Arc::clone(&duration_us);
         let err_tail = Arc::new(Mutex::new(String::new()));
         let err_tail_c = Arc::clone(&err_tail);
+        let unsupported_ext_picky = Arc::new(AtomicBool::new(false));
+        let unsupported_ext_picky_c = Arc::clone(&unsupported_ext_picky);
         let err_handle = stderr.map(|err_pipe| {
             std::thread::spawn(move || {
                 let reader = BufReader::new(err_pipe);
@@ -1855,11 +1949,15 @@ fn download_via_ffmpeg(
                         duration_us_err.fetch_max(dur, Ordering::Relaxed);
                     }
                     let t = line.trim();
+                    if t.contains("extension_picky") && t.contains("Unrecognized option") {
+                        unsupported_ext_picky_c.store(true, Ordering::Release);
+                    }
                     if t.contains("Error")
                         || t.contains("HTTP error")
                         || t.contains("403 Forbidden")
                         || t.contains("404 Not Found")
                         || t.contains("Invalid")
+                        || t.contains("Unrecognized option")
                     {
                         if let Ok(mut g) = err_tail_c.lock() {
                             *g = t.to_string();
@@ -1878,7 +1976,8 @@ fn download_via_ffmpeg(
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if ctx.control.is_cancelled() || ctx.control.is_paused() {
+                if ctx.control.should_stop_for_generation(ctx.gen_id) {
+                    ctx.control.kill_active_child();
                     break;
                 }
                 let trimmed = line.trim();
@@ -1911,15 +2010,9 @@ fn download_via_ffmpeg(
                             prev_bytes = sz;
                             prev_t = Instant::now();
                             let dur = duration_us.load(Ordering::Relaxed);
-                            let measured = ctx.has_measured_total.load(Ordering::Acquire);
-                            let cur_tot = ctx.control.snapshot().total_bytes;
-                            let est_total = if measured {
-                                if cur_tot.is_some_and(|t| sz > t) {
-                                    Some(sz)
-                                } else {
-                                    None
-                                }
-                            } else if last_out_time_us >= 5_000_000 {
+                            let est_total = if ctx.control.has_authoritative_total() {
+                                None
+                            } else if last_out_time_us >= 12_000_000 {
                                 estimate_ffmpeg_total_bytes(sz, last_out_time_us, dur)
                             } else {
                                 None
@@ -1948,7 +2041,7 @@ fn download_via_ffmpeg(
             cleanup_staging_dir(&ctx.control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
-        if ctx.control.is_paused() {
+        if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
             let _ = std::fs::remove_file(&part_mp4);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
@@ -1958,6 +2051,11 @@ fn download_via_ffmpeg(
                 us => Some(us as f64 / 1_000_000.0),
             };
             return finish_staged_download_job(ctx, &part_mp4, dur_secs);
+        }
+
+        if allow_extension_picky && unsupported_ext_picky.load(Ordering::Acquire) {
+            allow_extension_picky = false;
+            continue;
         }
 
         let tail = err_tail.lock().map(|g| g.clone()).unwrap_or_default();
@@ -2014,6 +2112,7 @@ fn download_hls_segment_to_file<F>(
     candidate: &StreamCandidate,
     dest_path: &Path,
     control: &Arc<DownloadControl>,
+    gen_id: u64,
     live_bytes: &Arc<AtomicU64>,
     on_chunk: &F,
 ) -> std::result::Result<u64, SegmentDownloadError>
@@ -2023,18 +2122,18 @@ where
     let tmp_path = dest_path.with_extension("ts.part");
     let mut last_err = String::from("Segment HTTP failed");
 
-    for attempt in 0..4u32 {
+    for attempt in 0..6u32 {
         if control.is_cancelled() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Cancelled));
         }
-        if control.is_paused() {
+        if control.is_paused() || control.is_stale_generation(gen_id) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
-            let backoff = Duration::from_millis(400 * (1u64 << (attempt - 1).min(3)));
-            if !sleep_interruptible(control, backoff) {
+            let backoff = Duration::from_millis(500 * (1u64 << (attempt - 1).min(4)));
+            if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(SegmentDownloadError::Stopped(if control.is_cancelled() {
                     DownloadStopReason::Cancelled
@@ -2046,7 +2145,7 @@ where
 
         let resp = match apply_stream_headers(agent.get(url), candidate).call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410) => {
+            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410 | 451) => {
                 return Err(SegmentDownloadError::Fatal(format!("Segment HTTP {code}")));
             }
             Err(e) => {
@@ -2071,7 +2170,7 @@ where
         let mut seg_failed = false;
 
         loop {
-            if control.is_cancelled() || control.is_paused() {
+            if control.is_cancelled() || control.is_paused() || control.is_stale_generation(gen_id) {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp_path);
                 live_bytes.fetch_sub(written, Ordering::Relaxed);
@@ -2209,9 +2308,12 @@ fn download_via_hls_parallel(
 
     let mut v_paths = Vec::with_capacity(v_urls.len());
     let mut a_paths = Vec::with_capacity(a_urls.len());
-    let mut pending_jobs: Vec<(String, PathBuf)> = Vec::new();
+    let mut pending_jobs: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut already_bytes: u64 = 0;
-    let mut already_count: usize = 0;
+    let mut init_v_bytes: u64 = 0;
+    let mut init_v_count: usize = 0;
+    let mut init_a_bytes: u64 = 0;
+    let mut init_a_count: usize = 0;
 
     for (idx, url) in v_urls.into_iter().enumerate() {
         let path = segs_dir.join(format!("v_{idx:05}.ts"));
@@ -2219,9 +2321,10 @@ fn download_via_hls_parallel(
             && meta.len() > 0
         {
             already_bytes += meta.len();
-            already_count += 1;
+            init_v_bytes += meta.len();
+            init_v_count += 1;
         } else {
-            pending_jobs.push((url, path.clone()));
+            pending_jobs.push((url, path.clone(), true));
         }
         v_paths.push(path);
     }
@@ -2231,23 +2334,55 @@ fn download_via_hls_parallel(
             && meta.len() > 0
         {
             already_bytes += meta.len();
-            already_count += 1;
+            init_a_bytes += meta.len();
+            init_a_count += 1;
         } else {
-            pending_jobs.push((url, path.clone()));
+            pending_jobs.push((url, path.clone(), false));
         }
         a_paths.push(path);
     }
 
-    let total_segments = v_paths.len() + a_paths.len();
+    let total_v_segs = v_paths.len();
+    let total_a_segs = a_paths.len();
     let live_bytes = Arc::new(AtomicU64::new(already_bytes));
-    let done_segs = Arc::new(AtomicUsize::new(already_count));
+    let done_v_bytes = Arc::new(AtomicU64::new(init_v_bytes));
+    let done_v_segs = Arc::new(AtomicUsize::new(init_v_count));
+    let done_a_bytes = Arc::new(AtomicU64::new(init_a_bytes));
+    let done_a_segs = Arc::new(AtomicUsize::new(init_a_count));
     let speed_state = Arc::new(Mutex::new((Instant::now(), already_bytes, 0.0_f64)));
 
+    let compute_dynamic_hls_total = {
+        let done_v_bytes = Arc::clone(&done_v_bytes);
+        let done_v_segs = Arc::clone(&done_v_segs);
+        let done_a_bytes = Arc::clone(&done_a_bytes);
+        let done_a_segs = Arc::clone(&done_a_segs);
+        move |cur_bytes: u64| -> Option<u64> {
+            let dv = done_v_segs.load(Ordering::Relaxed);
+            if dv < total_v_segs.min(6).max(1) {
+                return None;
+            }
+            let vb = done_v_bytes.load(Ordering::Relaxed);
+            let v_est = ((vb as f64 / dv as f64) * total_v_segs as f64).round() as u64;
+            let a_est = if total_a_segs == 0 {
+                0
+            } else {
+                let da = done_a_segs.load(Ordering::Relaxed);
+                if da >= total_a_segs.min(4).max(1) {
+                    let ab = done_a_bytes.load(Ordering::Relaxed);
+                    ((ab as f64 / da as f64) * total_a_segs as f64).round() as u64
+                } else {
+                    0
+                }
+            };
+            Some(v_est.saturating_add(a_est).max(cur_bytes))
+        }
+    };
+
     if already_bytes > 0 {
-        let est = if already_count >= 4 {
-            Some(((already_bytes as f64 / already_count as f64) * total_segments as f64).round() as u64)
-        } else {
+        let est = if ctx.control.has_authoritative_total() {
             None
+        } else {
+            compute_dynamic_hls_total(already_bytes)
         };
         ctx.control.set_progress(already_bytes, est, 0.0);
     }
@@ -2255,8 +2390,7 @@ fn download_via_hls_parallel(
     let report_progress = Arc::new({
         let control = Arc::clone(ctx.control);
         let speed_state = Arc::clone(&speed_state);
-        let done_segs = Arc::clone(&done_segs);
-        let has_measured = Arc::clone(ctx.has_measured_total);
+        let compute_dyn = compute_dynamic_hls_total.clone();
         move |cur_bytes: u64, force: bool| {
             let Ok(mut st) = speed_state.try_lock() else {
                 return;
@@ -2278,19 +2412,10 @@ fn download_via_hls_parallel(
                 let spd = st.2;
                 drop(st);
 
-                let measured = has_measured.load(Ordering::Acquire);
-                let cur_tot = control.snapshot().total_bytes;
-                let done = done_segs.load(Ordering::Relaxed);
-                let tot_opt = if measured {
-                    cur_tot.filter(|&t| cur_bytes > t).map(|_| cur_bytes)
-                } else if done >= 4 {
-                    Some(
-                        ((cur_bytes as f64 / done as f64) * total_segments as f64)
-                            .round()
-                            .max(cur_bytes as f64) as u64,
-                    )
-                } else {
+                let tot_opt = if control.has_authoritative_total() {
                     None
+                } else {
+                    compute_dyn(cur_bytes)
                 };
                 control.set_progress(cur_bytes, tot_opt, spd);
             }
@@ -2303,6 +2428,7 @@ fn download_via_hls_parallel(
         let fatal_stop: Arc<Mutex<Option<SegmentDownloadError>>> = Arc::new(Mutex::new(None));
         let jobs = Arc::new(pending_jobs);
         let workers = PARALLEL_WORKERS.min(jobs.len());
+        let gen_id = ctx.gen_id;
 
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -2314,22 +2440,22 @@ fn download_via_hls_parallel(
             let cand = ctx.candidate.clone();
             let control = Arc::clone(ctx.control);
             let live_bytes = Arc::clone(&live_bytes);
-            let done_segs = Arc::clone(&done_segs);
+            let done_v_bytes = Arc::clone(&done_v_bytes);
+            let done_v_segs = Arc::clone(&done_v_segs);
+            let done_a_bytes = Arc::clone(&done_a_bytes);
+            let done_a_segs = Arc::clone(&done_a_segs);
             let report = Arc::clone(&report_progress);
 
             handles.push(std::thread::spawn(move || {
                 loop {
-                    if stop_flag.load(Ordering::Acquire)
-                        || control.is_cancelled()
-                        || control.is_paused()
-                    {
+                    if stop_flag.load(Ordering::Acquire) || control.should_stop_for_generation(gen_id) {
                         break;
                     }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     if idx >= jobs.len() {
                         break;
                     }
-                    let (ref url, ref path) = jobs[idx];
+                    let (ref url, ref path, is_video) = jobs[idx];
                     let chunk_cb = |bytes_now: u64| report(bytes_now, false);
                     match download_hls_segment_to_file(
                         &agent,
@@ -2337,11 +2463,18 @@ fn download_via_hls_parallel(
                         &cand,
                         path,
                         &control,
+                        gen_id,
                         &live_bytes,
                         &chunk_cb,
                     ) {
-                        Ok(_) => {
-                            done_segs.fetch_add(1, Ordering::Relaxed);
+                        Ok(seg_len) => {
+                            if is_video {
+                                done_v_bytes.fetch_add(seg_len, Ordering::Relaxed);
+                                done_v_segs.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                done_a_bytes.fetch_add(seg_len, Ordering::Relaxed);
+                                done_a_segs.fetch_add(1, Ordering::Relaxed);
+                            }
                             let now_b = live_bytes.load(Ordering::Relaxed);
                             report(now_b, false);
                         }
@@ -2382,7 +2515,7 @@ fn download_via_hls_parallel(
         cleanup_staging_dir(&ctx.control.part_dir);
         return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
     }
-    if ctx.control.is_paused() {
+    if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
         return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
     }
 
@@ -2486,6 +2619,7 @@ pub fn download_episode_with_progress(
         return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
     }
 
+    let gen_id = control.current_generation();
     let dl_dir = Path::new(&settings.download_dir);
     let (_, season_name) = resolve_anime_folder_and_season(anime);
     let target_dir = episode_download_dir(dl_dir, anime);
@@ -2497,7 +2631,6 @@ pub fn download_episode_with_progress(
     let safe_stem = format_episode_filename_stem(ep_no);
     let staged_sub = stage_subtitle_in(&control.part_dir, &safe_stem, candidate, resolved_sub);
     let mal_id = extract_mal_id(&anime.anime_id);
-    let has_measured_total = Arc::new(AtomicBool::new(false));
     let mut errors: Vec<String> = Vec::new();
 
     let job_ctx = DownloadJobContext {
@@ -2511,13 +2644,13 @@ pub fn download_episode_with_progress(
         mal_id,
         settings,
         control,
-        has_measured_total: &has_measured_total,
+        gen_id,
     };
 
     // 1. Direct MP4 stream: pure-Rust chunked HTTP download with exact byte Range pause/resume + stall watchdog
     if !candidate.is_hls && candidate.audio_url.is_empty() {
         let part_mp4 = control.part_dir.join(format!("{safe_stem}.mp4.part"));
-        match download_direct_mp4_resumable(candidate, &part_mp4, control) {
+        match download_direct_mp4_resumable(candidate, &part_mp4, control, gen_id) {
             Ok(()) => {
                 return finish_staged_download_job(&job_ctx, &part_mp4, None);
             }
@@ -2530,7 +2663,7 @@ pub fn download_episode_with_progress(
     }
 
     if candidate.is_hls {
-        spawn_hls_size_probe(candidate, control, &has_measured_total);
+        spawn_hls_size_probe(candidate, control, gen_id);
     }
 
     let ytdlp_bin = which_binary("yt-dlp");
@@ -3083,9 +3216,11 @@ mod tests {
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
         };
-        let args = build_ffmpeg_download_args(&cand, Path::new("/tmp/out.mp4.part"), "");
+        let args = build_ffmpeg_download_args(&cand, Path::new("/tmp/out.mp4.part"), "", true);
         assert!(!args.iter().any(|a| a == "-reconnect_at_eof"), "must not pass -reconnect_at_eof for HLS");
         assert!(args.windows(2).any(|w| w == ["-extension_picky", "0"]));
+        let args_compat = build_ffmpeg_download_args(&cand, Path::new("/tmp/out.mp4.part"), "", false);
+        assert!(!args_compat.iter().any(|a| a == "-extension_picky"));
         assert!(args.windows(2).any(|w| w == ["-reconnect", "1"]));
         assert!(args.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
 
@@ -3233,6 +3368,7 @@ mod tests {
             &cand,
             &p1,
             &control,
+            control.current_generation(),
             &live,
             &|_| {},
         );
@@ -3246,5 +3382,47 @@ mod tests {
 
         drop(srv);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hls_sampling_avoids_edge_segments_and_extrapolates_by_duration() {
+        let indices = select_hls_sample_indices(120);
+        assert_eq!(indices.len(), 5);
+        assert!(!indices.contains(&0), "must skip segment 0 intro");
+        assert!(!indices.contains(&119), "must skip trailing partial segment");
+
+        // 19 segments * 4s + 1 trailing segment * 0.5s = 76.5s total.
+        // Interior segments each 4_000_000 bytes for 4s (1 MB/s) -> total ~76.5 MB.
+        let est = extrapolate_hls_total_bytes(
+            0,
+            &[(4_000_000, 4.0), (4_000_000, 4.0), (4_000_000, 4.0)],
+            20,
+            76.5,
+        )
+        .unwrap();
+        assert_eq!(est, 76_500_000);
+    }
+
+    #[test]
+    fn download_control_generation_isolation_and_measured_total_win() {
+        let ctl = DownloadControl::new(PathBuf::from("/tmp/ani_ctl_test"));
+        let gen1 = ctl.begin_generation();
+        assert_eq!(gen1, 1);
+        assert!(!ctl.should_stop_for_generation(gen1));
+
+        // Rough heuristic populates total_bytes first
+        ctl.set_progress(12_000_000, Some(450_000_000), 1_000_000.0);
+        // Authoritative HLS probe arrives later and must replace the rough 450MB estimate
+        ctl.set_measured_total(185_000_000);
+        assert!(ctl.has_authoritative_total());
+        assert_eq!(ctl.snapshot().total_bytes, Some(185_000_000));
+
+        // Pausing then immediately resuming advances generation so old worker stops
+        ctl.request_pause();
+        assert!(ctl.should_stop_for_generation(gen1));
+        let gen2 = ctl.begin_generation();
+        assert_eq!(gen2, 2);
+        assert!(!ctl.should_stop_for_generation(gen2));
+        assert!(ctl.should_stop_for_generation(gen1));
     }
 }

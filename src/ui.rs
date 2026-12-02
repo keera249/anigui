@@ -48,9 +48,10 @@ use crate::posters::{
     load_or_fetch_poster_bytes, merge_metadata_into_anime,
 };
 use crate::subtitles::{
-    ArabicSubOption, apply_arabic_subtitle_option, clear_media_subtitle_cache,
-    list_media_arabic_subtitles, resolve_media_cached_or_native_subtitle_fast,
-    resolve_media_subtitle_with_candidates, shift_subtitle_file, translate_subtitle_file,
+    ArabicSubOption, ArabicSubOrigin, apply_arabic_subtitle_option, clear_media_subtitle_cache,
+    list_media_arabic_subtitles, load_saved_sub_delay_ms,
+    resolve_media_cached_or_native_subtitle_fast, resolve_media_subtitle_with_candidates,
+    save_sub_delay_ms, shift_subtitle_file, translate_subtitle_file,
 };
 use crate::theme;
 use crate::updater::{
@@ -1518,6 +1519,7 @@ impl AniGuiApp {
         };
         if let Ok(new_delay) = send_mpv_sub_delay_delta(&session.anime.anilist_id, delta_secs) {
             session.manual_sub_shift_ms = (new_delay * 1000.0).round() as i64;
+            save_sub_delay_ms(&session.anime.anilist_id, session.manual_sub_shift_ms);
             self.set_status(
                 format!("Adjusted live mpv subtitle delay to {new_delay:+.2}s"),
                 false,
@@ -1533,6 +1535,7 @@ impl AniGuiApp {
             match shift_subtitle_file(std::path::Path::new(&sub_path), delta_ms) {
                 Ok(()) => {
                     session.manual_sub_shift_ms += delta_ms;
+                    save_sub_delay_ms(&session.anime.anilist_id, session.manual_sub_shift_ms);
                     let total_secs = session.manual_sub_shift_ms as f64 / 1000.0;
                     self.set_status(
                         format!(
@@ -1557,6 +1560,7 @@ impl AniGuiApp {
         };
         if let Ok(new_delay) = send_mpv_sub_delay_reset(&session.anime.anilist_id) {
             session.manual_sub_shift_ms = (new_delay * 1000.0).round() as i64;
+            save_sub_delay_ms(&session.anime.anilist_id, session.manual_sub_shift_ms);
             self.set_status(
                 format!("Reset live mpv subtitle delay to {new_delay:+.2}s"),
                 false,
@@ -1573,6 +1577,7 @@ impl AniGuiApp {
                 match shift_subtitle_file(std::path::Path::new(&sub_path), revert_ms) {
                     Ok(()) => {
                         session.manual_sub_shift_ms = 0;
+                        save_sub_delay_ms(&session.anime.anilist_id, 0);
                         self.set_status(
                             "Reset manual subtitle file shift back to 0.00s (click Replay to apply)",
                             false,
@@ -1583,7 +1588,37 @@ impl AniGuiApp {
                 return;
             }
         }
+        save_sub_delay_ms(&session.anime.anilist_id, 0);
         self.set_status("Subtitle delay is already at 0.00s.", false);
+    }
+
+    pub fn force_auto_translate_active_subtitle(&mut self, ctx: egui::Context) {
+        let Some(ref session) = self.active_session else {
+            return;
+        };
+        let en_url = session
+            .candidates
+            .get(session.selected_index)
+            .and_then(|c| match &c.subtitle {
+                crate::models::RawSubtitleRef::AutoTranslateEnglish(u) => Some(u.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                session.candidates.iter().find_map(|c| match &c.subtitle {
+                    crate::models::RawSubtitleRef::AutoTranslateEnglish(u) => Some(u.clone()),
+                    _ => None,
+                })
+            });
+        let Some(url) = en_url else {
+            self.set_status("No English reference subtitle found on this stream.", true);
+            return;
+        };
+        let opt = ArabicSubOption {
+            provider: "Auto-Translate".to_string(),
+            label: "EN -> AR Auto".to_string(),
+            origin: ArabicSubOrigin::StreamAutoTranslateEnglish { url },
+        };
+        self.apply_active_subtitle_option(opt, ctx);
     }
 
     pub fn load_active_subtitle_options(&mut self, force: bool, ctx: egui::Context) {
@@ -2563,11 +2598,15 @@ impl AniGuiApp {
                     candidates: vec![cand],
                     selected_index: 0,
                     resolved_subtitle: resolved_sub,
-                    manual_sub_shift_ms: if self.settings.auto_sub_sync {
-                        0
-                    } else {
-                        (self.settings.default_sub_delay_secs * 1000.0).round() as i64
-                    },
+                    manual_sub_shift_ms: load_saved_sub_delay_ms(&anime.anilist_id).unwrap_or_else(
+                        || {
+                            if self.settings.auto_sub_sync {
+                                0
+                            } else {
+                                (self.settings.default_sub_delay_secs * 1000.0).round() as i64
+                            }
+                        },
+                    ),
                 });
                 let is_saved_movie = saved.anilist_id.starts_with("mv_")
                     || saved.season_name.eq_ignore_ascii_case("Movies")
@@ -3185,11 +3224,17 @@ impl AniGuiApp {
         self.sub_picker_options.clear();
         self.sub_picker_key = None;
         self.sub_picker_loading = false;
-        let manual_shift = if self.settings.auto_sub_sync {
-            0
-        } else {
-            (self.settings.default_sub_delay_secs * 1000.0).round() as i64
-        };
+        let saved_shift = self
+            .active_session
+            .as_ref()
+            .and_then(|s| load_saved_sub_delay_ms(&s.anime.anilist_id));
+        let manual_shift = saved_shift.unwrap_or_else(|| {
+            if self.settings.auto_sub_sync {
+                0
+            } else {
+                (self.settings.default_sub_delay_secs * 1000.0).round() as i64
+            }
+        });
         let (anime, ep_no, episodes, cand, resolved_sub) = {
             let Some(ref mut session) = self.active_session else {
                 return;
@@ -6056,11 +6101,13 @@ fn prepare_and_launch_single(
             candidates,
             selected_index,
             resolved_subtitle,
-            manual_sub_shift_ms: if settings.auto_sub_sync {
-                0
-            } else {
-                (settings.default_sub_delay_secs * 1000.0).round() as i64
-            },
+            manual_sub_shift_ms: load_saved_sub_delay_ms(&anime.anilist_id).unwrap_or_else(|| {
+                if settings.auto_sub_sync {
+                    0
+                } else {
+                    (settings.default_sub_delay_secs * 1000.0).round() as i64
+                }
+            }),
         },
         debug_only,
     ))

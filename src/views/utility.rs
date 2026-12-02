@@ -412,6 +412,8 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             for (lbl, delta) in [
                                 (t(lang, "settings.sub_offset_earlier_1"), -1.0_f64),
                                 ("-0.25s".to_string(), -0.25),
+                                ("-0.10s".to_string(), -0.10),
+                                ("+0.10s".to_string(), 0.10),
                                 ("+0.25s".to_string(), 0.25),
                                 (t(lang, "settings.sub_offset_later_1"), 1.0),
                             ] {
@@ -421,6 +423,16 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             }
                             if ui.add(theme::secondary_button(t(lang, "np.auto_zero"))).clicked() {
                                 app.reset_active_subtitle_delay();
+                            }
+                            let has_en_track = session.candidates.iter().any(|c| {
+                                matches!(c.subtitle, RawSubtitleRef::AutoTranslateEnglish(_))
+                            });
+                            if has_en_track
+                                && ui
+                                    .add(theme::secondary_button(t(lang, "np.use_auto_en_ar")))
+                                    .clicked()
+                            {
+                                app.force_auto_translate_active_subtitle(ctx.clone());
                             }
                         });
                     };

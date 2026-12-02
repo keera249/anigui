@@ -298,6 +298,8 @@ fun SubtitleSettingsBody(
             listOf(
                 "-1.0s" to -1000L,
                 "-0.25s" to -250L,
+                "-0.1s" to -100L,
+                "+0.1s" to 100L,
                 "+0.25s" to 250L,
                 "+1.0s" to 1000L
             ).forEach { (label, delta) ->
@@ -311,12 +313,12 @@ fun SubtitleSettingsBody(
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Text(label, color = AniColors.TextPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
             Box(
                 modifier = Modifier
-                    .weight(1f)
+                    .weight(0.9f)
                     .clip(RoundedCornerShape(6.dp))
                     .background(AniColors.AccentSubtle)
                     .border(1.dp, AniColors.Accent, RoundedCornerShape(6.dp))
@@ -324,7 +326,7 @@ fun SubtitleSettingsBody(
                     .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("0s", color = AniColors.AccentHover, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                Text("0s", color = AniColors.AccentHover, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

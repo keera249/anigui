@@ -404,7 +404,9 @@ pub fn launch_playback(
     let resume_dir_opt = format!("--script-opts-append=ani_resume_dir={}", rdir.display());
     let managed_mpv_dir = ensure_managed_mpv_config().ok();
 
-    let sub_delay_secs = if settings.auto_sub_sync {
+    let sub_delay_secs = if let Some(saved_ms) = crate::subtitles::load_saved_sub_delay_ms(&anime.anilist_id) {
+        saved_ms as f32 / 1000.0
+    } else if settings.auto_sub_sync {
         0.0
     } else {
         settings.default_sub_delay_secs

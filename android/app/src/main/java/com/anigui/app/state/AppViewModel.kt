@@ -1558,7 +1558,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 skipSegments = skipSegs,
                 isOffline = true,
                 initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
-                subDelayMs = if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
+                subDelayMs = store.loadSavedSubDelayMs(anime.anilistId)
+                    ?: if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
             )
             _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
         }
@@ -1667,7 +1668,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     skipSegments = initialSkips,
                     isOffline = false,
                     initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
-                    subDelayMs = if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
+                    subDelayMs = store.loadSavedSubDelayMs(resolved.anilistId)
+                        ?: if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
                 )
                 _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
 
@@ -1842,15 +1844,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun adjustSubDelay(deltaMs: Long) {
         _ui.update { cur ->
             val s = cur.activeSession ?: return@update cur
-            cur.copy(activeSession = s.copy(subDelayMs = (s.subDelayMs + deltaMs).coerceIn(-180_000L, 180_000L)))
+            val updated = (s.subDelayMs + deltaMs).coerceIn(-180_000L, 180_000L)
+            store.saveSubDelayMs(s.anime.anilistId, updated)
+            cur.copy(activeSession = s.copy(subDelayMs = updated))
         }
     }
 
     fun resetSubDelay() {
         _ui.update { cur ->
             val s = cur.activeSession ?: return@update cur
+            store.saveSubDelayMs(s.anime.anilistId, 0L)
             cur.copy(activeSession = s.copy(subDelayMs = 0L))
         }
+    }
+
+    fun forceAutoTranslateEnglish() {
+        val s = _ui.value.activeSession ?: return
+        val enUrl = (s.activeCandidate?.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url
+            ?: s.candidates.firstNotNullOfOrNull { (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url }
+        if (enUrl.isNullOrBlank()) {
+            showError("No English reference subtitle found on this stream")
+            return
+        }
+        applySubtitleOption(
+            ArabicSubOption(
+                provider = "Auto-Translate",
+                label = "EN → AR Auto",
+                origin = ArabicSubOrigin.StreamAutoTranslateEnglish(enUrl)
+            )
+        )
     }
 
     fun toggleCaptions() {

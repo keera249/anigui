@@ -645,7 +645,8 @@ fun AniGuiRoot(
                                     onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) },
                                     onLoadSubOptions = { force -> vm.loadSubtitleOptions(force) },
                                     onApplySubOption = { opt -> vm.applySubtitleOption(opt) },
-                                    onRefetchSub = { vm.clearAndRefetchSubtitle() }
+                                    onRefetchSub = { vm.clearAndRefetchSubtitle() },
+                                    onForceAutoTranslate = { vm.forceAutoTranslateEnglish() }
                                 )
                             } else {
                                 vm.navigate(NavTab.Home)

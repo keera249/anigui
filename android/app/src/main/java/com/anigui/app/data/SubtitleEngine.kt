@@ -353,6 +353,32 @@ object SubtitleEngine {
     private fun parseEpNum(epNo: String): Int? =
         CinemaClient.parseSeasonEpisodeToken(epNo)?.second ?: epNo.substringBefore('.').toIntOrNull()
 
+    private fun streamingReleaseScore(rel: String): Int {
+        val lower = rel.lowercase()
+        if (lower.isBlank()) return 0
+        if (
+            "cam" in lower || "hdcam" in lower || "hdts" in lower ||
+            "telesync" in lower || "workprint" in lower ||
+            Regex("""(?i)\b(?:ts|scr|screener)\b""").containsMatchIn(lower)
+        ) {
+            return -6
+        }
+        if (
+            "web-dl" in lower || "webdl" in lower || "webrip" in lower ||
+            "web.dl" in lower || "nf." in lower || ".nf." in lower ||
+            "netflix" in lower || "amzn" in lower || "amazon" in lower ||
+            "dsnp" in lower || "atvp" in lower || "hmax" in lower ||
+            "pcok" in lower || "hulu" in lower || "subsplease" in lower ||
+            "erai-raws" in lower || Regex("""(?i)\bweb\b""").containsMatchIn(lower)
+        ) {
+            return 3
+        }
+        if ("hdtv" in lower || "pdtv" in lower || "dvdrip" in lower || "tvrip" in lower) {
+            return -2
+        }
+        return 0
+    }
+
     // --- SubDL ---
     private fun querySubdlRanked(
         title: String,
@@ -394,6 +420,9 @@ object SubtitleEngine {
                 compareByDescending<JSONObject> { subdlTitleScore(it, title) }
                     .thenByDescending { subdlSeasonRank(it, season) }
                     .thenByDescending { subdlExactEp(it, epNum) }
+                    .thenByDescending {
+                        streamingReleaseScore(it.optCleanString("release_name").ifBlank { it.optCleanString("name") })
+                    }
             )
             .mapNotNull { e ->
                 val rawUrl = e.optCleanString("url")
@@ -563,6 +592,7 @@ object SubtitleEngine {
                 compareByDescending<JSONObject> { if (season != null && filenameMatchesSeason(entryRel(it), season)) 1 else 0 }
                     .thenByDescending { if (epNum != null && filenameExplicitEpisodeMatch(entryRel(it), epNum)) 1 else 0 }
                     .thenByDescending { if (epNum != null && filenameMatchesEpisode(entryRel(it), epNum)) 1 else 0 }
+                    .thenByDescending { streamingReleaseScore(entryRel(it)) }
             )
 
             val mapped = ranked.mapNotNull { s ->
@@ -1260,6 +1290,7 @@ object SubtitleEngine {
     private sealed class SyncPlan {
         data class Affine(val scale: Double, val offsetMs: Double) : SyncPlan()
         data class Split(val splitMs: Long, val earlyOffsetMs: Double, val lateOffsetMs: Double) : SyncPlan()
+        data class Piecewise(val segments: List<Pair<Long, Long>>) : SyncPlan()
     }
 
     private fun maybeAutoSyncExternal(
@@ -1311,10 +1342,10 @@ object SubtitleEngine {
 
         for ((s, e) in ref) {
             val sb = (s / BIN_MS).toInt()
-            for (d in -5..5) {
+            for (d in -3..3) {
                 val idx = sb + d
                 if (idx in 0 until numBins) {
-                    val w = max(0f, 3.0f - abs(d) * 0.5f)
+                    val w = max(0f, 4.0f - abs(d) * 1.0f)
                     if (w > onset[idx]) onset[idx] = w
                 }
             }
@@ -1371,9 +1402,31 @@ object SubtitleEngine {
         val (constOff, constScore) = findBestOffset(ext, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
         var bestPlan: SyncPlan = SyncPlan.Affine(1.0, constOff.toDouble())
         var bestScore = constScore
+        var maxOffsetAbs = abs(constOff)
         var note = "Auto-sync %+.2fs".format(java.util.Locale.US, constOff / 1000.0)
 
-        // Intro-gap split model
+        // 1. Standard cinema/TV FPS ratios (e.g., 25fps PAL <-> 23.976fps NTSC) on longer spans
+        val spanMs = ext.last().second - ext.first().first
+        if (ext.size >= 20 && spanMs >= 600_000L) {
+            val ratios = doubleArrayOf(
+                25.0 / 23.976, 23.976 / 25.0,
+                24.0 / 23.976, 23.976 / 24.0,
+                25.0 / 24.0, 24.0 / 25.0
+            )
+            for (scale in ratios) {
+                val scaled = ext.map { (s, e) -> (s * scale).roundToLong() to (e * scale).roundToLong() }
+                val (off, sc) = findBestOffset(scaled, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                if (sc > bestScore * 1.05) {
+                    bestScore = sc
+                    bestPlan = SyncPlan.Affine(scale, off.toDouble())
+                    val driftSpan = abs((scale - 1.0) * ext.last().second).roundToLong()
+                    maxOffsetAbs = max(maxOffsetAbs, max(abs(off), driftSpan))
+                    note = "Auto-sync FPS (×%.4f, %+.2fs)".format(java.util.Locale.US, scale, off / 1000.0)
+                }
+            }
+        }
+
+        // 2. Intro-gap split model
         if (ext.size >= 16) {
             var bestGapIdx = -1
             var bestGapMs = 0L
@@ -1389,15 +1442,16 @@ object SubtitleEngine {
                 val late = ext.subList(bestGapIdx, ext.size)
                 val (dEarly, sEarly) = findBestOffset(early, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
                 val (dLate, sLate) = findBestOffset(late, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                if (abs(dLate - dEarly) >= 600L && (sEarly + sLate) > bestScore * 1.05) {
+                if (abs(dLate - dEarly) >= 600L && (sEarly + sLate) > bestScore * 1.04) {
                     bestScore = sEarly + sLate
                     bestPlan = SyncPlan.Split(ext[bestGapIdx].first, dEarly.toDouble(), dLate.toDouble())
+                    maxOffsetAbs = max(maxOffsetAbs, max(abs(dEarly), abs(dLate)))
                     note = "Auto-sync split (%+.2fs / %+.2fs)".format(java.util.Locale.US, dEarly / 1000.0, dLate / 1000.0)
                 }
             }
         }
 
-        // Linear FPS drift model
+        // 3. Linear FPS drift model
         if (ext.size >= 20) {
             val mid = ext.size / 2
             val firstHalf = ext.subList(0, mid)
@@ -1406,7 +1460,7 @@ object SubtitleEngine {
             val t2 = secondHalf[secondHalf.size / 2].first.toDouble()
             if (t2 - t1 >= 120_000.0) {
                 val (d1, _) = findBestOffset(firstHalf, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                val (d2, _) = findBestOffset(secondHalf, d1 - 25_000L, d1 + 25_000L)
+                val (d2, _) = findBestOffset(secondHalf, (d1 - 35_000L).coerceAtLeast(-SEARCH_RANGE_MS), (d1 + 35_000L).coerceAtMost(SEARCH_RANGE_MS))
                 if (abs(d2 - d1) >= 600L) {
                     val scale = (1.0 + (d2 - d1) / (t2 - t1)).coerceIn(0.94, 1.06)
                     val offset = d1 - (scale - 1.0) * t1
@@ -1414,8 +1468,63 @@ object SubtitleEngine {
                     if (sc > bestScore * 1.05) {
                         bestScore = sc
                         bestPlan = SyncPlan.Affine(scale, offset)
+                        val driftSpan = abs((scale - 1.0) * ext.last().second).roundToLong()
+                        maxOffsetAbs = max(maxOffsetAbs, max(abs(offset.roundToLong()), driftSpan))
                         note = "Auto-sync drift (×%.4f, %+.2fs)".format(java.util.Locale.US, scale, offset / 1000.0)
                     }
+                }
+            }
+        }
+
+        // 4. Piecewise multi-segment sync for multi-commercial / multi-cut episodes & movies
+        if (ext.size >= 24) {
+            val cuts = mutableListOf(0)
+            var lastCut = 0
+            for (i in 1 until ext.size) {
+                val cuesSince = i - lastCut
+                val spanSince = ext[i].first - ext[lastCut].first
+                val gap = ext[i].first - ext[i - 1].second
+                if (ext.size - i < 10) break
+                if ((gap >= 12_000L && cuesSince >= 8) || (spanSince >= 210_000L && cuesSince >= 12)) {
+                    cuts.add(i)
+                    lastCut = i
+                    if (cuts.size >= 12) break
+                }
+            }
+            if (cuts.size >= 3) {
+                val segs = mutableListOf<Pair<Long, Long>>()
+                var pwScore = 0.0
+                var anchor = constOff
+                for (ci in cuts.indices) {
+                    val start = cuts[ci]
+                    val end = if (ci + 1 < cuts.size) cuts[ci + 1] else ext.size
+                    val boundaryMs = if (ci == 0) 0L else {
+                        val prevEnd = ext[start - 1].second
+                        val nextStart = ext[start].first
+                        prevEnd + (nextStart - prevEnd) / 2L
+                    }
+                    val slice = ext.subList(start, end)
+                    val lo = (anchor - 35_000L).coerceAtLeast(-SEARCH_RANGE_MS)
+                    val hi = (anchor + 35_000L).coerceAtMost(SEARCH_RANGE_MS)
+                    var (segOff, segSc) = findBestOffset(slice, lo, hi)
+                    if (segSc < slice.size * 0.45) {
+                        val (fullOff, fullSc) = findBestOffset(slice, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                        if (fullSc > segSc * 1.15) {
+                            segOff = fullOff
+                            segSc = fullSc
+                        }
+                    }
+                    pwScore += segSc
+                    anchor = segOff
+                    segs.add(boundaryMs to segOff)
+                }
+                val minSegOff = segs.minOf { it.second }
+                val maxSegOff = segs.maxOf { it.second }
+                if (maxSegOff - minSegOff >= 500L && pwScore > bestScore * 1.04) {
+                    bestScore = pwScore
+                    bestPlan = SyncPlan.Piecewise(segs)
+                    maxOffsetAbs = max(maxOffsetAbs, segs.maxOf { abs(it.second) })
+                    note = "Auto-sync (${segs.size} segments, %+.2fs)".format(java.util.Locale.US, segs.first().second / 1000.0)
                 }
             }
         }
@@ -1424,14 +1533,23 @@ object SubtitleEngine {
         val significant = when (val p = bestPlan) {
             is SyncPlan.Affine -> abs(p.offsetMs) >= 250.0 || abs(p.scale - 1.0) * 1_200_000.0 >= 400.0
             is SyncPlan.Split -> abs(p.earlyOffsetMs) >= 250.0 || abs(p.lateOffsetMs) >= 250.0
+            is SyncPlan.Piecewise -> p.segments.any { abs(it.second) >= 250L }
         }
-        if (!significant || bestScore < minAccept || bestScore < zeroScore * 1.12) return null
+        val improveRatio = if (maxOffsetAbs >= 300L) 1.04 else 1.08
+        if (!significant || bestScore < minAccept || bestScore < zeroScore * improveRatio) return null
         return bestPlan to note
     }
 
     private fun mapMs(ms: Long, plan: SyncPlan): Long = when (plan) {
         is SyncPlan.Affine -> (ms * plan.scale + plan.offsetMs).roundToLong().coerceAtLeast(0L)
         is SyncPlan.Split -> (ms + if (ms < plan.splitMs) plan.earlyOffsetMs else plan.lateOffsetMs).roundToLong().coerceAtLeast(0L)
+        is SyncPlan.Piecewise -> {
+            var picked = plan.segments.firstOrNull()?.second ?: 0L
+            for ((bMs, off) in plan.segments) {
+                if (ms >= bMs) picked = off else break
+            }
+            (ms + picked).coerceAtLeast(0L)
+        }
     }
 
     private fun formatSrtVttMs(ms: Long, comma: Boolean): String {

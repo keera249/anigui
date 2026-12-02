@@ -171,7 +171,8 @@ fun NowPlayingScreen(
     onDownloadCurrent: () -> Unit,
     onLoadSubOptions: (Boolean) -> Unit,
     onApplySubOption: (ArabicSubOption) -> Unit,
-    onRefetchSub: () -> Unit
+    onRefetchSub: () -> Unit,
+    onForceAutoTranslate: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -1481,13 +1482,21 @@ fun NowPlayingScreen(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     SmallSyncBtn("-1.0s", Modifier.weight(1f)) { onAdjustSubDelay(-1000L) }
                     SmallSyncBtn("-0.25s", Modifier.weight(1f)) { onAdjustSubDelay(-250L) }
+                    SmallSyncBtn("-0.1s", Modifier.weight(1f)) { onAdjustSubDelay(-100L) }
+                    SmallSyncBtn("+0.1s", Modifier.weight(1f)) { onAdjustSubDelay(100L) }
                     SmallSyncBtn("+0.25s", Modifier.weight(1f)) { onAdjustSubDelay(250L) }
                     SmallSyncBtn("+1.0s", Modifier.weight(1f)) { onAdjustSubDelay(1000L) }
-                    SmallSyncBtn("0s", Modifier.weight(1f), highlight = true) { onResetSubDelay() }
+                    SmallSyncBtn("0s", Modifier.weight(0.9f), highlight = true) { onResetSubDelay() }
+                }
+                val hasEnTrack = !session.isOffline && session.candidates.any { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }
+                if (hasEnTrack) {
+                    ActionChip(s.useAutoEnAr, Icons.Default.Subtitles, modifier = Modifier.fillMaxWidth()) {
+                        onForceAutoTranslate()
+                    }
                 }
             }
 

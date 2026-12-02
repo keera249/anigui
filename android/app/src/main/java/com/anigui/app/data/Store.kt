@@ -160,6 +160,37 @@ class Store(private val context: Context) {
         writeAtomic(syncConfigFile, obj.toString(2))
     }
 
+    // --- Per-Title Saved Subtitle Delay ---
+    private val subDelaysFile: File
+        get() = File(rootDir, "sub-delays.json")
+
+    fun loadSavedSubDelayMs(mediaId: String): Long? {
+        val key = mediaId.trim()
+        if (key.isEmpty() || !subDelaysFile.exists()) return null
+        return runCatching {
+            val obj = JSONObject(subDelaysFile.readText(Charsets.UTF_8))
+            if (!obj.has(key) || obj.isNull(key)) null else obj.optLong(key, 0L).takeIf { it != 0L }
+        }.getOrNull()
+    }
+
+    fun saveSubDelayMs(mediaId: String, delayMs: Long) {
+        val key = mediaId.trim()
+        if (key.isEmpty()) return
+        runCatching {
+            val obj = if (subDelaysFile.exists()) {
+                runCatching { JSONObject(subDelaysFile.readText(Charsets.UTF_8)) }.getOrDefault(JSONObject())
+            } else {
+                JSONObject()
+            }
+            if (delayMs == 0L) {
+                obj.remove(key)
+            } else {
+                obj.put(key, delayMs)
+            }
+            writeAtomic(subDelaysFile, obj.toString(2))
+        }
+    }
+
     // --- Encrypted Persistent Local Session (AES-256-GCM) ---
     private fun sessionSecretKey(): SecretKeySpec {
         val material = "ani-gui-android-session-v1:${context.packageName}:${context.filesDir.absolutePath}"

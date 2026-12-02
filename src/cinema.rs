@@ -440,7 +440,8 @@ fn parse_m3u8_subtitle_ref(playlist: &str, playlist_url: &str) -> RawSubtitleRef
     let re_name = RE_NAME.get_or_init(|| Regex::new(r#"NAME="([^"]*)""#).unwrap());
 
     let mut ar_uri: Option<String> = None;
-    let mut en_uri: Option<String> = None;
+    let mut en_clean_uri: Option<String> = None;
+    let mut en_cc_uri: Option<String> = None;
 
     for raw_line in playlist.lines() {
         let line = raw_line.trim();
@@ -474,14 +475,25 @@ fn parse_m3u8_subtitle_ref(playlist: &str, playlist_url: &str) -> RawSubtitleRef
             && ar_uri.is_none()
         {
             ar_uri = Some(abs);
-        } else if (lang == "en" || lang == "eng" || name.contains("english")) && en_uri.is_none() {
-            en_uri = Some(abs);
+        } else if lang == "en" || lang == "eng" || name.contains("english") {
+            let is_cc = name.contains("[cc]")
+                || name.contains("(cc)")
+                || name.contains("sdh")
+                || name.contains("closed caption")
+                || name.contains("hearing impaired");
+            if is_cc {
+                if en_cc_uri.is_none() {
+                    en_cc_uri = Some(abs);
+                }
+            } else if en_clean_uri.is_none() {
+                en_clean_uri = Some(abs);
+            }
         }
     }
 
     if let Some(u) = ar_uri {
         RawSubtitleRef::NativeArabic(u)
-    } else if let Some(u) = en_uri {
+    } else if let Some(u) = en_clean_uri.or(en_cc_uri) {
         RawSubtitleRef::AutoTranslateEnglish(u)
     } else {
         RawSubtitleRef::None
@@ -667,7 +679,8 @@ fn fetch_vidsrc_buzz_streams(
                 return RawSubtitleRef::None;
             };
             let mut ar_url = None;
-            let mut en_url = None;
+            let mut en_clean_url = None;
+            let mut en_cc_url = None;
             for entry in arr {
                 let label = entry.get("label").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
                 let lang = entry.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
@@ -685,15 +698,24 @@ fn fetch_vidsrc_buzz_streams(
                     && ar_url.is_none()
                 {
                     ar_url = Some(resolved);
-                } else if (lang == "en" || lang == "english" || label.contains("english") || cc == "us" || cc == "gb")
-                    && en_url.is_none()
-                {
-                    en_url = Some(resolved);
+                } else if lang == "en" || lang == "english" || label.contains("english") || cc == "us" || cc == "gb" {
+                    let is_cc = label.contains("[cc]")
+                        || label.contains("(cc)")
+                        || label.contains("sdh")
+                        || label.contains("hearing impaired")
+                        || label.contains("closed caption");
+                    if is_cc {
+                        if en_cc_url.is_none() {
+                            en_cc_url = Some(resolved);
+                        }
+                    } else if en_clean_url.is_none() {
+                        en_clean_url = Some(resolved);
+                    }
                 }
             }
             if let Some(u) = ar_url {
                 RawSubtitleRef::NativeArabic(u)
-            } else if let Some(u) = en_url {
+            } else if let Some(u) = en_clean_url.or(en_cc_url) {
                 RawSubtitleRef::AutoTranslateEnglish(u)
             } else {
                 RawSubtitleRef::None

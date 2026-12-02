@@ -37,9 +37,9 @@ use crate::models::{
 };
 use crate::player::{
     DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
-    build_local_playback_candidate_and_sub, download_episode_with_progress,
-    effective_offline_player, estimate_candidate_total_bytes, is_mpv_ipc_alive, launch_playback,
-    send_mpv_sub_delay_delta, send_mpv_sub_delay_reset,
+    attach_mpv_subtitle_ex, build_local_playback_candidate_and_sub,
+    download_episode_with_progress, effective_offline_player, estimate_candidate_total_bytes,
+    is_mpv_ipc_alive, launch_playback, send_mpv_sub_delay_delta, send_mpv_sub_delay_reset,
 };
 use crate::posters::{
     AniListMetadata, PosterCache, decode_poster_color_image, draw_poster_2_3,
@@ -1668,8 +1668,9 @@ impl AniGuiApp {
             let res = apply_arabic_subtitle_option(&anime, &ep, &opt, idx, &cands, &settings)
                 .map_err(|e| e.to_string());
             if let Ok(ref sub) = res {
+                save_sub_delay_ms(&anime.anilist_id, 0);
                 if let Some(sub_arg) = sub.as_player_arg() {
-                    let _ = attach_mpv_subtitle(&anime.anilist_id, &sub_arg);
+                    let _ = attach_mpv_subtitle_ex(&anime.anilist_id, &sub_arg, true);
                 }
             }
             let _ = tx.send(WorkerEvent::SubtitleSwitched {
@@ -1699,8 +1700,9 @@ impl AniGuiApp {
             clear_media_subtitle_cache(&anime, &ep);
             let sub =
                 resolve_media_subtitle_with_candidates(&anime, &ep, mode, idx, &cands, &settings);
+            save_sub_delay_ms(&anime.anilist_id, 0);
             if let Some(sub_arg) = sub.as_player_arg() {
-                let _ = attach_mpv_subtitle(&anime.anilist_id, &sub_arg);
+                let _ = attach_mpv_subtitle_ex(&anime.anilist_id, &sub_arg, true);
             }
             let _ = tx.send(WorkerEvent::SubtitleSwitched {
                 anime_id: anime.anime_id,
@@ -3740,6 +3742,8 @@ impl AniGuiApp {
                                 if session.anime.anime_id == anime_id && session.episode == episode
                                 {
                                     session.resolved_subtitle = subtitle;
+                                    session.manual_sub_shift_ms = 0;
+                                    save_sub_delay_ms(&session.anime.anilist_id, 0);
                                 }
                             }
                             self.set_status(format!("Subtitle updated: {summary}"), false);

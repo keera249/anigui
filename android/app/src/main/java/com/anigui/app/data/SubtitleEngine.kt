@@ -41,17 +41,36 @@ object SubtitleEngine {
         return if (v.equals("null", ignoreCase = true)) "" else v
     }
 
-    private fun findReferenceSyncUrl(
+    private fun findReferenceSyncSource(
         candidate: StreamCandidate,
         allCandidates: List<StreamCandidate>
-    ): String? {
+    ): Triple<String, String, String>? {
         val selfNative = (candidate.subtitle as? RawSubtitleRef.NativeArabic)?.url
-        (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url?.let { return it }
-        allCandidates.firstNotNullOfOrNull { (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url }
-            ?.let { return it }
-        allCandidates.firstNotNullOfOrNull {
-            (it.subtitle as? RawSubtitleRef.NativeArabic)?.url?.takeIf { u -> u != selfNative }
-        }?.let { return it }
+        (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url?.let {
+            return Triple(it, candidate.referer, candidate.origin)
+        }
+        allCandidates.firstOrNull { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }?.let { c ->
+            return Triple((c.subtitle as RawSubtitleRef.AutoTranslateEnglish).url, c.referer, c.origin)
+        }
+        allCandidates.firstOrNull {
+            val u = (it.subtitle as? RawSubtitleRef.NativeArabic)?.url
+            u != null && u != selfNative
+        }?.let { c ->
+            return Triple((c.subtitle as RawSubtitleRef.NativeArabic).url, c.referer, c.origin)
+        }
+        return null
+    }
+
+    private fun findEnglishSubSource(
+        candidate: StreamCandidate,
+        allCandidates: List<StreamCandidate>
+    ): Triple<String, String, String>? {
+        (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url?.let {
+            return Triple(it, candidate.referer, candidate.origin)
+        }
+        allCandidates.firstOrNull { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }?.let { c ->
+            return Triple((c.subtitle as RawSubtitleRef.AutoTranslateEnglish).url, c.referer, c.origin)
+        }
         return null
     }
 
@@ -107,7 +126,8 @@ object SubtitleEngine {
         settings: AppSettings,
         mediaKind: MediaKind = MediaKind.Anime
     ): Pair<ResolvedSubtitle, Boolean> {
-        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
+        val refSyncSource = findReferenceSyncSource(candidate, allCandidates)
+        val refSyncUrl = refSyncSource?.first
         if (mode == WatchMode.Dub) {
             return when (val s = candidate.subtitle) {
                 is RawSubtitleRef.NativeArabic -> {
@@ -130,13 +150,16 @@ object SubtitleEngine {
                     val note = File("${synced.absolutePath}.syncmeta").takeIf { it.exists() }?.readText()?.trim().orEmpty()
                     return ResolvedSubtitle.LocalExternalArabic(synced.absolutePath, "Stream AR", note) to false
                 }
-                return ResolvedSubtitle.LocalExternalArabic(cached.absolutePath, "Stream AR") to (refSyncUrl != null)
+                if (refSyncSource != null) {
+                    return ResolvedSubtitle.None to true
+                }
+                return ResolvedSubtitle.LocalExternalArabic(cached.absolutePath, "Stream AR") to false
             }
             return ResolvedSubtitle.None to true
         }
         val (_, _, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
         for (ext in listOf("ass", "srt", "vtt")) {
-            val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+            val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
             if (f.exists() && f.length() > 20L) {
                 if (!settings.autoSubSync) {
                     val note = "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs)
@@ -147,7 +170,10 @@ object SubtitleEngine {
                     val note = File("${synced.absolutePath}.syncmeta").takeIf { it.exists() }?.readText()?.trim().orEmpty()
                     return ResolvedSubtitle.LocalExternalArabic(synced.absolutePath, "Cached", note) to false
                 }
-                return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached") to (refSyncUrl != null)
+                if (refSyncSource != null) {
+                    return ResolvedSubtitle.None to true
+                }
+                return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached") to false
             }
         }
         if (candidate.subtitle is RawSubtitleRef.AutoTranslateEnglish) {
@@ -162,6 +188,113 @@ object SubtitleEngine {
         return ResolvedSubtitle.None to true
     }
 
+    private fun applyAndCacheSyncWithAssessment(
+        store: Store,
+        rawFile: File,
+        ext: String,
+        extText: String,
+        refUrl: String,
+        assessment: SyncAssessment
+    ): Pair<String, String> {
+        val refHash = sha256Hex(refUrl).take(12)
+        val outFile = File(store.subsCacheDir, "${rawFile.nameWithoutExtension}_sync3_$refHash.$ext")
+        val metaFile = File("${outFile.absolutePath}.syncmeta")
+        if (assessment.plan != null) {
+            val shifted = applySyncPlanToSubtitle(extText, ext, assessment.plan)
+            store.writeAtomic(outFile, shifted)
+            store.writeAtomic(metaFile, assessment.note)
+            return outFile.absolutePath to assessment.note
+        }
+        if (assessment.verifiedMatch) {
+            val okNote = "Synced (0.00s)"
+            store.writeAtomic(outFile, extText)
+            store.writeAtomic(metaFile, okNote)
+            return outFile.absolutePath to okNote
+        }
+        return rawFile.absolutePath to ""
+    }
+
+    private data class VerifiedSubFetchResult(
+        val path: String,
+        val provider: String,
+        val syncNote: String,
+        val verifiedMatch: Boolean
+    )
+
+    private fun fetchVerifiedExternalSubAr(
+        store: Store,
+        cleanTitle: String,
+        season: Int?,
+        epNo: String,
+        isMovie: Boolean,
+        imdbId: String?,
+        extKey: String,
+        refUrl: String,
+        refCues: List<Pair<Long, Long>>
+    ): VerifiedSubFetchResult? {
+        if (refCues.size < 8) return null
+        val epNum = if (isMovie) null else parseEpNum(epNo)
+
+        data class CandidateEval(
+            val ext: String,
+            val text: String,
+            val provider: String,
+            val assessment: SyncAssessment
+        )
+
+        var best: CandidateEval? = null
+        fun consider(ext: String, text: String, provider: String): Boolean {
+            val extCues = extractSyncCues(text)
+            val assessment = assessSync(extCues, refCues) ?: SyncAssessment(null, "", 0f, 0f, false)
+            val isStrong = assessment.verifiedMatch && assessment.hitRate >= 0.34f && assessment.snr >= 1.70f
+            val prev = best
+            if (prev == null ||
+                compareValuesBy(
+                    assessment,
+                    prev.assessment,
+                    { it.verifiedMatch },
+                    { (it.hitRate * 100f).toInt() },
+                    { (it.snr * 100f).toInt() }
+                ) > 0
+            ) {
+                best = CandidateEval(ext, text, provider, assessment)
+            }
+            return isStrong
+        }
+
+        var strongFound = false
+        val subdlEntries = runCatching { querySubdlRanked(cleanTitle, season, epNo, isMovie, imdbId) }.getOrDefault(emptyList())
+        for ((_, dlUrl) in subdlEntries.take(4)) {
+            val bytes = runCatching { HttpClient.getBytes(dlUrl, timeoutSec = 15) }.getOrNull() ?: continue
+            val payload = extractSubPayload(bytes, epNum, season) ?: continue
+            if (consider(payload.first, payload.second, "SubDL")) {
+                strongFound = true
+                break
+            }
+        }
+
+        if (!strongFound) {
+            val ssHeaders = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+            val ssEntries = runCatching { querySubsourceRanked(cleanTitle, season, epNo, isMovie, imdbId) }.getOrDefault(emptyList())
+            for ((_, dlUrl) in ssEntries.take(3)) {
+                val bytes = runCatching { HttpClient.getBytes(dlUrl, ssHeaders, timeoutSec = 15) }.getOrNull() ?: continue
+                val payload = extractSubPayload(bytes, epNum, season) ?: continue
+                if (consider(payload.first, payload.second, "SubSource")) {
+                    break
+                }
+            }
+        }
+
+        val chosen = best ?: return null
+        val rawFile = File(store.subsCacheDir, "ext3_$extKey.${chosen.ext}")
+        store.writeAtomic(rawFile, chosen.text)
+        if (chosen.assessment.verifiedMatch) {
+            val (finalPath, note) = applyAndCacheSyncWithAssessment(store, rawFile, chosen.ext, chosen.text, refUrl, chosen.assessment)
+            return VerifiedSubFetchResult(finalPath, chosen.provider, note, true)
+        }
+        return VerifiedSubFetchResult(rawFile.absolutePath, chosen.provider, "", false)
+    }
+
     // --- Full resolution chain ---
     suspend fun resolveFull(
         store: Store,
@@ -174,10 +307,8 @@ object SubtitleEngine {
         mediaKind: MediaKind = MediaKind.Anime,
         imdbId: String? = null
     ): ResolvedSubtitle {
-        // Pick reference English stream sub from active candidate or any sibling candidate
-        val refEnUrl = (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url
-            ?: allCandidates.firstNotNullOfOrNull { (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url }
-        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
+        val enSource = findEnglishSubSource(candidate, allCandidates)
+        val refSyncSource = findReferenceSyncSource(candidate, allCandidates)
 
         if (mode == WatchMode.Dub) {
             val s = candidate.subtitle
@@ -192,8 +323,8 @@ object SubtitleEngine {
         if (candidate.subtitle is RawSubtitleRef.NativeArabic) {
             val nativeFile = fetchAndCacheNativeSub(store, candidate.subtitle.url, candidate.referer, candidate.origin)
             if (nativeFile != null) {
-                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
-                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncUrl, candidate)
+                if (settings.autoSubSync && refSyncSource != null) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncSource)
                     return ResolvedSubtitle.LocalExternalArabic(finalPath, "Stream AR", note)
                 }
                 val manualNote = if (!settings.autoSubSync) {
@@ -206,11 +337,78 @@ object SubtitleEngine {
         val (cleanTitle, season, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
         val isMovie = mediaKind == MediaKind.Movie
 
-        // 1. Cached external Arabic sub
+        suspend fun translateEnglishSource(): ResolvedSubtitle? {
+            val (enUrl, enRef, enOrig) = enSource ?: return null
+            val enKey = sha256Hex(enUrl)
+            for (ext in listOf("ass", "srt", "vtt")) {
+                val f = File(store.subsCacheDir, "$enKey.$ext")
+                if (f.exists() && f.length() > 20L) {
+                    return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath)
+                }
+            }
+            val rawRef = runCatching { downloadSubtitleText(enUrl, enRef, enOrig) }.getOrNull()
+            if (!rawRef.isNullOrBlank()) {
+                val ext = detectSubFormat(rawRef, enUrl)
+                val translated = runCatching { translateSubtitleContent(rawRef, ext, "ar") }.getOrNull()
+                if (!translated.isNullOrBlank()) {
+                    val outFile = File(store.subsCacheDir, "$enKey.$ext")
+                    store.writeAtomic(outFile, translated)
+                    return ResolvedSubtitle.LocalAutoTranslatedArabic(outFile.absolutePath)
+                }
+            }
+            return null
+        }
+
+        if (settings.autoSubSync && refSyncSource != null) {
+            val (refUrl, refReferer, refOrigin) = refSyncSource
+            val refText = runCatching { downloadSubtitleText(refUrl, refReferer, refOrigin) }.getOrNull()
+            val refCues = refText?.let { extractSyncCues(it) }.orEmpty()
+            if (refCues.size >= 8) {
+                var unverifiedFallback: Pair<String, String>? = null
+                for (ext in listOf("ass", "srt", "vtt")) {
+                    val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
+                    if (f.exists() && f.length() > 20L) {
+                        val synced = findSyncedCache(store, f, refUrl)
+                        if (synced != null) {
+                            val note = File("${synced.absolutePath}.syncmeta").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+                            return ResolvedSubtitle.LocalExternalArabic(synced.absolutePath, "Cached", note)
+                        }
+                        val cachedText = runCatching { decodeSubtitleBytes(f.readBytes()) }.getOrNull()
+                        if (cachedText != null) {
+                            val assessment = assessSync(extractSyncCues(cachedText), refCues)
+                            if (assessment != null && assessment.verifiedMatch) {
+                                val (finalPath, note) = applyAndCacheSyncWithAssessment(store, f, ext, cachedText, refUrl, assessment)
+                                return ResolvedSubtitle.LocalExternalArabic(finalPath, "Cached", note)
+                            }
+                        }
+                        unverifiedFallback = f.absolutePath to "Cached"
+                        break
+                    }
+                }
+
+                val verifiedRes = fetchVerifiedExternalSubAr(
+                    store, cleanTitle, season, epNo, isMovie, imdbId, extKey, refUrl, refCues
+                )
+                if (verifiedRes != null) {
+                    if (verifiedRes.verifiedMatch) {
+                        return ResolvedSubtitle.LocalExternalArabic(verifiedRes.path, verifiedRes.provider, verifiedRes.syncNote)
+                    }
+                    unverifiedFallback = verifiedRes.path to verifiedRes.provider
+                }
+
+                translateEnglishSource()?.let { return it }
+
+                if (unverifiedFallback != null) {
+                    return ResolvedSubtitle.LocalExternalArabic(unverifiedFallback.first, unverifiedFallback.second, "")
+                }
+            }
+        }
+
+        // 1. Cached external Arabic sub (no ref sync or autoSubSync disabled)
         var cachedExtFile: File? = null
         var providerName = "External"
         for (ext in listOf("ass", "srt", "vtt")) {
-            val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+            val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
             if (f.exists() && f.length() > 20L) {
                 cachedExtFile = f
                 providerName = "Cached"
@@ -222,7 +420,7 @@ object SubtitleEngine {
         if (cachedExtFile == null) {
             val subdl = runCatching { fetchSubdl(cleanTitle, season, epNo, isMovie, imdbId) }.getOrNull()
             if (subdl != null) {
-                val f = File(store.subsCacheDir, "ext_$extKey.${subdl.first}")
+                val f = File(store.subsCacheDir, "ext3_$extKey.${subdl.first}")
                 store.writeAtomic(f, subdl.second)
                 cachedExtFile = f
                 providerName = "SubDL"
@@ -231,7 +429,7 @@ object SubtitleEngine {
         if (cachedExtFile == null) {
             val subsource = runCatching { fetchSubsource(cleanTitle, season, epNo, isMovie, imdbId) }.getOrNull()
             if (subsource != null) {
-                val f = File(store.subsCacheDir, "ext_$extKey.${subsource.first}")
+                val f = File(store.subsCacheDir, "ext3_$extKey.${subsource.first}")
                 store.writeAtomic(f, subsource.second)
                 cachedExtFile = f
                 providerName = "SubSource"
@@ -239,8 +437,8 @@ object SubtitleEngine {
         }
 
         if (cachedExtFile != null) {
-            if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
-                val (finalPath, note) = maybeAutoSyncExternal(store, cachedExtFile, refSyncUrl, candidate)
+            if (settings.autoSubSync && refSyncSource != null) {
+                val (finalPath, note) = maybeAutoSyncExternal(store, cachedExtFile, refSyncSource)
                 return ResolvedSubtitle.LocalExternalArabic(finalPath, providerName, note)
             }
             val manualNote = if (!settings.autoSubSync) {
@@ -250,25 +448,7 @@ object SubtitleEngine {
         }
 
         // 3. Auto-translate English stream subtitle via Google GTX
-        if (!refEnUrl.isNullOrBlank()) {
-            val enKey = sha256Hex(refEnUrl)
-            for (ext in listOf("ass", "srt", "vtt")) {
-                val f = File(store.subsCacheDir, "$enKey.$ext")
-                if (f.exists() && f.length() > 20L) {
-                    return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath)
-                }
-            }
-            val rawRef = runCatching { downloadSubtitleText(refEnUrl, candidate.referer, candidate.origin) }.getOrNull()
-            if (!rawRef.isNullOrBlank()) {
-                val ext = detectSubFormat(rawRef, refEnUrl)
-                val translated = runCatching { translateSubtitleContent(rawRef, ext, "ar") }.getOrNull()
-                if (!translated.isNullOrBlank()) {
-                    val outFile = File(store.subsCacheDir, "$enKey.$ext")
-                    store.writeAtomic(outFile, translated)
-                    return ResolvedSubtitle.LocalAutoTranslatedArabic(outFile.absolutePath)
-                }
-            }
-        }
+        translateEnglishSource()?.let { return it }
 
         return ResolvedSubtitle.None
     }
@@ -278,15 +458,16 @@ object SubtitleEngine {
         val refHash = sha256Hex(refUrl).take(12)
         val stem = extFile.nameWithoutExtension
         val ext = extFile.extension
-        val synced = File(store.subsCacheDir, "${stem}_sync2_$refHash.$ext")
+        val synced = File(store.subsCacheDir, "${stem}_sync3_$refHash.$ext")
         return if (synced.exists() && synced.length() > 20L) synced else null
     }
 
     fun clearCachedSubtitles(store: Store, animeTitle: String, epNo: String, mediaKind: MediaKind) {
         val (_, _, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
-        val prefix = "ext_$extKey"
+        val newPrefix = "ext3_$extKey"
+        val legacyPrefix = "ext_$extKey"
         store.subsCacheDir.listFiles()?.forEach { f ->
-            if (f.name.startsWith(prefix)) {
+            if (f.name.startsWith(newPrefix) || f.name.startsWith(legacyPrefix)) {
                 runCatching { f.delete() }
             }
         }
@@ -687,14 +868,14 @@ object SubtitleEngine {
         val (_, season, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
         val isMovie = mediaKind == MediaKind.Movie
         val epNum = if (isMovie) null else parseEpNum(epNo)
-        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
+        val refSyncSource = findReferenceSyncSource(candidate, allCandidates)
 
         return when (val origin = option.origin) {
             is ArabicSubOrigin.StreamNativeArabic -> {
                 val nativeFile = fetchAndCacheNativeSub(store, origin.url, candidate.referer, candidate.origin)
                     ?: return ResolvedSubtitle.None
-                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank() && refSyncUrl != origin.url) {
-                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncUrl, candidate)
+                if (settings.autoSubSync && refSyncSource != null && refSyncSource.first != origin.url) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncSource)
                     ResolvedSubtitle.LocalExternalArabic(finalPath, "Stream AR", note)
                 } else {
                     val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
@@ -705,10 +886,10 @@ object SubtitleEngine {
                 val raw = HttpClient.getBytes(origin.dlUrl, timeoutSec = 15)
                 val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
                 clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
-                val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+                val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
                 store.writeAtomic(f, text)
-                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
-                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncUrl, candidate)
+                if (settings.autoSubSync && refSyncSource != null) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncSource)
                     ResolvedSubtitle.LocalExternalArabic(finalPath, "SubDL", note)
                 } else {
                     val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
@@ -720,10 +901,10 @@ object SubtitleEngine {
                 val raw = HttpClient.getBytes(origin.dlUrl, headers, timeoutSec = 15)
                 val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
                 clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
-                val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+                val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
                 store.writeAtomic(f, text)
-                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
-                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncUrl, candidate)
+                if (settings.autoSubSync && refSyncSource != null) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncSource)
                     ResolvedSubtitle.LocalExternalArabic(finalPath, "SubSource", note)
                 } else {
                     val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
@@ -738,7 +919,10 @@ object SubtitleEngine {
                         return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath)
                     }
                 }
-                val rawRef = downloadSubtitleText(origin.url, candidate.referer, candidate.origin)
+                val owner = allCandidates.firstOrNull {
+                    (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url == origin.url
+                } ?: candidate
+                val rawRef = downloadSubtitleText(origin.url, owner.referer, owner.origin)
                 if (rawRef.isBlank()) return ResolvedSubtitle.None
                 val ext = detectSubFormat(rawRef, origin.url)
                 val translated = runCatching { translateSubtitleContent(rawRef, ext, "ar") }.getOrNull()
@@ -1160,7 +1344,7 @@ object SubtitleEngine {
         return if (norm.contains("[Events]") && norm.contains("Dialogue:")) {
             parseAssCues(norm, dialogueOnlyForSync)
         } else {
-            parseSrtVttCues(norm)
+            parseSrtVttCues(norm, dialogueOnlyForSync)
         }
     }
 
@@ -1221,8 +1405,17 @@ object SubtitleEngine {
         return s
     }
 
-    private fun parseSrtVttCues(norm: String): List<TimedCue> {
-        val out = mutableListOf<TimedCue>()
+    private fun isSdhOnlyCueText(body: String): Boolean {
+        val noTags = body.replace(Regex("""<[^>]+>|\{[^}]*\}"""), "")
+        val noSdh = noTags.replace(Regex("""\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|♪"""), "")
+        return noSdh.none { c ->
+            !c.isWhitespace() && c !in "-:.,!?\"'~*#_"
+        }
+    }
+
+    private fun parseSrtVttCues(norm: String, dialogueOnlyForSync: Boolean = false): List<TimedCue> {
+        val all = mutableListOf<TimedCue>()
+        val filtered = mutableListOf<TimedCue>()
         val timeRe = Regex("""(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})""")
         for (block in norm.split(Regex("""\n(?:[ \t]*\n)+"""))) {
             val lines = block.lines()
@@ -1240,9 +1433,20 @@ object SubtitleEngine {
                             .replace(Regex("""\{\\[^}]*\}"""), "")
                     ).trim()
                 }.trim()
-            if (text.isNotBlank()) out.add(TimedCue(start, end, text))
+            if (text.isNotBlank()) {
+                val cue = TimedCue(start, end, text)
+                all.add(cue)
+                if (!dialogueOnlyForSync || ((end - start) >= 180L && !isSdhOnlyCueText(text))) {
+                    filtered.add(cue)
+                }
+            }
         }
-        return out.sortedBy { it.startMs }
+        val chosen = if (dialogueOnlyForSync) {
+            if (filtered.size >= 8) filtered else all
+        } else {
+            all
+        }
+        return chosen.sortedBy { it.startMs }
     }
 
     private val nonDialogueStyleWords = setOf(
@@ -1267,7 +1471,8 @@ object SubtitleEngine {
             if (Regex("""\\p[1-9]""").containsMatchIn(rawText)) continue
             val isSignOrFx = effect.contains("fx") || effect.contains("karaoke") ||
                 rawText.contains("\\pos(") || rawText.contains("\\move(") ||
-                nonDialogueStyleWords.any { style.contains(it) }
+                nonDialogueStyleWords.any { style.contains(it) } ||
+                (dialogueOnlyForSync && (end - start) < 180L)
             val clean = rawText
                 .replace(Regex("""\{[^}]*\}"""), "")
                 .replace("\\N", "\n")
@@ -1293,33 +1498,39 @@ object SubtitleEngine {
         data class Piecewise(val segments: List<Pair<Long, Long>>) : SyncPlan()
     }
 
+    private data class SyncAssessment(
+        val plan: SyncPlan?,
+        val note: String,
+        val hitRate: Float,
+        val snr: Float,
+        val verifiedMatch: Boolean
+    )
+
     private fun maybeAutoSyncExternal(
         store: Store,
         extFile: File,
-        refUrl: String,
-        candidate: StreamCandidate
+        refSource: Triple<String, String, String>
     ): Pair<String, String> {
+        val (refUrl, refReferer, refOrigin) = refSource
         val refHash = sha256Hex(refUrl).take(12)
-        val outFile = File(store.subsCacheDir, "${extFile.nameWithoutExtension}_sync2_$refHash.${extFile.extension}")
+        val outFile = File(store.subsCacheDir, "${extFile.nameWithoutExtension}_sync3_$refHash.${extFile.extension}")
         val metaFile = File("${outFile.absolutePath}.syncmeta")
         if (outFile.exists() && outFile.length() > 20L) {
             val note = metaFile.takeIf { it.exists() }?.readText()?.trim().orEmpty()
             return outFile.absolutePath to note
         }
-        val refText = runCatching { downloadSubtitleText(refUrl, candidate.referer, candidate.origin) }.getOrNull()
+        val refText = runCatching { downloadSubtitleText(refUrl, refReferer, refOrigin) }.getOrNull()
             ?: return extFile.absolutePath to ""
-        val extText = runCatching { extFile.readText(Charsets.UTF_8) }.getOrNull()
+        val extText = runCatching { decodeSubtitleBytes(extFile.readBytes()) }.getOrNull()
             ?: return extFile.absolutePath to ""
 
         val extCues = extractSyncCues(extText)
         val refCues = extractSyncCues(refText)
-        if (extCues.size < 8 || refCues.size < 8) return extFile.absolutePath to ""
-
-        val (plan, note) = estimateSyncPlan(extCues, refCues) ?: return extFile.absolutePath to ""
-        val shifted = applySyncPlanToSubtitle(extText, extFile.extension, plan)
-        store.writeAtomic(outFile, shifted)
-        store.writeAtomic(metaFile, note)
-        return outFile.absolutePath to note
+        val assessment = assessSync(extCues, refCues) ?: return extFile.absolutePath to ""
+        if (assessment.verifiedMatch) {
+            return applyAndCacheSyncWithAssessment(store, extFile, extFile.extension, extText, refUrl, assessment)
+        }
+        return extFile.absolutePath to ""
     }
 
     private fun extractSyncCues(text: String): List<Pair<Long, Long>> {
@@ -1334,9 +1545,13 @@ object SubtitleEngine {
         return dedup
     }
 
-    private fun estimateSyncPlan(ext: List<Pair<Long, Long>>, ref: List<Pair<Long, Long>>): Pair<SyncPlan, String>? {
+    private fun bgFloor(medianBg: Double, cueCount: Int): Double =
+        max(medianBg, cueCount * 0.25)
+
+    private fun assessSync(ext: List<Pair<Long, Long>>, ref: List<Pair<Long, Long>>): SyncAssessment? {
+        if (ext.size < 8 || ref.size < 8) return null
         val maxMs = max(ext.maxOf { it.second }, ref.maxOf { it.second }) + SEARCH_RANGE_MS + 10_000L
-        val numBins = ((maxMs / BIN_MS) + 10).toInt().coerceIn(100, 120_000)
+        val numBins = ((maxMs / BIN_MS) + 10).toInt().coerceIn(100, 360_000)
         val onset = FloatArray(numBins)
         val body = FloatArray(numBins)
 
@@ -1353,29 +1568,47 @@ object SubtitleEngine {
             for (idx in max(0, sb)..eb) body[idx] = 1.0f
         }
 
-        fun scoreOffset(cues: List<Pair<Long, Long>>, offsetMs: Long, scale: Double = 1.0): Double {
+        fun scoreOffset(cues: List<Pair<Long, Long>>, offsetMs: Long, scale: Double = 1.0): Pair<Double, Int> {
             var total = 0.0
+            var hits = 0
             for ((s, e) in cues) {
                 val ns = (s * scale + offsetMs).roundToLong()
                 val ne = (e * scale + offsetMs).roundToLong()
                 if (ns < 0L) continue
                 val sb = (ns / BIN_MS).toInt()
-                if (sb in 0 until numBins) total += onset[sb]
-                val dur = ne - ns
+                if (sb in 0 until numBins) {
+                    val ov = onset[sb]
+                    if (ov > 0f) {
+                        hits += 1
+                        total += ov
+                    }
+                }
+                val dur = (ne - ns).coerceAtLeast(100L)
                 for (q in 1..3) {
                     val b = ((ns + dur * q / 4) / BIN_MS).toInt()
-                    if (b in 0 until numBins) total += body[b] * 0.45
+                    if (b in 0 until numBins) total += body[b] * 0.15
                 }
             }
-            return total
+            return total to hits
         }
 
-        fun findBestOffset(cues: List<Pair<Long, Long>>, minOff: Long, maxOff: Long): Pair<Long, Double> {
+        data class OffsetResult(val offsetMs: Long, val score: Double, val hits: Int, val medianBg: Double)
+
+        fun findBestOffset(cues: List<Pair<Long, Long>>, minOff: Long, maxOff: Long): OffsetResult {
             val coarse = mutableListOf<Pair<Long, Double>>()
+            val nonZero = mutableListOf<Double>()
             var off = minOff
             while (off <= maxOff) {
-                coarse.add(off to scoreOffset(cues, off))
+                val (sc, _) = scoreOffset(cues, off)
+                coarse.add(off to sc)
+                if (sc > 0.0) nonZero.add(sc)
                 off += 100L
+            }
+            val medianBg = if (nonZero.size >= 8) {
+                nonZero.sort()
+                nonZero[nonZero.size / 2]
+            } else {
+                0.0
             }
             val peaks = mutableListOf<Pair<Long, Double>>()
             for (cand in coarse.sortedByDescending { it.second }) {
@@ -1384,26 +1617,35 @@ object SubtitleEngine {
             }
             var bestOff = 0L
             var bestSc = -1.0
+            var bestHits = 0
             for ((pOff, _) in peaks) {
                 var fine = pOff - 250L
                 while (fine <= pOff + 250L) {
-                    val sc = scoreOffset(cues, fine)
+                    val (sc, hits) = scoreOffset(cues, fine)
                     if (sc > bestSc) {
                         bestSc = sc
                         bestOff = fine
+                        bestHits = hits
                     }
                     fine += 25L
                 }
             }
-            return bestOff to bestSc
+            return OffsetResult(bestOff, bestSc, bestHits, medianBg)
         }
 
-        val zeroScore = scoreOffset(ext, 0L)
-        val (constOff, constScore) = findBestOffset(ext, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-        var bestPlan: SyncPlan = SyncPlan.Affine(1.0, constOff.toDouble())
-        var bestScore = constScore
-        var maxOffsetAbs = abs(constOff)
-        var note = "Auto-sync %+.2fs".format(java.util.Locale.US, constOff / 1000.0)
+        val (zeroScore, zeroHits) = scoreOffset(ext, 0L)
+        val constRes = findBestOffset(ext, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+        val extSizeF = ext.size.toDouble()
+        val constBg = bgFloor(constRes.medianBg, ext.size)
+
+        var bestPlan: SyncPlan = SyncPlan.Affine(1.0, constRes.offsetMs.toDouble())
+        var bestScore = constRes.score
+        var bestHits = constRes.hits
+        var bestSnr = constRes.score / constBg
+        var maxOffsetAbs = abs(constRes.offsetMs)
+        var significant = abs(constRes.offsetMs) >= 250L ||
+            (abs(constRes.offsetMs) >= 200L && constRes.score >= zeroScore * 1.15)
+        var note = "Auto-sync %+.2fs".format(java.util.Locale.US, constRes.offsetMs / 1000.0)
 
         // 1. Standard cinema/TV FPS ratios (e.g., 25fps PAL <-> 23.976fps NTSC) on longer spans
         val spanMs = ext.last().second - ext.first().first
@@ -1415,18 +1657,23 @@ object SubtitleEngine {
             )
             for (scale in ratios) {
                 val scaled = ext.map { (s, e) -> (s * scale).roundToLong() to (e * scale).roundToLong() }
-                val (off, sc) = findBestOffset(scaled, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                if (sc > bestScore * 1.05) {
-                    bestScore = sc
-                    bestPlan = SyncPlan.Affine(scale, off.toDouble())
+                val res = findBestOffset(scaled, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                val scSnr = res.score / bgFloor(res.medianBg, ext.size)
+                val scHr = res.hits / extSizeF
+                if (res.score > bestScore * 1.06 && scHr >= 0.28 && scSnr >= 1.60) {
+                    bestScore = res.score
+                    bestHits = res.hits
+                    bestSnr = scSnr
+                    bestPlan = SyncPlan.Affine(scale, res.offsetMs.toDouble())
                     val driftSpan = abs((scale - 1.0) * ext.last().second).roundToLong()
-                    maxOffsetAbs = max(maxOffsetAbs, max(abs(off), driftSpan))
-                    note = "Auto-sync FPS (×%.4f, %+.2fs)".format(java.util.Locale.US, scale, off / 1000.0)
+                    maxOffsetAbs = max(maxOffsetAbs, max(abs(res.offsetMs), driftSpan))
+                    significant = abs(res.offsetMs) >= 250L || driftSpan >= 400L
+                    note = "Auto-sync FPS (×%.4f, %+.2fs)".format(java.util.Locale.US, scale, res.offsetMs / 1000.0)
                 }
             }
         }
 
-        // 2. Intro-gap split model
+        // 2. Intro-gap split model (require both halves to verify independently)
         if (ext.size >= 16) {
             var bestGapIdx = -1
             var bestGapMs = 0L
@@ -1440,13 +1687,21 @@ object SubtitleEngine {
             if (bestGapIdx > 0) {
                 val early = ext.subList(0, bestGapIdx)
                 val late = ext.subList(bestGapIdx, ext.size)
-                val (dEarly, sEarly) = findBestOffset(early, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                val (dLate, sLate) = findBestOffset(late, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                if (abs(dLate - dEarly) >= 600L && (sEarly + sLate) > bestScore * 1.04) {
-                    bestScore = sEarly + sLate
-                    bestPlan = SyncPlan.Split(ext[bestGapIdx].first, dEarly.toDouble(), dLate.toDouble())
-                    maxOffsetAbs = max(maxOffsetAbs, max(abs(dEarly), abs(dLate)))
-                    note = "Auto-sync split (%+.2fs / %+.2fs)".format(java.util.Locale.US, dEarly / 1000.0, dLate / 1000.0)
+                val rE = findBestOffset(early, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                val rL = findBestOffset(late, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                val eOk = (rE.score / bgFloor(rE.medianBg, early.size)) >= 1.35 &&
+                    (rE.hits.toDouble() / early.size) >= 0.22
+                val lOk = (rL.score / bgFloor(rL.medianBg, late.size)) >= 1.35 &&
+                    (rL.hits.toDouble() / late.size) >= 0.22
+                val splitScore = rE.score + rL.score
+                if (eOk && lOk && abs(rL.offsetMs - rE.offsetMs) >= 600L && splitScore > bestScore * 1.04) {
+                    bestScore = splitScore
+                    bestHits = rE.hits + rL.hits
+                    bestSnr = max(splitScore / constBg, 1.45)
+                    bestPlan = SyncPlan.Split(ext[bestGapIdx].first, rE.offsetMs.toDouble(), rL.offsetMs.toDouble())
+                    maxOffsetAbs = max(maxOffsetAbs, max(abs(rE.offsetMs), abs(rL.offsetMs)))
+                    significant = abs(rE.offsetMs) >= 250L || abs(rL.offsetMs) >= 250L
+                    note = "Auto-sync split (%+.2fs / %+.2fs)".format(java.util.Locale.US, rE.offsetMs / 1000.0, rL.offsetMs / 1000.0)
                 }
             }
         }
@@ -1459,25 +1714,32 @@ object SubtitleEngine {
             val t1 = firstHalf[firstHalf.size / 2].first.toDouble()
             val t2 = secondHalf[secondHalf.size / 2].first.toDouble()
             if (t2 - t1 >= 120_000.0) {
-                val (d1, _) = findBestOffset(firstHalf, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                val (d2, _) = findBestOffset(secondHalf, (d1 - 35_000L).coerceAtLeast(-SEARCH_RANGE_MS), (d1 + 35_000L).coerceAtMost(SEARCH_RANGE_MS))
+                val d1 = findBestOffset(firstHalf, -SEARCH_RANGE_MS, SEARCH_RANGE_MS).offsetMs
+                val d2 = findBestOffset(secondHalf, (d1 - 35_000L).coerceAtLeast(-SEARCH_RANGE_MS), (d1 + 35_000L).coerceAtMost(SEARCH_RANGE_MS)).offsetMs
                 if (abs(d2 - d1) >= 600L) {
                     val scale = (1.0 + (d2 - d1) / (t2 - t1)).coerceIn(0.94, 1.06)
                     val offset = d1 - (scale - 1.0) * t1
-                    val sc = scoreOffset(ext, offset.roundToLong(), scale)
-                    if (sc > bestScore * 1.05) {
+                    val (sc, hits) = scoreOffset(ext, offset.roundToLong(), scale)
+                    val scSnr = sc / constBg
+                    val scHr = hits / extSizeF
+                    if (sc > bestScore * 1.06 && scHr >= 0.28 && scSnr >= 1.60) {
                         bestScore = sc
+                        bestHits = hits
+                        bestSnr = scSnr
                         bestPlan = SyncPlan.Affine(scale, offset)
                         val driftSpan = abs((scale - 1.0) * ext.last().second).roundToLong()
                         maxOffsetAbs = max(maxOffsetAbs, max(abs(offset.roundToLong()), driftSpan))
+                        significant = abs(offset) >= 250.0 || driftSpan >= 400L
                         note = "Auto-sync drift (×%.4f, %+.2fs)".format(java.util.Locale.US, scale, offset / 1000.0)
                     }
                 }
             }
         }
 
-        // 4. Piecewise multi-segment sync for multi-commercial / multi-cut episodes & movies
+        // 4. Piecewise multi-segment sync covering full episode / 2h+ movies
         if (ext.size >= 24) {
+            val targetSpan = max(spanMs / 16L, 210_000L)
+            val minGapSpan = max(spanMs / 20L, 60_000L)
             val cuts = mutableListOf(0)
             var lastCut = 0
             for (i in 1 until ext.size) {
@@ -1485,16 +1747,21 @@ object SubtitleEngine {
                 val spanSince = ext[i].first - ext[lastCut].first
                 val gap = ext[i].first - ext[i - 1].second
                 if (ext.size - i < 10) break
-                if ((gap >= 12_000L && cuesSince >= 8) || (spanSince >= 210_000L && cuesSince >= 12)) {
+                if ((gap >= 40_000L && cuesSince >= 8) ||
+                    (gap >= 12_000L && cuesSince >= 8 && spanSince >= minGapSpan) ||
+                    (spanSince >= targetSpan && cuesSince >= 12)
+                ) {
                     cuts.add(i)
                     lastCut = i
-                    if (cuts.size >= 12) break
+                    if (cuts.size >= 20) break
                 }
             }
             if (cuts.size >= 3) {
                 val segs = mutableListOf<Pair<Long, Long>>()
                 var pwScore = 0.0
-                var anchor = constOff
+                var pwHits = 0
+                var verifiedChunks = 0
+                var anchor = constRes.offsetMs
                 for (ci in cuts.indices) {
                     val start = cuts[ci]
                     val end = if (ci + 1 < cuts.size) cuts[ci + 1] else ext.size
@@ -1506,38 +1773,83 @@ object SubtitleEngine {
                     val slice = ext.subList(start, end)
                     val lo = (anchor - 35_000L).coerceAtLeast(-SEARCH_RANGE_MS)
                     val hi = (anchor + 35_000L).coerceAtMost(SEARCH_RANGE_MS)
-                    var (segOff, segSc) = findBestOffset(slice, lo, hi)
-                    if (segSc < slice.size * 0.45) {
-                        val (fullOff, fullSc) = findBestOffset(slice, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
-                        if (fullSc > segSc * 1.15) {
-                            segOff = fullOff
-                            segSc = fullSc
+                    var segRes = findBestOffset(slice, lo, hi)
+                    if (segRes.score < slice.size * 0.45) {
+                        val fullRes = findBestOffset(slice, -SEARCH_RANGE_MS, SEARCH_RANGE_MS)
+                        if (fullRes.score > segRes.score * 1.15) {
+                            segRes = fullRes
                         }
                     }
-                    pwScore += segSc
-                    anchor = segOff
-                    segs.add(boundaryMs to segOff)
+                    val cSnr = segRes.score / bgFloor(segRes.medianBg, slice.size)
+                    val cHr = segRes.hits.toDouble() / slice.size
+                    if (cSnr >= 1.30 && cHr >= 0.20) {
+                        verifiedChunks += 1
+                        pwScore += segRes.score
+                        pwHits += segRes.hits
+                        anchor = segRes.offsetMs
+                        segs.add(boundaryMs to segRes.offsetMs)
+                    } else {
+                        val (fbSc, fbHits) = scoreOffset(slice, anchor)
+                        pwScore += fbSc
+                        pwHits += fbHits
+                        segs.add(boundaryMs to anchor)
+                    }
                 }
                 val minSegOff = segs.minOf { it.second }
                 val maxSegOff = segs.maxOf { it.second }
-                if (maxSegOff - minSegOff >= 500L && pwScore > bestScore * 1.04) {
+                if (verifiedChunks * 5 >= cuts.size * 3 &&
+                    maxSegOff - minSegOff >= 500L &&
+                    pwScore > bestScore * 1.04
+                ) {
                     bestScore = pwScore
+                    bestHits = pwHits
+                    bestSnr = max(pwScore / constBg, 1.45)
                     bestPlan = SyncPlan.Piecewise(segs)
                     maxOffsetAbs = max(maxOffsetAbs, segs.maxOf { abs(it.second) })
+                    significant = segs.any { abs(it.second) >= 250L }
                     note = "Auto-sync (${segs.size} segments, %+.2fs)".format(java.util.Locale.US, segs.first().second / 1000.0)
                 }
             }
         }
 
-        val minAccept = max(min(ext.size, ref.size) * 0.55, 8.0)
-        val significant = when (val p = bestPlan) {
-            is SyncPlan.Affine -> abs(p.offsetMs) >= 250.0 || abs(p.scale - 1.0) * 1_200_000.0 >= 400.0
-            is SyncPlan.Split -> abs(p.earlyOffsetMs) >= 250.0 || abs(p.lateOffsetMs) >= 250.0
-            is SyncPlan.Piecewise -> p.segments.any { abs(it.second) >= 250L }
+        val refSpan = ref.last().second - ref.first().first
+        val planScale = (bestPlan as? SyncPlan.Affine)?.scale ?: 1.0
+        val syncedExtSpan = (spanMs * planScale).roundToLong()
+        val spanOk = if (refSpan >= 600_000L && syncedExtSpan > 0L) {
+            (syncedExtSpan.toDouble() / refSpan.toDouble()) in 0.65..1.45
+        } else {
+            true
         }
-        val improveRatio = if (maxOffsetAbs >= 300L) 1.04 else 1.08
-        if (!significant || bestScore < minAccept || bestScore < zeroScore * improveRatio) return null
-        return bestPlan to note
+
+        val bestHitRate = bestHits / extSizeF
+        val zeroHitRate = zeroHits / extSizeF
+        val zeroSnr = zeroScore / constBg
+        val verifiedMatch = spanOk && ((bestHitRate >= 0.24 && bestSnr >= 1.45) || (zeroHitRate >= 0.24 && zeroSnr >= 1.45))
+
+        val improveRatio = when {
+            maxOffsetAbs >= 300L -> 1.04
+            maxOffsetAbs >= 250L -> 1.08
+            else -> 1.15
+        }
+        val shouldApply = verifiedMatch && significant && bestScore >= zeroScore * improveRatio
+        val (repHr, repSnr) = if (bestScore >= zeroScore) {
+            bestHitRate.toFloat() to bestSnr.toFloat()
+        } else {
+            zeroHitRate.toFloat() to zeroSnr.toFloat()
+        }
+        return SyncAssessment(
+            plan = if (shouldApply) bestPlan else null,
+            note = if (shouldApply) note else "",
+            hitRate = repHr,
+            snr = repSnr,
+            verifiedMatch = verifiedMatch
+        )
+    }
+
+    private fun estimateSyncPlan(ext: List<Pair<Long, Long>>, ref: List<Pair<Long, Long>>): Pair<SyncPlan, String>? {
+        val a = assessSync(ext, ref) ?: return null
+        val p = a.plan ?: return null
+        return p to a.note
     }
 
     private fun mapMs(ms: Long, plan: SyncPlan): Long = when (plan) {

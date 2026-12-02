@@ -246,7 +246,8 @@ object CinemaClient {
         val langRe = Regex("""LANGUAGE="([^"]+)"""")
         val nameRe = Regex("""NAME="([^"]+)"""")
         var arUrl: String? = null
-        var enUrl: String? = null
+        var enCleanUrl: String? = null
+        var enCcUrl: String? = null
         for (raw in playlist.lines()) {
             val line = raw.trim()
             if (!line.startsWith("#EXT-X-MEDIA:") || !line.contains("TYPE=SUBTITLES")) continue
@@ -258,10 +259,17 @@ object CinemaClient {
             val abs = MiruroClient.resolveM3u8Url(playlistUrl, uri)
             if ((lang == "ar" || lang == "ara" || name.contains("arabic") || name.contains("العربية")) && arUrl == null) {
                 arUrl = abs
-            } else if ((lang == "en" || lang == "eng" || name.contains("english")) && enUrl == null) {
-                enUrl = abs
+            } else if (lang == "en" || lang == "eng" || name.contains("english")) {
+                val isCc = name.contains("[cc]") || name.contains("(cc)") || name.contains("sdh") ||
+                    name.contains("closed caption") || name.contains("hearing impaired")
+                if (isCc) {
+                    if (enCcUrl == null) enCcUrl = abs
+                } else if (enCleanUrl == null) {
+                    enCleanUrl = abs
+                }
             }
         }
+        val enUrl = enCleanUrl ?: enCcUrl
         return when {
             arUrl != null -> RawSubtitleRef.NativeArabic(arUrl)
             enUrl != null -> RawSubtitleRef.AutoTranslateEnglish(enUrl)
@@ -376,7 +384,8 @@ object CinemaClient {
                 ?: return@async RawSubtitleRef.None
             val arr = runCatching { JSONObject(stxt).optJSONArray("subs") }.getOrNull() ?: return@async RawSubtitleRef.None
             var arUrl: String? = null
-            var enUrl: String? = null
+            var enCleanUrl: String? = null
+            var enCcUrl: String? = null
             for (i in 0 until arr.length()) {
                 val entry = arr.optJSONObject(i) ?: continue
                 val label = entry.optString("label", "").lowercase()
@@ -395,10 +404,17 @@ object CinemaClient {
                 } ?: continue
                 if ((lang == "ar" || lang == "arabic" || label.contains("arabic") || cc == "ar" || cc == "sa") && arUrl == null) {
                     arUrl = resolved
-                } else if ((lang == "en" || lang == "english" || label.contains("english") || cc == "us" || cc == "gb") && enUrl == null) {
-                    enUrl = resolved
+                } else if (lang == "en" || lang == "english" || label.contains("english") || cc == "us" || cc == "gb") {
+                    val isCc = label.contains("[cc]") || label.contains("(cc)") || label.contains("sdh") ||
+                        label.contains("closed caption") || label.contains("hearing impaired")
+                    if (isCc) {
+                        if (enCcUrl == null) enCcUrl = resolved
+                    } else if (enCleanUrl == null) {
+                        enCleanUrl = resolved
+                    }
                 }
             }
+            val enUrl = enCleanUrl ?: enCcUrl
             when {
                 arUrl != null -> RawSubtitleRef.NativeArabic(arUrl)
                 enUrl != null -> RawSubtitleRef.AutoTranslateEnglish(enUrl)

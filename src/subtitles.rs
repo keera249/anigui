@@ -171,13 +171,16 @@ fn resolve_cached_or_native_subtitle_fast_inner(
             }
             let needs_sync = find_reference_subtitle_source(candidate, candidates).is_some()
                 || can_audio_sync_candidate(candidate);
+            if needs_sync {
+                return (ResolvedSubtitle::None, true);
+            }
             return (
                 ResolvedSubtitle::LocalExternalArabic {
                     path,
                     provider: "Stream AR".to_string(),
                     sync_note: None,
                 },
-                needs_sync,
+                false,
             );
         }
         return (ResolvedSubtitle::None, true);
@@ -211,13 +214,16 @@ fn resolve_cached_or_native_subtitle_fast_inner(
         }
         let needs_sync = find_reference_subtitle_source(candidate, candidates).is_some()
             || can_audio_sync_candidate(candidate);
+        if needs_sync {
+            return (ResolvedSubtitle::None, true);
+        }
         return (
             ResolvedSubtitle::LocalExternalArabic {
                 path: ext_path,
                 provider,
                 sync_note: None,
             },
-            needs_sync,
+            false,
         );
     }
 
@@ -238,7 +244,7 @@ fn resolve_cached_or_native_subtitle_fast_inner(
     (ResolvedSubtitle::None, has_ext_providers)
 }
 
-fn external_sub_stem(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
+fn external_sub_hash(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
     let (clean_title, title_season) = parse_title_season(anime_title);
     let season_str = match media_kind {
         MediaKind::Movie => "Movie".to_string(),
@@ -252,10 +258,11 @@ fn external_sub_stem(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> S
             .map(|s| s.to_string())
             .unwrap_or_else(|| "None".to_string()),
     };
-    format!(
-        "ext_{}",
-        &sha256_hex(format!("{clean_title}|{season_str}|{ep_no}").as_bytes())[..24]
-    )
+    sha256_hex(format!("{clean_title}|{season_str}|{ep_no}").as_bytes())[..24].to_string()
+}
+
+fn external_sub_stem(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
+    format!("ext3_{}", external_sub_hash(anime_title, ep_no, media_kind))
 }
 
 fn cached_external_sub_path(
@@ -338,10 +345,30 @@ fn sync_cache_key_for(
     if let Some((ref_url, _, _)) = find_reference_subtitle_source(chosen, candidates) {
         return Some(sha256_hex(ref_url.as_bytes())[..12].to_string());
     }
-    if can_audio_sync_candidate(chosen) {
-        return Some(format!("aud_{}", &sha256_hex(chosen.video_url.as_bytes())[..8]));
+    let aud_url = audio_sync_source_url(chosen);
+    if can_audio_sync_candidate(chosen) && !aud_url.is_empty() {
+        return Some(format!("aud_{}", &sha256_hex(aud_url.as_bytes())[..8]));
     }
     None
+}
+
+fn sync_stem_and_paths(
+    ext_path: &Path,
+    ref_hash: &str,
+    cache_dir: &Path,
+) -> (String, PathBuf, PathBuf) {
+    let ext = ext_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("srt");
+    let raw_stem = ext_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ext_sub");
+    let sync_stem = format!("{raw_stem}_sync3_{ref_hash}");
+    let sync_path = cache_dir.join(format!("{sync_stem}.{ext}"));
+    let meta_path = cache_dir.join(format!("{sync_stem}.syncmeta"));
+    (sync_stem, sync_path, meta_path)
 }
 
 fn cached_synced_external(
@@ -351,17 +378,7 @@ fn cached_synced_external(
     cache_dir: &Path,
 ) -> Option<(PathBuf, Option<String>)> {
     let ref_hash = sync_cache_key_for(chosen, candidates)?;
-    let ext = ext_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("srt");
-    let raw_stem = ext_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ext_sub");
-    let sync_stem = format!("{raw_stem}_sync2_{ref_hash}");
-    let sync_path = cache_dir.join(format!("{sync_stem}.{ext}"));
-    let meta_path = cache_dir.join(format!("{sync_stem}.syncmeta"));
+    let (_, sync_path, meta_path) = sync_stem_and_paths(ext_path, &ref_hash, cache_dir);
     if sync_path.is_file() && sync_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         let note = std::fs::read_to_string(&meta_path)
             .ok()
@@ -417,6 +434,202 @@ pub fn resolve_media_subtitle_with_candidates(
     )
 }
 
+fn find_english_sub_source<'a>(
+    chosen: &'a StreamCandidate,
+    candidates: &'a [StreamCandidate],
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if let RawSubtitleRef::AutoTranslateEnglish(ref u) = chosen.subtitle {
+        return Some((u.as_str(), chosen.referer.as_str(), chosen.origin.as_str()));
+    }
+    for c in candidates {
+        if let RawSubtitleRef::AutoTranslateEnglish(ref u) = c.subtitle {
+            return Some((u.as_str(), c.referer.as_str(), c.origin.as_str()));
+        }
+    }
+    None
+}
+
+fn format_sync_note(plan: &SyncPlan, prefix: &str) -> String {
+    match plan {
+        SyncPlan::Affine { scale, offset_ms } => {
+            let secs = *offset_ms as f64 / 1000.0;
+            if (*scale - 1.0).abs() >= 0.0005 {
+                format!("{prefix} {secs:+.2}s, {scale:.4}x")
+            } else {
+                format!("{prefix} {secs:+.2}s")
+            }
+        }
+        SyncPlan::Split {
+            early_offset_ms,
+            late_offset_ms,
+            ..
+        } => {
+            let e_secs = *early_offset_ms as f64 / 1000.0;
+            let l_secs = *late_offset_ms as f64 / 1000.0;
+            format!("{prefix} {e_secs:+.2}s / {l_secs:+.2}s")
+        }
+        SyncPlan::Piecewise(segs) => {
+            let first = segs.first().map(|s| s.1 as f64 / 1000.0).unwrap_or(0.0);
+            format!("{prefix} ({} segments, {first:+.2}s)", segs.len())
+        }
+    }
+}
+
+fn apply_and_cache_sync_with_assessment(
+    raw_path: &Path,
+    ext: &str,
+    ext_text: &str,
+    ref_hash: &str,
+    assessment: SyncAssessment,
+    cache_dir: &Path,
+) -> (PathBuf, Option<String>) {
+    let (sync_stem, sync_path, meta_path) = sync_stem_and_paths(raw_path, ref_hash, cache_dir);
+    let _ = sync_path;
+    if let Some(plan) = assessment.plan {
+        let note = format_sync_note(&plan, "Auto-synced");
+        let shifted = apply_sync_plan_to_content(ext_text, ext, plan);
+        if let Ok(saved) = save_subtitle_atomic(cache_dir, &sync_stem, ext, &shifted) {
+            let _ = std::fs::write(&meta_path, &note);
+            return (saved, Some(note));
+        }
+        return (raw_path.to_path_buf(), None);
+    }
+    if assessment.verified_match {
+        let note = "Synced (0.00s)".to_string();
+        if let Ok(saved) = save_subtitle_atomic(cache_dir, &sync_stem, ext, ext_text) {
+            let _ = std::fs::write(&meta_path, &note);
+            return (saved, Some(note));
+        }
+    }
+    (raw_path.to_path_buf(), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_verified_external_sub_ar(
+    anime_title: &str,
+    ep_no: &str,
+    media_kind: MediaKind,
+    imdb_id: Option<&str>,
+    ref_cues: &[SubCue],
+    ref_hash: &str,
+    cache_dir: &Path,
+    keys: &SubtitleProviderKeys,
+) -> Option<(PathBuf, String, Option<String>, bool)> {
+    if !keys.has_any() || ref_cues.len() < 8 {
+        return None;
+    }
+    let (clean_title, title_season) = parse_title_season(anime_title);
+    let is_movie = media_kind == MediaKind::Movie;
+    let (season, ep_int) = if is_movie {
+        (None, None)
+    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        (Some(s), Some(e))
+    } else {
+        (title_season, parse_episode_int(ep_no))
+    };
+    let stem = external_sub_stem(anime_title, ep_no, media_kind);
+
+    struct DownloadedCandidate {
+        ext: String,
+        text: String,
+        provider: &'static str,
+        assessment: SyncAssessment,
+    }
+
+    let mut best: Option<DownloadedCandidate> = None;
+    let score_key = |a: &SyncAssessment| -> (bool, i32, i32) {
+        (
+            a.verified_match,
+            (a.hit_rate * 100.0).round() as i32,
+            (a.snr * 100.0).round() as i32,
+        )
+    };
+    let mut consider = |ext: String, text: String, provider: &'static str| -> bool {
+        let ext_cues = extract_cues_ms(&text);
+        let assessment = assess_sync(&ext_cues, ref_cues).unwrap_or_default();
+        let is_strong =
+            assessment.verified_match && assessment.hit_rate >= 0.34 && assessment.snr >= 1.70;
+        let replace = match &best {
+            None => true,
+            Some(prev) => score_key(&assessment) > score_key(&prev.assessment),
+        };
+        if replace {
+            best = Some(DownloadedCandidate {
+                ext,
+                text,
+                provider,
+                assessment,
+            });
+        }
+        is_strong
+    };
+
+    let mut strong_found = false;
+    if !keys.subdl_api_key.is_empty() {
+        let entries = query_subdl_ranked(
+            &clean_title,
+            season,
+            ep_int,
+            is_movie,
+            imdb_id,
+            &keys.subdl_api_key,
+        );
+        for (_, dl_url) in entries.into_iter().take(4) {
+            if let Ok(raw) = http_get_bytes(&dl_url, &[], 12) {
+                if let Some((ext, text)) = extract_sub_payload_for_season(&raw, season, ep_int) {
+                    if consider(ext, text, "SubDL") {
+                        strong_found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !strong_found && !keys.subsource_api_key.is_empty() {
+        let hdrs = [
+            ("X-API-Key", keys.subsource_api_key.as_str()),
+            ("Accept", "application/json"),
+        ];
+        if let Ok(entries) = query_subsource_ranked(
+            &clean_title,
+            season,
+            ep_int,
+            is_movie,
+            imdb_id,
+            &keys.subsource_api_key,
+        ) {
+            for (_, dl_url) in entries.into_iter().take(3) {
+                if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
+                    if let Some((ext, text)) = extract_sub_payload_for_season(&raw, season, ep_int) {
+                        if consider(ext, text, "SubSource") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let picked = best?;
+    let verified = picked.assessment.verified_match;
+    let saved_raw = save_subtitle_atomic(cache_dir, &stem, &picked.ext, &picked.text).ok()?;
+    let (final_path, note) = if verified {
+        apply_and_cache_sync_with_assessment(
+            &saved_raw,
+            &picked.ext,
+            &picked.text,
+            ref_hash,
+            picked.assessment,
+            cache_dir,
+        )
+    } else {
+        (saved_raw, None)
+    };
+    Some((final_path, picked.provider.to_string(), note, verified))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_subtitle_inner(
     anime_title: &str,
     ep_no: &str,
@@ -473,6 +686,102 @@ fn resolve_subtitle_inner(
     }
 
     let keys = SubtitleProviderKeys::load_merged(settings);
+    let sub_ref = find_reference_subtitle_source(candidate, candidates);
+    let ref_cues_and_hash = if settings.auto_sub_sync {
+        sub_ref.and_then(|(ref_url, ref_ref, ref_orig)| {
+            let text = fetch_subtitle_text_with_hls(ref_url, ref_ref, ref_orig, 12).ok()?;
+            let cues = extract_cues_ms(&text);
+            if cues.len() >= 8 {
+                let hash = sha256_hex(ref_url.as_bytes())[..12].to_string();
+                Some((cues, hash))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some((ref ref_cues, ref ref_hash)) = ref_cues_and_hash {
+        let mut unverified_fallback: Option<(PathBuf, String)> = None;
+        if let Some((cached_path, cached_provider)) =
+            cached_external_sub_path(anime_title, ep_no, media_kind, &cache_dir)
+        {
+            if let Some((sync_path, note)) =
+                cached_synced_external(&cached_path, candidate, candidates, &cache_dir)
+            {
+                return ResolvedSubtitle::LocalExternalArabic {
+                    path: sync_path,
+                    provider: cached_provider,
+                    sync_note: note,
+                };
+            }
+            if let Ok(bytes) = std::fs::read(&cached_path) {
+                let cached_text = decode_subtitle_bytes(&bytes);
+                let ext = cached_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("srt");
+                let ext_cues = extract_cues_ms(&cached_text);
+                if let Some(assessment) = assess_sync(&ext_cues, ref_cues) {
+                    if assessment.verified_match {
+                        let (final_path, note) = apply_and_cache_sync_with_assessment(
+                            &cached_path,
+                            ext,
+                            &cached_text,
+                            ref_hash,
+                            assessment,
+                            &cache_dir,
+                        );
+                        return ResolvedSubtitle::LocalExternalArabic {
+                            path: final_path,
+                            provider: cached_provider,
+                            sync_note: note,
+                        };
+                    }
+                }
+            }
+            unverified_fallback = Some((cached_path, cached_provider));
+        }
+
+        if let Some((path, provider, note, verified)) = fetch_verified_external_sub_ar(
+            anime_title,
+            ep_no,
+            media_kind,
+            imdb_id,
+            ref_cues,
+            ref_hash,
+            &cache_dir,
+            &keys,
+        ) {
+            if verified {
+                return ResolvedSubtitle::LocalExternalArabic {
+                    path,
+                    provider,
+                    sync_note: note,
+                };
+            }
+            unverified_fallback = Some((path, provider));
+        }
+
+        // No external Arabic subtitle matched this video cut: auto-translate stream's 100%-synced English track!
+        if let Some((en_url, en_ref, en_orig)) = find_english_sub_source(candidate, candidates) {
+            if let Ok((path, cached)) =
+                translate_sub_url_to_ar(en_url, en_ref, en_orig, &cache_dir)
+            {
+                return ResolvedSubtitle::LocalTranslatedArabic { path, cached };
+            }
+        }
+
+        if let Some((path, provider)) = unverified_fallback {
+            return ResolvedSubtitle::LocalExternalArabic {
+                path,
+                provider,
+                sync_note: None,
+            };
+        }
+    }
+
     if let Ok(Some((path, provider))) =
         fetch_external_sub_ar_for_media(anime_title, ep_no, media_kind, imdb_id, &cache_dir, &keys)
     {
@@ -491,13 +800,8 @@ fn resolve_subtitle_inner(
         };
     }
 
-    if let RawSubtitleRef::AutoTranslateEnglish(ref en_url) = candidate.subtitle {
-        if let Ok((path, cached)) = translate_sub_url_to_ar(
-            en_url,
-            &candidate.referer,
-            &candidate.origin,
-            &cache_dir,
-        ) {
+    if let Some((en_url, en_ref, en_orig)) = find_english_sub_source(candidate, candidates) {
+        if let Ok((path, cached)) = translate_sub_url_to_ar(en_url, en_ref, en_orig, &cache_dir) {
             return ResolvedSubtitle::LocalTranslatedArabic { path, cached };
         }
     }
@@ -531,15 +835,24 @@ fn find_reference_subtitle_source<'a>(
     None
 }
 
+fn audio_sync_source_url(chosen: &StreamCandidate) -> &str {
+    let aud = chosen.audio_url.trim();
+    if !aud.is_empty() {
+        aud
+    } else {
+        chosen.video_url.trim()
+    }
+}
+
 fn can_audio_sync_candidate(chosen: &StreamCandidate) -> bool {
-    !chosen.video_url.trim().is_empty() && crate::http::which_binary("ffmpeg").is_some()
+    !audio_sync_source_url(chosen).is_empty() && crate::http::which_binary("ffmpeg").is_some()
 }
 
 fn extract_audio_speech_cues(chosen: &StreamCandidate) -> Option<Vec<SubCue>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let ffmpeg = crate::http::which_binary("ffmpeg")?;
-    let url = chosen.video_url.trim();
+    let url = audio_sync_source_url(chosen);
     if url.is_empty() {
         return None;
     }
@@ -549,16 +862,14 @@ fn extract_audio_speech_cues(chosen: &StreamCandidate) -> Option<Vec<SubCue>> {
         .arg("-loglevel")
         .arg("error");
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut hdrs = String::new();
+        let mut hdrs = format!("User-Agent: {}\r\n", crate::models::DEFAULT_USER_AGENT);
         if !chosen.referer.is_empty() {
             hdrs.push_str(&format!("Referer: {}\r\n", chosen.referer));
         }
         if !chosen.origin.is_empty() {
             hdrs.push_str(&format!("Origin: {}\r\n", chosen.origin));
         }
-        if !hdrs.is_empty() {
-            cmd.arg("-headers").arg(hdrs);
-        }
+        cmd.arg("-headers").arg(hdrs);
     }
     // Sample first 10 minutes at 2 kHz mono s16le for fast voice-activity detection
     cmd.args([
@@ -684,26 +995,11 @@ fn maybe_auto_sync_external(
     cache_dir: &Path,
 ) -> (PathBuf, Option<String>) {
     let sub_ref = find_reference_subtitle_source(chosen, candidates);
-    let ref_hash = if let Some((ref_url, _, _)) = sub_ref {
-        sha256_hex(ref_url.as_bytes())[..12].to_string()
-    } else if can_audio_sync_candidate(chosen) {
-        format!("aud_{}", &sha256_hex(chosen.video_url.as_bytes())[..8])
-    } else {
+    let Some(ref_hash) = sync_cache_key_for(chosen, candidates) else {
         return (ext_path.to_path_buf(), None);
     };
 
-    let ext = ext_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("srt");
-    let raw_stem = ext_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ext_sub");
-    let sync_stem = format!("{raw_stem}_sync2_{ref_hash}");
-    let sync_path = cache_dir.join(format!("{sync_stem}.{ext}"));
-    let meta_path = cache_dir.join(format!("{sync_stem}.syncmeta"));
-
+    let (_, sync_path, meta_path) = sync_stem_and_paths(ext_path, &ref_hash, cache_dir);
     if sync_path.is_file() && sync_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         let note = std::fs::read_to_string(&meta_path)
             .ok()
@@ -717,52 +1013,54 @@ fn maybe_auto_sync_external(
         return (ext_path.to_path_buf(), None);
     };
     let ext_text = decode_subtitle_bytes(&ext_bytes);
+    let ext = ext_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("srt");
 
-    let sync_result = if let Some((ref_url, referer, origin)) = sub_ref {
+    if let Some((ref_url, referer, origin)) = sub_ref {
         let Ok(ref_text) = fetch_subtitle_text_with_hls(ref_url, referer, origin, 12) else {
             return (ext_path.to_path_buf(), None);
         };
-        auto_sync_subtitle_content(&ext_text, ext, &ref_text)
-    } else {
-        let Some(speech_cues) = extract_audio_speech_cues(chosen) else {
+        let ext_cues = extract_cues_ms(&ext_text);
+        let ref_cues = extract_cues_ms(&ref_text);
+        let Some(assessment) = assess_sync(&ext_cues, &ref_cues) else {
             return (ext_path.to_path_buf(), None);
         };
-        let max_speech_ms = speech_cues.last().map(|c| c.end_ms).unwrap_or(0);
-        let ext_cues: Vec<SubCue> = extract_cues_ms(&ext_text)
-            .into_iter()
-            .filter(|c| c.start_ms <= max_speech_ms + 30_000)
-            .collect();
-        let Some(plan) = estimate_sync_plan(&ext_cues, &speech_cues) else {
-            return (ext_path.to_path_buf(), None);
-        };
-        let note = match &plan {
-            SyncPlan::Affine { offset_ms, .. } => {
-                format!("Audio-synced {:+.2}s", *offset_ms as f64 / 1000.0)
-            }
-            SyncPlan::Split { early_offset_ms, late_offset_ms, .. } => format!(
-                "Audio-synced {:+.2}s / {:+.2}s",
-                *early_offset_ms as f64 / 1000.0,
-                *late_offset_ms as f64 / 1000.0
-            ),
-            SyncPlan::Piecewise(segs) => {
-                let first = segs.first().map(|s| s.1 as f64 / 1000.0).unwrap_or(0.0);
-                format!("Audio-synced ({} segments, {:+.2}s)", segs.len(), first)
-            }
-        };
-        let shifted = apply_sync_plan_to_content(&ext_text, ext, plan);
-        Some((shifted, note))
-    };
-
-    match sync_result {
-        Some((synced_text, note)) => {
-            if let Ok(saved) = save_subtitle_atomic(cache_dir, &sync_stem, ext, &synced_text) {
-                let _ = std::fs::write(&meta_path, &note);
-                return (saved, Some(note));
-            }
-            (ext_path.to_path_buf(), None)
+        if assessment.verified_match {
+            return apply_and_cache_sync_with_assessment(
+                ext_path,
+                ext,
+                &ext_text,
+                &ref_hash,
+                assessment,
+                cache_dir,
+            );
         }
-        None => (ext_path.to_path_buf(), None),
+        return (ext_path.to_path_buf(), None);
     }
+
+    let Some(speech_cues) = extract_audio_speech_cues(chosen) else {
+        return (ext_path.to_path_buf(), None);
+    };
+    let max_speech_ms = speech_cues.last().map(|c| c.end_ms).unwrap_or(0);
+    let ext_cues: Vec<SubCue> = extract_cues_ms(&ext_text)
+        .into_iter()
+        .filter(|c| c.start_ms <= max_speech_ms + 30_000)
+        .collect();
+    let Some(assessment) = assess_sync(&ext_cues, &speech_cues) else {
+        return (ext_path.to_path_buf(), None);
+    };
+    if let Some(plan) = assessment.plan {
+        let note = format_sync_note(&plan, "Audio-synced");
+        let shifted = apply_sync_plan_to_content(&ext_text, ext, plan);
+        let (sync_stem, _, meta_path) = sync_stem_and_paths(ext_path, &ref_hash, cache_dir);
+        if let Ok(saved) = save_subtitle_atomic(cache_dir, &sync_stem, ext, &shifted) {
+            let _ = std::fs::write(&meta_path, &note);
+            return (saved, Some(note));
+        }
+    }
+    (ext_path.to_path_buf(), None)
 }
 
 fn fetch_subtitle_text_with_hls(
@@ -2014,11 +2312,13 @@ pub fn list_media_arabic_subtitles(
 
 pub fn clear_media_subtitle_cache(anime: &AnimeSearchResult, ep_no: &str) {
     let cache_dir = subtitles_cache_dir();
-    let stem = external_sub_stem(&anime.title, ep_no, anime.inferred_media_kind());
+    let hash = external_sub_hash(&anime.title, ep_no, anime.inferred_media_kind());
+    let new_prefix = format!("ext3_{hash}");
+    let legacy_prefix = format!("ext_{hash}");
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname.starts_with(&stem) {
+            if fname.starts_with(&new_prefix) || fname.starts_with(&legacy_prefix) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -2105,8 +2405,12 @@ pub fn apply_arabic_subtitle_option(
             })
         }
         ArabicSubOrigin::StreamAutoTranslateEnglish { url } => {
-            let (path, cached) =
-                translate_sub_url_to_ar(url, &candidate.referer, &candidate.origin, &cache_dir)?;
+            let (en_ref, en_orig) = candidates
+                .iter()
+                .find(|c| matches!(&c.subtitle, RawSubtitleRef::AutoTranslateEnglish(u) if u == url))
+                .map(|c| (c.referer.as_str(), c.origin.as_str()))
+                .unwrap_or((candidate.referer.as_str(), candidate.origin.as_str()));
+            let (path, cached) = translate_sub_url_to_ar(url, en_ref, en_orig, &cache_dir)?;
             Ok(ResolvedSubtitle::LocalTranslatedArabic { path, cached })
         }
     }
@@ -2714,6 +3018,21 @@ fn dedupe_cues_for_sync(mut cues: Vec<SubCue>) -> Vec<SubCue> {
     out
 }
 
+fn is_sdh_only_cue_text(body: &str) -> bool {
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    static RE_BRACKETS: OnceLock<Regex> = OnceLock::new();
+    let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>|\{[^}]*\}").unwrap());
+    let re_brackets = RE_BRACKETS
+        .get_or_init(|| Regex::new(r"\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|♪").unwrap());
+
+    let no_tags = re_tags.replace_all(body, "");
+    let no_sdh = re_brackets.replace_all(&no_tags, "");
+    let has_speech_char = no_sdh.chars().any(|c| {
+        !c.is_whitespace() && !matches!(c, '-' | ':' | '.' | ',' | '!' | '?' | '"' | '\'' | '~' | '*' | '#' | '_')
+    });
+    !has_speech_char
+}
+
 fn extract_cues_ms(content: &str) -> Vec<SubCue> {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     if normalized.contains("[Events]") && normalized.contains("Dialogue:") {
@@ -2742,7 +3061,7 @@ fn extract_cues_ms(content: &str) -> Vec<SubCue> {
                 end_ms: e,
             };
             all_cues.push(cue);
-            if !is_non_dialogue_ass_style(parts[3], parts[8], parts[9]) {
+            if (e - s) >= 180 && !is_non_dialogue_ass_style(parts[3], parts[8], parts[9]) {
                 filtered_cues.push(cue);
             }
         }
@@ -2754,22 +3073,49 @@ fn extract_cues_ms(content: &str) -> Vec<SubCue> {
         return dedupe_cues_for_sync(chosen);
     }
 
-    let mut cues = Vec::new();
-    for ln in normalized.lines() {
-        let Some((lhs, rhs)) = ln.split_once("-->") else {
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut all_cues = Vec::new();
+    let mut filtered_cues = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let Some((lhs, rhs)) = lines[idx].split_once("-->") else {
+            idx += 1;
             continue;
         };
         let (Some(s), Some(e)) = (parse_timestamp_ms(lhs), parse_timestamp_ms(rhs)) else {
+            idx += 1;
             continue;
         };
+        idx += 1;
+        let mut body = String::new();
+        while idx < lines.len() {
+            let ln = lines[idx].trim();
+            if ln.is_empty() || is_cue_timing_line(lines[idx]) {
+                break;
+            }
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(ln);
+            idx += 1;
+        }
         if e > s && (e - s) <= 20_000 {
-            cues.push(SubCue {
+            let cue = SubCue {
                 start_ms: s,
                 end_ms: e,
-            });
+            };
+            all_cues.push(cue);
+            if (e - s) >= 180 && !is_sdh_only_cue_text(&body) {
+                filtered_cues.push(cue);
+            }
         }
     }
-    dedupe_cues_for_sync(cues)
+    let chosen = if filtered_cues.len() >= 8 {
+        filtered_cues
+    } else {
+        all_cues
+    };
+    dedupe_cues_for_sync(chosen)
 }
 
 struct RefGrids {
@@ -2800,21 +3146,26 @@ fn build_ref_grids(cues: &[SubCue], bin_ms: i64) -> RefGrids {
     RefGrids { onset, body }
 }
 
-fn score_cues_against_grids(
+fn score_cues_with_hits(
     cues: &[SubCue],
     grids: &RefGrids,
     bin_ms: i64,
     scale: f64,
     offset_ms: i64,
-) -> f32 {
+) -> (f32, usize) {
     let mut total = 0.0_f32;
+    let mut onset_hits = 0usize;
     let n = grids.onset.len() as i64;
     for c in cues {
         let s = (c.start_ms as f64 * scale).round() as i64 + offset_ms;
         let e = (c.end_ms as f64 * scale).round() as i64 + offset_ms;
         let sb = s / bin_ms;
         if sb >= 0 && sb < n {
-            total += grids.onset[sb as usize];
+            let ov = grids.onset[sb as usize];
+            if ov > 0.0 {
+                onset_hits += 1;
+                total += ov;
+            }
         }
         let dur = (e - s).max(100);
         let mut body_hits = 0.0_f32;
@@ -2827,7 +3178,11 @@ fn score_cues_against_grids(
         }
         total += (body_hits / 3.0) * 0.45;
     }
-    total
+    (total, onset_hits)
+}
+
+fn bg_floor(median_bg: f32, cue_count: usize) -> f32 {
+    median_bg.max(cue_count as f32 * 0.25)
 }
 
 fn best_offset_in_range(
@@ -2836,19 +3191,29 @@ fn best_offset_in_range(
     bin_ms: i64,
     min_ms: i64,
     max_ms: i64,
-) -> (i64, f32) {
-    let mut coarse: Vec<(i64, f32)> = Vec::new();
+) -> (i64, f32, usize, f32) {
+    let mut coarse: Vec<(i64, f32, usize)> = Vec::new();
+    let mut non_zero: Vec<f32> = Vec::new();
     let mut off = min_ms;
     while off <= max_ms {
-        let sc = score_cues_against_grids(cues, grids, bin_ms, 1.0, off);
-        coarse.push((off, sc));
+        let (sc, hits) = score_cues_with_hits(cues, grids, bin_ms, 1.0, off);
+        coarse.push((off, sc, hits));
+        if sc > 0.0 {
+            non_zero.push(sc);
+        }
         off += 100;
     }
+    let median_bg = if non_zero.len() >= 8 {
+        non_zero.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        non_zero[non_zero.len() / 2]
+    } else {
+        0.0
+    };
     coarse.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Non-maximum suppression so we refine distinct peaks rather than adjacent bins of one plateau
     let mut distinct_peaks: Vec<i64> = Vec::new();
-    for &(cand_off, _) in &coarse {
+    for &(cand_off, _, _) in &coarse {
         if distinct_peaks.iter().all(|p| (p - cand_off).abs() >= 800) {
             distinct_peaks.push(cand_off);
             if distinct_peaks.len() >= 6 {
@@ -2859,21 +3224,23 @@ fn best_offset_in_range(
 
     let mut best_off = 0_i64;
     let mut best_score = -1.0_f32;
+    let mut best_hits = 0usize;
     let fine_step = (bin_ms / 2).max(25);
     for peak in distinct_peaks {
         let lo = (peak - 250).max(min_ms);
         let hi = (peak + 250).min(max_ms);
         let mut cur = lo;
         while cur <= hi {
-            let sc = score_cues_against_grids(cues, grids, bin_ms, 1.0, cur);
+            let (sc, hits) = score_cues_with_hits(cues, grids, bin_ms, 1.0, cur);
             if sc > best_score {
                 best_score = sc;
                 best_off = cur;
+                best_hits = hits;
             }
             cur += fine_step;
         }
     }
-    (best_off, best_score)
+    (best_off, best_score, best_hits, median_bg)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2888,6 +3255,14 @@ enum SyncPlan {
         late_offset_ms: i64,
     },
     Piecewise(Vec<(i64, i64)>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct SyncAssessment {
+    plan: Option<SyncPlan>,
+    hit_rate: f32,
+    snr: f32,
+    verified_match: bool,
 }
 
 fn find_intro_gap_split(ext_cues: &[SubCue]) -> Option<(usize, i64)> {
@@ -2910,11 +3285,16 @@ fn find_intro_gap_split(ext_cues: &[SubCue]) -> Option<(usize, i64)> {
 }
 
 fn build_piecewise_chunks(ext_cues: &[SubCue]) -> Vec<(usize, usize, i64)> {
-    // Prefer natural scene/commercial gaps >= 12s, or ~3.5min chunks with >= 10 cues each
+    // Cover the full episode or 2h+ movie with dynamic spacing and up to 20 chunks
     let n = ext_cues.len();
     if n < 24 {
         return Vec::new();
     }
+    let total_span = ext_cues.last().map(|c| c.end_ms).unwrap_or(0)
+        - ext_cues.first().map(|c| c.start_ms).unwrap_or(0);
+    let target_span = (total_span / 16).max(210_000);
+    let min_gap_span = (total_span / 20).max(60_000);
+
     let mut cuts = vec![0usize];
     let mut last_cut = 0usize;
     for idx in 1..n {
@@ -2925,10 +3305,13 @@ fn build_piecewise_chunks(ext_cues: &[SubCue]) -> Vec<(usize, usize, i64)> {
         if remaining < 10 {
             break;
         }
-        if (gap >= 12_000 && cues_since >= 8) || (span_since >= 210_000 && cues_since >= 12) {
+        if (gap >= 40_000 && cues_since >= 8)
+            || (gap >= 12_000 && cues_since >= 8 && span_since >= min_gap_span)
+            || (span_since >= target_span && cues_since >= 12)
+        {
             cuts.push(idx);
             last_cut = idx;
-            if cuts.len() >= 12 {
+            if cuts.len() >= 20 {
                 break;
             }
         }
@@ -2952,25 +3335,30 @@ fn build_piecewise_chunks(ext_cues: &[SubCue]) -> Vec<(usize, usize, i64)> {
     out
 }
 
-fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPlan> {
+fn assess_sync(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncAssessment> {
     if ext_cues.len() < 8 || ref_cues.len() < 8 {
         return None;
     }
     const BIN_MS: i64 = 50;
     const SEARCH_RANGE_MS: i64 = 180_000;
     let grids = build_ref_grids(ref_cues, BIN_MS);
-    let zero_score = score_cues_against_grids(ext_cues, &grids, BIN_MS, 1.0, 0);
+    let (zero_score, zero_hits) = score_cues_with_hits(ext_cues, &grids, BIN_MS, 1.0, 0);
 
-    let (const_off, const_score) =
+    let (const_off, const_score, const_hits, med_bg) =
         best_offset_in_range(ext_cues, &grids, BIN_MS, -SEARCH_RANGE_MS, SEARCH_RANGE_MS);
 
+    let ext_len_f = ext_cues.len() as f32;
+    let const_bg = bg_floor(med_bg, ext_cues.len());
     let mut best_plan = SyncPlan::Affine {
         scale: 1.0,
         offset_ms: const_off,
     };
     let mut best_score = const_score;
+    let mut best_hits = const_hits;
+    let mut best_snr = const_score / const_bg;
     let mut max_offset_abs = const_off.abs();
-    let mut significant_change = const_off.abs() >= 250;
+    let mut significant_change =
+        const_off.abs() >= 250 || (const_off.abs() >= 200 && const_score >= zero_score * 1.15);
 
     // 1. Check standard cinema/TV FPS ratios (e.g., 25fps PAL <-> 23.976fps NTSC) on longer spans
     let span_ms = ext_cues.last().map(|c| c.end_ms).unwrap_or(0)
@@ -2992,15 +3380,19 @@ fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPl
                     end_ms: (c.end_ms as f64 * scale).round() as i64,
                 })
                 .collect();
-            let (off, sc) = best_offset_in_range(
+            let (off, sc, hits, sc_bg) = best_offset_in_range(
                 &scaled_cues,
                 &grids,
                 BIN_MS,
                 -SEARCH_RANGE_MS,
                 SEARCH_RANGE_MS,
             );
-            if sc > best_score * 1.05 {
+            let sc_snr = sc / bg_floor(sc_bg, ext_cues.len());
+            let sc_hit_rate = hits as f32 / ext_len_f;
+            if sc > best_score * 1.06 && sc_hit_rate >= 0.28 && sc_snr >= 1.60 {
                 best_score = sc;
+                best_hits = hits;
+                best_snr = sc_snr;
                 best_plan = SyncPlan::Affine {
                     scale,
                     offset_ms: off,
@@ -3013,17 +3405,23 @@ fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPl
         }
     }
 
-    // 2. Check for post-intro / eyecatch step jump (e.g. cold open synced, post-OP shifted)
+    // 2. Check for post-intro / eyecatch step jump (require BOTH halves to independently verify)
     if let Some((split_idx, split_ms)) = find_intro_gap_split(ext_cues) {
         let early = &ext_cues[..split_idx];
         let late = &ext_cues[split_idx..];
-        let (d_early, s_early) =
+        let (d_early, s_early, h_early, bg_e) =
             best_offset_in_range(early, &grids, BIN_MS, -SEARCH_RANGE_MS, SEARCH_RANGE_MS);
-        let (d_late, s_late) =
+        let (d_late, s_late, h_late, bg_l) =
             best_offset_in_range(late, &grids, BIN_MS, -SEARCH_RANGE_MS, SEARCH_RANGE_MS);
+        let e_ok = (s_early / bg_floor(bg_e, early.len())) >= 1.35
+            && (h_early as f32 / early.len() as f32) >= 0.22;
+        let l_ok = (s_late / bg_floor(bg_l, late.len())) >= 1.35
+            && (h_late as f32 / late.len() as f32) >= 0.22;
         let split_score = s_early + s_late;
-        if (d_late - d_early).abs() >= 600 && split_score > best_score * 1.04 {
+        if e_ok && l_ok && (d_late - d_early).abs() >= 600 && split_score > best_score * 1.04 {
             best_score = split_score;
+            best_hits = h_early + h_late;
+            best_snr = (split_score / const_bg).max(1.45);
             best_plan = SyncPlan::Split {
                 split_ms,
                 early_offset_ms: d_early,
@@ -3039,9 +3437,9 @@ fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPl
         let mid_idx = ext_cues.len() / 2;
         let early = &ext_cues[..mid_idx];
         let late = &ext_cues[mid_idx..];
-        let (d1, _) =
+        let (d1, _, _, _) =
             best_offset_in_range(early, &grids, BIN_MS, -SEARCH_RANGE_MS, SEARCH_RANGE_MS);
-        let (d2, _) = best_offset_in_range(
+        let (d2, _, _, _) = best_offset_in_range(
             late,
             &grids,
             BIN_MS,
@@ -3054,10 +3452,15 @@ fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPl
             if t2 - t1 >= 120_000.0 {
                 let scale = (1.0 + (d2 - d1) as f64 / (t2 - t1)).clamp(0.94, 1.06);
                 let offset_ms = (d1 as f64 - (scale - 1.0) * t1).round() as i64;
-                let drift_score =
-                    score_cues_against_grids(ext_cues, &grids, BIN_MS, scale, offset_ms);
-                if drift_score > best_score * 1.05 {
+                let (drift_score, drift_hits) =
+                    score_cues_with_hits(ext_cues, &grids, BIN_MS, scale, offset_ms);
+                let drift_snr = drift_score / const_bg;
+                let drift_hit_rate = drift_hits as f32 / ext_len_f;
+                if drift_score > best_score * 1.06 && drift_hit_rate >= 0.28 && drift_snr >= 1.60
+                {
                     best_score = drift_score;
+                    best_hits = drift_hits;
+                    best_snr = drift_snr;
                     best_plan = SyncPlan::Affine { scale, offset_ms };
                     let max_t = ext_cues.last().map(|c| c.end_ms).unwrap_or(0) as f64;
                     let drift_span_ms = ((scale - 1.0) * max_t).abs();
@@ -3075,45 +3478,102 @@ fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPl
     if chunks.len() >= 3 {
         let mut segs: Vec<(i64, i64)> = Vec::with_capacity(chunks.len());
         let mut pw_score = 0.0_f32;
+        let mut pw_hits = 0usize;
+        let mut verified_chunks = 0usize;
         let mut anchor = const_off;
-        for (start, end, boundary_ms) in chunks {
+        for &(start, end, boundary_ms) in &chunks {
             let slice = &ext_cues[start..end];
             let lo = (anchor - 35_000).max(-SEARCH_RANGE_MS);
             let hi = (anchor + 35_000).min(SEARCH_RANGE_MS);
-            let (mut seg_off, mut seg_sc) = best_offset_in_range(slice, &grids, BIN_MS, lo, hi);
+            let (mut seg_off, mut seg_sc, mut seg_hits, seg_bg) =
+                best_offset_in_range(slice, &grids, BIN_MS, lo, hi);
             let min_seg = slice.len() as f32 * 0.45;
             if seg_sc < min_seg {
-                let (full_off, full_sc) =
+                let (full_off, full_sc, full_hits, _) =
                     best_offset_in_range(slice, &grids, BIN_MS, -SEARCH_RANGE_MS, SEARCH_RANGE_MS);
                 if full_sc > seg_sc * 1.15 {
                     seg_off = full_off;
                     seg_sc = full_sc;
+                    seg_hits = full_hits;
                 }
             }
-            pw_score += seg_sc;
-            anchor = seg_off;
-            segs.push((boundary_ms, seg_off));
+            let chunk_snr = seg_sc / bg_floor(seg_bg, slice.len());
+            let chunk_hr = seg_hits as f32 / slice.len() as f32;
+            if chunk_snr >= 1.30 && chunk_hr >= 0.20 {
+                verified_chunks += 1;
+                pw_score += seg_sc;
+                pw_hits += seg_hits;
+                anchor = seg_off;
+                segs.push((boundary_ms, seg_off));
+            } else {
+                let (fb_sc, fb_hits) = score_cues_with_hits(slice, &grids, BIN_MS, 1.0, anchor);
+                pw_score += fb_sc;
+                pw_hits += fb_hits;
+                segs.push((boundary_ms, anchor));
+            }
         }
         let min_off = segs.iter().map(|s| s.1).min().unwrap_or(0);
         let max_off = segs.iter().map(|s| s.1).max().unwrap_or(0);
-        if (max_off - min_off) >= 500 && pw_score > best_score * 1.04 {
+        if verified_chunks * 5 >= chunks.len() * 3
+            && (max_off - min_off) >= 500
+            && pw_score > best_score * 1.04
+        {
             best_score = pw_score;
+            best_hits = pw_hits;
+            best_snr = (pw_score / const_bg).max(1.45);
             significant_change = segs.iter().any(|s| s.1.abs() >= 250);
             max_offset_abs = max_offset_abs.max(segs.iter().map(|s| s.1.abs()).max().unwrap_or(0));
             best_plan = SyncPlan::Piecewise(segs);
         }
     }
 
-    let min_meaningful_score = (ext_cues.len().min(ref_cues.len()) as f32 * 0.55).max(8.0);
-    let improve_ratio = if max_offset_abs >= 300 { 1.04 } else { 1.08 };
-    if significant_change
-        && best_score >= min_meaningful_score
-        && best_score >= zero_score * improve_ratio
-    {
-        Some(best_plan)
+    let ref_span = ref_cues.last().map(|c| c.end_ms).unwrap_or(0)
+        - ref_cues.first().map(|c| c.start_ms).unwrap_or(0);
+    let plan_scale = match best_plan {
+        SyncPlan::Affine { scale, .. } => scale,
+        _ => 1.0,
+    };
+    let synced_ext_span = ((span_ms as f64) * plan_scale).round() as i64;
+    let span_ok = if ref_span >= 600_000 && synced_ext_span > 0 {
+        let ratio = synced_ext_span as f64 / ref_span as f64;
+        (0.65..=1.45).contains(&ratio)
     } else {
-        None
-    }
+        true
+    };
+
+    let best_hit_rate = best_hits as f32 / ext_len_f;
+    let zero_hit_rate = zero_hits as f32 / ext_len_f;
+    let zero_snr = zero_score / const_bg;
+    let verified_match = span_ok
+        && ((best_hit_rate >= 0.24 && best_snr >= 1.45)
+            || (zero_hit_rate >= 0.24 && zero_snr >= 1.45));
+
+    let improve_ratio = if max_offset_abs >= 300 {
+        1.04
+    } else if max_offset_abs >= 250 {
+        1.08
+    } else {
+        1.15
+    };
+    let should_apply =
+        verified_match && significant_change && best_score >= zero_score * improve_ratio;
+
+    let (reported_hr, reported_snr) = if best_score >= zero_score {
+        (best_hit_rate, best_snr)
+    } else {
+        (zero_hit_rate, zero_snr)
+    };
+
+    Some(SyncAssessment {
+        plan: should_apply.then_some(best_plan),
+        hit_rate: reported_hr,
+        snr: reported_snr,
+        verified_match,
+    })
+}
+
+fn estimate_sync_plan(ext_cues: &[SubCue], ref_cues: &[SubCue]) -> Option<SyncPlan> {
+    assess_sync(ext_cues, ref_cues).and_then(|a| a.plan)
 }
 
 fn transform_cue_range(s: i64, e: i64, scale: f64, offset_ms: i64) -> (i64, i64) {
@@ -3231,29 +3691,7 @@ pub fn auto_sync_subtitle_content(
     let ext_cues = extract_cues_ms(ext_content);
     let ref_cues = extract_cues_ms(ref_content);
     let plan = estimate_sync_plan(&ext_cues, &ref_cues)?;
-    let note = match &plan {
-        SyncPlan::Affine { scale, offset_ms } => {
-            let secs = *offset_ms as f64 / 1000.0;
-            if (*scale - 1.0).abs() >= 0.0005 {
-                format!("Auto-synced {secs:+.2}s, {scale:.4}x")
-            } else {
-                format!("Auto-synced {secs:+.2}s")
-            }
-        }
-        SyncPlan::Split {
-            early_offset_ms,
-            late_offset_ms,
-            ..
-        } => {
-            let e_secs = *early_offset_ms as f64 / 1000.0;
-            let l_secs = *late_offset_ms as f64 / 1000.0;
-            format!("Auto-synced {e_secs:+.2}s / {l_secs:+.2}s")
-        }
-        SyncPlan::Piecewise(segs) => {
-            let first = segs.first().map(|s| s.1 as f64 / 1000.0).unwrap_or(0.0);
-            format!("Auto-synced ({} segments, {first:+.2}s)", segs.len())
-        }
-    };
+    let note = format_sync_note(&plan, "Auto-synced");
     let shifted = apply_sync_plan_to_content(ext_content, ext, plan);
     Some((shifted, note))
 }
@@ -3722,5 +4160,131 @@ mod tests {
         save_sub_delay_ms_at(&tmp_delay, "tv_tt0903747", 0).unwrap();
         assert_eq!(load_saved_sub_delay_ms_at(&tmp_delay, "tv_tt0903747"), None);
         let _ = std::fs::remove_file(&tmp_delay);
+    }
+
+    #[test]
+    fn filters_sdh_rejects_mismatched_cut_and_uses_audio_url_for_vad() {
+        // 1. SDH-only filtering strips music/SFX brackets while keeping real dialogue
+        let mut sdh_vtt = String::from("WEBVTT\n\n");
+        let mut dialogue_ext = String::new();
+        for i in 0..16 {
+            let n = i + 1;
+            let s = 12_000_i64 + i * 6_000;
+            sdh_vtt.push_str(&format!(
+                "{} --> {}\n[DRUM SOLO BEGINS]\n\n",
+                format_srt_vtt_ms(s - 1_500, false),
+                format_srt_vtt_ms(s - 300, false),
+            ));
+            sdh_vtt.push_str(&format!(
+                "{} --> {}\n♪ Metro booming ♪\n\n",
+                format_srt_vtt_ms(s + 2_500, false),
+                format_srt_vtt_ms(s + 4_000, false),
+            ));
+            sdh_vtt.push_str(&format!(
+                "{} --> {}\nGWEN [VOICE-OVER]: Line {n}\n\n",
+                format_srt_vtt_ms(s, false),
+                format_srt_vtt_ms(s + 2_100, false),
+            ));
+            dialogue_ext.push_str(&format!(
+                "{n}\n{} --> {}\nحوار {n}\n\n",
+                format_srt_vtt_ms(s + 220, true),
+                format_srt_vtt_ms(s + 2_320, true),
+            ));
+        }
+        let filtered = extract_cues_ms(&sdh_vtt);
+        assert_eq!(filtered.len(), 16, "SDH/music cues should be excluded");
+        let assessment_sdh = assess_sync(&extract_cues_ms(&dialogue_ext), &filtered).unwrap();
+        assert!(assessment_sdh.verified_match);
+        assert!(assessment_sdh.hit_rate >= 0.85, "hit_rate={}", assessment_sdh.hit_rate);
+        assert!(assessment_sdh.plan.is_some(), "should detect 220ms crisp shift");
+
+        // 2. Unrelated / wrong-cut / noisy CAM timing must NOT pass verification or emit fake split/scale
+        let mut ref_movie = String::new();
+        let mut bad_cam = String::new();
+        for i in 0..160 {
+            let s_ref = 10_000_i64 + (i * 42_317) + ((i * 997) % 1_700);
+            ref_movie.push_str(&format!(
+                "{}\n{} --> {}\nReal line {}\n\n",
+                i + 1,
+                format_srt_vtt_ms(s_ref, true),
+                format_srt_vtt_ms(s_ref + 1_900, true),
+                i + 1
+            ));
+            // Wrong cut / CAM with unrelated scene cadence and different spacing
+            let s_cam = 5_000_i64 + (i * 53_173) + ((i * 613) % 2_300);
+            bad_cam.push_str(&format!(
+                "{}\n{} --> {}\nكاميرا {}\n\n",
+                i + 1,
+                format_srt_vtt_ms(s_cam, true),
+                format_srt_vtt_ms(s_cam + 2_100, true),
+                i + 1
+            ));
+        }
+        let bad_assessment =
+            assess_sync(&extract_cues_ms(&bad_cam), &extract_cues_ms(&ref_movie)).unwrap();
+        assert!(
+            !bad_assessment.verified_match,
+            "mismatched cut should be rejected, got hr={}, snr={}",
+            bad_assessment.hit_rate,
+            bad_assessment.snr
+        );
+        assert!(auto_sync_subtitle_content(&bad_cam, "srt", &ref_movie).is_none());
+
+        // 3. Full 2-hour movie piecewise sync: late act at ~110 minutes still synced cleanly
+        let mut ref_2h = String::new();
+        let mut ext_2h = String::new();
+        let mut idx = 1;
+        for act in 0..5 {
+            let base = 30_000_i64 + act * 1_650_000; // extends past 110 minutes
+            let shift = match act {
+                0 => 0_i64,
+                1 => 2_500,
+                2 => -4_000,
+                3 => 3_500,
+                _ => -6_000,
+            };
+            for j in 0..14 {
+                let s = base + j * 4_300;
+                let e = s + 2_000;
+                ref_2h.push_str(&format!(
+                    "{idx}\n{} --> {}\nRef {idx}\n\n",
+                    format_srt_vtt_ms(s, true),
+                    format_srt_vtt_ms(e, true)
+                ));
+                ext_2h.push_str(&format!(
+                    "{idx}\n{} --> {}\nعربي {idx}\n\n",
+                    format_srt_vtt_ms(s - shift, true),
+                    format_srt_vtt_ms(e - shift, true)
+                ));
+                idx += 1;
+            }
+        }
+        let (synced_2h, _) = auto_sync_subtitle_content(&ext_2h, "srt", &ref_2h)
+            .expect("2h piecewise shifts beyond 90m should be synced");
+        let cues_2h = extract_cues_ms(&synced_2h);
+        let expected_last_start = 30_000_i64 + 4 * 1_650_000 + 13 * 4_300;
+        assert!(
+            (cues_2h.last().unwrap().start_ms - expected_last_start).abs() <= 100,
+            "late movie act at 110m should be aligned: got {}, expected {}",
+            cues_2h.last().unwrap().start_ms,
+            expected_last_start
+        );
+
+        // 4. Separate audio_url takes precedence over video-only HLS URL for ffmpeg VAD sync
+        let split_hls = StreamCandidate {
+            quality: "720p".into(),
+            server: "VixSrc".into(),
+            video_url: "https://vixsrc.to/playlist/123?type=video".into(),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: "https://vixsrc.to/playlist/123?type=audio".into(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        assert_eq!(
+            audio_sync_source_url(&split_hls),
+            "https://vixsrc.to/playlist/123?type=audio"
+        );
     }
 }

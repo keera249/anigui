@@ -103,6 +103,14 @@ fn connect_mpv_ipc(path: &Path, _timeout_ms: u64) -> Result<std::fs::File> {
 }
 
 pub fn attach_mpv_subtitle(anilist_id: &str, subtitle_path_or_url: &str) -> Result<()> {
+    attach_mpv_subtitle_ex(anilist_id, subtitle_path_or_url, false)
+}
+
+pub fn attach_mpv_subtitle_ex(
+    anilist_id: &str,
+    subtitle_path_or_url: &str,
+    replace_existing: bool,
+) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     let al_id = extract_anilist_id(anilist_id);
     let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
@@ -117,6 +125,19 @@ pub fn attach_mpv_subtitle(anilist_id: &str, subtitle_path_or_url: &str) -> Resu
     }
     let mut stream =
         stream.with_context(|| format!("Timed out waiting for mpv IPC at {}", sock_path.display()))?;
+
+    if replace_existing {
+        let rm_cmd = serde_json::json!({
+            "command": ["sub-remove"],
+            "request_id": 98
+        });
+        let _ = writeln!(stream, "{}", rm_cmd);
+        let delay_cmd = serde_json::json!({
+            "command": ["set_property", "sub-delay", 0.0],
+            "request_id": 99
+        });
+        let _ = writeln!(stream, "{}", delay_cmd);
+    }
 
     // Clear any initial forced lavf demuxer format (e.g., hls) before sub-add opens the subtitle file.
     let reset_cmd = serde_json::json!({

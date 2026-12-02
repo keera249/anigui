@@ -1734,10 +1734,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 CinemaClient.extractImdbId(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
+            if (fullSub != ResolvedSubtitle.None) {
+                store.saveSubDelayMs(s.anime.anilistId, 0L)
+            }
             _ui.update { cur ->
                 val active = cur.activeSession ?: return@update cur
                 if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
-                cur.copy(activeSession = active.copy(resolvedSubtitle = fullSub, subtitleCues = cues, subtitleLoading = false))
+                cur.copy(
+                    activeSession = active.copy(
+                        resolvedSubtitle = fullSub,
+                        subtitleCues = cues,
+                        subDelayMs = if (fullSub != ResolvedSubtitle.None) 0L else active.subDelayMs,
+                        subtitleLoading = false
+                    )
+                )
             }
         }
     }
@@ -1791,10 +1801,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }.getOrDefault(ResolvedSubtitle.None)
             val cues = SubtitleEngine.loadCuesForResolved(resolved, cand.referer, cand.origin)
+            if (resolved != ResolvedSubtitle.None) {
+                store.saveSubDelayMs(s.anime.anilistId, 0L)
+            }
             _ui.update { cur ->
                 val active = cur.activeSession ?: return@update cur
                 if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
-                cur.copy(activeSession = active.copy(resolvedSubtitle = resolved, subtitleCues = cues, subtitleLoading = false, subOptionsLoading = false))
+                cur.copy(
+                    activeSession = active.copy(
+                        resolvedSubtitle = resolved,
+                        subtitleCues = cues,
+                        subDelayMs = if (resolved != ResolvedSubtitle.None) 0L else active.subDelayMs,
+                        subtitleLoading = false,
+                        subOptionsLoading = false
+                    )
+                )
             }
             if (resolved == ResolvedSubtitle.None) {
                 showError("Failed loading selected subtitle")
@@ -1826,10 +1847,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 CinemaClient.extractImdbId(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
+            if (fullSub != ResolvedSubtitle.None) {
+                store.saveSubDelayMs(s.anime.anilistId, 0L)
+            }
             _ui.update { cur ->
                 val active = cur.activeSession ?: return@update cur
                 if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
-                cur.copy(activeSession = active.copy(resolvedSubtitle = fullSub, subtitleCues = cues, subtitleLoading = false))
+                cur.copy(
+                    activeSession = active.copy(
+                        resolvedSubtitle = fullSub,
+                        subtitleCues = cues,
+                        subDelayMs = if (fullSub != ResolvedSubtitle.None) 0L else active.subDelayMs,
+                        subtitleLoading = false
+                    )
+                )
             }
         }
     }

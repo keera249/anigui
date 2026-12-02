@@ -104,7 +104,7 @@ fn render_discovery_card(
                 if let Some(yr) = item.season_year {
                     meta_parts.push(yr.to_string());
                 }
-                if !item.is_movie() {
+                if !item.is_movie_display() {
                     if let Some(eps) = item.total_episodes {
                         meta_parts.push(format!("{eps} ep{}", if eps == 1 { "" } else { "s" }));
                     }

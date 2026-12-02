@@ -1,6 +1,6 @@
 use crate::downloads::{
     EpisodeSidecarMeta, SavedDownload, active_staging_root, cleanup_staging_dir,
-    episode_download_dir_for_ep, find_companion_subtitle, format_episode_filename_stem,
+    episode_download_dir_for_ep, find_companion_subtitle, format_media_filename_stem,
     resolve_anime_folder_and_season_for_ep, sanitize_filename, write_episode_sidecar,
 };
 use crate::history::{hist_dir, resume_dir, update_history};
@@ -103,7 +103,7 @@ fn connect_mpv_ipc(path: &Path, _timeout_ms: u64) -> Result<std::fs::File> {
 }
 
 pub fn attach_mpv_subtitle(anilist_id: &str, subtitle_path_or_url: &str) -> Result<()> {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     let al_id = extract_anilist_id(anilist_id);
     let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
 
@@ -118,9 +118,36 @@ pub fn attach_mpv_subtitle(anilist_id: &str, subtitle_path_or_url: &str) -> Resu
     let mut stream =
         stream.with_context(|| format!("Timed out waiting for mpv IPC at {}", sock_path.display()))?;
 
-    let cmd = serde_json::json!({ "command": ["sub-add", subtitle_path_or_url, "select"] });
+    // Clear any initial forced lavf demuxer format (e.g., hls) before sub-add opens the subtitle file.
+    let reset_cmd = serde_json::json!({
+        "command": ["set_property", "demuxer-lavf-format", ""],
+        "request_id": 100
+    });
+    writeln!(stream, "{}", reset_cmd)?;
+    let cmd = serde_json::json!({
+        "command": ["sub-add", subtitle_path_or_url, "select"],
+        "request_id": 101
+    });
     writeln!(stream, "{}", cmd)?;
     let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    for _ in 0..32 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            if v.get("request_id").and_then(|r| r.as_i64()) == Some(101) {
+                let err_str = v.get("error").and_then(|e| e.as_str()).unwrap_or("");
+                if !err_str.is_empty() && err_str != "success" {
+                    anyhow::bail!("mpv sub-add failed: {err_str}");
+                }
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -333,7 +360,13 @@ pub fn launch_playback(
 
     let al_id = extract_anilist_id(&anime.anime_id);
     let mal_id = extract_mal_id(&anime.anime_id);
-    let media_title = format!("{} Episode {}", anime.title, ep_no);
+    let media_title = if anime.is_movie_display() {
+        anime.title.clone()
+    } else if anime.is_series() {
+        format!("{} {}", anime.title, ep_no)
+    } else {
+        format!("{} Episode {}", anime.title, ep_no)
+    };
     let sub_arg = resolved_sub.as_player_arg();
     let has_ids = !anime.anime_id.trim().is_empty();
     let resume_opt = if has_ids && !al_id.is_empty() {
@@ -462,7 +495,7 @@ pub fn launch_playback(
             if !candidate.origin.is_empty() {
                 c.arg(format!("--http-header-fields=Origin: {}", candidate.origin));
             }
-            if candidate.is_hls && sub_arg.is_none() {
+            if should_force_hls_demuxer(candidate, sub_arg.as_deref()) {
                 c.arg("--demuxer-lavf-format=hls");
             }
             if !candidate.audio_url.is_empty() {
@@ -496,6 +529,14 @@ pub fn launch_playback(
             .context("Failed spawning detached player process")?;
         Ok(None)
     }
+}
+
+fn should_force_hls_demuxer(candidate: &StreamCandidate, sub_arg: Option<&str>) -> bool {
+    if !candidate.is_hls || sub_arg.is_some() {
+        return false;
+    }
+    let lower = candidate.video_url.to_ascii_lowercase();
+    !(lower.contains(".m3u8") || lower.contains("vixsrc") || lower.contains("vidsrc"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +579,7 @@ fn build_mpv_args(
     if !candidate.origin.is_empty() {
         args.push(format!("--http-header-fields=Origin: {}", candidate.origin));
     }
-    if candidate.is_hls && sub_arg.is_none() {
+    if should_force_hls_demuxer(candidate, sub_arg) {
         args.push("--demuxer-lavf-format=hls".to_string());
     }
     if !candidate.audio_url.is_empty() {
@@ -2628,7 +2669,7 @@ pub fn download_episode_with_progress(
     std::fs::create_dir_all(&control.part_dir)
         .map_err(|e| DownloadFailure::Error(format!("Failed creating staging dir: {e}")))?;
 
-    let safe_stem = format_episode_filename_stem(ep_no);
+    let safe_stem = format_media_filename_stem(anime, ep_no);
     let staged_sub = stage_subtitle_in(&control.part_dir, &safe_stem, candidate, resolved_sub);
     let mal_id = extract_mal_id(&anime.anime_id);
     let mut errors: Vec<String> = Vec::new();
@@ -2854,6 +2895,20 @@ mod tests {
         assert!(args.iter().any(|a| a == "--script-opts-append=ani_resume_dir=/tmp/profile/mpv/resume"));
         assert!(args.iter().any(|a| a == "--script-opts-append=ani_resume_key=al_21_ep_1"));
         assert!(args.iter().any(|a| a == "--sub-file=/tmp/sub.ass"));
+        assert!(!args.iter().any(|a| a == "--demuxer-lavf-format=hls"));
+
+        let vix_cand = StreamCandidate {
+            quality: "720p".to_string(),
+            server: "VixSrc".to_string(),
+            video_url: "https://vixsrc.to/playlist/781675?type=video".to_string(),
+            referer: "https://vixsrc.to/embed/781675".to_string(),
+            origin: "https://vixsrc.to".to_string(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+        assert!(!should_force_hls_demuxer(&vix_cand, None));
     }
 
     #[test]

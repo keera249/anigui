@@ -23,7 +23,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+      - name: Decode release keystore
+        env:
+          ANIGUI_KEYSTORE_B64: ${{ secrets.ANIGUI_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$ANIGUI_KEYSTORE_B64" ]; then
+            echo "::error::Missing ANIGUI_KEYSTORE_B64 secret; refusing to build unsigned/debug-signed release APK."
+            exit 1
+          fi
+          printf '%s' "$ANIGUI_KEYSTORE_B64" | base64 -d > ani-gui-release.jks
       - name: Build Release APK
+        env:
+          ANIGUI_KEYSTORE_PASS: ${{ secrets.ANIGUI_KEYSTORE_PASS }}
+          ANIGUI_KEY_PASS: ${{ secrets.ANIGUI_KEY_PASS }}
         run: gradle assembleRelease
       - uses: actions/upload-artifact@v4
         with:

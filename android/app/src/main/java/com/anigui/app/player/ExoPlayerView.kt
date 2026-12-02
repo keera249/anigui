@@ -398,8 +398,10 @@ fun NowPlayingScreen(
         }
     }
 
+    val isMoviePlayer = session.anime.isMovieDisplay(session.allEpisodes.size.takeIf { it > 0 })
+
     LaunchedEffect(session.anime.anilistId, session.episode) {
-        if (session.episode != previousEpisode || (switchingToEp != null && switchingToEp == session.episode)) {
+        if (!isMoviePlayer && (session.episode != previousEpisode || (switchingToEp != null && switchingToEp == session.episode))) {
             previousEpisode = session.episode
             switchingToEp = null
             startedEpisodeBanner = session.episode
@@ -419,8 +421,8 @@ fun NowPlayingScreen(
     }
 
     val epIndex = session.allEpisodes.indexOf(session.episode)
-    val hasPrev = epIndex > 0
-    val hasNext = epIndex >= 0 && epIndex < session.allEpisodes.lastIndex
+    val hasPrev = !isMoviePlayer && epIndex > 0
+    val hasNext = !isMoviePlayer && epIndex >= 0 && epIndex < session.allEpisodes.lastIndex
     val nextEpLabel = if (hasNext) session.allEpisodes[epIndex + 1] else null
     val triggerNextWithAnim: () -> Unit = {
         if (nextEpLabel != null) {
@@ -729,10 +731,12 @@ fun NowPlayingScreen(
                         )
                     }
                     Text(
-                        text = if (started) {
-                            "${s.episodeStarted} · ${s.episodeShort} $epNum"
-                        } else {
-                            "${s.startingEpisode} $epNum..."
+                        text = when {
+                            isMoviePlayer -> session.anime.title
+                            started && session.anime.isSeries() -> "${s.episodeStarted} · $epNum"
+                            started -> "${s.episodeStarted} · ${s.episodeShort} $epNum"
+                            session.anime.isSeries() -> "${s.startingEpisode} $epNum..."
+                            else -> "${s.startingEpisode} $epNum..."
                         },
                         color = Color.White,
                         fontWeight = FontWeight.ExtraBold,
@@ -903,7 +907,7 @@ fun NowPlayingScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             val headerEpTag = when {
-                                session.anime.isMovie() -> s.fullMovie
+                                isMoviePlayer -> s.fullMovie
                                 session.anime.isSeries() -> session.episode
                                 else -> "${s.episodeShort} ${session.episode}"
                             }
@@ -1320,7 +1324,7 @@ fun NowPlayingScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     val cardEpTag = when {
-                        session.anime.isMovie() -> s.fullMovie
+                        isMoviePlayer -> s.fullMovie
                         session.anime.isSeries() -> session.episode
                         else -> "${s.episodeShort} ${session.episode}"
                     }
@@ -1337,25 +1341,32 @@ fun NowPlayingScreen(
                 }
 
                 // Transport / Quick Actions Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ActionChip(s.prevEp, Icons.Default.SkipPrevious, enabled = hasPrev, modifier = Modifier.weight(1f), onClick = onPrevEpisode)
-                    ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
-                        exoPlayer.seekTo(0L); exoPlayer.play()
+                if (!isMoviePlayer) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ActionChip(s.prevEp, Icons.Default.SkipPrevious, enabled = hasPrev, modifier = Modifier.weight(1f), onClick = onPrevEpisode)
+                        ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
+                            exoPlayer.seekTo(0L); exoPlayer.play()
+                        }
+                        ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
                     }
-                    ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (isMoviePlayer) {
+                        ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
+                            exoPlayer.seekTo(0L); exoPlayer.play()
+                        }
+                    }
                     ActionChip(s.subtitleSettings, Icons.Default.Subtitles, modifier = Modifier.weight(1f)) {
                         activeSheet = PlayerSheet.Subtitles
                     }
                     ActionChip(s.download, Icons.Default.Download, modifier = Modifier.weight(1f), onClick = onDownloadCurrent)
-                    ActionChip(s.episodes, Icons.Default.Tune, modifier = Modifier.weight(1f), onClick = onOpenDetails)
+                    ActionChip(if (isMoviePlayer) s.details else s.episodes, Icons.Default.Tune, modifier = Modifier.weight(1f), onClick = onOpenDetails)
                 }
             }
 
@@ -1479,8 +1490,9 @@ fun NowPlayingScreen(
                 }
                 if (showDebug) {
                     val report = buildString {
-                        appendLine("Anime: ${session.anime.title} (AL:${session.anime.anilistId} MAL:${session.anime.malId})")
-                        appendLine("Episode: ${session.episode} | Mode: ${session.mode.wire} | Offline: ${session.isOffline}")
+                        appendLine("Title: ${session.anime.title} (AL:${session.anime.anilistId} MAL:${session.anime.malId})")
+                        if (!isMoviePlayer) append("Episode: ${session.episode} | ")
+                        appendLine("Mode: ${session.mode.wire} | Offline: ${session.isOffline}")
                         appendLine("Server: ${candidate?.server} | Quality: ${candidate?.quality} | HLS: ${candidate?.isHls}")
                         appendLine("Video URL: ${candidate?.videoUrl}")
                         if (!candidate?.audioUrl.isNullOrBlank()) appendLine("Audio URL: ${candidate?.audioUrl}")

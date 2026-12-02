@@ -408,7 +408,7 @@ private fun ContinueWatchingCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val isMovie = anime.isMovie() || entry.anilistId.startsWith("mv_")
+            val isMovie = anime.isMovieDisplay() || entry.anilistId.startsWith("mv_")
             val isSeries = anime.isSeries() || entry.anilistId.startsWith("tv_")
             val epTag = when {
                 isMovie -> s.fullMovie
@@ -421,7 +421,7 @@ private fun ContinueWatchingCard(
                 val remLabel = if (remMins > 0) "$remMins${s.leftMin}" else null
                 listOfNotNull(epTag, posLabel, remLabel).joinToString(" · ")
             } else {
-                "$epTag · ${s.playNext}"
+                "$epTag · ${if (isMovie) s.playMovie else s.playNext}"
             }
             Text(sub, color = AniColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

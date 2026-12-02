@@ -859,7 +859,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 if let Some(ref fmt) = anime.format {
                                     meta_parts.push(fmt.clone());
                                 }
-                                if !anime.is_movie() {
+                                if !anime.is_movie_display() {
                                     let ep_count = if !app.episodes.is_empty() {
                                         Some(app.episodes.len() as u32)
                                     } else {
@@ -909,7 +909,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             }
 
                             // Primary Netflix Play / Resume CTA Bar
-                            if anime.is_movie() {
+                            if anime.is_movie_display() {
                                 ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
@@ -984,6 +984,11 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                                     if let Some((ref pep, is_res)) = primary_ep {
+                                        let ep_tok = if anime.is_series() {
+                                            pep.clone()
+                                        } else {
+                                            format!("Ep {pep}")
+                                        };
                                         let cta_label = if rtl {
                                             if is_res {
                                                 let pos = last_hist
@@ -996,7 +1001,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                     &format!(
                                                         "{} استئناف {}",
                                                         icons::PLAY,
-                                                        ltr_iso(&format!("Ep {pep}{pos}"))
+                                                        ltr_iso(&format!("{ep_tok}{pos}"))
                                                     ),
                                                 )
                                             } else if last_hist.is_some()
@@ -1007,7 +1012,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                     &format!(
                                                         "{} تشغيل التالية {}",
                                                         icons::PLAY,
-                                                        ltr_iso(&format!("Ep {pep}"))
+                                                        ltr_iso(&ep_tok)
                                                     ),
                                                 )
                                             } else {
@@ -1016,7 +1021,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                     &format!(
                                                         "{} تشغيل {}",
                                                         icons::PLAY,
-                                                        ltr_iso(&format!("Ep {pep}"))
+                                                        ltr_iso(&ep_tok)
                                                     ),
                                                 )
                                             }
@@ -1026,13 +1031,13 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                 .and_then(|h| h.resume.as_ref())
                                                 .map(|r| format!(" ({})", r.pos_str))
                                                 .unwrap_or_default();
-                                            format!("{}  Resume Ep {pep}{pos}", icons::PLAY)
+                                            format!("{}  Resume {ep_tok}{pos}", icons::PLAY)
                                         } else if last_hist.is_some()
                                             && app.episodes.first().is_some_and(|first| first != pep)
                                         {
-                                            format!("{}  Play Next Ep {pep}", icons::PLAY)
+                                            format!("{}  Play Next {ep_tok}", icons::PLAY)
                                         } else {
-                                            format!("{}  Play Ep {pep}", icons::PLAY)
+                                            format!("{}  Play {ep_tok}", icons::PLAY)
                                         };
                                         let play_cta = egui::Button::new(
                                             RichText::new(cta_label)
@@ -1061,18 +1066,23 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             .as_ref()
                                             .is_none_or(|(p, _)| p != &last_ep);
                                         if show_latest {
+                                            let latest_tok = if anime.is_series() {
+                                                last_ep.clone()
+                                            } else {
+                                                format!("Ep {last_ep}")
+                                            };
                                             let latest_lbl = if rtl {
                                                 ui_text(
                                                     lang,
                                                     &format!(
                                                         "{} الأحدث ({})",
                                                         icons::SKIP_FORWARD,
-                                                        ltr_iso(&format!("Ep {last_ep}"))
+                                                        ltr_iso(&latest_tok)
                                                     ),
                                                 )
                                             } else {
                                                 format!(
-                                                    "{}  Latest (Ep {last_ep})",
+                                                    "{}  Latest ({latest_tok})",
                                                     icons::SKIP_FORWARD
                                                 )
                                             };
@@ -1285,7 +1295,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 });
 
-            if anime.is_movie() {
+            if anime.is_movie_display() {
                 return;
             }
 

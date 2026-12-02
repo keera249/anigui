@@ -586,6 +586,14 @@ pub fn parse_vidsrc_buzz_q(html: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(rest[..end].trim()).ok()
 }
 
+fn vidsrc_buzz_subs_type<'a>(q: &'a serde_json::Value, kind: MediaKind) -> &'a str {
+    q.get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if kind == MediaKind::Movie { "movie" } else { "tv" })
+}
+
 fn fetch_vidsrc_buzz_streams(
     id_for_embed: &str,
     imdb_id: Option<&str>,
@@ -615,7 +623,7 @@ fn fetch_vidsrc_buzz_streams(
         .and_then(|v| v.as_str())
         .or(imdb_id)
         .unwrap_or(id_for_embed);
-    let type_str = cinemeta_type_str(kind);
+    let type_str = vidsrc_buzz_subs_type(&q, kind);
     let s_num = season.unwrap_or(0);
     let e_num = episode.unwrap_or(0);
 
@@ -919,5 +927,9 @@ mod tests {
 </script>"#;
         let q = parse_vidsrc_buzz_q(buzz_html).unwrap();
         assert_eq!(q.get("t").and_then(|v| v.as_str()), Some("tok123"));
+        assert_eq!(vidsrc_buzz_subs_type(&q, MediaKind::Movie), "movie");
+
+        let buzz_tv_no_type = serde_json::json!({"id":"tt0903747","t":"tok456"});
+        assert_eq!(vidsrc_buzz_subs_type(&buzz_tv_no_type, MediaKind::Series), "tv");
     }
 }

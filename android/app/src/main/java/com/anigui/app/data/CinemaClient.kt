@@ -366,9 +366,12 @@ object CinemaClient {
         val qIdEnc = URLEncoder.encode(qId, "UTF-8")
         val sNum = season ?: 0
         val eNum = episode ?: 0
+        val buzzType = q.optString("type", "").trim().ifBlank {
+            if (kind == MediaKind.Movie) "movie" else "tv"
+        }
 
         val subDef = async {
-            val subsUrl = "$VIDSRC_BUZZ_BASE/pl/api.php?a=subs&type=${typeStr(kind)}&id=$qIdEnc&s=$sNum&e=$eNum&t=$tokEnc"
+            val subsUrl = "$VIDSRC_BUZZ_BASE/pl/api.php?a=subs&type=$buzzType&id=$qIdEnc&s=$sNum&e=$eNum&t=$tokEnc"
             val stxt = runCatching { HttpClient.getText(subsUrl, mapOf("Referer" to embedUrl), 8) }.getOrNull()
                 ?: return@async RawSubtitleRef.None
             val arr = runCatching { JSONObject(stxt).optJSONArray("subs") }.getOrNull() ?: return@async RawSubtitleRef.None
@@ -379,7 +382,13 @@ object CinemaClient {
                 val label = entry.optString("label", "").lowercase()
                 val lang = entry.optString("lang", "").lowercase()
                 val cc = entry.optString("cc", "").lowercase()
-                val directU = entry.optString("url", "").takeIf { it.isNotBlank() }
+                val directU = entry.optString("url", "").takeIf { it.isNotBlank() }?.let { u ->
+                    when {
+                        u.startsWith("http") -> u
+                        u.startsWith("/") -> "$VIDSRC_BUZZ_BASE$u"
+                        else -> "$VIDSRC_BUZZ_BASE/$u"
+                    }
+                }
                 val sref = entry.optString("ref", "").takeIf { it.isNotBlank() }
                 val resolved = directU ?: sref?.let {
                     "$VIDSRC_BUZZ_BASE/pl/api.php?a=sub&ref=${URLEncoder.encode(it, "UTF-8")}"

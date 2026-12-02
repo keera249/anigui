@@ -1577,7 +1577,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prof = _ui.value.activeProfile
 
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(busyMessage = if (anime.isMovie()) "Loading ${anime.title}..." else "Loading ${anime.title} Ep $epNo...") }
+            _ui.update {
+                it.copy(
+                    busyMessage = when {
+                        anime.isMovieDisplay() -> "Loading ${anime.title}..."
+                        anime.isSeries() -> "Loading ${anime.title} $epNo..."
+                        else -> "Loading ${anime.title} Ep $epNo..."
+                    }
+                )
+            }
             try {
                 var resolved = anime
                 val allEps: List<String>
@@ -1606,7 +1614,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     candidates = CinemaClient.fetchStreams(resolved, epNo)
                     skipStr = ""
-                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for ${resolved.title} ($epNo)")
+                    if (candidates.isEmpty()) throw IllegalStateException(
+                        if (resolved.isMovie()) "No streams found for ${resolved.title}"
+                        else "No streams found for ${resolved.title} ($epNo)"
+                    )
                 } else {
                     if (resolved.miruroId.isBlank()) {
                         val found = MiruroClient.search(settings.miruroBase, resolved.title, false)
@@ -1909,7 +1920,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 downloadManager.enqueue(m.anime, ep, m.selectedQualityPref, settings, null, est)
             }
         }
-        showInfo("Queued ${m.episodes.size} episode(s) for download")
+        val queuedMsg = when {
+            m.anime.isMovieDisplay(m.episodes.size.takeIf { it > 0 }) -> "Queued ${m.anime.title} for download"
+            m.anime.isSeries() && m.episodes.size == 1 -> "Queued ${m.anime.title} ${m.episodes.first()} for download"
+            else -> "Queued ${m.episodes.size} episode(s) for download"
+        }
+        showInfo(queuedMsg)
     }
 
     fun resumeOrRetryDownload(job: DownloadJob) {

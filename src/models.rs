@@ -186,6 +186,15 @@ impl AnimeSearchResult {
         self.inferred_media_kind() == MediaKind::Movie
     }
 
+    pub fn is_movie_display(&self) -> bool {
+        self.is_movie()
+            || (self
+                .format
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case("MOVIE"))
+                && self.total_episodes.unwrap_or(1) <= 1)
+    }
+
     pub fn is_series(&self) -> bool {
         self.inferred_media_kind() == MediaKind::Series
     }

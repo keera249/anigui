@@ -1,3 +1,6 @@
+import org.gradle.api.GradleException
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,22 +15,26 @@ android {
         applicationId = "com.anigui.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 104
-        versionName = "1.0.4"
+        versionCode = 105
+        versionName = "1.0.5"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    val releaseKeystoreFile: File = System.getenv("ANIGUI_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
+        ?: rootProject.file("ani-gui-release.jks")
+
     signingConfigs {
         create("release") {
-            val ks = rootProject.file("ani-gui-release.jks")
-            if (ks.exists()) {
-                storeFile = ks
-                storePassword = System.getenv("ANIGUI_KEYSTORE_PASS") ?: "anigui520"
+            if (releaseKeystoreFile.exists()) {
+                storeFile = releaseKeystoreFile
+                storePassword = System.getenv("ANIGUI_KEYSTORE_PASS")?.ifBlank { null } ?: "anigui520"
                 keyAlias = "anigui"
-                keyPassword = System.getenv("ANIGUI_KEY_PASS") ?: "anigui520"
+                keyPassword = System.getenv("ANIGUI_KEY_PASS")?.ifBlank { null } ?: "anigui520"
             }
         }
     }
@@ -40,11 +47,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val ks = rootProject.file("ani-gui-release.jks")
-            signingConfig = if (ks.exists()) {
-                signingConfigs.getByName("release")
+            val isReleaseTask = gradle.startParameter.taskNames.any {
+                it.contains("release", ignoreCase = true)
+            }
+            if (!releaseKeystoreFile.exists()) {
+                if (isReleaseTask) {
+                    throw GradleException(
+                        "Missing release keystore at ${releaseKeystoreFile.absolutePath}. " +
+                            "Refusing to fall back to debug signing because mismatched signatures break in-app updates."
+                    )
+                }
             } else {
-                signingConfigs.getByName("debug")
+                signingConfig = signingConfigs.getByName("release")
             }
         }
         debug {

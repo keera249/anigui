@@ -2189,7 +2189,7 @@ impl AniGuiApp {
             }
 
             let eps_for_nav = online_eps.clone().unwrap_or_else(|| local_eps.clone());
-            let target_ep = if resume_same_ep {
+            let target_ep = if resume_same_ep || anime.is_movie() {
                 entry.ep_no.clone()
             } else {
                 match next_episode_after(&eps_for_nav, &entry.ep_no) {
@@ -2228,11 +2228,15 @@ impl AniGuiApp {
             }
 
             if (!anime.is_cinema() && anime.miruro_id.is_empty()) || online_eps.is_none() {
+                let offline_msg = if anime.is_movie_display() {
+                    format!("Offline: {} is not downloaded yet.", entry.title)
+                } else if anime.is_series() {
+                    format!("Offline: {} {} is not downloaded yet.", entry.title, target_ep)
+                } else {
+                    format!("Offline: {} Episode {} is not downloaded yet.", entry.title, target_ep)
+                };
                 let _ = tx.send(WorkerEvent::PlaybackPrepared {
-                    result: Err(format!(
-                        "Offline: {} Episode {} is not downloaded yet.",
-                        entry.title, target_ep
-                    )),
+                    result: Err(offline_msg),
                 });
                 ctx.request_repaint();
                 return;
@@ -2284,10 +2288,13 @@ impl AniGuiApp {
             return;
         }
 
-        self.busy_message = Some(format!(
-            "Opening {} Ep {}...",
-            anime.title, ep_no
-        ));
+        self.busy_message = Some(if anime.is_movie_display() {
+            format!("Opening {}...", anime.title)
+        } else if anime.is_series() {
+            format!("Opening {} {}...", anime.title, ep_no)
+        } else {
+            format!("Opening {} Ep {}...", anime.title, ep_no)
+        });
         let settings = self.settings.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -2374,7 +2381,9 @@ impl AniGuiApp {
                 season_year: None,
                 genres: Vec::new(),
                 description: None,
-                media_kind: if saved.anilist_id.starts_with("mv_") {
+                media_kind: if saved.anilist_id.starts_with("mv_")
+                    || saved.season_name.eq_ignore_ascii_case("Movies")
+                {
                     MediaKind::Movie
                 } else if saved.anilist_id.starts_with("tv_") {
                     MediaKind::Series
@@ -2449,7 +2458,14 @@ impl AniGuiApp {
                         (self.settings.default_sub_delay_secs * 1000.0).round() as i64
                     },
                 });
-                if switched_ep {
+                let is_saved_movie = saved.anilist_id.starts_with("mv_")
+                    || saved.season_name.eq_ignore_ascii_case("Movies")
+                    || (!saved.anilist_id.is_empty()
+                        && self
+                            .library
+                            .get_anime(&saved.anilist_id)
+                            .is_some_and(|a| a.is_movie_display()));
+                if switched_ep && !is_saved_movie {
                     self.episode_transition_banner =
                         Some((saved.episode.clone(), Instant::now(), true));
                 }
@@ -2457,10 +2473,14 @@ impl AniGuiApp {
                 self.show_sources_drawer = false;
                 self.tab = NavTab::NowPlaying;
                 self.request_missing_posters(ctx);
-                self.set_status(
-                    format!("Playing saved episode: {} — Ep {}", saved.title, saved.episode),
-                    false,
-                );
+                let played_msg = if is_saved_movie {
+                    format!("Playing saved movie: {}", saved.title)
+                } else if saved.anilist_id.starts_with("tv_") {
+                    format!("Playing saved: {} — {}", saved.title, saved.episode)
+                } else {
+                    format!("Playing saved episode: {} — Ep {}", saved.title, saved.episode)
+                };
+                self.set_status(played_msg, false);
             }
             Err(e) => {
                 self.set_status(format!("Could not play saved episode: {e}"), true);
@@ -2531,7 +2551,9 @@ impl AniGuiApp {
                 season_year: None,
                 genres: Vec::new(),
                 description: None,
-                media_kind: if saved.anilist_id.starts_with("mv_") {
+                media_kind: if saved.anilist_id.starts_with("mv_")
+                    || saved.season_name.eq_ignore_ascii_case("Movies")
+                {
                     MediaKind::Movie
                 } else if saved.anilist_id.starts_with("tv_") {
                     MediaKind::Series
@@ -2752,7 +2774,19 @@ impl AniGuiApp {
         if self.downloads.iter().any(|d| {
             same_ep(d) && matches!(d.status, DownloadStatus::Queued | DownloadStatus::Downloading)
         }) {
-            let msg = if self.is_rtl() {
+            let msg = if anime.is_movie_display() {
+                if self.is_rtl() {
+                    format!("{} قيد التنزيل بالفعل.", ltr_iso(&anime.title))
+                } else {
+                    format!("{} is already downloading.", anime.title)
+                }
+            } else if anime.is_series() {
+                if self.is_rtl() {
+                    format!("{} {} قيد التنزيل بالفعل.", ltr_iso(&anime.title), ltr_iso(&ep_no))
+                } else {
+                    format!("{} {} is already downloading.", anime.title, ep_no)
+                }
+            } else if self.is_rtl() {
                 format!(
                     "{} الحلقة {} قيد التنزيل بالفعل.",
                     ltr_iso(&anime.title),
@@ -2808,7 +2842,28 @@ impl AniGuiApp {
                 && ((!anime.anilist_id.is_empty() && s.anilist_id == anime.anilist_id)
                     || sanitize_filename(&s.title).eq_ignore_ascii_case(&safe_t)))
         });
-        let status_msg = if self.is_rtl() {
+        let status_msg = if anime.is_movie_display() {
+            if self.is_rtl() {
+                format!(
+                    "تمت إضافة {} ({}) إلى التنزيلات",
+                    ltr_iso(&anime.title),
+                    ltr_iso(&display_q)
+                )
+            } else {
+                format!("Queued {} ({})...", anime.title, display_q)
+            }
+        } else if anime.is_series() {
+            if self.is_rtl() {
+                format!(
+                    "تمت إضافة {} {} ({}) إلى التنزيلات",
+                    ltr_iso(&anime.title),
+                    ltr_iso(&ep_no),
+                    ltr_iso(&display_q)
+                )
+            } else {
+                format!("Queued {} {} ({})...", anime.title, ep_no, display_q)
+            }
+        } else if self.is_rtl() {
             format!(
                 "تمت إضافة {} الحلقة {} ({}) إلى التنزيلات",
                 ltr_iso(&anime.title),
@@ -3056,13 +3111,17 @@ impl AniGuiApp {
                 self.set_status(format!("Player error: {e}"), true);
             } else {
                 self.refresh_history();
-                self.set_status(
+                let switched_msg = if anime.is_movie_display() {
+                    format!("Switched to {} ({})", cand.server, cand.quality)
+                } else if anime.is_series() {
+                    format!("Switched to {} ({}) — playing {}", cand.server, cand.quality, ep_no)
+                } else {
                     format!(
                         "Switched to {} ({}) — playing Episode {}",
                         cand.server, cand.quality, ep_no
-                    ),
-                    false,
-                );
+                    )
+                };
+                self.set_status(switched_msg, false);
             }
         }
     }
@@ -3566,12 +3625,31 @@ impl AniGuiApp {
                                 self.refresh_watching_latest_episodes(ctx.clone());
                             }
                             let msg = if debug_only {
-                                format!(
-                                    "Fetched {} stream links for {} Ep {}",
-                                    session.candidates.len(),
-                                    session.anime.title,
-                                    session.episode
-                                )
+                                if session.anime.is_movie_display() {
+                                    format!(
+                                        "Fetched {} stream links for {}",
+                                        session.candidates.len(),
+                                        session.anime.title
+                                    )
+                                } else if session.anime.is_series() {
+                                    format!(
+                                        "Fetched {} stream links for {} {}",
+                                        session.candidates.len(),
+                                        session.anime.title,
+                                        session.episode
+                                    )
+                                } else {
+                                    format!(
+                                        "Fetched {} stream links for {} Ep {}",
+                                        session.candidates.len(),
+                                        session.anime.title,
+                                        session.episode
+                                    )
+                                }
+                            } else if session.anime.is_movie_display() {
+                                format!("Playing {}", session.anime.title)
+                            } else if session.anime.is_series() {
+                                format!("Playing {} — {}", session.anime.title, session.episode)
                             } else {
                                 format!(
                                     "Playing {} — Episode {}",
@@ -3741,7 +3819,32 @@ impl AniGuiApp {
                                     mal_id: extract_mal_id(&item.anime.anime_id).to_string(),
                                 });
                                 banner = Some((
-                                    if self.is_rtl() {
+                                    if item.anime.is_movie_display() {
+                                        if self.is_rtl() {
+                                            format!("اكتمل تنزيل {}", ltr_iso(&item.title))
+                                        } else {
+                                            format!(
+                                                "Downloaded {} -> {}",
+                                                item.title,
+                                                artifact.video_path.display()
+                                            )
+                                        }
+                                    } else if item.anime.is_series() {
+                                        if self.is_rtl() {
+                                            format!(
+                                                "اكتمل تنزيل {} {}",
+                                                ltr_iso(&item.title),
+                                                ltr_iso(&item.episode)
+                                            )
+                                        } else {
+                                            format!(
+                                                "Downloaded {} {} -> {}",
+                                                item.title,
+                                                item.episode,
+                                                artifact.video_path.display()
+                                            )
+                                        }
+                                    } else if self.is_rtl() {
                                         format!(
                                             "اكتمل تنزيل {} الحلقة {}",
                                             ltr_iso(&item.title),
@@ -3768,10 +3871,16 @@ impl AniGuiApp {
                             Err(DownloadFailure::Error(err)) => {
                                 let title = self.downloads[pos].title.clone();
                                 let ep = self.downloads[pos].episode.clone();
-                                banner = Some((
-                                    format!("Download failed for {title} Ep {ep}: {err}"),
-                                    true,
-                                ));
+                                let is_mv = self.downloads[pos].anime.is_movie_display();
+                                let is_tv = self.downloads[pos].anime.is_series();
+                                let fail_msg = if is_mv {
+                                    format!("Download failed for {title}: {err}")
+                                } else if is_tv {
+                                    format!("Download failed for {title} {ep}: {err}")
+                                } else {
+                                    format!("Download failed for {title} Ep {ep}: {err}")
+                                };
+                                banner = Some((fail_msg, true));
                                 self.downloads[pos].status = DownloadStatus::Failed(err);
                             }
                         }
@@ -5080,8 +5189,10 @@ impl AniGuiApp {
                                 )
                                 .truncate(),
                             );
-                            let ep_label = if session.anime.is_movie() {
+                            let ep_label = if session.anime.is_movie_display() {
                                 t(lang, "details.full_movie")
+                            } else if session.anime.is_series() {
+                                session.episode.clone()
                             } else if lang == crate::i18n::AppLanguage::Arabic {
                                 ui_text(lang, &format!("الحلقة {}", ltr_iso(&session.episode)))
                             } else {
@@ -5353,9 +5464,20 @@ impl AniGuiApp {
                             prompt.episodes.len()
                         )
                     }
+                } else if prompt.anime.is_movie_display() {
+                    ui_text(
+                        lang,
+                        &format!(
+                            "{} · {}",
+                            ltr_iso(&prompt.anime.title),
+                            t_raw(lang, "details.full_movie")
+                        ),
+                    )
                 } else {
                     let ep = &prompt.episodes[0];
-                    if rtl {
+                    if prompt.anime.is_series() {
+                        ui_text(lang, &format!("{} · {}", ltr_iso(&prompt.anime.title), ltr_iso(ep)))
+                    } else if rtl {
                         ui_text(
                             lang,
                             &format!("{} · الحلقة {}", ltr_iso(&prompt.anime.title), ltr_iso(ep)),
@@ -5510,8 +5632,17 @@ impl AniGuiApp {
                             );
                         } else if prompt.probe_sizes_pending > 0 {
                             ui.spinner();
+                            let probing_txt = if prompt.anime.is_movie_display() {
+                                if rtl {
+                                    ui_text(lang, "جاري حساب حجم الفيلم...")
+                                } else {
+                                    "Checking full movie sizes...".to_string()
+                                }
+                            } else {
+                                t(lang, "dl.modal_size_probing")
+                            };
                             ui.label(
-                                RichText::new(t(lang, "dl.modal_size_probing"))
+                                RichText::new(probing_txt)
                                     .size(12.0)
                                     .color(theme::TEXT_SECONDARY),
                             );

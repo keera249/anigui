@@ -233,7 +233,18 @@ fn render_netflix_cw_card(
             )
         })
         .inner
-        .on_hover_text("Episodes & Info");
+        .on_hover_text(
+            if entry.anilist_id.starts_with("mv_")
+                || app
+                    .library
+                    .get_anime(&entry.anilist_id)
+                    .is_some_and(|a| a.is_movie_display())
+            {
+                "Movie Info"
+            } else {
+                "Episodes & Info"
+            },
+        );
 
     let remove_resp = ui
         .scope_builder(UiBuilder::new().max_rect(remove_rect), |ui| {
@@ -272,7 +283,11 @@ fn render_netflix_cw_card(
         .galley(title_clip.min, title_galley, Color32::WHITE);
 
     let lang = app.lang();
-    let is_movie = entry.anilist_id.starts_with("mv_");
+    let is_movie = entry.anilist_id.starts_with("mv_")
+        || app
+            .library
+            .get_anime(&entry.anilist_id)
+            .is_some_and(|a| a.is_movie_display());
     let is_series = entry.anilist_id.starts_with("tv_");
     let ep_tag = if is_movie {
         t_raw(lang, "details.full_movie").to_string()
@@ -293,6 +308,15 @@ fn render_netflix_cw_card(
                 &format!("{} · {rem}", ltr_iso(&base_meta)),
             ),
             None => base_meta,
+        }
+    } else if is_movie {
+        if lang == AppLanguage::Arabic {
+            ui_text(
+                lang,
+                &format!("{} · {}", ltr_iso(&ep_tag), t_raw(lang, "details.play_movie")),
+            )
+        } else {
+            format!("{ep_tag} · {}", t_raw(lang, "details.play_movie"))
         }
     } else if lang == AppLanguage::Arabic {
         ui_text(
@@ -341,24 +365,40 @@ fn render_netflix_cw_card(
         return;
     }
 
-    let hover_tip = if entry.is_resume() {
+    let hover_tip = if is_movie {
+        let act = if entry.is_resume() {
+            t_raw(lang, "details.resume_movie")
+        } else {
+            t_raw(lang, "details.play_movie")
+        };
+        ui_text(lang, &format!("{act} — {}", ltr_iso(&cat_title)))
+    } else if entry.is_resume() {
+        let ep_part = if is_series {
+            ltr_iso(&entry.ep_no)
+        } else {
+            format!("{} {}", t_raw(lang, "home.resume_ep"), ltr_iso(&entry.ep_no))
+        };
         ui_text(
             lang,
-            &format!(
-                "{} {} — {}",
-                t_raw(lang, "home.resume_ep"),
-                ltr_iso(&entry.ep_no),
-                ltr_iso(&cat_title)
-            ),
+            &if is_series {
+                format!("{} {} — {}", t_raw(lang, "common.play"), ep_part, ltr_iso(&cat_title))
+            } else {
+                format!("{ep_part} — {}", ltr_iso(&cat_title))
+            },
         )
     } else {
+        let ep_badge = if is_series {
+            entry.ep_no.clone()
+        } else {
+            format!("Ep {}", entry.ep_no)
+        };
         ui_text(
             lang,
             &format!(
                 "{} — {} ({})",
                 t_raw(lang, "home.play_next_ep"),
                 ltr_iso(&cat_title),
-                ltr_iso(&format!("Ep {}", entry.ep_no))
+                ltr_iso(&ep_badge)
             ),
         )
     };
@@ -367,11 +407,21 @@ fn render_netflix_cw_card(
         app.trigger_history_action(entry.clone(), entry.is_resume(), false, ctx.clone());
     }
     card_with_tip.context_menu(|ui| {
-        let play_lbl = if entry.is_resume() {
-            ui_text(
-                lang,
-                &format!("{} {}", t_raw(lang, "home.resume_ep"), ltr_iso(&entry.ep_no)),
-            )
+        let play_lbl = if is_movie {
+            if entry.is_resume() {
+                t(lang, "details.resume_movie")
+            } else {
+                t(lang, "details.play_movie")
+            }
+        } else if entry.is_resume() {
+            if is_series {
+                ui_text(lang, &format!("{} {}", t_raw(lang, "common.play"), ltr_iso(&entry.ep_no)))
+            } else {
+                ui_text(
+                    lang,
+                    &format!("{} {}", t_raw(lang, "home.resume_ep"), ltr_iso(&entry.ep_no)),
+                )
+            }
         } else {
             t(lang, "home.play_next_ep")
         };
@@ -379,7 +429,14 @@ fn render_netflix_cw_card(
             app.trigger_history_action(entry.clone(), entry.is_resume(), false, ctx.clone());
             ui.close();
         }
-        if ui.button(t(lang, "home.episodes_info")).clicked() {
+        if ui
+            .button(if is_movie {
+                t(lang, "nav.details")
+            } else {
+                t(lang, "home.episodes_info")
+            })
+            .clicked()
+        {
             app.open_details_by_history(entry.clone(), ctx.clone());
             ui.close();
         }

@@ -180,6 +180,14 @@ pub fn format_episode_filename_stem(ep_no: &str) -> String {
     }
 }
 
+pub fn format_media_filename_stem(anime: &AnimeSearchResult, ep_no: &str) -> String {
+    if anime.is_movie_display() {
+        "Movie".to_string()
+    } else {
+        format_episode_filename_stem(ep_no)
+    }
+}
+
 pub fn episode_download_dir(dl_dir: &Path, anime: &AnimeSearchResult) -> PathBuf {
     let (anime_folder, season_folder) = resolve_anime_folder_and_season(anime);
     dl_dir.join(anime_folder).join(season_folder)
@@ -307,6 +315,9 @@ fn parse_structured_episode_filename(file_name: &str) -> Option<String> {
     let stem = ["mp4", "mkv", "webm", "m4v"]
         .iter()
         .find_map(|ext| lower.strip_suffix(&format!(".{ext}")).map(|s| &file_name[..s.len()]))?;
+    if stem.eq_ignore_ascii_case("movie") {
+        return Some("1".to_string());
+    }
     let rest = stem
         .strip_prefix("Episode ")
         .or_else(|| stem.strip_prefix("Episode_"))

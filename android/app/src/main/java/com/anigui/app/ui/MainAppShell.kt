@@ -381,20 +381,23 @@ fun AniGuiRoot(
                                         compact = true,
                                         modifier = Modifier.width(30.dp)
                                     )
+                                    val isMovieMini = sess.anime.isMovieDisplay(sess.allEpisodes.size.takeIf { it > 0 })
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(sess.anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         val miniEpLabel = when {
-                                            sess.anime.isMovie() -> strings.fullMovie
+                                            isMovieMini -> strings.fullMovie
                                             sess.anime.isSeries() -> sess.episode
                                             else -> "${strings.episodeShort} ${sess.episode}"
                                         }
                                         Text(miniEpLabel, color = AniColors.AccentHover, fontSize = 11.sp)
                                     }
-                                    IconButton(onClick = { vm.switchSessionEpisode(-1) }, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Default.SkipPrevious, null, tint = AniColors.TextPrimary)
-                                    }
-                                    IconButton(onClick = { vm.switchSessionEpisode(1) }, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Default.SkipNext, null, tint = AniColors.TextPrimary)
+                                    if (!isMovieMini) {
+                                        IconButton(onClick = { vm.switchSessionEpisode(-1) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.SkipPrevious, null, tint = AniColors.TextPrimary)
+                                        }
+                                        IconButton(onClick = { vm.switchSessionEpisode(1) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.SkipNext, null, tint = AniColors.TextPrimary)
+                                        }
                                     }
                                     IconButton(onClick = { vm.dismissMiniPlayer() }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Default.Close, null, tint = AniColors.TextSecondary)
@@ -545,7 +548,7 @@ fun AniGuiRoot(
                             onPlayOffline = { vm.playOfflineDownload(it) },
                             onOpenDetails = { saved ->
                                 val kind = when {
-                                    saved.anilistId.startsWith("mv_") -> com.anigui.app.data.MediaKind.Movie
+                                    saved.anilistId.startsWith("mv_") || saved.seasonName.equals("Movies", ignoreCase = true) -> com.anigui.app.data.MediaKind.Movie
                                     saved.anilistId.startsWith("tv_") -> com.anigui.app.data.MediaKind.Series
                                     else -> com.anigui.app.data.MediaKind.Anime
                                 }

@@ -200,9 +200,12 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             );
                         });
                         ui.add_space(6.0);
+                        let is_movie_np = session.anime.is_movie_display();
                         ui.horizontal_wrapped(|ui| {
-                            let ep_badge = if session.anime.is_movie() {
+                            let ep_badge = if is_movie_np {
                                 t(lang, "details.full_movie")
+                            } else if session.anime.is_series() {
+                                session.episode.clone()
                             } else if rtl {
                                 ui_text(
                                     lang,
@@ -235,7 +238,7 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             };
                             theme::pill_badge(ui, &sub_lbl, sub_fg, theme::BG_ELEVATED);
                         });
-                        if app.episode_transition_banner.is_some() {
+                        if !is_movie_np && app.episode_transition_banner.is_some() {
                             ui.add_space(10.0);
                             render_episode_transition_pill(
                                 ui,
@@ -247,28 +250,32 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
 
                         ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
-                            if let Some(prev_ep) =
-                                prev_episode_before(&session.episodes, &session.episode)
-                            {
-                                let prev_lbl = if rtl {
-                                    ui_text(lang, &format!("{} السابق {}", icons::SKIP_BACK, ltr_iso(&prev_ep)))
-                                } else {
-                                    format!("{} Ep {prev_ep}", icons::SKIP_BACK)
-                                };
-                                if ui
-                                    .add(
-                                        theme::secondary_button(prev_lbl)
-                                            .min_size(Vec2::new(0.0, 34.0)),
-                                    )
-                                    .clicked()
+                            if !is_movie_np {
+                                if let Some(prev_ep) =
+                                    prev_episode_before(&session.episodes, &session.episode)
                                 {
-                                    app.trigger_play_episode(
-                                        session.anime.clone(),
-                                        prev_ep,
-                                        session.episodes.clone(),
-                                        false,
-                                        ctx.clone(),
-                                    );
+                                    let prev_lbl = if rtl {
+                                        ui_text(lang, &format!("{} السابق {}", icons::SKIP_BACK, ltr_iso(&prev_ep)))
+                                    } else if session.anime.is_series() {
+                                        format!("{} {prev_ep}", icons::SKIP_BACK)
+                                    } else {
+                                        format!("{} Ep {prev_ep}", icons::SKIP_BACK)
+                                    };
+                                    if ui
+                                        .add(
+                                            theme::secondary_button(prev_lbl)
+                                                .min_size(Vec2::new(0.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.trigger_play_episode(
+                                            session.anime.clone(),
+                                            prev_ep,
+                                            session.episodes.clone(),
+                                            false,
+                                            ctx.clone(),
+                                        );
+                                    }
                                 }
                             }
                             if ui
@@ -299,28 +306,32 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                     app.set_status(format!("Replay failed: {e}"), true);
                                 }
                             }
-                            if let Some(next_ep) =
-                                next_episode_after(&session.episodes, &session.episode)
-                            {
-                                let next_lbl = if rtl {
-                                    ui_text(lang, &format!("{} التالي {}", icons::SKIP_FORWARD, ltr_iso(&next_ep)))
-                                } else {
-                                    format!("{} Next Ep {next_ep}", icons::SKIP_FORWARD)
-                                };
-                                if ui
-                                    .add(
-                                        theme::primary_button(next_lbl)
-                                            .min_size(Vec2::new(0.0, 34.0)),
-                                    )
-                                    .clicked()
+                            if !is_movie_np {
+                                if let Some(next_ep) =
+                                    next_episode_after(&session.episodes, &session.episode)
                                 {
-                                    app.trigger_play_episode(
-                                        session.anime.clone(),
-                                        next_ep,
-                                        session.episodes.clone(),
-                                        false,
-                                        ctx.clone(),
-                                    );
+                                    let next_lbl = if rtl {
+                                        ui_text(lang, &format!("{} التالي {}", icons::SKIP_FORWARD, ltr_iso(&next_ep)))
+                                    } else if session.anime.is_series() {
+                                        format!("{} {next_ep}", icons::SKIP_FORWARD)
+                                    } else {
+                                        format!("{} Next Ep {next_ep}", icons::SKIP_FORWARD)
+                                    };
+                                    if ui
+                                        .add(
+                                            theme::primary_button(next_lbl)
+                                                .min_size(Vec2::new(0.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.trigger_play_episode(
+                                            session.anime.clone(),
+                                            next_ep,
+                                            session.episodes.clone(),
+                                            false,
+                                            ctx.clone(),
+                                        );
+                                    }
                                 }
                             }
                             if ui
@@ -340,12 +351,13 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                     ctx.clone(),
                                 );
                             }
+                            let details_btn_key = if is_movie_np { "nav.details" } else { "np.episodes" };
                             if ui
                                 .add(
                                     theme::secondary_button(icon_label(
                                         lang,
                                         icons::LIST_NUMBERS,
-                                        t_raw(lang, "np.episodes"),
+                                        t_raw(lang, details_btn_key),
                                     ))
                                     .min_size(Vec2::new(0.0, 34.0)),
                                 )
@@ -778,7 +790,17 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                     };
 
                     theme::surface_card().show(ui, |ui| {
-                        let row_title = if rtl {
+                        let row_title = if item.anime.is_movie_display() {
+                            ui_text(
+                                lang,
+                                &format!("{} — {}", ltr_iso(&item.title), t_raw(lang, "details.full_movie")),
+                            )
+                        } else if item.anime.is_series() {
+                            ui_text(
+                                lang,
+                                &format!("{} — {}", ltr_iso(&item.title), ltr_iso(&item.episode)),
+                            )
+                        } else if rtl {
                             ui_text(
                                 lang,
                                 &format!(
@@ -1111,7 +1133,33 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                     ui.add_space(8.0);
                                 }
                                 ui.vertical(|ui| {
-                                    let saved_title = if rtl {
+                                    let is_saved_movie = item.anilist_id.starts_with("mv_")
+                                        || item.season_name.eq_ignore_ascii_case("Movies")
+                                        || (!item.anilist_id.is_empty()
+                                            && app
+                                                .library
+                                                .get_anime(&item.anilist_id)
+                                                .is_some_and(|a| a.is_movie_display()));
+                                    let is_saved_series = item.anilist_id.starts_with("tv_");
+                                    let saved_title = if is_saved_movie {
+                                        ui_text(
+                                            lang,
+                                            &format!(
+                                                "{} — {}",
+                                                ltr_iso(&item.title),
+                                                t_raw(lang, "details.full_movie")
+                                            ),
+                                        )
+                                    } else if is_saved_series {
+                                        ui_text(
+                                            lang,
+                                            &format!(
+                                                "{} — {}",
+                                                ltr_iso(&item.title),
+                                                ltr_iso(&item.episode)
+                                            ),
+                                        )
+                                    } else if rtl {
                                         ui_text(
                                             lang,
                                             &format!(

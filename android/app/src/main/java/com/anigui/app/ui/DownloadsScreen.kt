@@ -346,7 +346,12 @@ private fun ActiveDownloadCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("${job.title} — ${s.episodeShort} ${job.episode}", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val jobLabel = when {
+                    job.anilistId.startsWith("mv_") || job.format.equals("MOVIE", ignoreCase = true) -> "${job.title} — ${s.fullMovie}"
+                    job.anilistId.startsWith("tv_") -> "${job.title} — ${job.episode}"
+                    else -> "${job.title} — ${s.episodeShort} ${job.episode}"
+                }
+                Text(jobLabel, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
                     StatusPill(statusLabel, statusColor)
                     StatusPill(job.quality, AniColors.BgElevated, AniColors.TextPrimary)
@@ -456,7 +461,13 @@ private fun SavedDownloadCard(
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(item.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${item.seasonName} · ${s.episodeShort} ${item.episode}", color = AniColors.TextSecondary, fontSize = 12.sp)
+            val savedEpMeta = when {
+                item.anilistId.startsWith("mv_") || item.seasonName.equals("Movies", ignoreCase = true) ->
+                    "${item.seasonName} · ${s.fullMovie}"
+                item.anilistId.startsWith("tv_") -> "${item.seasonName} · ${item.episode}"
+                else -> "${item.seasonName} · ${s.episodeShort} ${item.episode}"
+            }
+            Text(savedEpMeta, color = AniColors.TextSecondary, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusPill(s.offlineReady, AniColors.BadgeArabic)
                 if (!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) {
@@ -506,6 +517,7 @@ fun DownloadQualityModal(
 ) {
     val s = LocalStrings.current
     val isBatch = state.episodes.size > 1
+    val isMovieModal = state.anime.isMovieDisplay(state.episodes.size.takeIf { it > 0 })
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -513,8 +525,14 @@ fun DownloadQualityModal(
         title = {
             Column {
                 Text(s.selectQualityTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                val modalSub = when {
+                    isMovieModal -> "${state.anime.title} · ${s.fullMovie}"
+                    isBatch -> "${state.anime.title} · ${state.episodes.size} ${s.episodes}"
+                    state.anime.isSeries() -> "${state.anime.title} · ${state.episodes.first()}"
+                    else -> "${state.anime.title} · ${s.episodeShort} ${state.episodes.first()}"
+                }
                 Text(
-                    "${state.anime.title} · ${if (isBatch) "${state.episodes.size} ${s.episodes}" else "${s.episodeShort} ${state.episodes.first()}"}",
+                    modalSub,
                     color = AniColors.TextSecondary,
                     fontSize = 12.sp
                 )
@@ -597,8 +615,13 @@ fun DownloadQualityModal(
                     val selIdx = MiruroClient.selectQualityIndex(state.candidates, state.selectedQualityPref)
                     val perEp = state.estimatedSizes[selIdx] ?: 0L
                     if (perEp > 0L) {
+                        val sizeText = if (isMovieModal || !isBatch) {
+                            "${s.estimatedSize}: ~${formatBytes(perEp)}"
+                        } else {
+                            "${s.estimatedSize}: ~${formatBytes(perEp)} ${s.perEpisode} · ~${formatBytes(perEp * state.episodes.size)} ${s.totalBatch}"
+                        }
                         Text(
-                            "${s.estimatedSize}: ~${formatBytes(perEp)} ${s.perEpisode} · ~${formatBytes(perEp * state.episodes.size)} ${s.totalBatch}",
+                            sizeText,
                             color = AniColors.BadgeArabic,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 12.5.sp,
@@ -614,7 +637,7 @@ fun DownloadQualityModal(
                 enabled = !state.probing && state.error == null && state.candidates.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
             ) {
-                Text("${s.startDownload} (${state.episodes.size})")
+                Text(if (isMovieModal) s.startDownload else "${s.startDownload} (${state.episodes.size})")
             }
         },
         dismissButton = {

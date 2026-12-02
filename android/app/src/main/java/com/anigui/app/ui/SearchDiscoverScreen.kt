@@ -358,7 +358,7 @@ fun AnimePosterTile(
         val meta = listOfNotNull(
             anime.format.takeIf { it.isNotBlank() },
             anime.seasonYear?.toString(),
-            if (!anime.isMovie()) anime.episodesCount?.let { "$it ${s.episodeShort}" } else null
+            if (!anime.isMovieDisplay()) anime.episodesCount?.let { "$it ${s.episodeShort}" } else null
         ).joinToString(" · ")
         if (meta.isNotBlank()) {
             Text(meta, color = AniColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

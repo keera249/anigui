@@ -92,10 +92,11 @@ fun DetailsScreen(
     val activeStatus = ui.library.statusListFor(anime.anilistId)
     val activeColIds = ui.library.collectionsFor(anime.anilistId).map { it.id }.toSet()
 
+    val isMovieView = anime.isMovieDisplay(episodes.size.takeIf { it > 0 })
     // Determine primary CTA episode (Resume / Play Next / Play Ep 1 / Play Movie)
-    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, anime.anilistId, s) {
+    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, anime.anilistId, isMovieView, s) {
         val cleanPos = historyEntry?.resume?.cleanPosStr()
-        if (anime.isMovie()) {
+        if (isMovieView) {
             val lbl = if (historyEntry?.resume != null) {
                 val suffix = if (cleanPos != null) " ($cleanPos)" else ""
                 "${s.resumeMovie}$suffix"
@@ -124,7 +125,7 @@ fun DetailsScreen(
             }
         }
     }
-    val latestEp = if (anime.isMovie()) null else episodes.lastOrNull()
+    val latestEp = if (isMovieView) null else episodes.lastOrNull()
 
     var showFranchiseMenu by remember(anime.anilistId) { mutableStateOf(false) }
     var expandSynopsis by remember(anime.anilistId) { mutableStateOf(false) }
@@ -195,7 +196,7 @@ fun DetailsScreen(
                         }
                         anime.seasonYear?.let { Text("$it", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
                         if (anime.format.isNotBlank()) Text(anime.format, color = AniColors.TextSecondary, fontSize = 12.5.sp)
-                        if (!anime.isMovie()) {
+                        if (!isMovieView) {
                             val count = episodes.size.takeIf { it > 0 } ?: anime.episodesCount
                             count?.let { Text("$it ${s.episodes}", color = AniColors.TextSecondary, fontSize = 12.5.sp) }
                         }
@@ -287,7 +288,7 @@ fun DetailsScreen(
                                         val m = listOfNotNull(
                                             entry.format.takeIf { it.isNotBlank() },
                                             entry.seasonYear?.toString(),
-                                            entry.episodesCount?.let { "$it ${s.episodeShort}" }
+                                            if (!entry.isMovieDisplay()) entry.episodesCount?.let { "$it ${s.episodeShort}" } else null
                                         ).joinToString(" · ")
                                         Text(m, color = AniColors.TextSecondary, fontSize = 11.sp)
                                     }
@@ -321,7 +322,8 @@ fun DetailsScreen(
                     onClick = { onPlayEpisode(anime, latestEp) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("${s.latest} (${s.episodeShort} $latestEp)", color = AniColors.TextPrimary)
+                    val latestTag = if (anime.isSeries()) latestEp else "${s.episodeShort} $latestEp"
+                    Text("${s.latest} ($latestTag)", color = AniColors.TextPrimary)
                 }
             }
 
@@ -387,7 +389,7 @@ fun DetailsScreen(
             }
         }
 
-        if (anime.isMovie()) {
+        if (isMovieView) {
             Spacer(Modifier.height(16.dp))
             return
         }

@@ -111,6 +111,9 @@ class DownloadManager(private val store: Store) {
         return sanitizePathComponent(title) to defaultSeason
     }
 
+    fun formatMediaStem(anime: AnimeSearchResult, epNo: String): String =
+        if (anime.isMovieDisplay()) "Movie" else formatEpisodeStem(epNo)
+
     fun formatEpisodeStem(epNo: String): String {
         val dot = epNo.indexOf('.')
         return if (dot < 0) {
@@ -340,7 +343,7 @@ class DownloadManager(private val store: Store) {
                             throw IOException("Storage permission required for ${dlRoot.absolutePath} — tap Grant Folder Access in Downloads or Settings")
                         }
                         val stage = stagingDir(jobId).apply { mkdirs() }
-                        val stem = formatEpisodeStem(epNo)
+                        val stem = formatMediaStem(resolvedAnime, epNo)
                         val (animeFolder, seasonFolder) = resolveAnimeFolderAndSeason(resolvedAnime.title, resolvedAnime.format, epNo)
                         val targetDir = File(File(dlRoot, animeFolder), seasonFolder).apply { mkdirs() }
 
@@ -356,7 +359,9 @@ class DownloadManager(private val store: Store) {
                             } else {
                                 MiruroClient.fetchStreams(settings.miruroBase, resolvedAnime.miruroId, epNo, settings.mode).first
                             }
-                            if (cands.isEmpty()) throw IOException("No streams found for $epNo")
+                            if (cands.isEmpty()) throw IOException(
+                                if (resolvedAnime.isMovieDisplay()) "No streams found for ${resolvedAnime.title}" else "No streams found for $epNo"
+                            )
                             allCandidates.addAll(cands)
                             val primaryIdx = MiruroClient.selectQualityIndex(cands, qualityPref)
                             orderedCandidates.add(cands[primaryIdx])
@@ -1166,7 +1171,7 @@ class DownloadManager(private val store: Store) {
                     val meta = sidecarFile.takeIf { it.exists() }?.let {
                         runCatching { EpisodeSidecarMeta.fromJson(JSONObject(it.readText())) }.getOrNull()
                     }
-                    val ep = meta?.episode ?: epRe.find(stem)?.groupValues?.get(1) ?: "1"
+                    val ep = meta?.episode ?: if (stem.equals("Movie", ignoreCase = true)) "1" else (epRe.find(stem)?.groupValues?.get(1) ?: "1")
                     val seasonName = meta?.seasonName ?: f.parentFile?.name ?: "Season 1"
                     val title = meta?.title ?: f.parentFile?.parentFile?.takeIf { it != store.downloadsDir }?.name ?: stem
                     val subFile = listOf("ass", "srt", "vtt")

@@ -355,6 +355,11 @@ data class AnimeSearchResult(
     }
 
     fun isMovie(): Boolean = inferredMediaKind() == MediaKind.Movie
+    fun isMovieDisplay(loadedEpisodeCount: Int? = null): Boolean {
+        if (isMovie()) return true
+        val count = loadedEpisodeCount ?: episodesCount ?: 1
+        return format.equals("MOVIE", ignoreCase = true) && count <= 1
+    }
     fun isSeries(): Boolean = inferredMediaKind() == MediaKind.Series
     fun isCinema(): Boolean = inferredMediaKind().isCinema()
 

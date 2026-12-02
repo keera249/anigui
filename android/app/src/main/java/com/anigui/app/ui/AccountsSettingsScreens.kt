@@ -18,21 +18,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,7 +46,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,6 +70,7 @@ import com.anigui.app.BuildConfig
 import com.anigui.app.data.ADMIN_USER_ID
 import com.anigui.app.data.AppLanguage
 import com.anigui.app.data.AppSettings
+import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
 import com.anigui.app.data.DEFAULT_SYNC_SERVER_URL
 import com.anigui.app.data.WatchMode
@@ -108,7 +117,10 @@ fun MyProfileCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { onPickPhoto(prof.id) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
@@ -214,7 +226,10 @@ fun MyProfileCard(
                 }
             },
             enabled = currentPin.length == 4 && newPin.length == 4 && confirmPin.length == 4 && !ui.isSyncing,
-            colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AniColors.Accent,
+                contentColor = AniColors.OnAccent
+            ),
             modifier = Modifier.fillMaxWidth()
         ) { Text(s.updatePassword) }
 
@@ -355,7 +370,10 @@ fun UsersAdminScreen(
                     newName = ""
                     newPin = ""
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.addUser) }
         }
@@ -433,7 +451,13 @@ fun UsersAdminScreen(
 
                     if (showPhotoPicker) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { onPickPhoto(u.id) }, colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)) {
+                            Button(
+                                onClick = { onPickPhoto(u.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AniColors.Accent,
+                                    contentColor = AniColors.OnAccent
+                                )
+                            ) {
                                 Text(s.uploadPhoto, fontSize = 11.5.sp)
                             }
                             OutlinedButton(onClick = { onSetAvatar(u.id, null) }) {
@@ -491,7 +515,7 @@ fun UsersAdminScreen(
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 }
 
@@ -505,6 +529,8 @@ fun SettingsScreen(
     onCheckUpdates: () -> Unit,
     onLogout: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
+    onSelectTheme: (AppTheme) -> Unit,
+    onToggleSyncAppIcon: (Boolean) -> Unit,
     onSaveDownloadDir: (String) -> Unit,
     onBrowseDownloadFolder: () -> Unit,
     onResetDownloadFolder: () -> Unit,
@@ -541,13 +567,26 @@ fun SettingsScreen(
                 onCheckUpdates = onCheckUpdates,
                 onLogout = onLogout
             )
+            AppearanceThemeCard(
+                activeTheme = ui.activeTheme,
+                syncAppIcon = ui.syncAppIcon,
+                onSelectTheme = onSelectTheme,
+                onToggleSyncAppIcon = onToggleSyncAppIcon
+            )
             SubtitleSettingsCard(
                 settings = ui.settings,
                 onUpdateSettings = onSaveSettings
             )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
             return
         }
+
+        AppearanceThemeCard(
+            activeTheme = ui.activeTheme,
+            syncAppIcon = ui.syncAppIcon,
+            onSelectTheme = onSelectTheme,
+            onToggleSyncAppIcon = onToggleSyncAppIcon
+        )
 
         // Playback & Scraper Settings
         Column(
@@ -599,12 +638,25 @@ fun SettingsScreen(
             )
 
             // Checkboxes
+            val checkColors = CheckboxDefaults.colors(
+                checkedColor = AniColors.Accent,
+                checkmarkColor = AniColors.OnAccent,
+                uncheckedColor = AniColors.BorderStrong
+            )
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(exactMatch = !draft.exactMatch) }) {
-                Checkbox(checked = draft.exactMatch, onCheckedChange = { draft = draft.copy(exactMatch = it) })
+                Checkbox(
+                    checked = draft.exactMatch,
+                    onCheckedChange = { draft = draft.copy(exactMatch = it) },
+                    colors = checkColors
+                )
                 Text(s.exactTitleMatch, color = AniColors.TextPrimary, fontSize = 13.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(skipIntro = !draft.skipIntro) }) {
-                Checkbox(checked = draft.skipIntro, onCheckedChange = { draft = draft.copy(skipIntro = it) })
+                Checkbox(
+                    checked = draft.skipIntro,
+                    onCheckedChange = { draft = draft.copy(skipIntro = it) },
+                    colors = checkColors
+                )
                 Text(s.aniSkipOption, color = AniColors.TextPrimary, fontSize = 13.sp)
             }
 
@@ -630,7 +682,10 @@ fun SettingsScreen(
 
             Button(
                 onClick = { onSaveSettings(draft) },
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(s.saveSettings) }
         }
@@ -670,7 +725,10 @@ fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { onConnectSync(syncInput) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    ),
                     modifier = Modifier.weight(1f)
                 ) { Text(s.saveAndConnect, fontSize = 12.sp) }
                 OutlinedButton(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
@@ -714,11 +772,14 @@ fun SettingsScreen(
             Button(
                 onClick = onPickSubtitleToTranslate,
                 enabled = !ui.translatorBusy,
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (ui.translatorBusy) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(s.pickSubtitleFile)
@@ -727,7 +788,7 @@ fun SettingsScreen(
                 Text(ui.translatorResultPath, color = AniColors.BadgeArabic, fontSize = 12.sp)
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 }
 
@@ -762,7 +823,10 @@ fun ScheduleScreen(
             )
             Button(
                 onClick = { onSearchSchedule(query) },
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                )
             ) { Text(s.checkCountdown) }
         }
         if (ui.scheduleLoading) {
@@ -792,7 +856,254 @@ fun ScheduleScreen(
                 }
             }
         }
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
+}
+
+@Composable
+private fun themeDisplayLabel(theme: AppTheme, s: AppStrings): String = when (theme) {
+    AppTheme.Crimson -> s.themeCrimson
+    AppTheme.Cyan -> s.themeCyan
+    AppTheme.Purple -> s.themePurple
+    AppTheme.Gold -> s.themeGold
+    AppTheme.Emerald -> s.themeEmerald
+}
+
+@Composable
+fun AppearanceThemeCard(
+    activeTheme: AppTheme,
+    syncAppIcon: Boolean,
+    onSelectTheme: (AppTheme) -> Unit,
+    onToggleSyncAppIcon: (Boolean) -> Unit
+) {
+    val s = LocalStrings.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
+            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            EmaBrandLogo(size = 34.dp, theme = activeTheme)
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.Palette, null, tint = AniColors.Accent, modifier = Modifier.size(18.dp))
+                    Text(
+                        s.appearanceThemes,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
+                Text(s.chooseThemeDesc, color = AniColors.TextSecondary, fontSize = 12.sp)
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (theme in AppTheme.entries) {
+                val selected = theme == activeTheme
+                val rowBg = if (selected) theme.softTint else AniColors.BgElevated
+                val rowBorder = if (selected) theme.primaryAccent else AniColors.BorderSubtle
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(rowBg, RoundedCornerShape(10.dp))
+                        .border(if (selected) 1.5.dp else 1.dp, rowBorder, RoundedCornerShape(10.dp))
+                        .clickable { onSelectTheme(theme) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(theme.primaryAccent)
+                            .border(2.dp, Color.White.copy(alpha = if (selected) 0.9f else 0.25f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                tint = theme.onAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    EmaBrandLogo(size = 24.dp, theme = theme)
+                    Text(
+                        themeDisplayLabel(theme, s),
+                        color = if (selected) AniColors.TextPrimary else AniColors.TextSecondary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selected) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(theme.primaryAccent)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "●",
+                                color = theme.onAccent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onToggleSyncAppIcon(!syncAppIcon) }
+                .padding(vertical = 4.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    s.syncAppIcon,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp
+                )
+                Text(
+                    s.syncAppIconHint,
+                    color = AniColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp
+                )
+            }
+            Switch(
+                checked = syncAppIcon,
+                onCheckedChange = onToggleSyncAppIcon,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AniColors.OnAccent,
+                    checkedTrackColor = AniColors.Accent,
+                    uncheckedThumbColor = AniColors.TextMuted,
+                    uncheckedTrackColor = AniColors.BgElevated
+                )
+            )
+        }
+    }
+}
+
+@Composable
+fun AppearanceThemeDialog(
+    activeTheme: AppTheme,
+    syncAppIcon: Boolean,
+    onSelectTheme: (AppTheme) -> Unit,
+    onToggleSyncAppIcon: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val s = LocalStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AniColors.BgSurface,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                EmaBrandLogo(size = 28.dp, theme = activeTheme)
+                Text(s.appearanceThemes, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                for (theme in AppTheme.entries) {
+                    val selected = theme == activeTheme
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) theme.softTint else AniColors.BgElevated)
+                            .border(if (selected) 1.5.dp else 1.dp, if (selected) theme.primaryAccent else AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .clickable { onSelectTheme(theme) }
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(theme.primaryAccent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (selected) {
+                                Icon(Icons.Default.Check, null, tint = theme.onAccent, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        EmaBrandLogo(size = 20.dp, theme = theme)
+                        Text(
+                            themeDisplayLabel(theme, s),
+                            color = AniColors.TextPrimary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                HorizontalDivider(color = AniColors.BorderSubtle)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleSyncAppIcon(!syncAppIcon) }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(s.syncAppIcon, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(s.syncAppIconHint, color = AniColors.TextSecondary, fontSize = 11.sp, lineHeight = 14.sp)
+                    }
+                    Switch(
+                        checked = syncAppIcon,
+                        onCheckedChange = onToggleSyncAppIcon,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AniColors.OnAccent,
+                            checkedTrackColor = AniColors.Accent,
+                            uncheckedThumbColor = AniColors.TextMuted,
+                            uncheckedTrackColor = AniColors.BgElevated
+                        )
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(s.close, color = AniColors.Accent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
@@ -805,6 +1116,6 @@ private fun LangChip(label: String, active: Boolean, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        Text(label, color = if (active) AniColors.OnAccent else AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
     }
 }

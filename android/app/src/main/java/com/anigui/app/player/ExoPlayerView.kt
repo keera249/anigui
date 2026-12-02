@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -126,6 +127,7 @@ import com.anigui.app.data.RawSubtitleRef
 import com.anigui.app.data.ResolvedSubtitle
 import com.anigui.app.data.formatTimeMmSs
 import com.anigui.app.ui.AniColors
+import com.anigui.app.ui.LocalFloatingNavBottomPadding
 import com.anigui.app.ui.LocalStrings
 import com.anigui.app.ui.StatusPill
 import com.anigui.app.ui.SubtitleOverlayText
@@ -649,7 +651,7 @@ fun NowPlayingScreen(
                     icon = Icons.AutoMirrored.Filled.VolumeUp,
                     fraction = level,
                     label = "${(level * 100).toInt()}%",
-                    accent = Color(0xFF38BDF8),
+                    accent = AniColors.AccentHover,
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .padding(start = 24.dp)
@@ -678,7 +680,7 @@ fun NowPlayingScreen(
                     )
                     Text(
                         "[$deltaFormatted]",
-                        color = Color(0xFF38BDF8),
+                        color = AniColors.AccentHover,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
                     )
@@ -690,8 +692,8 @@ fun NowPlayingScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .border(3.dp, Color(0xFF38BDF8).copy(alpha = edgeFlashAlpha * 0.85f))
-                        .background(Color(0xFF0EA5E9).copy(alpha = edgeFlashAlpha * 0.14f))
+                        .border(3.dp, AniColors.AccentHover.copy(alpha = edgeFlashAlpha * 0.85f))
+                        .background(AniColors.Accent.copy(alpha = edgeFlashAlpha * 0.14f))
                 )
             }
 
@@ -711,7 +713,7 @@ fun NowPlayingScreen(
             ) {
                 val started = startedEpisodeBanner != null
                 val epNum = startedEpisodeBanner ?: switchingToEp.orEmpty()
-                val accentBorder = if (started) AniColors.BadgeArabic else Color(0xFF38BDF8)
+                val accentBorder = if (started) AniColors.BadgeArabic else AniColors.AccentHover
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -723,7 +725,7 @@ fun NowPlayingScreen(
                 ) {
                     if (!started) {
                         CircularProgressIndicator(
-                            color = Color(0xFF38BDF8),
+                            color = AniColors.AccentHover,
                             strokeWidth = 2.5.dp,
                             modifier = Modifier.size(16.dp)
                         )
@@ -778,7 +780,7 @@ fun NowPlayingScreen(
             // Buffering spinner
             if (isBuffering) {
                 CircularProgressIndicator(
-                    color = Color(0xFF38BDF8),
+                    color = AniColors.AccentHover,
                     strokeWidth = 3.dp,
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -800,7 +802,7 @@ fun NowPlayingScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         s.switchServer,
-                        color = Color.White,
+                        color = AniColors.OnAccent,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -825,12 +827,12 @@ fun NowPlayingScreen(
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = if (showControls) 84.dp else 22.dp)
                         .clip(RoundedCornerShape(20.dp))
-                        .background(Color(0xE60EA5E9))
+                        .background(AniColors.Accent.copy(alpha = 0.90f))
                         .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
                         .clickable { pillAction() }
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
-                    Text(pillLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(pillLabel, color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
 
@@ -849,7 +851,7 @@ fun NowPlayingScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color(0xCC090B10))
-                        .border(1.dp, Color(0xFF38BDF8), RoundedCornerShape(24.dp))
+                        .border(1.dp, AniColors.AccentHover, RoundedCornerShape(24.dp))
                         .clickable {
                             isLocked = false
                             showUnlockButton = false
@@ -857,7 +859,7 @@ fun NowPlayingScreen(
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.LockOpen, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
+                    Icon(Icons.Default.LockOpen, null, tint = AniColors.AccentHover, modifier = Modifier.size(20.dp))
                     Text(s.screenLocked, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
@@ -937,7 +939,7 @@ fun NowPlayingScreen(
                             Icon(
                                 if (session.captionsVisible) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionDisabled,
                                 contentDescription = null,
-                                tint = if (session.captionsVisible) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                tint = if (session.captionsVisible) AniColors.AccentHover else Color(0xFF94A3B8),
                                 modifier = Modifier.size(22.dp)
                             )
                         }
@@ -972,7 +974,7 @@ fun NowPlayingScreen(
                             modifier = Modifier
                                 .size(if (isFullscreen) 64.dp else 56.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xCC0EA5E9))
+                                .background(AniColors.Accent.copy(alpha = 0.85f))
                                 .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
                                 .clickable {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
@@ -982,7 +984,7 @@ fun NowPlayingScreen(
                             Icon(
                                 if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = AniColors.OnAccent,
                                 modifier = Modifier.size(if (isFullscreen) 38.dp else 34.dp)
                             )
                         }
@@ -1035,8 +1037,8 @@ fun NowPlayingScreen(
                                     if (durationMs > 0L) exoPlayer.seekTo((dragFrac * durationMs).toLong())
                                 },
                                 colors = SliderDefaults.colors(
-                                    thumbColor = Color(0xFF38BDF8),
-                                    activeTrackColor = Color(0xFF0EA5E9),
+                                    thumbColor = AniColors.AccentHover,
+                                    activeTrackColor = AniColors.Accent,
                                     inactiveTrackColor = Color.White.copy(alpha = 0.28f)
                                 ),
                                 modifier = Modifier
@@ -1087,7 +1089,7 @@ fun NowPlayingScreen(
                                         .clickable { activeSheet = PlayerSheet.Subtitles }
                                         .padding(horizontal = 9.dp, vertical = 4.dp)
                                 ) {
-                                    Icon(Icons.Default.Subtitles, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Default.Subtitles, null, tint = AniColors.AccentHover, modifier = Modifier.size(15.dp))
                                     Text(s.subtitleSettings, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
@@ -1212,7 +1214,7 @@ fun NowPlayingScreen(
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(16.dp),
                                                 strokeWidth = 2.dp,
-                                                color = Color(0xFF38BDF8)
+                                                color = AniColors.AccentHover
                                             )
                                             Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
                                         }
@@ -1254,7 +1256,7 @@ fun NowPlayingScreen(
                                                     }
                                                     Text(
                                                         s.applySub,
-                                                        color = Color(0xFF38BDF8),
+                                                        color = AniColors.AccentHover,
                                                         fontWeight = FontWeight.Bold,
                                                         fontSize = 12.sp
                                                     )
@@ -1278,8 +1280,8 @@ fun NowPlayingScreen(
                                                     modifier = Modifier
                                                         .weight(1f)
                                                         .clip(RoundedCornerShape(8.dp))
-                                                        .background(if (selected) Color(0xFF0EA5E9) else AniColors.BgElevated)
-                                                        .border(1.dp, if (selected) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                                        .background(if (selected) AniColors.Accent else AniColors.BgElevated)
+                                                        .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
                                                         .clickable {
                                                             onSetSpeed(spd)
                                                             activeSheet = null
@@ -1287,7 +1289,7 @@ fun NowPlayingScreen(
                                                         .padding(vertical = 10.dp),
                                                     contentAlignment = Alignment.Center
                                                 ) {
-                                                    Text("${spd}×", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                    Text("${spd}×", color = if (selected) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                                 }
                                             }
                                         }
@@ -1301,8 +1303,8 @@ fun NowPlayingScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(if (isActive) Color(0x330EA5E9) else AniColors.BgElevated)
-                                            .border(1.dp, if (isActive) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                            .background(if (isActive) AniColors.AccentSoftTint else AniColors.BgElevated)
+                                            .border(1.dp, if (isActive) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
                                             .clickable {
                                                 onSelectCandidate(idx)
                                                 activeSheet = null
@@ -1325,7 +1327,7 @@ fun NowPlayingScreen(
                                         }
                                         Text(
                                             if (isActive) s.active else s.switchPlay,
-                                            color = if (isActive) AniColors.BadgeArabic else Color(0xFF38BDF8),
+                                            color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 12.sp
                                         )
@@ -1404,7 +1406,7 @@ fun NowPlayingScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         IconButton(onClick = toggleFullscreenPreservingPos, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Fullscreen, null, tint = Color(0xFF38BDF8))
+                            Icon(Icons.Default.Fullscreen, null, tint = AniColors.AccentHover)
                         }
                     }
                 Row(
@@ -1416,7 +1418,7 @@ fun NowPlayingScreen(
                         session.anime.isSeries() -> session.episode
                         else -> "${s.episodeShort} ${session.episode}"
                     }
-                    StatusPill(cardEpTag, Color(0xFF0EA5E9))
+                    StatusPill(cardEpTag, AniColors.Accent, textColor = AniColors.OnAccent)
                     StatusPill(session.mode.wire.uppercase(), AniColors.BgElevated, AniColors.TextPrimary)
                     if (candidate != null) StatusPill(candidate.quality, AniColors.BgElevated, AniColors.TextPrimary)
                     val (subLabel, subColor) = when (val rs = session.resolvedSubtitle) {
@@ -1579,7 +1581,15 @@ fun NowPlayingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.clickable { showDebug = !showDebug }
                 ) {
-                    Checkbox(checked = showDebug, onCheckedChange = { showDebug = it })
+                    Checkbox(
+                        checked = showDebug,
+                        onCheckedChange = { showDebug = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = AniColors.Accent,
+                            checkmarkColor = AniColors.OnAccent,
+                            uncheckedColor = AniColors.BorderStrong
+                        )
+                    )
                     Icon(Icons.Default.BugReport, null, tint = AniColors.TextSecondary, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(s.streamDebugInspector, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -1618,6 +1628,7 @@ fun NowPlayingScreen(
                     }
                 }
             }
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
         }
         }
     }
@@ -1713,15 +1724,15 @@ private fun SmallSyncBtn(label: String, modifier: Modifier = Modifier, highlight
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(if (highlight) Color(0x330EA5E9) else AniColors.BgElevated)
-            .border(1.dp, if (highlight) Color(0xFF38BDF8) else AniColors.BorderSubtle, RoundedCornerShape(6.dp))
+            .background(if (highlight) AniColors.AccentSoftTint else AniColors.BgElevated)
+            .border(1.dp, if (highlight) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (highlight) Color(0xFF38BDF8) else AniColors.TextPrimary,
+            color = if (highlight) AniColors.AccentHover else AniColors.TextPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
         )

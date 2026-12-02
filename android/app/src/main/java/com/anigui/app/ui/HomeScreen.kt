@@ -111,7 +111,7 @@ fun HomeScreen(
                 }
                 Text(
                     lbl,
-                    color = if (selected) Color.White else AniColors.TextSecondary,
+                    color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 12.5.sp,
                     modifier = Modifier
@@ -162,7 +162,10 @@ fun HomeScreen(
                     Text(s.emptyCwDesc, color = AniColors.TextSecondary, fontSize = 13.sp)
                     Button(
                         onClick = onBrowseAnime,
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        )
                     ) {
                         Icon(Icons.Default.Explore, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -263,7 +266,7 @@ fun HomeScreen(
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 
     // Remove from Continue Watching Confirmation Modal
@@ -281,7 +284,10 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = onConfirmRemoveCw,
-                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    )
                 ) { Text(s.remove) }
             },
             dismissButton = {
@@ -378,7 +384,7 @@ private fun ContinueWatchingCard(
                     .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp))
+                Icon(Icons.Default.PlayArrow, null, tint = AniColors.OnAccent, modifier = Modifier.size(28.dp))
             }
 
             // Bottom Netflix Red progress bar
@@ -453,7 +459,7 @@ private fun LatestEpisodeCard(
             title = alert.anime.title,
             topBadge = badge,
             topBadgeColor = if (alert.hasNew) AniColors.Accent else AniColors.BgCanvas.copy(alpha = 0.88f),
-            topBadgeTextColor = Color.White,
+            topBadgeTextColor = if (alert.hasNew) AniColors.OnAccent else Color.White,
             onClick = onInfo
         )
         Text(
@@ -473,7 +479,10 @@ private fun LatestEpisodeCard(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(
                 onClick = onPlay,
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 modifier = Modifier
                     .weight(1f)

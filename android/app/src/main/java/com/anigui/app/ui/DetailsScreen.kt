@@ -357,7 +357,7 @@ fun DetailsScreen(
                                 .clickable { onSetStatusList(anime, if (active) null else sl.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text(sl.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            Text(sl.name, color = if (active) AniColors.OnAccent else AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                         }
                     }
                 }
@@ -390,7 +390,7 @@ fun DetailsScreen(
         }
 
         if (isMovieView) {
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
             return
         }
 
@@ -441,7 +441,7 @@ fun DetailsScreen(
                         val active = ui.selectedSeriesSeason == seasonNum
                         Text(
                             "${s.seasonLabel} $seasonNum",
-                            color = Color.White,
+                            color = if (active) AniColors.OnAccent else AniColors.TextSecondary,
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                             fontSize = 12.sp,
                             modifier = Modifier
@@ -505,7 +505,10 @@ fun DetailsScreen(
                                 val resolved = onResolveRange(batchSpec, episodes)
                                 if (resolved.isNotEmpty()) onPlayEpisode(anime, resolved.first())
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
                             modifier = Modifier.weight(1f)
                         ) { Text(s.playRange, fontSize = 12.sp) }
                         OutlinedButton(
@@ -554,7 +557,10 @@ fun DetailsScreen(
                             }
                         },
                         enabled = selectedEps.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
@@ -600,7 +606,7 @@ fun DetailsScreen(
                                 .clickable { pageIndex = p }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text("$start–$end", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text("$start–$end", color = if (active) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
@@ -710,6 +716,6 @@ fun DetailsScreen(
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 }

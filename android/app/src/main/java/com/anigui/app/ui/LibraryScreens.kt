@@ -104,7 +104,10 @@ fun ListsScreen(
                         newListName = ""
                         showCreate = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    )
                 ) { Text(s.create) }
             }
         }
@@ -126,7 +129,7 @@ fun ListsScreen(
                         .clickable { selectedId = sl.id }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
-                    Text("${sl.name} (${sl.items.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    Text("${sl.name} (${sl.items.size})", color = if (active) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                 }
             }
         }
@@ -176,6 +179,7 @@ fun ListsScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 148.dp),
+                contentPadding = PaddingValues(bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -301,7 +305,10 @@ fun CollectionsScreen(
                         newColName = ""
                         showCreate = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    )
                 ) { Text(s.create) }
             }
         }
@@ -376,6 +383,7 @@ fun CollectionsScreen(
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 148.dp),
+                contentPadding = PaddingValues(bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -408,7 +416,10 @@ fun CollectionsScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Button(
                                 onClick = { onOpenDetails(anime) },
-                                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AniColors.Accent,
+                                    contentColor = AniColors.OnAccent
+                                ),
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                 modifier = Modifier
                                     .weight(1f)

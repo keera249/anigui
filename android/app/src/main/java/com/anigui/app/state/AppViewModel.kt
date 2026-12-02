@@ -129,7 +129,11 @@ data class UiState(
     // Download Storage Directory (editable by all users)
     val downloadsPath: String = "",
     val hasStorageAccess: Boolean = true,
-    val storagePermissionPromptNonce: Int = 0
+    val storagePermissionPromptNonce: Int = 0,
+
+    // Theme & Dynamic App Icon
+    val activeTheme: AppTheme = AppTheme.Crimson,
+    val syncAppIcon: Boolean = true
 ) {
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
@@ -141,6 +145,7 @@ data class UiState(
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val store = Store(app)
+    val themeManager = ThemeManager(app)
     val downloadManager = DownloadManager(store)
 
     private val _ui = MutableStateFlow(UiState())
@@ -158,6 +163,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val syncUrl = store.loadSyncServerUrl()
         val localAccounts = store.loadAccounts()
         val savedSession = store.loadSession()
+        val initialTheme = themeManager.activeTheme.value
+        val initialSyncIcon = themeManager.syncAppIcon.value
+        themeManager.applyLauncherIcon(if (initialSyncIcon) initialTheme else AppTheme.Crimson)
         if (savedSession != null) {
             // Auto-login immediately from encrypted local session (works 100% offline with zero login screen flash)
             val lib = store.loadLibrary(savedSession.profileId)
@@ -167,6 +175,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update {
                 it.copy(
                     settings = settings,
+                    activeTheme = initialTheme,
+                    syncAppIcon = initialSyncIcon,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
@@ -198,6 +208,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update {
                 it.copy(
                     settings = settings,
+                    activeTheme = initialTheme,
+                    syncAppIcon = initialSyncIcon,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
@@ -327,6 +339,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun showError(msg: String) {
         _ui.update { it.copy(errorToast = msg, infoToast = null) }
         scheduleToastAutoDismiss()
+    }
+
+    // --- Theme & Dynamic App Icon ---
+    fun selectAppTheme(theme: AppTheme) {
+        themeManager.selectTheme(theme)
+        _ui.update { it.copy(activeTheme = theme) }
+    }
+
+    fun setSyncAppIcon(enabled: Boolean) {
+        themeManager.setSyncAppIcon(enabled)
+        _ui.update { it.copy(syncAppIcon = enabled) }
     }
 
     // --- Language & Settings ---

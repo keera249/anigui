@@ -91,7 +91,12 @@ fun SearchDiscoverScreen(
             }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(14.dp),
+                contentPadding = PaddingValues(
+                    start = 14.dp,
+                    top = 14.dp,
+                    end = 14.dp,
+                    bottom = LocalFloatingNavBottomPadding.current
+                ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -107,7 +112,10 @@ fun SearchDiscoverScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Button(
                             onClick = onLoadMoreCategory,
-                            colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp)
@@ -153,7 +161,7 @@ fun SearchDiscoverScreen(
                     }
                     Text(
                         lbl,
-                        color = if (selected) Color.White else AniColors.TextSecondary,
+                        color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         fontSize = 12.5.sp,
                         modifier = Modifier
@@ -178,7 +186,12 @@ fun SearchDiscoverScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 152.dp),
-                    contentPadding = PaddingValues(14.dp),
+                    contentPadding = PaddingValues(
+                        start = 14.dp,
+                        top = 14.dp,
+                        end = 14.dp,
+                        bottom = LocalFloatingNavBottomPadding.current
+                    ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
@@ -235,7 +248,7 @@ fun SearchDiscoverScreen(
                 }
                 Text(
                     lbl,
-                    color = if (selected) Color.White else AniColors.TextSecondary,
+                    color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 13.sp,
                     modifier = Modifier
@@ -272,7 +285,7 @@ fun SearchDiscoverScreen(
             onShowAll = { onOpenCategory(DiscoveryCategory.TopRated) },
             onOpenDetails = onOpenDetails
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 }
 
@@ -371,7 +384,10 @@ fun AnimePosterTile(
         if (showOpenCta) {
             Button(
                 onClick = onClick,
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 contentPadding = PaddingValues(vertical = 4.dp),
                 modifier = Modifier
                     .fillMaxWidth()

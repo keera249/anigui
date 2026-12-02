@@ -370,7 +370,7 @@ private fun ToggleSettingRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = AniColors.OnAccent,
                 checkedTrackColor = AniColors.Accent
             )
         )

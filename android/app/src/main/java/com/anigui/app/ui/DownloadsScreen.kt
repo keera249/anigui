@@ -97,7 +97,10 @@ fun DownloadFolderCard(
             }
             Button(
                 onClick = { onSaveDownloadDir(draftPath) },
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Text(s.saveFolder, fontSize = 12.sp)
@@ -313,7 +316,7 @@ fun DownloadsScreen(
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
     }
 }
 
@@ -479,7 +482,10 @@ private fun SavedDownloadCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
                     Button(
                         onClick = onPlay,
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
                         modifier = Modifier.height(32.dp)
                     ) { Text(s.play, fontSize = 12.sp) }
@@ -605,7 +611,7 @@ fun DownloadQualityModal(
                             ) {
                                 Text(
                                     if (est != null && est > 0L) "$q (~${formatBytes(est)})" else q,
-                                    color = Color.White,
+                                    color = if (active) AniColors.OnAccent else Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.5.sp
                                 )
@@ -635,7 +641,10 @@ fun DownloadQualityModal(
             Button(
                 onClick = onConfirm,
                 enabled = !state.probing && state.error == null && state.candidates.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = AniColors.Accent)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                )
             ) {
                 Text(if (isMovieModal) s.startDownload else "${s.startDownload} (${state.episodes.size})")
             }

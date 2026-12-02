@@ -22,6 +22,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +47,11 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
-import com.anigui.app.R
+import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
+
+val LocalAppTheme = compositionLocalOf { AppTheme.Crimson }
+val LocalFloatingNavBottomPadding = compositionLocalOf { 104.dp }
 
 object AniColors {
     val BgCanvas = Color(0xFF0B0D12)
@@ -59,14 +64,35 @@ object AniColors {
     val TextPrimary = Color(0xFFF3F4F6)
     val TextSecondary = Color(0xFF9CA3AF)
     val TextMuted = Color(0xFF6B7280)
-    val Accent = Color(0xFFE11D48)
-    val AccentHover = Color(0xFFF43F5E)
-    val AccentSubtle = Color(0xFF30121C)
+
+    var Accent by mutableStateOf(AppTheme.Crimson.primaryAccent)
+        private set
+    var AccentHover by mutableStateOf(AppTheme.Crimson.accentHover)
+        private set
+    var AccentSubtle by mutableStateOf(AppTheme.Crimson.accentSubtle)
+        private set
+    var AccentSoftTint by mutableStateOf(AppTheme.Crimson.softTint)
+        private set
+    var OnAccent by mutableStateOf(AppTheme.Crimson.onAccent)
+        private set
+    var NetflixRed by mutableStateOf(AppTheme.Crimson.primaryAccent)
+        private set
+    var NetflixRedHover by mutableStateOf(AppTheme.Crimson.accentHover)
+        private set
+
+    fun applyTheme(theme: AppTheme) {
+        Accent = theme.primaryAccent
+        AccentHover = theme.accentHover
+        AccentSubtle = theme.accentSubtle
+        AccentSoftTint = theme.softTint
+        OnAccent = theme.onAccent
+        NetflixRed = theme.primaryAccent
+        NetflixRedHover = theme.accentHover
+    }
+
     val BadgeArabic = Color(0xFF22C55E)
     val BadgeWarn = Color(0xFFF59E0B)
     val BadgeBlue = Color(0xFF3B82F6)
-    val NetflixRed = Color(0xFFE50914)
-    val NetflixRedHover = Color(0xFFF61E2A)
     val NetflixGreen = Color(0xFF46D369)
     val NetflixCardBg = Color(0xFF141418)
     val HeroBg = Color(0xFF101117)
@@ -90,7 +116,11 @@ object AniColors {
 }
 
 @Composable
-fun AniGuiTheme(content: @Composable () -> Unit) {
+fun AniGuiTheme(
+    appTheme: AppTheme = AppTheme.Crimson,
+    content: @Composable () -> Unit
+) {
+    AniColors.applyTheme(appTheme)
     val ctx = LocalContext.current
     val fontFamily = remember(ctx) {
         val tf = runCatching {
@@ -111,9 +141,9 @@ fun AniGuiTheme(content: @Composable () -> Unit) {
         )
     }
     val colors = darkColorScheme(
-        primary = AniColors.Accent,
-        onPrimary = Color.White,
-        secondary = AniColors.AccentHover,
+        primary = appTheme.primaryAccent,
+        onPrimary = appTheme.onAccent,
+        secondary = appTheme.accentHover,
         background = AniColors.BgCanvas,
         onBackground = AniColors.TextPrimary,
         surface = AniColors.BgSurface,
@@ -121,10 +151,12 @@ fun AniGuiTheme(content: @Composable () -> Unit) {
         surfaceVariant = AniColors.BgElevated,
         onSurfaceVariant = AniColors.TextSecondary,
         outline = AniColors.BorderSubtle,
-        error = AniColors.Accent,
-        onError = Color.White
+        error = appTheme.primaryAccent,
+        onError = appTheme.onAccent
     )
-    MaterialTheme(colorScheme = colors, typography = typography, content = content)
+    CompositionLocalProvider(LocalAppTheme provides appTheme) {
+        MaterialTheme(colorScheme = colors, typography = typography, content = content)
+    }
 }
 
 @Composable
@@ -155,16 +187,17 @@ fun StatusPill(
 @Composable
 fun EmaBrandLogo(
     size: Dp = 32.dp,
+    theme: AppTheme = LocalAppTheme.current,
     modifier: Modifier = Modifier
 ) {
     Image(
-        painter = painterResource(id = R.drawable.ema_brand_logo),
+        painter = painterResource(id = theme.logoDrawableRes),
         contentDescription = "E-MA",
         contentScale = ContentScale.Crop,
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(8.dp))
-            .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(9.dp))
+            .border(1.dp, theme.primaryAccent.copy(alpha = 0.48f), RoundedCornerShape(9.dp))
     )
 }
 
@@ -325,7 +358,7 @@ fun AvatarCircle(
         }
     }
 
-    val bgColor = remember(name, isAdmin) {
+    val bgColor = remember(name, isAdmin, AniColors.Accent) {
         if (isAdmin) AniColors.Accent
         else AniColors.AvatarPalette[kotlin.math.abs(name.hashCode()) % AniColors.AvatarPalette.size]
     }

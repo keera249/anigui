@@ -260,7 +260,17 @@ data class AppStrings(
     val resumeMovie: String,
     val downloadMovie: String,
     val fullMovie: String,
-    val seasonLabel: String
+    val seasonLabel: String,
+    // Appearance & Themes
+    val appearanceThemes: String,
+    val chooseThemeDesc: String,
+    val syncAppIcon: String,
+    val syncAppIconHint: String,
+    val themeCrimson: String,
+    val themeCyan: String,
+    val themePurple: String,
+    val themeGold: String,
+    val themeEmerald: String
 )
 
 val EnglishStrings = AppStrings(
@@ -507,7 +517,16 @@ val EnglishStrings = AppStrings(
     resumeMovie = "Resume Movie",
     downloadMovie = "Download Movie",
     fullMovie = "Full Movie",
-    seasonLabel = "Season"
+    seasonLabel = "Season",
+    appearanceThemes = "Appearance & Themes",
+    chooseThemeDesc = "Choose your accent color & dynamic E-MA logo.",
+    syncAppIcon = "Sync App Icon with Theme",
+    syncAppIconHint = "Automatically change the home screen app icon to match this theme.",
+    themeCrimson = "Crimson",
+    themeCyan = "Cyan",
+    themePurple = "Phantom Purple",
+    themeGold = "Cinema Gold",
+    themeEmerald = "Emerald"
 )
 
 val ArabicStrings = AppStrings(
@@ -754,7 +773,16 @@ val ArabicStrings = AppStrings(
     resumeMovie = "استكمال الفيلم",
     downloadMovie = "تنزيل الفيلم",
     fullMovie = "الفيلم الكامل",
-    seasonLabel = "الموسم"
+    seasonLabel = "الموسم",
+    appearanceThemes = "المظهر والثيمات",
+    chooseThemeDesc = "اختر لون التطبيق وشعار E-MA الديناميكي.",
+    syncAppIcon = "مزامنة أيقونة التطبيق مع الثيم",
+    syncAppIconHint = "تحديث أيقونة التطبيق على الشاشة الرئيسية تلقائياً حسب الثيم المختار.",
+    themeCrimson = "أحمر قرمزي",
+    themeCyan = "سماوي",
+    themePurple = "بنفسجي",
+    themeGold = "ذهبي",
+    themeEmerald = "زمردي"
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings =

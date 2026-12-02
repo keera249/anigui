@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-VERSION="1.0.5"
+VERSION="1.0.6"
 ARCH="amd64"
 PKG_DIR="$SCRIPT_DIR/pkg"
 OUT_DEB="$SCRIPT_DIR/ani-gui_${VERSION}_${ARCH}.deb"

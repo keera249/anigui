@@ -1,4 +1,4 @@
-# E-MA (Ani-GUI Android `v1.0.5`)
+# E-MA (Ani-GUI Android `v1.0.6`)
 
 Native Android port of **E-MA** built from scratch with **Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, OkHttp, and Coil**, connected to the existing Cloudflare Workers + KV cloud sync backend.
 

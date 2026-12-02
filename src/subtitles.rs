@@ -495,20 +495,23 @@ fn find_reference_subtitle_source<'a>(
     chosen: &'a StreamCandidate,
     candidates: &'a [StreamCandidate],
 ) -> Option<(&'a str, &'a str, &'a str)> {
-    let url_of = |c: &'a StreamCandidate| -> Option<&'a str> {
-        match &c.subtitle {
-            RawSubtitleRef::AutoTranslateEnglish(u) | RawSubtitleRef::NativeArabic(u) => {
-                Some(u.as_str())
-            }
-            RawSubtitleRef::None => None,
-        }
+    let self_native = match &chosen.subtitle {
+        RawSubtitleRef::NativeArabic(u) => Some(u.as_str()),
+        _ => None,
     };
-    if let Some(u) = url_of(chosen) {
-        return Some((u, chosen.referer.as_str(), chosen.origin.as_str()));
+    if let RawSubtitleRef::AutoTranslateEnglish(ref u) = chosen.subtitle {
+        return Some((u.as_str(), chosen.referer.as_str(), chosen.origin.as_str()));
     }
     for c in candidates {
-        if let Some(u) = url_of(c) {
-            return Some((u, c.referer.as_str(), c.origin.as_str()));
+        if let RawSubtitleRef::AutoTranslateEnglish(ref u) = c.subtitle {
+            return Some((u.as_str(), c.referer.as_str(), c.origin.as_str()));
+        }
+    }
+    for c in candidates {
+        if let RawSubtitleRef::NativeArabic(ref u) = c.subtitle {
+            if self_native != Some(u.as_str()) {
+                return Some((u.as_str(), c.referer.as_str(), c.origin.as_str()));
+            }
         }
     }
     None
@@ -685,6 +688,25 @@ pub fn filename_matches_episode(name: &str, ep_int: Option<u32>) -> bool {
         format!(r"(?i)s\d{{1,2}}e0*{ep}(?:[^0-9]|$)"),
         format!(r"(?i)\b\d{{1,2}}x0*{ep}(?:[^0-9]|$)"),
         format!(r"(?i)(?:^|[\s._\-\[\(])0*{ep}(?:v\d)?(?:[\s._\]\)\-]|$)"),
+    ];
+    patterns
+        .iter()
+        .any(|p| Regex::new(p).is_ok_and(|re| re.is_match(&cleaned)))
+}
+
+fn filename_explicit_episode_match(name: &str, ep_int: Option<u32>) -> bool {
+    let Some(ep) = ep_int else {
+        return false;
+    };
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let cleaned = strip_season_and_tech_tokens(base);
+    let patterns = [
+        format!(r"(?i)(?:^|[^a-zA-Z0-9])(?:e|ep|episode)[\s._-]*0*{ep}(?:[^0-9]|$)"),
+        format!(r"(?i)s\d{{1,2}}\s*e0*{ep}(?:[^0-9]|$)"),
+        format!(r"(?i)\b\d{{1,2}}x0*{ep}(?:[^0-9]|$)"),
     ];
     patterns
         .iter()
@@ -915,6 +937,10 @@ pub fn extract_sub_payload_for_season(
             matched.sort_by(|a, b| {
                 filename_matches_season(&b.1, season)
                     .cmp(&filename_matches_season(&a.1, season))
+                    .then_with(|| {
+                        filename_explicit_episode_match(&b.1, ep_int)
+                            .cmp(&filename_explicit_episode_match(&a.1, ep_int))
+                    })
                     .then_with(|| ext_rank(&b.2).cmp(&ext_rank(&a.2)))
             });
             matched.remove(0)
@@ -1081,15 +1107,22 @@ fn subdl_entry_title_score(entry: &serde_json::Value, title: &str) -> i32 {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect();
-    let words: Vec<String> = title
+    let all_words: Vec<String> = title
         .to_ascii_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
-        .filter(|w| w.len() >= 3)
         .map(str::to_string)
         .collect();
+    let mut words: Vec<String> = all_words
+        .iter()
+        .filter(|w| w.len() >= 3)
+        .cloned()
+        .collect();
+    if words.is_empty() {
+        words = all_words;
+    }
     if words.is_empty() {
         return 0;
     }
@@ -1118,14 +1151,14 @@ fn subdl_entry_season_rank(entry: &serde_json::Value, season: Option<u32>) -> i3
     }
 }
 
-fn fetch_subdl(
+fn query_subdl_ranked(
     title: &str,
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     api_key: &str,
-) -> Result<Option<(String, String)>> {
+) -> Vec<(String, String)> {
     let build_url = |with_season: bool, include_tv: bool, use_imdb: bool| -> String {
         let mut q = if use_imdb && imdb_id.is_some_and(|s| !s.is_empty()) {
             format!(
@@ -1181,9 +1214,7 @@ fn fetch_subdl(
     }
 
     subs.retain(|e| {
-        subdl_entry_matches_episode(e, ep_int).0
-            && (!is_movie || subdl_entry_season_rank(e, season) >= 0)
-            && (is_movie || subdl_entry_season_rank(e, season) >= 0)
+        subdl_entry_matches_episode(e, ep_int).0 && subdl_entry_season_rank(e, season) >= 0
     });
     subs.sort_by_key(|e| {
         std::cmp::Reverse((
@@ -1193,17 +1224,39 @@ fn fetch_subdl(
         ))
     });
 
-    for entry in subs.iter().take(5) {
-        let Some(rel) = entry.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let dl_url = if rel.starts_with("http") {
-            rel.to_string()
-        } else if rel.starts_with('/') {
-            format!("https://dl.subdl.com{rel}")
-        } else {
-            format!("https://dl.subdl.com/{rel}")
-        };
+    subs.into_iter()
+        .filter_map(|entry| {
+            let rel = entry.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let dl_url = if rel.starts_with("http") {
+                rel.to_string()
+            } else if rel.starts_with('/') {
+                format!("https://dl.subdl.com{rel}")
+            } else {
+                format!("https://dl.subdl.com/{rel}")
+            };
+            let label = entry
+                .get("release_name")
+                .or_else(|| entry.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Arabic Subtitle")
+                .to_string();
+            Some((label, dl_url))
+        })
+        .collect()
+}
+
+fn fetch_subdl(
+    title: &str,
+    season: Option<u32>,
+    ep_int: Option<u32>,
+    is_movie: bool,
+    imdb_id: Option<&str>,
+    api_key: &str,
+) -> Result<Option<(String, String)>> {
+    let entries = query_subdl_ranked(title, season, ep_int, is_movie, imdb_id, api_key);
+    for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &[], 12) {
             if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
                 return Ok(Some(extracted));
@@ -1213,14 +1266,14 @@ fn fetch_subdl(
     Ok(None)
 }
 
-fn fetch_subsource(
+fn query_subsource_ranked(
     title: &str,
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     api_key: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Vec<(String, String)>> {
     let hdrs = [("X-API-Key", api_key), ("Accept", "application/json")];
     let search_url = format!(
         "https://api.subsource.net/api/v1/movies/search?searchType=text&q={}",
@@ -1235,7 +1288,7 @@ fn fetch_subsource(
         .cloned()
         .unwrap_or_default();
     if movies.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let norm_target = title
@@ -1243,7 +1296,7 @@ fn fetch_subsource(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let mut best_movie: Option<(i32, String)> = None;
+    let mut ranked_movies: Vec<(i32, String)> = Vec::new();
     for m in &movies {
         let id = m
             .get("movieId")
@@ -1296,26 +1349,12 @@ fn fetch_subsource(
                 }
             }
         }
-        if best_movie.as_ref().is_none_or(|(bs, _)| score > *bs) {
-            best_movie = Some((score, id_str));
-        }
+        ranked_movies.push((score, id_str));
     }
-    let Some((_, mid)) = best_movie else {
-        return Ok(None);
-    };
-
-    let build_subs_url = |with_season: bool| -> String {
-        let mut u = format!(
-            "https://api.subsource.net/api/v1/subtitles?movieId={}&language=arabic",
-            url_enc(&mid)
-        );
-        if !is_movie && with_season {
-            if let Some(s) = season {
-                u.push_str(&format!("&season={s}"));
-            }
-        }
-        u
-    };
+    ranked_movies.sort_by(|a, b| b.0.cmp(&a.0));
+    if ranked_movies.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let query_sub_list = |url: String| -> Vec<serde_json::Value> {
         let Ok(bytes) = http_get_bytes(&url, &hdrs, 12) else {
@@ -1332,11 +1371,6 @@ fn fetch_subsource(
             .unwrap_or_default()
     };
 
-    let mut subs = query_sub_list(build_subs_url(true));
-    if subs.is_empty() && !is_movie && season.is_some() {
-        subs = query_sub_list(build_subs_url(false));
-    }
-
     let entry_rel = |s: &serde_json::Value| -> String {
         let from_arr = s
             .get("releaseInfo")
@@ -1352,31 +1386,84 @@ fn fetch_subsource(
             .to_string()
     };
 
-    if ep_int.is_some() {
-        subs.retain(|s| {
-            let rel = entry_rel(s);
-            let lower = rel.to_ascii_lowercase();
-            let looks_like_pack = lower.contains("complete") || lower.contains("batch") || lower.contains("season");
-            looks_like_pack || (!filename_explicitly_other_episode(&rel, ep_int) && !filename_explicitly_other_season(&rel, season))
-        });
-        subs.sort_by_key(|s| {
-            let rel = entry_rel(s);
-            std::cmp::Reverse((
-                filename_matches_season(&rel, season),
-                filename_matches_episode(&rel, ep_int),
-            ))
-        });
-    }
-
-    for entry in subs.iter().take(5) {
-        let sub_id = entry
-            .get("subtitleId")
-            .or_else(|| entry.get("id"))
-            .map(|v| v.to_string().trim_matches('"').to_string());
-        let Some(sid) = sub_id.filter(|s| !s.is_empty() && s != "null") else {
-            continue;
+    for (_, mid) in ranked_movies.into_iter().take(3) {
+        let build_subs_url = |with_season: bool| -> String {
+            let mut u = format!(
+                "https://api.subsource.net/api/v1/subtitles?movieId={}&language=arabic",
+                url_enc(&mid)
+            );
+            if !is_movie && with_season {
+                if let Some(s) = season {
+                    u.push_str(&format!("&season={s}"));
+                }
+            }
+            u
         };
-        let dl_url = format!("https://api.subsource.net/api/v1/subtitles/{sid}/download");
+
+        let mut subs = query_sub_list(build_subs_url(true));
+        if subs.is_empty() && !is_movie && season.is_some() {
+            subs = query_sub_list(build_subs_url(false));
+        }
+
+        if ep_int.is_some() {
+            subs.retain(|s| {
+                let rel = entry_rel(s);
+                let lower = rel.to_ascii_lowercase();
+                let looks_like_pack = lower.contains("complete")
+                    || lower.contains("batch")
+                    || lower.contains("season");
+                looks_like_pack
+                    || (!filename_explicitly_other_episode(&rel, ep_int)
+                        && !filename_explicitly_other_season(&rel, season))
+            });
+            subs.sort_by_key(|s| {
+                let rel = entry_rel(s);
+                std::cmp::Reverse((
+                    filename_matches_season(&rel, season),
+                    filename_explicit_episode_match(&rel, ep_int),
+                    filename_matches_episode(&rel, ep_int),
+                ))
+            });
+        }
+
+        let mapped: Vec<(String, String)> = subs
+            .into_iter()
+            .filter_map(|entry| {
+                let sid = entry
+                    .get("subtitleId")
+                    .or_else(|| entry.get("id"))
+                    .map(|v| v.to_string().trim_matches('"').to_string())
+                    .filter(|s| !s.is_empty() && s != "null")?;
+                let label = entry_rel(&entry);
+                let clean_lbl = if label.trim().is_empty() {
+                    format!("SubSource #{sid}")
+                } else {
+                    label
+                };
+                Some((
+                    clean_lbl,
+                    format!("https://api.subsource.net/api/v1/subtitles/{sid}/download"),
+                ))
+            })
+            .collect();
+        if !mapped.is_empty() {
+            return Ok(mapped);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn fetch_subsource(
+    title: &str,
+    season: Option<u32>,
+    ep_int: Option<u32>,
+    is_movie: bool,
+    imdb_id: Option<&str>,
+    api_key: &str,
+) -> Result<Option<(String, String)>> {
+    let hdrs = [("X-API-Key", api_key), ("Accept", "application/json")];
+    let entries = query_subsource_ranked(title, season, ep_int, is_movie, imdb_id, api_key)?;
+    for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
             if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
                 return Ok(Some(extracted));
@@ -1540,6 +1627,238 @@ fn fetch_opensubtitles(
     Ok(None)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArabicSubOrigin {
+    StreamNativeArabic { url: String },
+    Subdl { dl_url: String },
+    Subsource { dl_url: String },
+    StreamAutoTranslateEnglish { url: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArabicSubOption {
+    pub provider: String,
+    pub label: String,
+    pub origin: ArabicSubOrigin,
+}
+
+pub fn list_media_arabic_subtitles(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    candidates: &[StreamCandidate],
+    chosen_idx: usize,
+    settings: &AppSettings,
+) -> Vec<ArabicSubOption> {
+    let mut out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    if let Some(c) = candidates.get(chosen_idx) {
+        if let RawSubtitleRef::NativeArabic(ref u) = c.subtitle {
+            if seen_urls.insert(u.clone()) {
+                out.push(ArabicSubOption {
+                    provider: "Stream AR".to_string(),
+                    label: format!("{} · {}", c.server, c.quality),
+                    origin: ArabicSubOrigin::StreamNativeArabic { url: u.clone() },
+                });
+            }
+        }
+    }
+    for c in candidates {
+        if let RawSubtitleRef::NativeArabic(ref u) = c.subtitle {
+            if seen_urls.insert(u.clone()) {
+                out.push(ArabicSubOption {
+                    provider: "Stream AR".to_string(),
+                    label: format!("{} · {}", c.server, c.quality),
+                    origin: ArabicSubOrigin::StreamNativeArabic { url: u.clone() },
+                });
+            }
+        }
+    }
+
+    let media_kind = anime.inferred_media_kind();
+    let imdb_id = crate::cinema::extract_imdb_id_from_result(anime);
+    let (clean_title, title_season) = parse_title_season(&anime.title);
+    let is_movie = media_kind == MediaKind::Movie;
+    let (season, ep_int) = if is_movie {
+        (None, None)
+    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        (Some(s), Some(e))
+    } else {
+        (title_season, parse_episode_int(ep_no))
+    };
+    let keys = SubtitleProviderKeys::load_merged(settings);
+
+    let (subdl_res, subsource_res) = std::thread::scope(|scope| {
+        let h_dl = (!keys.subdl_api_key.is_empty()).then(|| {
+            scope.spawn(|| {
+                query_subdl_ranked(
+                    &clean_title,
+                    season,
+                    ep_int,
+                    is_movie,
+                    imdb_id.as_deref(),
+                    &keys.subdl_api_key,
+                )
+            })
+        });
+        let h_ss = (!keys.subsource_api_key.is_empty()).then(|| {
+            scope.spawn(|| {
+                query_subsource_ranked(
+                    &clean_title,
+                    season,
+                    ep_int,
+                    is_movie,
+                    imdb_id.as_deref(),
+                    &keys.subsource_api_key,
+                )
+                .unwrap_or_default()
+            })
+        });
+        (
+            h_dl.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
+            h_ss.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
+        )
+    });
+
+    for (label, dl_url) in subdl_res.into_iter().take(10) {
+        out.push(ArabicSubOption {
+            provider: "SubDL".to_string(),
+            label,
+            origin: ArabicSubOrigin::Subdl { dl_url },
+        });
+    }
+    for (label, dl_url) in subsource_res.into_iter().take(10) {
+        out.push(ArabicSubOption {
+            provider: "SubSource".to_string(),
+            label,
+            origin: ArabicSubOrigin::Subsource { dl_url },
+        });
+    }
+
+    if let Some(c) = candidates.get(chosen_idx) {
+        if let RawSubtitleRef::AutoTranslateEnglish(ref u) = c.subtitle {
+            if seen_urls.insert(u.clone()) {
+                out.push(ArabicSubOption {
+                    provider: "Auto-Translate".to_string(),
+                    label: format!("EN -> AR ({} · {})", c.server, c.quality),
+                    origin: ArabicSubOrigin::StreamAutoTranslateEnglish { url: u.clone() },
+                });
+            }
+        }
+    }
+    for c in candidates {
+        if let RawSubtitleRef::AutoTranslateEnglish(ref u) = c.subtitle {
+            if seen_urls.insert(u.clone()) {
+                out.push(ArabicSubOption {
+                    provider: "Auto-Translate".to_string(),
+                    label: format!("EN -> AR ({} · {})", c.server, c.quality),
+                    origin: ArabicSubOrigin::StreamAutoTranslateEnglish { url: u.clone() },
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn clear_media_subtitle_cache(anime: &AnimeSearchResult, ep_no: &str) {
+    let cache_dir = subtitles_cache_dir();
+    let stem = external_sub_stem(&anime.title, ep_no, anime.inferred_media_kind());
+    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&stem) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+pub fn apply_arabic_subtitle_option(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    option: &ArabicSubOption,
+    chosen_idx: usize,
+    candidates: &[StreamCandidate],
+    settings: &AppSettings,
+) -> Result<ResolvedSubtitle> {
+    let Some(candidate) = candidates.get(chosen_idx) else {
+        bail!("Active stream candidate missing");
+    };
+    let cache_dir = subtitles_cache_dir();
+    let media_kind = anime.inferred_media_kind();
+    let (clean_title, title_season) = parse_title_season(&anime.title);
+    let is_movie = media_kind == MediaKind::Movie;
+    let (season, ep_int) = if is_movie {
+        (None, None)
+    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        (Some(s), Some(e))
+    } else {
+        (title_season, parse_episode_int(ep_no))
+    };
+    let stem = external_sub_stem(&anime.title, ep_no, media_kind);
+    let keys = SubtitleProviderKeys::load_merged(settings);
+
+    match &option.origin {
+        ArabicSubOrigin::StreamNativeArabic { url } => {
+            let path = fetch_and_cache_native_sub(url, &candidate.referer, &candidate.origin, &cache_dir)
+                .ok_or_else(|| anyhow::anyhow!("Failed downloading native Arabic subtitle"))?;
+            let (final_path, sync_note) = if settings.auto_sub_sync {
+                maybe_auto_sync_external(&path, candidate, candidates, &cache_dir)
+            } else {
+                (path, Some(format!("Manual ({:+.2}s)", settings.default_sub_delay_secs)))
+            };
+            Ok(ResolvedSubtitle::LocalExternalArabic {
+                path: final_path,
+                provider: "Stream AR".to_string(),
+                sync_note,
+            })
+        }
+        ArabicSubOrigin::Subdl { dl_url } => {
+            let raw = http_get_bytes(dl_url, &[], 15)?;
+            let (ext, text) = extract_sub_payload_for_season(&raw, season, ep_int)
+                .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubDL archive"))?;
+            clear_media_subtitle_cache(anime, ep_no);
+            let saved = save_subtitle_atomic(&cache_dir, &stem, &ext, &text)?;
+            let (final_path, sync_note) = if settings.auto_sub_sync {
+                maybe_auto_sync_external(&saved, candidate, candidates, &cache_dir)
+            } else {
+                (saved, Some(format!("Manual ({:+.2}s)", settings.default_sub_delay_secs)))
+            };
+            Ok(ResolvedSubtitle::LocalExternalArabic {
+                path: final_path,
+                provider: "SubDL".to_string(),
+                sync_note,
+            })
+        }
+        ArabicSubOrigin::Subsource { dl_url } => {
+            let hdrs = [
+                ("X-API-Key", keys.subsource_api_key.as_str()),
+                ("Accept", "application/json"),
+            ];
+            let raw = http_get_bytes(dl_url, &hdrs, 15)?;
+            let (ext, text) = extract_sub_payload_for_season(&raw, season, ep_int)
+                .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubSource archive"))?;
+            let _ = clean_title;
+            clear_media_subtitle_cache(anime, ep_no);
+            let saved = save_subtitle_atomic(&cache_dir, &stem, &ext, &text)?;
+            let (final_path, sync_note) = if settings.auto_sub_sync {
+                maybe_auto_sync_external(&saved, candidate, candidates, &cache_dir)
+            } else {
+                (saved, Some(format!("Manual ({:+.2}s)", settings.default_sub_delay_secs)))
+            };
+            Ok(ResolvedSubtitle::LocalExternalArabic {
+                path: final_path,
+                provider: "SubSource".to_string(),
+                sync_note,
+            })
+        }
+        ArabicSubOrigin::StreamAutoTranslateEnglish { url } => {
+            let (path, cached) =
+                translate_sub_url_to_ar(url, &candidate.referer, &candidate.origin, &cache_dir)?;
+            Ok(ResolvedSubtitle::LocalTranslatedArabic { path, cached })
+        }
+    }
+}
+
 /// Replicates `translate_sub_ar` from edited `ani-cli` + `ani-sub-ar`:
 /// returns `(output_path, was_cached)`.
 pub fn translate_sub_url_to_ar(
@@ -1608,13 +1927,32 @@ pub fn translate_subtitle_file(in_path: &Path, out_path: &Path, target_lang: &st
     Ok(())
 }
 
+fn validate_translation_output(source: &str, translated: &str, target_lang: &str) -> Result<()> {
+    if !target_lang.eq_ignore_ascii_case("ar") {
+        return Ok(());
+    }
+    let has_arabic = translated
+        .chars()
+        .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    if has_arabic {
+        return Ok(());
+    }
+    let latin_letters = source.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if latin_letters >= 40 {
+        bail!("Translation service returned no Arabic text (possibly rate-limited or offline)");
+    }
+    Ok(())
+}
+
 pub fn translate_subtitle_content(content: &str, target_lang: &str) -> Result<String> {
     let is_ass = content.contains("[Events]") && content.contains("Dialogue:");
-    if is_ass {
-        translate_ass(content, target_lang)
+    let out = if is_ass {
+        translate_ass(content, target_lang)?
     } else {
-        translate_vtt_or_srt(content, target_lang)
-    }
+        translate_vtt_or_srt(content, target_lang)?
+    };
+    validate_translation_output(content, &out, target_lang)?;
+    Ok(out)
 }
 
 fn google_gtx_translate(text: &str, target: &str) -> Result<String> {
@@ -1662,7 +2000,14 @@ fn translate_batch(items: &[String], target: &str) -> Result<Vec<String>> {
         if cleaned.is_empty() {
             return Ok(vec![String::new()]);
         }
-        return Ok(vec![translate_raw_retry(cleaned, target)?.trim().to_string()]);
+        let translated = translate_raw_retry(cleaned, target)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| cleaned.to_string());
+        return Ok(vec![if translated.is_empty() {
+            cleaned.to_string()
+        } else {
+            translated
+        }]);
     }
 
     let joined = items
@@ -1670,10 +2015,11 @@ fn translate_batch(items: &[String], target: &str) -> Result<Vec<String>> {
         .map(|s| s.replace('\n', " ").trim().to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let translated = translate_raw_retry(&joined, target)?;
-    let parts: Vec<String> = translated.split('\n').map(|p| p.trim().to_string()).collect();
-    if parts.len() == items.len() {
-        return Ok(parts);
+    if let Ok(translated) = translate_raw_retry(&joined, target) {
+        let parts: Vec<String> = translated.split('\n').map(|p| p.trim().to_string()).collect();
+        if parts.len() == items.len() {
+            return Ok(parts);
+        }
     }
 
     let mid = items.len() / 2;
@@ -1906,7 +2252,7 @@ pub fn translate_ass(content: &str, target: &str) -> Result<String> {
 
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = normalized.split('\n').map(String::from).collect();
-    let mut dialogue_meta: Vec<(usize, String, String)> = Vec::new();
+    let mut dialogue_meta: Vec<(usize, String, String, Vec<usize>)> = Vec::new();
     let mut plain_texts: Vec<String> = Vec::new();
 
     for (idx, ln) in lines.iter().enumerate() {
@@ -1934,24 +2280,56 @@ pub fn translate_ass(content: &str, target: &str) -> Result<String> {
         } else {
             (String::new(), raw_text)
         };
-        let cleaned = re_ass_tag
+        let stripped = re_ass_tag
             .replace_all(body, "")
-            .replace("\\N", " ")
-            .replace("\\n", " ")
-            .replace("\\h", " ")
-            .trim()
-            .to_string();
-        if cleaned.is_empty() {
+            .replace("\\h", " ");
+        let raw_segs: Vec<&str> = stripped.split("\\N").collect();
+        let has_speaker_dash = raw_segs.len() > 1
+            && raw_segs.iter().any(|seg| {
+                let t = seg.trim_start();
+                t.starts_with('-') || t.starts_with('–') || t.starts_with('—')
+            });
+        let segs: Vec<String> = if has_speaker_dash {
+            raw_segs
+                .into_iter()
+                .map(|s| s.replace("\\n", " ").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            let joined = stripped
+                .replace("\\N", " ")
+                .replace("\\n", " ")
+                .trim()
+                .to_string();
+            if joined.is_empty() {
+                Vec::new()
+            } else {
+                vec![joined]
+            }
+        };
+        if segs.is_empty() {
             continue;
         }
-        dialogue_meta.push((idx, head, lead_tags));
-        plain_texts.push(cleaned);
+        let mut indices = Vec::with_capacity(segs.len());
+        for seg in segs {
+            indices.push(plain_texts.len());
+            plain_texts.push(seg);
+        }
+        dialogue_meta.push((idx, head, lead_tags, indices));
     }
 
     let translated = translate_list(&plain_texts, target)?;
-    for ((idx, head, lead_tags), ar) in dialogue_meta.into_iter().zip(translated) {
-        if !ar.is_empty() {
-            lines[idx] = format!("{head},{lead_tags}{}", add_rlm(&ar));
+    for (idx, head, lead_tags, indices) in dialogue_meta {
+        let joined = indices
+            .into_iter()
+            .filter_map(|i| translated.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(add_rlm)
+            .collect::<Vec<_>>()
+            .join("\\N");
+        if !joined.is_empty() {
+            lines[idx] = format!("{head},{lead_tags}{joined}");
         }
     }
 
@@ -2767,5 +3145,46 @@ mod tests {
             subdl_entry_title_score(&right_show, "Stranger Things")
                 > subdl_entry_title_score(&wrong_show, "Stranger Things")
         );
+
+        // Short movie titles (< 3 chars) still score properly
+        let short_entry = serde_json::json!({
+            "release_name": "It.2017.1080p.BluRay.Arabic",
+        });
+        assert_eq!(subdl_entry_title_score(&short_entry, "It"), 2);
+
+        // Self-sync guard: NativeArabic chosen must never use itself as sync reference
+        let native_cand = StreamCandidate {
+            quality: "1080p".into(),
+            server: "S1".into(),
+            video_url: "https://example.com/v.m3u8".into(),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::NativeArabic("https://example.com/ar.vtt".into()),
+            skip_times: String::new(),
+        };
+        assert!(find_reference_subtitle_source(&native_cand, std::slice::from_ref(&native_cand)).is_none());
+
+        // Validation rejects untranslated English output for Arabic target
+        let long_en = "Hello everyone, welcome back to the show today and let us begin.";
+        assert!(validate_translation_output(long_en, long_en, "ar").is_err());
+        assert!(validate_translation_output(long_en, "مرحباً بالجميع", "ar").is_ok());
+
+        // Explicit episode match beats bare title number in multi-file ZIP
+        let mut num_title_zip = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut num_title_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("86.E05.Arabic.srt", opts).unwrap();
+            zw.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nEp5\n")
+                .unwrap();
+            zw.start_file("86.E86.Arabic.srt", opts).unwrap();
+            zw.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nEp86\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let (_, picked) = extract_sub_payload_for_season(&num_title_zip, None, Some(86)).unwrap();
+        assert!(picked.contains("Ep86"), "got: {picked}");
     }
 }

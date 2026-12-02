@@ -642,7 +642,10 @@ fun AniGuiRoot(
                                         vm.setPlayerFullscreen(false)
                                         vm.openAnimeDetails(sess.anime, NavTab.Home)
                                     },
-                                    onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) }
+                                    onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) },
+                                    onLoadSubOptions = { force -> vm.loadSubtitleOptions(force) },
+                                    onApplySubOption = { opt -> vm.applySubtitleOption(opt) },
+                                    onRefetchSub = { vm.clearAndRefetchSubtitle() }
                                 )
                             } else {
                                 vm.navigate(NavTab.Home)

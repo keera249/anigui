@@ -108,7 +108,7 @@ pub fn attach_mpv_subtitle(anilist_id: &str, subtitle_path_or_url: &str) -> Resu
     let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
 
     let mut stream = None;
-    for _ in 0..40 {
+    for _ in 0..60 {
         if let Ok(s) = connect_mpv_ipc(&sock_path, 800) {
             stream = Some(s);
             break;
@@ -164,7 +164,7 @@ fn send_mpv_sub_delay_command(
 ) -> Result<f64> {
     use std::io::{BufRead, BufReader, Write};
     let al_id = extract_anilist_id(anilist_id);
-    let sock_path = mpv_ipc_socket_path(al_id);
+    let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
     let mut stream = connect_mpv_ipc(&sock_path, 800)?;
 
     let cmd = serde_json::json!({ "command": command, "request_id": 1 });

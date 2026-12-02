@@ -935,6 +935,8 @@ data class PlaybackSession(
     val resolvedSubtitle: ResolvedSubtitle = ResolvedSubtitle.None,
     val subtitleCues: List<TimedCue> = emptyList(),
     val subtitleLoading: Boolean = false,
+    val subOptions: List<ArabicSubOption> = emptyList(),
+    val subOptionsLoading: Boolean = false,
     val skipSegments: List<SkipSegment> = emptyList(),
     val isOffline: Boolean = false,
     val initialSeekMs: Long = 0L,

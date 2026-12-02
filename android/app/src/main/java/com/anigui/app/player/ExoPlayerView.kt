@@ -119,6 +119,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.anigui.app.data.AppSettings
+import com.anigui.app.data.ArabicSubOption
 import com.anigui.app.data.HttpClient
 import com.anigui.app.data.PlaybackSession
 import com.anigui.app.data.RawSubtitleRef
@@ -167,7 +168,10 @@ fun NowPlayingScreen(
     onPlaybackStateActive: (Boolean) -> Unit,
     onUpdatePositionMs: (Long) -> Unit,
     onOpenDetails: () -> Unit,
-    onDownloadCurrent: () -> Unit
+    onDownloadCurrent: () -> Unit,
+    onLoadSubOptions: (Boolean) -> Unit,
+    onApplySubOption: (ArabicSubOption) -> Unit,
+    onRefetchSub: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -443,7 +447,7 @@ fun NowPlayingScreen(
     val activeCueText = remember(effectiveSubTimeMs, session.subtitleCues, session.captionsVisible) {
         if (!session.captionsVisible || session.subtitleCues.isEmpty()) ""
         else session.subtitleCues
-            .filter { effectiveSubTimeMs in it.startMs..it.endMs }
+            .filter { effectiveSubTimeMs >= it.startMs && effectiveSubTimeMs < it.endMs }
             .joinToString("\n") { it.text }
     }
 
@@ -1175,6 +1179,89 @@ fun NowPlayingScreen(
                                     onAdjustSubDelay = onAdjustSubDelay,
                                     onResetSubDelay = onResetSubDelay
                                 )
+                                if (!session.isOffline) {
+                                    LaunchedEffect(session.episode, session.selectedIndex) {
+                                        onLoadSubOptions(false)
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            s.changeSubtitle,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            ActionChip(s.refreshSubtitle, Icons.Default.Replay) {
+                                                onRefetchSub()
+                                                onLoadSubOptions(true)
+                                            }
+                                        }
+                                    }
+                                    if (session.subOptionsLoading) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(vertical = 6.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = Color(0xFF38BDF8)
+                                            )
+                                            Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                                        }
+                                    } else if (session.subOptions.isEmpty()) {
+                                        Text(s.noSubOptions, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                    } else {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            session.subOptions.forEach { opt ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(AniColors.BgElevated)
+                                                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                                        .clickable {
+                                                            onApplySubOption(opt)
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                    ) {
+                                                        Text(
+                                                            opt.provider,
+                                                            color = AniColors.BadgeArabic,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 11.sp
+                                                        )
+                                                        Text(
+                                                            opt.label,
+                                                            color = Color.White,
+                                                            fontSize = 12.sp,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    Text(
+                                                        s.applySub,
+                                                        color = Color(0xFF38BDF8),
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 12.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             PlayerSheet.Speed -> {
                                 val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)

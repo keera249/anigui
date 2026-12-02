@@ -17,10 +17,43 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
 
+sealed class ArabicSubOrigin {
+    data class StreamNativeArabic(val url: String) : ArabicSubOrigin()
+    data class Subdl(val dlUrl: String) : ArabicSubOrigin()
+    data class Subsource(val dlUrl: String) : ArabicSubOrigin()
+    data class StreamAutoTranslateEnglish(val url: String) : ArabicSubOrigin()
+}
+
+data class ArabicSubOption(
+    val provider: String,
+    val label: String,
+    val origin: ArabicSubOrigin
+)
+
 object SubtitleEngine {
     private const val BUILTIN_SUBDL_API_KEY = "subdl_T5gcPjortmlJdbbLm8qgey5eU4Ahs4PYIvJAmem7uf8"
     private const val BUILTIN_SUBSOURCE_API_KEY = "sk_6ea68dedb55e5da74e421a2c200cf26660585cc2750d87f2843fd7eaa46d0e8d"
     private const val RLM = "\u200F"
+
+    private fun JSONObject.optCleanString(key: String): String {
+        if (isNull(key)) return ""
+        val v = optString(key, "").trim()
+        return if (v.equals("null", ignoreCase = true)) "" else v
+    }
+
+    private fun findReferenceSyncUrl(
+        candidate: StreamCandidate,
+        allCandidates: List<StreamCandidate>
+    ): String? {
+        val selfNative = (candidate.subtitle as? RawSubtitleRef.NativeArabic)?.url
+        (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url?.let { return it }
+        allCandidates.firstNotNullOfOrNull { (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url }
+            ?.let { return it }
+        allCandidates.firstNotNullOfOrNull {
+            (it.subtitle as? RawSubtitleRef.NativeArabic)?.url?.takeIf { u -> u != selfNative }
+        }?.let { return it }
+        return null
+    }
 
     private fun extSubCacheKey(
         animeTitle: String,
@@ -70,9 +103,11 @@ object SubtitleEngine {
         epNo: String,
         mode: WatchMode,
         candidate: StreamCandidate,
+        allCandidates: List<StreamCandidate>,
         settings: AppSettings,
         mediaKind: MediaKind = MediaKind.Anime
     ): Pair<ResolvedSubtitle, Boolean> {
+        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
         if (mode == WatchMode.Dub) {
             return when (val s = candidate.subtitle) {
                 is RawSubtitleRef.NativeArabic -> {
@@ -86,12 +121,16 @@ object SubtitleEngine {
         if (candidate.subtitle is RawSubtitleRef.NativeArabic) {
             val cached = findNativeSubCache(store, candidate.subtitle.url)
             if (cached != null) {
-                val synced = findSyncedCache(store, cached, candidate.subtitle)
+                if (!settings.autoSubSync) {
+                    val note = "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs)
+                    return ResolvedSubtitle.LocalExternalArabic(cached.absolutePath, "Stream AR", note) to false
+                }
+                val synced = findSyncedCache(store, cached, refSyncUrl)
                 if (synced != null) {
                     val note = File("${synced.absolutePath}.syncmeta").takeIf { it.exists() }?.readText()?.trim().orEmpty()
                     return ResolvedSubtitle.LocalExternalArabic(synced.absolutePath, "Stream AR", note) to false
                 }
-                return ResolvedSubtitle.LocalExternalArabic(cached.absolutePath, "Stream AR") to settings.autoSubSync
+                return ResolvedSubtitle.LocalExternalArabic(cached.absolutePath, "Stream AR") to (refSyncUrl != null)
             }
             return ResolvedSubtitle.None to true
         }
@@ -99,13 +138,16 @@ object SubtitleEngine {
         for (ext in listOf("ass", "srt", "vtt")) {
             val f = File(store.subsCacheDir, "ext_$extKey.$ext")
             if (f.exists() && f.length() > 20L) {
-                val synced = findSyncedCache(store, f, candidate.subtitle)
+                if (!settings.autoSubSync) {
+                    val note = "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs)
+                    return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached", note) to false
+                }
+                val synced = findSyncedCache(store, f, refSyncUrl)
                 if (synced != null) {
                     val note = File("${synced.absolutePath}.syncmeta").takeIf { it.exists() }?.readText()?.trim().orEmpty()
                     return ResolvedSubtitle.LocalExternalArabic(synced.absolutePath, "Cached", note) to false
                 }
-                return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached") to
-                    (settings.autoSubSync && candidate.subtitle is RawSubtitleRef.AutoTranslateEnglish)
+                return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached") to (refSyncUrl != null)
             }
         }
         if (candidate.subtitle is RawSubtitleRef.AutoTranslateEnglish) {
@@ -135,6 +177,7 @@ object SubtitleEngine {
         // Pick reference English stream sub from active candidate or any sibling candidate
         val refEnUrl = (candidate.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url
             ?: allCandidates.firstNotNullOfOrNull { (it.subtitle as? RawSubtitleRef.AutoTranslateEnglish)?.url }
+        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
 
         if (mode == WatchMode.Dub) {
             val s = candidate.subtitle
@@ -149,9 +192,8 @@ object SubtitleEngine {
         if (candidate.subtitle is RawSubtitleRef.NativeArabic) {
             val nativeFile = fetchAndCacheNativeSub(store, candidate.subtitle.url, candidate.referer, candidate.origin)
             if (nativeFile != null) {
-                val syncRef = refEnUrl ?: candidate.subtitle.url
-                if (settings.autoSubSync && syncRef.isNotBlank()) {
-                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, syncRef, candidate)
+                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncUrl, candidate)
                     return ResolvedSubtitle.LocalExternalArabic(finalPath, "Stream AR", note)
                 }
                 val manualNote = if (!settings.autoSubSync) {
@@ -197,8 +239,8 @@ object SubtitleEngine {
         }
 
         if (cachedExtFile != null) {
-            if (settings.autoSubSync && !refEnUrl.isNullOrBlank()) {
-                val (finalPath, note) = maybeAutoSyncExternal(store, cachedExtFile, refEnUrl, candidate)
+            if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
+                val (finalPath, note) = maybeAutoSyncExternal(store, cachedExtFile, refSyncUrl, candidate)
                 return ResolvedSubtitle.LocalExternalArabic(finalPath, providerName, note)
             }
             val manualNote = if (!settings.autoSubSync) {
@@ -219,18 +261,20 @@ object SubtitleEngine {
             val rawRef = runCatching { downloadSubtitleText(refEnUrl, candidate.referer, candidate.origin) }.getOrNull()
             if (!rawRef.isNullOrBlank()) {
                 val ext = detectSubFormat(rawRef, refEnUrl)
-                val translated = translateSubtitleContent(rawRef, ext, "ar")
-                val outFile = File(store.subsCacheDir, "$enKey.$ext")
-                store.writeAtomic(outFile, translated)
-                return ResolvedSubtitle.LocalAutoTranslatedArabic(outFile.absolutePath)
+                val translated = runCatching { translateSubtitleContent(rawRef, ext, "ar") }.getOrNull()
+                if (!translated.isNullOrBlank()) {
+                    val outFile = File(store.subsCacheDir, "$enKey.$ext")
+                    store.writeAtomic(outFile, translated)
+                    return ResolvedSubtitle.LocalAutoTranslatedArabic(outFile.absolutePath)
+                }
             }
         }
 
         return ResolvedSubtitle.None
     }
 
-    private fun findSyncedCache(store: Store, extFile: File, refSub: RawSubtitleRef): File? {
-        val refUrl = (refSub as? RawSubtitleRef.AutoTranslateEnglish)?.url ?: return null
+    private fun findSyncedCache(store: Store, extFile: File, refUrl: String?): File? {
+        if (refUrl.isNullOrBlank()) return null
         val refHash = sha256Hex(refUrl).take(12)
         val stem = extFile.nameWithoutExtension
         val ext = extFile.extension
@@ -238,12 +282,22 @@ object SubtitleEngine {
         return if (synced.exists() && synced.length() > 20L) synced else null
     }
 
+    fun clearCachedSubtitles(store: Store, animeTitle: String, epNo: String, mediaKind: MediaKind) {
+        val (_, _, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val prefix = "ext_$extKey"
+        store.subsCacheDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith(prefix)) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
     fun loadCuesForResolved(resolved: ResolvedSubtitle, referer: String = "", origin: String = ""): List<TimedCue> {
         val text = when (resolved) {
             ResolvedSubtitle.None -> return emptyList()
             is ResolvedSubtitle.RemoteNativeArabic -> runCatching { downloadSubtitleText(resolved.url, referer, origin) }.getOrNull() ?: return emptyList()
-            is ResolvedSubtitle.LocalExternalArabic -> runCatching { File(resolved.path).readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
-            is ResolvedSubtitle.LocalAutoTranslatedArabic -> runCatching { File(resolved.path).readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
+            is ResolvedSubtitle.LocalExternalArabic -> runCatching { decodeSubtitleBytes(File(resolved.path).readBytes()) }.getOrNull() ?: return emptyList()
+            is ResolvedSubtitle.LocalAutoTranslatedArabic -> runCatching { decodeSubtitleBytes(File(resolved.path).readBytes()) }.getOrNull() ?: return emptyList()
         }
         return parseTimedCues(text)
     }
@@ -300,14 +354,14 @@ object SubtitleEngine {
         CinemaClient.parseSeasonEpisodeToken(epNo)?.second ?: epNo.substringBefore('.').toIntOrNull()
 
     // --- SubDL ---
-    private fun fetchSubdl(
+    private fun querySubdlRanked(
         title: String,
         season: Int?,
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null
-    ): Pair<String, String>? {
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+    ): List<Pair<String, String>> {
+        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
         val qTitle = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
 
         fun query(withSeason: Boolean, typeTv: Boolean, useImdb: Boolean): List<JSONObject> {
@@ -333,24 +387,38 @@ object SubtitleEngine {
         if (entries.isEmpty() && hasImdb) entries = query(!isMovie, !isMovie, false)
         if (entries.isEmpty() && !isMovie && season != null) entries = query(false, true, false)
         if (entries.isEmpty() && !isMovie && season == null) entries = query(false, false, false)
-        if (entries.isEmpty()) return null
+        if (entries.isEmpty()) return emptyList()
 
-        val matching = entries.filter { subdlMatchesEp(it, epNum) && subdlSeasonRank(it, season) >= 0 }
+        return entries.filter { subdlMatchesEp(it, epNum) && subdlSeasonRank(it, season) >= 0 }
             .sortedWith(
                 compareByDescending<JSONObject> { subdlTitleScore(it, title) }
                     .thenByDescending { subdlSeasonRank(it, season) }
                     .thenByDescending { subdlExactEp(it, epNum) }
             )
-            .take(5)
-
-        for (e in matching) {
-            val rawUrl = e.optString("url", "")
-            if (rawUrl.isBlank()) continue
-            val dlUrl = when {
-                rawUrl.startsWith("http") -> rawUrl
-                rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
-                else -> "https://dl.subdl.com/$rawUrl"
+            .mapNotNull { e ->
+                val rawUrl = e.optCleanString("url")
+                if (rawUrl.isBlank()) return@mapNotNull null
+                val dlUrl = when {
+                    rawUrl.startsWith("http") -> rawUrl
+                    rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                    else -> "https://dl.subdl.com/$rawUrl"
+                }
+                val label = e.optCleanString("release_name")
+                    .ifBlank { e.optCleanString("name") }
+                    .ifBlank { "Arabic Subtitle" }
+                label to dlUrl
             }
+    }
+
+    private fun fetchSubdl(
+        title: String,
+        season: Int?,
+        epNo: String,
+        isMovie: Boolean = false,
+        imdbId: String? = null
+    ): Pair<String, String>? {
+        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+        for ((_, dlUrl) in querySubdlRanked(title, season, epNo, isMovie, imdbId).take(5)) {
             val bytes = runCatching { HttpClient.getBytes(dlUrl, timeoutSec = 15) }.getOrNull() ?: continue
             val payload = extractSubPayload(bytes, epNum, season)
             if (payload != null) return payload
@@ -359,10 +427,11 @@ object SubtitleEngine {
     }
 
     private fun subdlTitleScore(o: JSONObject, title: String): Int {
-        val rel = (o.optString("release_name", "") + " " + o.optString("name", "")).lowercase()
+        val rel = (o.optCleanString("release_name") + " " + o.optCleanString("name")).lowercase()
         if (rel.isBlank() || title.isBlank()) return 0
         val relWords = rel.replace(Regex("""[^a-z0-9]+"""), " ").split(' ').filter { it.isNotBlank() }.toSet()
-        val titleWords = title.lowercase().replace(Regex("""[^a-z0-9]+"""), " ").split(' ').filter { it.length >= 3 }
+        val allTitleWords = title.lowercase().replace(Regex("""[^a-z0-9]+"""), " ").split(' ').filter { it.isNotBlank() }
+        val titleWords = allTitleWords.filter { it.length >= 3 }.ifEmpty { allTitleWords }
         if (titleWords.isEmpty()) return 0
         val hits = titleWords.count { it in relWords }
         return when {
@@ -390,7 +459,7 @@ object SubtitleEngine {
         if (ep != null) return ep == epNum
         if (from != null && to != null && to >= from) return epNum in from..to
         if (from != null) return from == epNum
-        val rel = o.optString("release_name", "") + " " + o.optString("name", "")
+        val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
         return !filenameExplicitlyOtherEpisode(rel, epNum)
     }
 
@@ -398,19 +467,19 @@ object SubtitleEngine {
         if (epNum == null) return 1
         val ep = if (o.isNull("episode")) null else o.optInt("episode", -1).takeIf { it >= 0 }
         if (ep == epNum) return 2
-        val rel = o.optString("release_name", "") + " " + o.optString("name", "")
-        return if (filenameMatchesEpisode(rel, epNum)) 1 else 0
+        val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
+        return if (filenameExplicitEpisodeMatch(rel, epNum)) 2 else if (filenameMatchesEpisode(rel, epNum)) 1 else 0
     }
 
     // --- SubSource ---
-    private fun fetchSubsource(
+    private fun querySubsourceRanked(
         title: String,
         season: Int?,
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null
-    ): Pair<String, String>? {
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+    ): List<Pair<String, String>> {
+        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
         val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
         val qTitle = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
         val searchTxt = runCatching {
@@ -419,28 +488,27 @@ object SubtitleEngine {
                 headers,
                 timeoutSec = 12
             )
-        }.getOrNull() ?: return null
-        val searchObj = runCatching { JSONObject(searchTxt) }.getOrNull() ?: return null
+        }.getOrNull() ?: return emptyList()
+        val searchObj = runCatching { JSONObject(searchTxt) }.getOrNull() ?: return emptyList()
         val movies = searchObj.optJSONArray("data")
             ?: searchObj.optJSONArray("results")
             ?: searchObj.optJSONArray("found")
-            ?: return null
+            ?: return emptyList()
         val normQ = title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
 
-        var bestId = ""
-        var bestScore = Int.MIN_VALUE
+        val rankedMovies = mutableListOf<Pair<Int, String>>()
         for (i in 0 until movies.length()) {
             val m = movies.optJSONObject(i) ?: continue
-            val mTitle = m.optString("title", "").ifBlank { m.optString("name", "") }
+            val mTitle = m.optCleanString("title").ifBlank { m.optCleanString("name") }
             val normM = mTitle.lowercase().replace(Regex("""[^a-z0-9]"""), "")
-            val type = m.optString("type", "").lowercase()
+            val type = m.optCleanString("type").lowercase()
             var score = 0
             if (!imdbId.isNullOrBlank()) {
-                val mImdb = m.optString("imdbId", "").ifBlank { m.optString("imdb_id", "") }
+                val mImdb = m.optCleanString("imdbId").ifBlank { m.optCleanString("imdb_id") }
                 if (mImdb.equals(imdbId, ignoreCase = true)) score += 15
             }
             if (normM == normQ) score += 10
-            else if (normM.contains(normQ) || normQ.contains(normM)) score += 4
+            else if (normM.isNotEmpty() && (normM.contains(normQ) || normQ.contains(normM))) score += 4
             if (isMovie && type == "movie") score += 5
             else if (!isMovie && type in setOf("tvseries", "tv", "series", "anime")) {
                 score += 5
@@ -449,17 +517,15 @@ object SubtitleEngine {
                     if (ms == season) score += 12 else if (ms > 0) score -= 10
                 }
             }
-            val id = m.optString("movieId", "").ifBlank { m.optString("id", "") }
-            if (id.isNotBlank() && score > bestScore) {
-                bestScore = score
-                bestId = id
-            }
+            val id = m.optCleanString("movieId").ifBlank { m.optCleanString("id") }
+            if (id.isNotBlank()) rankedMovies.add(score to id)
         }
-        if (bestId.isBlank()) return null
+        if (rankedMovies.isEmpty()) return emptyList()
+        rankedMovies.sortByDescending { it.first }
 
-        fun querySubs(withSeason: Boolean): List<JSONObject> {
+        fun querySubs(mid: String, withSeason: Boolean): List<JSONObject> {
             val url = buildString {
-                append("https://api.subsource.net/api/v1/subtitles?movieId=$bestId&language=arabic")
+                append("https://api.subsource.net/api/v1/subtitles?movieId=${URLEncoder.encode(mid, "UTF-8")}&language=arabic")
                 if (!isMovie && withSeason && season != null) append("&season=$season")
             }
             val txt = runCatching { HttpClient.getText(url, headers, timeoutSec = 12) }.getOrNull() ?: return emptyList()
@@ -472,39 +538,186 @@ object SubtitleEngine {
         }
 
         fun entryRel(o: JSONObject): String {
-            val arrInfo = o.optJSONArray("releaseInfo")?.optString(0, "").orEmpty()
-            return o.optString("releaseName", "")
+            val arrInfo = o.optJSONArray("releaseInfo")?.let { arr ->
+                if (arr.length() > 0 && !arr.isNull(0)) arr.optString(0, "").takeIf { it != "null" }.orEmpty() else ""
+            }.orEmpty()
+            return o.optCleanString("releaseName")
                 .ifBlank { arrInfo }
-                .ifBlank { o.optString("releaseInfo", "") }
-                .ifBlank { o.optString("title", "") }
+                .ifBlank { o.optCleanString("releaseInfo") }
+                .ifBlank { o.optCleanString("title") }
         }
 
-        var subs = querySubs(true)
-        if (subs.isEmpty() && !isMovie && season != null) subs = querySubs(false)
-        if (subs.isEmpty()) return null
+        for ((_, mid) in rankedMovies.take(3)) {
+            var subs = querySubs(mid, true)
+            if (subs.isEmpty() && !isMovie && season != null) subs = querySubs(mid, false)
+            if (subs.isEmpty()) continue
 
-        val ranked = subs.filter {
-            if (epNum == null) true else {
-                val rn = entryRel(it) + " " + it.optString("commentary", "")
-                val lower = rn.lowercase()
-                val looksLikePack = "complete" in lower || "batch" in lower || "season" in lower
-                looksLikePack || (!filenameExplicitlyOtherEpisode(rn, epNum) && !filenameExplicitlyOtherSeason(rn, season))
+            val ranked = subs.filter {
+                if (epNum == null) true else {
+                    val rn = entryRel(it) + " " + it.optCleanString("commentary")
+                    val lower = rn.lowercase()
+                    val looksLikePack = "complete" in lower || "batch" in lower || "season" in lower
+                    looksLikePack || (!filenameExplicitlyOtherEpisode(rn, epNum) && !filenameExplicitlyOtherSeason(rn, season))
+                }
+            }.sortedWith(
+                compareByDescending<JSONObject> { if (season != null && filenameMatchesSeason(entryRel(it), season)) 1 else 0 }
+                    .thenByDescending { if (epNum != null && filenameExplicitEpisodeMatch(entryRel(it), epNum)) 1 else 0 }
+                    .thenByDescending { if (epNum != null && filenameMatchesEpisode(entryRel(it), epNum)) 1 else 0 }
+            )
+
+            val mapped = ranked.mapNotNull { s ->
+                val sid = s.optCleanString("subtitleId").ifBlank { s.optCleanString("id") }
+                if (sid.isBlank()) return@mapNotNull null
+                val lbl = entryRel(s).ifBlank { "SubSource #$sid" }
+                lbl to "https://api.subsource.net/api/v1/subtitles/$sid/download"
             }
-        }.sortedWith(
-            compareByDescending<JSONObject> { if (season != null && filenameMatchesSeason(entryRel(it), season)) 1 else 0 }
-                .thenByDescending { if (epNum != null && filenameMatchesEpisode(entryRel(it), epNum)) 1 else 0 }
-        ).take(5)
+            if (mapped.isNotEmpty()) return mapped
+        }
+        return emptyList()
+    }
 
-        for (s in ranked) {
-            val sid = s.optString("subtitleId", "").ifBlank { s.optString("id", "") }
-            if (sid.isBlank()) continue
+    private fun fetchSubsource(
+        title: String,
+        season: Int?,
+        epNo: String,
+        isMovie: Boolean = false,
+        imdbId: String? = null
+    ): Pair<String, String>? {
+        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+        val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+        for ((_, dlUrl) in querySubsourceRanked(title, season, epNo, isMovie, imdbId).take(5)) {
             val bytes = runCatching {
-                HttpClient.getBytes("https://api.subsource.net/api/v1/subtitles/$sid/download", headers, timeoutSec = 15)
+                HttpClient.getBytes(dlUrl, headers, timeoutSec = 15)
             }.getOrNull() ?: continue
             val payload = extractSubPayload(bytes, epNum, season)
             if (payload != null) return payload
         }
         return null
+    }
+
+    suspend fun listArabicSubtitleOptions(
+        animeTitle: String,
+        epNo: String,
+        candidates: List<StreamCandidate>,
+        selectedIdx: Int,
+        mediaKind: MediaKind = MediaKind.Anime,
+        imdbId: String? = null
+    ): List<ArabicSubOption> = coroutineScope {
+        val out = mutableListOf<ArabicSubOption>()
+        val seenUrls = hashSetOf<String>()
+        candidates.getOrNull(selectedIdx)?.let { c ->
+            if (c.subtitle is RawSubtitleRef.NativeArabic && seenUrls.add(c.subtitle.url)) {
+                out.add(ArabicSubOption("Stream AR", "${c.server} · ${c.quality}", ArabicSubOrigin.StreamNativeArabic(c.subtitle.url)))
+            }
+        }
+        for (c in candidates) {
+            if (c.subtitle is RawSubtitleRef.NativeArabic && seenUrls.add(c.subtitle.url)) {
+                out.add(ArabicSubOption("Stream AR", "${c.server} · ${c.quality}", ArabicSubOrigin.StreamNativeArabic(c.subtitle.url)))
+            }
+        }
+
+        val (cleanTitle, season, _) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val isMovie = mediaKind == MediaKind.Movie
+        val subdlJob = async(Dispatchers.IO) {
+            runCatching { querySubdlRanked(cleanTitle, season, epNo, isMovie, imdbId) }.getOrDefault(emptyList())
+        }
+        val subsourceJob = async(Dispatchers.IO) {
+            runCatching { querySubsourceRanked(cleanTitle, season, epNo, isMovie, imdbId) }.getOrDefault(emptyList())
+        }
+        for ((lbl, url) in subdlJob.await().take(10)) {
+            out.add(ArabicSubOption("SubDL", lbl, ArabicSubOrigin.Subdl(url)))
+        }
+        for ((lbl, url) in subsourceJob.await().take(10)) {
+            out.add(ArabicSubOption("SubSource", lbl, ArabicSubOrigin.Subsource(url)))
+        }
+
+        candidates.getOrNull(selectedIdx)?.let { c ->
+            if (c.subtitle is RawSubtitleRef.AutoTranslateEnglish && seenUrls.add(c.subtitle.url)) {
+                out.add(ArabicSubOption("Auto-Translate", "EN → AR (${c.server} · ${c.quality})", ArabicSubOrigin.StreamAutoTranslateEnglish(c.subtitle.url)))
+            }
+        }
+        for (c in candidates) {
+            if (c.subtitle is RawSubtitleRef.AutoTranslateEnglish && seenUrls.add(c.subtitle.url)) {
+                out.add(ArabicSubOption("Auto-Translate", "EN → AR (${c.server} · ${c.quality})", ArabicSubOrigin.StreamAutoTranslateEnglish(c.subtitle.url)))
+            }
+        }
+        out
+    }
+
+    suspend fun applyArabicSubtitleOption(
+        store: Store,
+        animeTitle: String,
+        epNo: String,
+        option: ArabicSubOption,
+        candidate: StreamCandidate,
+        allCandidates: List<StreamCandidate>,
+        settings: AppSettings,
+        mediaKind: MediaKind = MediaKind.Anime
+    ): ResolvedSubtitle {
+        val (_, season, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val isMovie = mediaKind == MediaKind.Movie
+        val epNum = if (isMovie) null else parseEpNum(epNo)
+        val refSyncUrl = findReferenceSyncUrl(candidate, allCandidates)
+
+        return when (val origin = option.origin) {
+            is ArabicSubOrigin.StreamNativeArabic -> {
+                val nativeFile = fetchAndCacheNativeSub(store, origin.url, candidate.referer, candidate.origin)
+                    ?: return ResolvedSubtitle.None
+                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank() && refSyncUrl != origin.url) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncUrl, candidate)
+                    ResolvedSubtitle.LocalExternalArabic(finalPath, "Stream AR", note)
+                } else {
+                    val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
+                    ResolvedSubtitle.LocalExternalArabic(nativeFile.absolutePath, "Stream AR", note)
+                }
+            }
+            is ArabicSubOrigin.Subdl -> {
+                val raw = HttpClient.getBytes(origin.dlUrl, timeoutSec = 15)
+                val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
+                clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
+                val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+                store.writeAtomic(f, text)
+                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncUrl, candidate)
+                    ResolvedSubtitle.LocalExternalArabic(finalPath, "SubDL", note)
+                } else {
+                    val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
+                    ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "SubDL", note)
+                }
+            }
+            is ArabicSubOrigin.Subsource -> {
+                val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+                val raw = HttpClient.getBytes(origin.dlUrl, headers, timeoutSec = 15)
+                val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
+                clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
+                val f = File(store.subsCacheDir, "ext_$extKey.$ext")
+                store.writeAtomic(f, text)
+                if (settings.autoSubSync && !refSyncUrl.isNullOrBlank()) {
+                    val (finalPath, note) = maybeAutoSyncExternal(store, f, refSyncUrl, candidate)
+                    ResolvedSubtitle.LocalExternalArabic(finalPath, "SubSource", note)
+                } else {
+                    val note = if (!settings.autoSubSync) "Manual (%+.2fs)".format(java.util.Locale.US, settings.defaultSubDelaySecs) else ""
+                    ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "SubSource", note)
+                }
+            }
+            is ArabicSubOrigin.StreamAutoTranslateEnglish -> {
+                val enKey = sha256Hex(origin.url)
+                for (ext in listOf("ass", "srt", "vtt")) {
+                    val f = File(store.subsCacheDir, "$enKey.$ext")
+                    if (f.exists() && f.length() > 20L) {
+                        return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath)
+                    }
+                }
+                val rawRef = downloadSubtitleText(origin.url, candidate.referer, candidate.origin)
+                if (rawRef.isBlank()) return ResolvedSubtitle.None
+                val ext = detectSubFormat(rawRef, origin.url)
+                val translated = runCatching { translateSubtitleContent(rawRef, ext, "ar") }.getOrNull()
+                    ?: return ResolvedSubtitle.None
+                val outFile = File(store.subsCacheDir, "$enKey.$ext")
+                store.writeAtomic(outFile, translated)
+                ResolvedSubtitle.LocalAutoTranslatedArabic(outFile.absolutePath)
+            }
+        }
     }
 
     // --- ZIP extraction & Windows-1256 / UTF decoding ---
@@ -543,6 +756,7 @@ object SubtitleEngine {
                 files.filter { filenameMatchesEpisode(it.first, epNum) && !filenameExplicitlyOtherSeason(it.first, season) }
                     .maxWithOrNull(
                         compareBy<Triple<String, Int, ByteArray>> { if (filenameMatchesSeason(it.first, season)) 1 else 0 }
+                            .thenBy { if (filenameExplicitEpisodeMatch(it.first, epNum)) 1 else 0 }
                             .thenBy { it.second }
                     )
                     ?: return null
@@ -594,6 +808,17 @@ object SubtitleEngine {
             }
         }
         return nums
+    }
+
+    private fun filenameExplicitEpisodeMatch(name: String, epNum: Int): Boolean {
+        val base = name.substringAfterLast('/')
+        val cleaned = stripNoiseTokens(base)
+        val patterns = listOf(
+            Regex("""(?i)S\d{1,2}\s*E0*$epNum(?:[^0-9]|$)"""),
+            Regex("""(?i)\b\d{1,2}x0*$epNum(?:[^0-9]|$)"""),
+            Regex("""(?i)(?:^|[^a-zA-Z0-9])(?:EP?|Episode)[\s._-]*0*$epNum(?:[^0-9]|$)""")
+        )
+        return patterns.any { it.containsMatchIn(cleaned) }
     }
 
     private fun filenameMatchesEpisode(name: String, epNum: Int): Boolean {
@@ -669,12 +894,31 @@ object SubtitleEngine {
     private const val MAX_BATCH_CHARS = 1600
     private const val MAX_WORKERS = 4
 
+    private fun validateTranslationOutput(source: String, translated: String, targetLang: String) {
+        if (!targetLang.equals("ar", ignoreCase = true)) return
+        if (translated.any { it in '\u0600'..'\u06FF' }) return
+        val latinLetters = source.count { it in 'a'..'z' || it in 'A'..'Z' }
+        if (latinLetters >= 40) {
+            throw IllegalStateException("Translation returned no Arabic text (possibly rate-limited or offline)")
+        }
+    }
+
     suspend fun translateSubtitleContent(content: String, ext: String, targetLang: String = "ar"): String {
-        return if (ext.equals("ass", ignoreCase = true)) {
+        val out = if (ext.equals("ass", ignoreCase = true)) {
             translateAss(content, targetLang)
         } else {
             translateVttOrSrt(content, targetLang)
         }
+        validateTranslationOutput(content, out, targetLang)
+        return out
+    }
+
+    private fun isCueTimingLine(line: String): Boolean {
+        val idx = line.indexOf("-->")
+        if (idx < 0) return false
+        val lhs = line.substring(0, idx).trim().split(Regex("""\s+""")).firstOrNull() ?: return false
+        val rhs = line.substring(idx + 3).trim().split(Regex("""\s+""")).firstOrNull() ?: return false
+        return parseTimeMs(lhs) != null && parseTimeMs(rhs) != null
     }
 
     private fun addRlm(text: String): String =
@@ -725,7 +969,7 @@ object SubtitleEngine {
         val blockLines = blocks.map { it.split('\n').toMutableList() }
 
         for ((bi, lines) in blockLines.withIndex()) {
-            val timingIdx = lines.indexOfFirst { it.contains("-->") }
+            val timingIdx = lines.indexOfFirst { isCueTimingLine(it) }
             if (timingIdx < 0 || timingIdx + 1 >= lines.size) continue
             val payloadLines = lines.subList(timingIdx + 1, lines.size)
             val hasDash = payloadLines.any {
@@ -754,7 +998,7 @@ object SubtitleEngine {
             if (job.lineIdx != null) {
                 lines[job.lineIdx] = formatted
             } else if (mergedHandled.add(job.blockIdx)) {
-                val timingIdx = lines.indexOfFirst { it.contains("-->") }
+                val timingIdx = lines.indexOfFirst { isCueTimingLine(it) }
                 while (lines.size > timingIdx + 1) lines.removeAt(lines.lastIndex)
                 lines.add(formatted)
             }
@@ -764,7 +1008,7 @@ object SubtitleEngine {
 
     private suspend fun translateAss(content: String, targetLang: String): String {
         val lines = content.replace("\r\n", "\n").replace("\r", "\n").split('\n').toMutableList()
-        data class AssJob(val lineIdx: Int, val head: String, val leadTag: String, val clean: String)
+        data class AssJob(val lineIdx: Int, val head: String, val leadTag: String, val segments: List<String>)
 
         val jobs = mutableListOf<AssJob>()
         val leadTagRe = Regex("""^((?:\{[^}]*\})+)""")
@@ -778,22 +1022,33 @@ object SubtitleEngine {
             val text = parts[9]
             if (Regex("""\\p[1-9]""").containsMatchIn(text)) continue
             val lead = leadTagRe.find(text)?.groupValues?.get(1).orEmpty()
-            val rest = text.removePrefix(lead)
+            val stripped = text.removePrefix(lead)
                 .replace(Regex("""\{[^}]*\}"""), "")
-                .replace("\\N", " ")
-                .replace("\\n", " ")
                 .replace("\\h", " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-            if (rest.isBlank()) continue
+            val rawSegs = stripped.split("\\N")
+            val hasSpeakerDash = rawSegs.size > 1 && rawSegs.any { seg ->
+                val t = seg.trimStart()
+                t.startsWith("-") || t.startsWith("–") || t.startsWith("—")
+            }
+            val segments = if (hasSpeakerDash) {
+                rawSegs.map { it.replace("\\n", " ").replace(Regex("""\s+"""), " ").trim() }
+                    .filter { it.isNotBlank() }
+            } else {
+                val merged = stripped.replace("\\N", " ").replace("\\n", " ").replace(Regex("""\s+"""), " ").trim()
+                if (merged.isBlank()) emptyList() else listOf(merged)
+            }
+            if (segments.isEmpty()) continue
             val head = parts.subList(0, 9).joinToString(",") + ","
-            jobs.add(AssJob(idx, head, lead, rest))
+            jobs.add(AssJob(idx, head, lead, segments))
         }
 
-        val translatedMap = translateList(jobs.map { it.clean }, targetLang)
+        val translatedMap = translateList(jobs.flatMap { it.segments }, targetLang)
         for (job in jobs) {
-            val tr = translatedMap[job.clean] ?: job.clean
-            lines[job.lineIdx] = "${job.head}${job.leadTag}${addRlm(tr)}"
+            val joined = job.segments.joinToString("\\N") { seg ->
+                val tr = translatedMap[seg] ?: seg
+                addRlm(tr)
+            }
+            lines[job.lineIdx] = "${job.head}${job.leadTag}$joined"
         }
         return lines.joinToString("\n")
     }
@@ -908,6 +1163,34 @@ object SubtitleEngine {
         }
     }
 
+    private fun decodeHtmlEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        var s = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&ensp;", " ")
+            .replace("&emsp;", " ")
+            .replace("&lrm;", "")
+            .replace("&rlm;", "")
+        s = Regex("""&#x([0-9a-fA-F]{1,6});""").replace(s) { m ->
+            m.groupValues[1].toIntOrNull(16)?.let { cp ->
+                if (cp in 0x20..0x10FFFF) String(Character.toChars(cp)) else ""
+            } ?: ""
+        }
+        s = Regex("""&#(\d{1,7});""").replace(s) { m ->
+            m.groupValues[1].toIntOrNull()?.let { cp ->
+                if (cp in 0x20..0x10FFFF) String(Character.toChars(cp)) else ""
+            } ?: ""
+        }
+        return s
+    }
+
     private fun parseSrtVttCues(norm: String): List<TimedCue> {
         val out = mutableListOf<TimedCue>()
         val timeRe = Regex("""(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})""")
@@ -921,16 +1204,11 @@ object SubtitleEngine {
             if (end <= start) continue
             val text = lines.drop(tIdx + 1)
                 .joinToString("\n") { line ->
-                    line.replace(Regex("""<[^>]+>"""), "")
-                        .replace(Regex("""\{\\[^}]*\}"""), "")
-                        .replace("&amp;", "&")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"")
-                        .replace("&#39;", "'")
-                        .replace("&apos;", "'")
-                        .replace("&nbsp;", " ")
-                        .trim()
+                    decodeHtmlEntities(
+                        line.replace(Regex("""(?i)<br\s*/?>"""), "\n")
+                            .replace(Regex("""<[^>]+>"""), "")
+                            .replace(Regex("""\{\\[^}]*\}"""), "")
+                    ).trim()
                 }.trim()
             if (text.isNotBlank()) out.add(TimedCue(start, end, text))
         }

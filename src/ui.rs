@@ -48,8 +48,9 @@ use crate::posters::{
     load_or_fetch_poster_bytes, merge_metadata_into_anime,
 };
 use crate::subtitles::{
-    resolve_media_cached_or_native_subtitle_fast, resolve_media_subtitle_with_candidates,
-    shift_subtitle_file, translate_subtitle_file,
+    ArabicSubOption, apply_arabic_subtitle_option, clear_media_subtitle_cache,
+    list_media_arabic_subtitles, resolve_media_cached_or_native_subtitle_fast,
+    resolve_media_subtitle_with_candidates, shift_subtitle_file, translate_subtitle_file,
 };
 use crate::theme;
 use crate::updater::{
@@ -140,6 +141,16 @@ enum WorkerEvent {
         anime_id: String,
         episode: String,
         subtitle: ResolvedSubtitle,
+    },
+    ArabicSubOptionsLoaded {
+        anime_id: String,
+        episode: String,
+        options: Vec<ArabicSubOption>,
+    },
+    SubtitleSwitched {
+        anime_id: String,
+        episode: String,
+        result: Result<ResolvedSubtitle, String>,
     },
     RangeCompleted {
         summary: Result<String, String>,
@@ -322,6 +333,10 @@ pub struct AniGuiApp {
     pub active_session: Option<PlaybackSession>,
     pub episode_transition_banner: Option<(String, Instant, bool)>,
     pub show_sources_drawer: bool,
+    pub show_sub_picker: bool,
+    pub sub_picker_loading: bool,
+    pub sub_picker_options: Vec<ArabicSubOption>,
+    pub sub_picker_key: Option<(String, String)>,
     pub show_debug_inspector: bool,
     pub downloads: Vec<DownloadItem>,
     pub saved_downloads: Vec<SavedDownload>,
@@ -481,6 +496,10 @@ impl AniGuiApp {
             active_session: None,
             episode_transition_banner: None,
             show_sources_drawer: false,
+            show_sub_picker: false,
+            sub_picker_loading: false,
+            sub_picker_options: Vec::new(),
+            sub_picker_key: None,
             show_debug_inspector: false,
             downloads: Vec::new(),
             saved_downloads,
@@ -1498,6 +1517,7 @@ impl AniGuiApp {
             return;
         };
         if let Ok(new_delay) = send_mpv_sub_delay_delta(&session.anime.anilist_id, delta_secs) {
+            session.manual_sub_shift_ms = (new_delay * 1000.0).round() as i64;
             self.set_status(
                 format!("Adjusted live mpv subtitle delay to {new_delay:+.2}s"),
                 false,
@@ -1536,6 +1556,7 @@ impl AniGuiApp {
             return;
         };
         if let Ok(new_delay) = send_mpv_sub_delay_reset(&session.anime.anilist_id) {
+            session.manual_sub_shift_ms = (new_delay * 1000.0).round() as i64;
             self.set_status(
                 format!("Reset live mpv subtitle delay to {new_delay:+.2}s"),
                 false,
@@ -1563,6 +1584,96 @@ impl AniGuiApp {
             }
         }
         self.set_status("Subtitle delay is already at 0.00s.", false);
+    }
+
+    pub fn load_active_subtitle_options(&mut self, force: bool, ctx: egui::Context) {
+        let Some(ref session) = self.active_session else {
+            return;
+        };
+        let key = (session.anime.anime_id.clone(), session.episode.clone());
+        if !force
+            && self.sub_picker_key.as_ref() == Some(&key)
+            && !self.sub_picker_options.is_empty()
+        {
+            return;
+        }
+        self.sub_picker_key = Some(key);
+        self.sub_picker_loading = true;
+        self.sub_picker_options.clear();
+
+        let anime = session.anime.clone();
+        let ep = session.episode.clone();
+        let cands = session.candidates.clone();
+        let idx = session.selected_index;
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let options = list_media_arabic_subtitles(&anime, &ep, &cands, idx, &settings);
+            let _ = tx.send(WorkerEvent::ArabicSubOptionsLoaded {
+                anime_id: anime.anime_id,
+                episode: ep,
+                options,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn apply_active_subtitle_option(&mut self, opt: ArabicSubOption, ctx: egui::Context) {
+        let Some(ref session) = self.active_session else {
+            return;
+        };
+        let anime = session.anime.clone();
+        let ep = session.episode.clone();
+        let cands = session.candidates.clone();
+        let idx = session.selected_index;
+        let settings = self.settings.clone();
+        self.sub_picker_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = apply_arabic_subtitle_option(&anime, &ep, &opt, idx, &cands, &settings)
+                .map_err(|e| e.to_string());
+            if let Ok(ref sub) = res {
+                if let Some(sub_arg) = sub.as_player_arg() {
+                    let _ = attach_mpv_subtitle(&anime.anilist_id, &sub_arg);
+                }
+            }
+            let _ = tx.send(WorkerEvent::SubtitleSwitched {
+                anime_id: anime.anime_id,
+                episode: ep,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn clear_and_refetch_active_subtitle(&mut self, ctx: egui::Context) {
+        let Some(ref session) = self.active_session else {
+            return;
+        };
+        let anime = session.anime.clone();
+        let ep = session.episode.clone();
+        let mode = session.mode;
+        let idx = session.selected_index;
+        let cands = session.candidates.clone();
+        let settings = self.settings.clone();
+        self.sub_picker_loading = true;
+        self.sub_picker_options.clear();
+        self.sub_picker_key = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            clear_media_subtitle_cache(&anime, &ep);
+            let sub =
+                resolve_media_subtitle_with_candidates(&anime, &ep, mode, idx, &cands, &settings);
+            if let Some(sub_arg) = sub.as_player_arg() {
+                let _ = attach_mpv_subtitle(&anime.anilist_id, &sub_arg);
+            }
+            let _ = tx.send(WorkerEvent::SubtitleSwitched {
+                anime_id: anime.anime_id,
+                episode: ep,
+                result: Ok(sub),
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn resolve_or_placeholder_anime(&self, anilist_id: &str) -> AnimeSearchResult {
@@ -3071,6 +3182,14 @@ impl AniGuiApp {
     }
 
     pub fn switch_candidate(&mut self, new_idx: usize, relaunch: bool) {
+        self.sub_picker_options.clear();
+        self.sub_picker_key = None;
+        self.sub_picker_loading = false;
+        let manual_shift = if self.settings.auto_sub_sync {
+            0
+        } else {
+            (self.settings.default_sub_delay_secs * 1000.0).round() as i64
+        };
         let (anime, ep_no, episodes, cand, resolved_sub) = {
             let Some(ref mut session) = self.active_session else {
                 return;
@@ -3079,7 +3198,7 @@ impl AniGuiApp {
                 return;
             }
             session.selected_index = new_idx;
-            session.manual_sub_shift_ms = 0;
+            session.manual_sub_shift_ms = manual_shift;
             let cand = session.candidates[new_idx].clone();
             session.resolved_subtitle = resolve_media_subtitle_with_candidates(
                 &session.anime,
@@ -3551,6 +3670,38 @@ impl AniGuiApp {
                         }
                     }
                 }
+                WorkerEvent::ArabicSubOptionsLoaded {
+                    anime_id,
+                    episode,
+                    options,
+                } => {
+                    if let Some(ref session) = self.active_session {
+                        if session.anime.anime_id == anime_id && session.episode == episode {
+                            self.sub_picker_loading = false;
+                            self.sub_picker_options = options;
+                        }
+                    }
+                }
+                WorkerEvent::SubtitleSwitched {
+                    anime_id,
+                    episode,
+                    result,
+                } => {
+                    self.sub_picker_loading = false;
+                    match result {
+                        Ok(subtitle) => {
+                            let summary = subtitle.summary();
+                            if let Some(ref mut session) = self.active_session {
+                                if session.anime.anime_id == anime_id && session.episode == episode
+                                {
+                                    session.resolved_subtitle = subtitle;
+                                }
+                            }
+                            self.set_status(format!("Subtitle updated: {summary}"), false);
+                        }
+                        Err(err) => self.set_status(format!("Subtitle switch failed: {err}"), true),
+                    }
+                }
                 WorkerEvent::AutocompleteResults { query, results } => {
                     if self.search_query.trim() == query && !results.is_empty() {
                         for item in &results {
@@ -3616,6 +3767,9 @@ impl AniGuiApp {
                 }
                 WorkerEvent::PlaybackPrepared { result } => {
                     self.busy_message = None;
+                    self.sub_picker_options.clear();
+                    self.sub_picker_key = None;
+                    self.sub_picker_loading = false;
                     match result {
                         Ok((session, debug_only)) => {
                             self.episode_lists_cache
@@ -6612,6 +6766,10 @@ mod tests {
                 manual_sub_shift_ms: 0,
             }),
             show_sources_drawer: false,
+            show_sub_picker: false,
+            sub_picker_loading: false,
+            sub_picker_options: Vec::new(),
+            sub_picker_key: None,
             episode_transition_banner: None,
             show_debug_inspector: false,
             downloads: vec![active_dl],

@@ -459,7 +459,7 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                 });
 
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let toggle_lbl = if app.show_sources_drawer {
                     icon_label(lang, icons::CARET_UP, t_raw(lang, "np.hide_sources"))
                 } else {
@@ -468,7 +468,104 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                 if ui.add(theme::secondary_button(toggle_lbl)).clicked() {
                     app.show_sources_drawer = !app.show_sources_drawer;
                 }
+
+                if cand.server != "Saved on Device" {
+                    let sub_toggle_lbl = if app.show_sub_picker {
+                        icon_label(lang, icons::CARET_UP, t_raw(lang, "np.hide_subtitle_picker"))
+                    } else {
+                        icon_label(lang, icons::TRANSLATE, t_raw(lang, "np.change_subtitle"))
+                    };
+                    if ui.add(theme::secondary_button(sub_toggle_lbl)).clicked() {
+                        app.show_sub_picker = !app.show_sub_picker;
+                        if app.show_sub_picker {
+                            app.load_active_subtitle_options(false, ctx.clone());
+                        }
+                    }
+
+                    if ui
+                        .add(theme::secondary_button(icon_label(
+                            lang,
+                            icons::ARROW_CLOCKWISE,
+                            t_raw(lang, "np.refresh_subtitle"),
+                        )))
+                        .clicked()
+                    {
+                        app.clear_and_refetch_active_subtitle(ctx.clone());
+                    }
+                }
             });
+
+            if app.show_sub_picker && cand.server != "Saved on Device" {
+                ui.add_space(8.0);
+                theme::surface_card().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t(lang, "np.change_subtitle"))
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::secondary_button(icon_label(
+                                    lang,
+                                    icons::ARROW_CLOCKWISE,
+                                    t_raw(lang, "np.refresh_subtitle"),
+                                )))
+                                .clicked()
+                            {
+                                app.load_active_subtitle_options(true, ctx.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if app.sub_picker_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(t(lang, "np.loading_sub_options"))
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                    } else if app.sub_picker_options.is_empty() {
+                        ui.label(
+                            RichText::new(t(lang, "np.no_sub_options"))
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        let mut picked_opt = None;
+                        for opt in &app.sub_picker_options {
+                            ui.horizontal(|ui| {
+                                theme::pill_badge(
+                                    ui,
+                                    &opt.provider,
+                                    theme::BADGE_ARABIC,
+                                    theme::BG_ELEVATED,
+                                );
+                                ui.label(
+                                    RichText::new(&opt.label)
+                                        .color(theme::TEXT_PRIMARY)
+                                        .size(12.5),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(theme::secondary_button(t(lang, "np.apply_sub")))
+                                            .clicked()
+                                        {
+                                            picked_opt = Some(opt.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(opt) = picked_opt {
+                            app.apply_active_subtitle_option(opt, ctx.clone());
+                        }
+                    }
+                });
+            }
 
             if app.show_sources_drawer {
                 ui.add_space(8.0);

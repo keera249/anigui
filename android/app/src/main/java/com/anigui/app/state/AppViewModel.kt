@@ -1650,7 +1650,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val resume = prof?.let { store.loadResumeFor(it.id, resolved.anilistId, epNo) }
                 val mediaKind = resolved.inferredMediaKind()
                 val imdbId = CinemaClient.extractImdbId(resolved)
-                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, settings.mode, chosen, settings, mediaKind)
+                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, settings.mode, chosen, candidates, settings, mediaKind)
                 val initialCues = SubtitleEngine.loadCuesForResolved(fastSub, chosen.referer, chosen.origin)
                 val initialSkips = MiruroClient.parseSkipSegments(skipStr)
 
@@ -1717,7 +1717,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val s = _ui.value.activeSession ?: return
         if (index !in s.candidates.indices) return
         val cand = s.candidates[index]
-        _ui.update { it.copy(activeSession = s.copy(selectedIndex = index, subtitleLoading = true)) }
+        _ui.update { it.copy(activeSession = s.copy(selectedIndex = index, subtitleLoading = true, subOptions = emptyList())) }
         subtitleBgJob?.cancel()
         subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
             val fullSub = SubtitleEngine.resolveFull(
@@ -1734,6 +1734,99 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             _ui.update { cur ->
                 val active = cur.activeSession ?: return@update cur
+                if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
+                cur.copy(activeSession = active.copy(resolvedSubtitle = fullSub, subtitleCues = cues, subtitleLoading = false))
+            }
+        }
+    }
+
+    fun loadSubtitleOptions(force: Boolean = false) {
+        val s = _ui.value.activeSession ?: return
+        if (s.isOffline) return
+        if (!force && s.subOptions.isNotEmpty()) return
+        _ui.update { cur ->
+            val active = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = active.copy(subOptionsLoading = true))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val opts = runCatching {
+                SubtitleEngine.listArabicSubtitleOptions(
+                    s.anime.title,
+                    s.episode,
+                    s.candidates,
+                    s.selectedIndex,
+                    s.anime.inferredMediaKind(),
+                    CinemaClient.extractImdbId(s.anime)
+                )
+            }.getOrDefault(emptyList())
+            _ui.update { cur ->
+                val active = cur.activeSession ?: return@update cur
+                if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
+                cur.copy(activeSession = active.copy(subOptions = opts, subOptionsLoading = false))
+            }
+        }
+    }
+
+    fun applySubtitleOption(opt: ArabicSubOption) {
+        val s = _ui.value.activeSession ?: return
+        val cand = s.activeCandidate ?: return
+        _ui.update { cur ->
+            val active = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = active.copy(subtitleLoading = true, subOptionsLoading = true))
+        }
+        subtitleBgJob?.cancel()
+        subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
+            val resolved = runCatching {
+                SubtitleEngine.applyArabicSubtitleOption(
+                    store,
+                    s.anime.title,
+                    s.episode,
+                    opt,
+                    cand,
+                    s.candidates,
+                    _ui.value.settings,
+                    s.anime.inferredMediaKind()
+                )
+            }.getOrDefault(ResolvedSubtitle.None)
+            val cues = SubtitleEngine.loadCuesForResolved(resolved, cand.referer, cand.origin)
+            _ui.update { cur ->
+                val active = cur.activeSession ?: return@update cur
+                if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
+                cur.copy(activeSession = active.copy(resolvedSubtitle = resolved, subtitleCues = cues, subtitleLoading = false, subOptionsLoading = false))
+            }
+            if (resolved == ResolvedSubtitle.None) {
+                showError("Failed loading selected subtitle")
+            }
+        }
+    }
+
+    fun clearAndRefetchSubtitle() {
+        val s = _ui.value.activeSession ?: return
+        if (s.isOffline) return
+        val cand = s.activeCandidate ?: return
+        val mediaKind = s.anime.inferredMediaKind()
+        _ui.update { cur ->
+            val active = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = active.copy(subtitleLoading = true, subOptions = emptyList()))
+        }
+        subtitleBgJob?.cancel()
+        subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
+            SubtitleEngine.clearCachedSubtitles(store, s.anime.title, s.episode, mediaKind)
+            val fullSub = SubtitleEngine.resolveFull(
+                store,
+                s.anime.title,
+                s.episode,
+                s.mode,
+                cand,
+                s.candidates,
+                _ui.value.settings,
+                mediaKind,
+                CinemaClient.extractImdbId(s.anime)
+            )
+            val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
+            _ui.update { cur ->
+                val active = cur.activeSession ?: return@update cur
+                if (active.anime.anilistId != s.anime.anilistId || active.episode != s.episode) return@update cur
                 cur.copy(activeSession = active.copy(resolvedSubtitle = fullSub, subtitleCues = cues, subtitleLoading = false))
             }
         }
@@ -1749,7 +1842,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun adjustSubDelay(deltaMs: Long) {
         _ui.update { cur ->
             val s = cur.activeSession ?: return@update cur
-            cur.copy(activeSession = s.copy(subDelayMs = (s.subDelayMs + deltaMs).coerceIn(-30_000L, 30_000L)))
+            cur.copy(activeSession = s.copy(subDelayMs = (s.subDelayMs + deltaMs).coerceIn(-180_000L, 180_000L)))
         }
     }
 

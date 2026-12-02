@@ -40,6 +40,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AppSettings
@@ -90,6 +91,7 @@ fun SubtitleOverlayText(
                 textAlign = TextAlign.Center,
                 lineHeight = lineHeight,
                 style = TextStyle(
+                    textDirection = TextDirection.ContentOrRtl,
                     drawStyle = Stroke(
                         width = (settings.subFontSizeSp * 0.24f).coerceIn(4f, 9f),
                         join = StrokeJoin.Round
@@ -105,6 +107,7 @@ fun SubtitleOverlayText(
             textAlign = TextAlign.Center,
             lineHeight = lineHeight,
             style = TextStyle(
+                textDirection = TextDirection.ContentOrRtl,
                 shadow = Shadow(
                     color = Color.Black.copy(alpha = 0.9f),
                     offset = Offset(1.5f, 2.5f),

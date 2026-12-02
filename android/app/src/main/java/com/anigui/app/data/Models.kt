@@ -762,7 +762,9 @@ data class FranchiseEntry(
     val coverUrl: String? = null,
     val averageScore: Int? = null,
     val relationType: String = ""
-)
+) {
+    fun isMovieDisplay(): Boolean = format.equals("MOVIE", ignoreCase = true) && (episodesCount ?: 1) <= 1
+}
 
 data class DiscoveryFeed(
     val latest: List<AnimeSearchResult> = emptyList(),

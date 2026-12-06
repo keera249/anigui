@@ -621,7 +621,7 @@ fun AniGuiRoot(
                                     onResetSubDelay = { vm.resetSubDelay() },
                                     onToggleCaptions = { vm.toggleCaptions() },
                                     onSetSpeed = { vm.setPlaybackSpeed(it) },
-                                    onSaveResume = { p, d, end -> vm.onSaveResumePosition(p, d, end) },
+                                    onSaveResume = { p, d, end, reason -> vm.onSaveResumePosition(p, d, end, reason) },
                                     onPlaybackStateActive = { active -> vm.setMiniPlayerActive(active) },
                                     onUpdatePositionMs = { posMs -> vm.updateSessionPositionMs(posMs) },
                                     onOpenDetails = {

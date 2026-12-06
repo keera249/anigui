@@ -49,7 +49,14 @@ local function ensure_dir(dir)
     end
 end
 
+local function is_finite_number(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
 local function format_time(sec)
+    if not is_finite_number(sec) then
+        sec = 0
+    end
     sec = math.max(0, math.floor(sec + 0.5))
     local h = math.floor(sec / 3600)
     local m = math.floor((sec % 3600) / 60)
@@ -199,14 +206,14 @@ ensure_dir(RESUME_DIR)
 cleanup_expired()
 
 mp.observe_property("time-pos", "number", function(_, val)
-    current_pos = val
+    if is_finite_number(val) and val >= 0 then
+        current_pos = val
+    end
 end)
 
 mp.observe_property("duration", "number", function(_, val)
-    if val ~= nil and val > 0 then
+    if is_finite_number(val) and val > 0 then
         current_duration = val
-    else
-        current_duration = nil
     end
 end)
 
@@ -257,7 +264,7 @@ mp.register_event("file-loaded", function()
                 return
             end
             local p = mp.get_property_number("time-pos")
-            if p and p < (target - 5) then
+            if is_finite_number(p) and p < (target - 5) then
                 mp.commandv("seek", tostring(target), "absolute")
             end
         end)

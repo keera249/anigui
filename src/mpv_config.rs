@@ -129,4 +129,64 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn mpv_conf_disables_builtin_osc_and_osd_bar() {
+        let mpv_conf = EMBEDDED_FILES
+            .iter()
+            .find(|(rel, _)| *rel == "mpv.conf")
+            .map(|(_, bytes)| std::str::from_utf8(bytes).expect("mpv.conf utf8"))
+            .expect("embedded mpv.conf");
+        assert!(
+            mpv_conf.lines().any(|l| l.trim() == "osc=no"),
+            "mpv.conf must disable built-in OSC (osc=no)"
+        );
+        assert!(
+            mpv_conf.lines().any(|l| l.trim() == "osd-bar=no"),
+            "mpv.conf must disable native white OSD seek bar (osd-bar=no)"
+        );
+    }
+
+    #[test]
+    fn ani_controls_declares_show_bar_temporarily_before_use_and_has_valid_lua() {
+        let lua_src = EMBEDDED_FILES
+            .iter()
+            .find(|(rel, _)| *rel == "scripts/ani_controls.lua")
+            .map(|(_, bytes)| std::str::from_utf8(bytes).expect("ani_controls.lua utf8"))
+            .expect("embedded ani_controls.lua");
+
+        let fwd_idx = lua_src
+            .find("local show_bar_temporarily")
+            .expect("forward declaration for show_bar_temporarily");
+        let seek_idx = lua_src
+            .find("local function seek_relative")
+            .expect("seek_relative definition");
+        assert!(
+            fwd_idx < seek_idx,
+            "show_bar_temporarily must be lexically declared before seek_relative"
+        );
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script_path = manifest_dir.join("mpv-config/scripts/ani_controls.lua");
+        if let Ok(out) = std::process::Command::new("luac")
+            .args(["-l", "-p"])
+            .arg(&script_path)
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "luac syntax check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let listing = String::from_utf8_lossy(&out.stdout);
+            for line in listing.lines() {
+                if line.contains("GETTABUP") || line.contains("SETTABUP") {
+                    assert!(
+                        !line.contains("show_bar_temporarily"),
+                        "show_bar_temporarily must not be accessed as a global: {line}"
+                    );
+                }
+            }
+        }
+    }
 }

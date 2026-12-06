@@ -5,6 +5,7 @@
 local mp = require("mp")
 local utils = require("mp.utils")
 local assdraw = require("mp.assdraw")
+local msg = require("mp.msg")
 
 local BAR_HIDE_DELAY = 2.8
 local NEAR_END_SECONDS = 20
@@ -28,6 +29,7 @@ local skipped_segs = {} -- prevent button from flickering back briefly right aft
 -- Playback & VLC UI state
 local cur_pos = 0
 local cur_dur = 0
+local cur_cache_time = 0
 local is_paused = false
 local cur_speed = 1.0
 local cur_vol = 100
@@ -47,10 +49,14 @@ local show_remaining = false
 local mouse_x = -1
 local mouse_y = -1
 local bar_visible = false
-local bar_timer = nil
 local hovered_id = nil
 local dragging = nil -- "seekbar" | "volbar" | nil
 local last_drag_seek = 0
+local is_seeking = false
+local pending_seek_target = nil
+local pending_seek_time = 0
+local pending_seek_delta = 0
+local render_depth = 0
 local click_bound = false
 local rclick_bound = false
 local active_buttons = {}
@@ -60,6 +66,12 @@ local last_render_key = ""
 local last_auto_resync = 0
 local avsync_drift_started = nil
 
+-- Forward declarations (Lua lexical scoping does not hoist local functions)
+local render
+local show_bar_temporarily
+local switch_episode
+local sync_click_binding
+
 -- ---------------------------------------------------------------------------
 -- Helpers
 -- ---------------------------------------------------------------------------
@@ -68,14 +80,34 @@ local function trim(s)
     return (s or ""):match("^%s*(.-)%s*$")
 end
 
+local function is_finite_number(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function safe_number(v, fallback)
+    if is_finite_number(v) then
+        return v
+    end
+    return fallback
+end
+
+local function safe_call(ctx, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        msg.error(string.format("[%s] %s", tostring(ctx or "ani_controls"), tostring(err)))
+    end
+    return ok
+end
+
 local function clamp(v, lo, hi)
+    if not is_finite_number(v) then return lo end
     if v < lo then return lo end
     if v > hi then return hi end
     return v
 end
 
 local function format_time(sec)
-    sec = math.max(0, math.floor((sec or 0) + 0.5))
+    sec = math.max(0, math.floor(safe_number(sec, 0) + 0.5))
     local h = math.floor(sec / 3600)
     local m = math.floor((sec % 3600) / 60)
     local s = sec % 60
@@ -296,8 +328,6 @@ local function scan_chapters()
     end
 end
 
-local render -- forward declaration
-
 local function fetch_aniskip_async(mal_id, ep_no, gen)
     if not mal_id or not tostring(mal_id):match("^%d+$") then
         return
@@ -412,17 +442,60 @@ local function should_force_hls_demuxer(kv)
     return not (lower:find("%.m3u8", 1, true) or lower:find("vixsrc", 1, true) or lower:find("vidsrc", 1, true))
 end
 
+local bar_timer = mp.add_timeout(BAR_HIDE_DELAY, function()
+    safe_call("bar_timer", function()
+        if dragging ~= nil or is_paused or is_loading or hovered_id ~= nil or cc_menu_open then
+            return
+        end
+        bar_visible = false
+        render(true)
+    end)
+end, true)
+
+show_bar_temporarily = function(duration_sec)
+    local was_hidden = not bar_visible
+    bar_visible = true
+    local dur = safe_number(duration_sec, BAR_HIDE_DELAY)
+    if dur <= 0 then
+        dur = BAR_HIDE_DELAY
+    end
+    bar_timer.timeout = dur
+    bar_timer:kill()
+    bar_timer:resume()
+    if was_hidden then
+        render(true)
+    end
+end
+
 local function seek_relative(delta_sec)
-    if is_loading then
+    if is_loading or not is_finite_number(delta_sec) then
         return
     end
+    local now = mp.get_time()
     local live_pos = mp.get_property_number("time-pos")
     local live_dur = mp.get_property_number("duration")
-    if live_dur and live_dur > 0 then
+    if is_finite_number(live_dur) and live_dur > 0 then
         cur_dur = live_dur
     end
-    if live_pos ~= nil then
-        local target = live_pos + delta_sec
+
+    local rapid_chain = (pending_seek_target ~= nil) and (is_seeking or (now - pending_seek_time) < 0.9)
+    local base_pos = nil
+    if rapid_chain then
+        base_pos = pending_seek_target
+    elseif is_finite_number(live_pos) and live_pos >= 0 then
+        base_pos = live_pos
+    elseif is_finite_number(cur_pos) and cur_pos >= 0 and (cur_dur > 0 or cur_pos > 0) then
+        base_pos = cur_pos
+    end
+
+    if rapid_chain and ((delta_sec >= 0 and pending_seek_delta >= 0) or (delta_sec < 0 and pending_seek_delta < 0)) then
+        pending_seek_delta = pending_seek_delta + delta_sec
+    else
+        pending_seek_delta = delta_sec
+    end
+
+    if is_finite_number(base_pos) then
+        local target = base_pos + delta_sec
         if target < 0 then
             target = 0
         end
@@ -433,34 +506,22 @@ local function seek_relative(delta_sec)
             end
         end
         cur_pos = target
-        mp.commandv("seek", string.format("%.2f", target), "absolute+exact")
+        pending_seek_target = target
+        pending_seek_time = now
+        mp.commandv("no-osd", "seek", string.format("%.2f", target), "absolute+exact")
     else
-        mp.commandv("seek", tostring(delta_sec), "relative+exact")
+        pending_seek_target = nil
+        pending_seek_time = now
+        mp.commandv("no-osd", "seek", tostring(delta_sec), "relative+exact")
     end
-    if delta_sec >= 0 then
-        mp.osd_message(string.format("▶▶ +%ds", delta_sec), 1.0)
+
+    if pending_seek_delta >= 0 then
+        mp.osd_message(string.format("▶▶ +%ds", math.floor(pending_seek_delta + 0.5)), 1.0)
     else
-        mp.osd_message(string.format("◀◀ %ds", delta_sec), 1.0)
+        mp.osd_message(string.format("◀◀ %ds", math.floor(pending_seek_delta - 0.5)), 1.0)
     end
     show_bar_temporarily(BAR_HIDE_DELAY)
     render(true)
-end
-
-local switch_episode -- forward declaration
-local sync_click_binding -- forward declaration
-
-local function show_bar_temporarily(duration_sec)
-    bar_visible = true
-    if bar_timer then
-        bar_timer:kill()
-    end
-    bar_timer = mp.add_timeout(duration_sec or BAR_HIDE_DELAY, function()
-        if dragging ~= nil or is_paused or is_loading or hovered_id ~= nil then
-            return
-        end
-        bar_visible = false
-        render(true)
-    end)
 end
 
 switch_episode = function(delta)
@@ -568,6 +629,11 @@ switch_episode = function(delta)
         load_gen = load_gen + 1
         cur_pos = 0
         cur_dur = 0
+        cur_cache_time = 0
+        is_seeking = false
+        pending_seek_target = nil
+        pending_seek_time = 0
+        pending_seek_delta = 0
         is_paused = false
         audio_delay = 0.0
         hovered_id = nil
@@ -587,8 +653,8 @@ switch_episode = function(delta)
 end
 
 local function skip_active_segment()
-    local live_pos = mp.get_property_number("time-pos", cur_pos)
-    if live_pos ~= nil then
+    local live_pos = mp.get_property_number("time-pos")
+    if is_finite_number(live_pos) and live_pos >= 0 then
         cur_pos = live_pos
     end
     local seg = current_active_segment(cur_pos)
@@ -596,8 +662,13 @@ local function skip_active_segment()
         return false
     end
     skipped_segs[seg.kind] = mp.get_time()
-    mp.commandv("seek", tostring(seg.stop), "absolute+exact")
+    pending_seek_target = nil
+    pending_seek_time = 0
+    pending_seek_delta = 0
+    cur_pos = seg.stop
+    mp.commandv("no-osd", "seek", tostring(seg.stop), "absolute+exact")
     mp.osd_message(seg.label .. " -> " .. format_time(seg.stop), 1.8)
+    show_bar_temporarily(BAR_HIDE_DELAY)
     render(true)
     return true
 end
@@ -620,10 +691,10 @@ end
 
 local function seek_to_mouse_x(x, force_now, exact)
     local live_dur = mp.get_property_number("duration")
-    if live_dur and live_dur > 0 then
+    if is_finite_number(live_dur) and live_dur > 0 then
         cur_dur = live_dur
     end
-    if not seekbar_rect or cur_dur <= 0 then
+    if not seekbar_rect or cur_dur <= 0 or not is_finite_number(x) then
         return
     end
     local now = mp.get_time()
@@ -634,7 +705,10 @@ local function seek_to_mouse_x(x, force_now, exact)
     local frac = clamp((x - seekbar_rect.x1) / math.max(1, seekbar_rect.x2 - seekbar_rect.x1), 0, 1)
     local target = frac * cur_dur
     cur_pos = target
-    mp.commandv("seek", string.format("%.2f", target), exact and "absolute+exact" or "absolute+keyframes")
+    pending_seek_target = nil
+    pending_seek_time = 0
+    pending_seek_delta = 0
+    mp.commandv("no-osd", "seek", string.format("%.2f", target), exact and "absolute+exact" or "absolute+keyframes")
     render(true)
 end
 
@@ -950,7 +1024,7 @@ local function resync_audio_video()
     audio_delay = 0.0
     mp.set_property_number("audio-delay", 0.0)
     if cur_dur > 0 then
-        mp.commandv("seek", "0", "relative+exact")
+        mp.commandv("no-osd", "seek", "0", "relative+exact")
     end
     mp.osd_message("Re-synced Voice & Video (0.00s)", 1.6)
     render(true)
@@ -988,7 +1062,9 @@ end
 sync_click_binding = function()
     local want_bind = (hovered_id ~= nil or dragging ~= nil)
     if want_bind and not click_bound then
-        mp.add_forced_key_binding("MBTN_LEFT", "ani-vlc-click", on_mouse_left, { complex = true })
+        mp.add_forced_key_binding("MBTN_LEFT", "ani-vlc-click", function(ev)
+            safe_call("MBTN_LEFT", on_mouse_left, ev)
+        end, { complex = true })
         click_bound = true
     elseif not want_bind and click_bound then
         mp.remove_key_binding("ani-vlc-click")
@@ -997,9 +1073,12 @@ sync_click_binding = function()
 
     if cc_menu_open and not esc_bound then
         mp.add_forced_key_binding("ESC", "ani-vlc-cc-esc", function()
-            cc_menu_open = false
-            sync_click_binding()
-            render(true)
+            safe_call("ESC", function()
+                cc_menu_open = false
+                sync_click_binding()
+                show_bar_temporarily(BAR_HIDE_DELAY)
+                render(true)
+            end)
         end)
         esc_bound = true
     elseif not cc_menu_open and esc_bound then
@@ -1017,7 +1096,9 @@ sync_click_binding = function()
         end
     end
     if has_rclick and not rclick_bound then
-        mp.add_forced_key_binding("MBTN_RIGHT", "ani-vlc-rclick", on_mouse_right)
+        mp.add_forced_key_binding("MBTN_RIGHT", "ani-vlc-rclick", function()
+            safe_call("MBTN_RIGHT", on_mouse_right)
+        end)
         rclick_bound = true
     elseif not has_rclick and rclick_bound then
         mp.remove_key_binding("ani-vlc-rclick")
@@ -1029,13 +1110,23 @@ end
 -- Render Loop (VLC Windows Bar + Top Bar + Skip Intro/Outro Action Pills)
 -- ---------------------------------------------------------------------------
 
-render = function(force)
+local function render_impl(force)
     local dim = mp.get_property_native("osd-dimensions")
-    if not dim or not dim.w or not dim.h or dim.w <= 0 or dim.h <= 0 then
+    if not dim or not is_finite_number(dim.w) or not is_finite_number(dim.h) or dim.w <= 0 or dim.h <= 0 then
         return
     end
     local w, h = dim.w, dim.h
     local s = clamp(math.min(w / 1280, h / 720), 0.68, 2.0)
+
+    cur_pos = safe_number(cur_pos, 0)
+    cur_dur = safe_number(cur_dur, 0)
+    cur_cache_time = safe_number(cur_cache_time, 0)
+    cur_speed = safe_number(cur_speed, 1.0)
+    cur_vol = safe_number(cur_vol, 100)
+    sub_delay = safe_number(sub_delay, 0.0)
+    audio_delay = safe_number(audio_delay, 0.0)
+    mouse_x = safe_number(mouse_x, -1)
+    mouse_y = safe_number(mouse_y, -1)
 
     local seg = current_active_segment(cur_pos)
     active_seg = seg
@@ -1050,6 +1141,7 @@ render = function(force)
     local time_visible = (show_vlc_bar or seg ~= nil or near_end)
     local pos_sec = time_visible and math.floor(cur_pos + 0.5) or -1
     local dur_sec = time_visible and math.floor(cur_dur + 0.5) or -1
+    local cache_sec = show_vlc_bar and math.floor(cur_cache_time + 0.5) or -1
 
     local rkey = table.concat({
         w, h,
@@ -1062,7 +1154,7 @@ render = function(force)
         string.format("%.2f", cur_speed),
         tostring(math.floor(cur_vol + 0.5)), tostring(is_muted),
         tostring(show_remaining),
-        pos_sec, dur_sec,
+        pos_sec, dur_sec, cache_sec,
         tostring(seg and seg.kind or ""),
         tostring(near_end),
         tostring(prev_ep or ""), tostring(session and session.ep_no or ""), tostring(next_ep or ""),
@@ -1152,6 +1244,15 @@ render = function(force)
         -- Seekbar track
         draw_rect(lines, sb_x1, sb_y1, sb_x2, sb_y2, sb_h / 2, C_TRACK, "10", C_TRACK, "FF", 0)
 
+        -- Subtle buffered range indicator
+        if cur_dur > 0 and cur_cache_time > cur_pos then
+            local c_frac = clamp(cur_cache_time / cur_dur, 0, 1)
+            local cache_x = sb_x1 + sb_w * c_frac
+            if cache_x > sb_x1 + 1 then
+                draw_rect(lines, sb_x1, sb_y1, cache_x, sb_y2, sb_h / 2, "686058", "35", "686058", "FF", 0)
+            end
+        end
+
         -- Intro / Outro / Recap chapter markers on seekbar
         if cur_dur > 0 then
             for _, kind in ipairs({ "op", "recap", "ed" }) do
@@ -1172,7 +1273,15 @@ render = function(force)
         end
 
         -- Seekbar progress fill + VLC orange thumb
-        local frac = (cur_dur > 0) and clamp(cur_pos / cur_dur, 0, 1) or 0
+        local frac = 0
+        if cur_dur > 0 then
+            frac = clamp(cur_pos / cur_dur, 0, 1)
+        else
+            local pct = mp.get_property_number("percent-pos")
+            if is_finite_number(pct) then
+                frac = clamp(pct / 100, 0, 1)
+            end
+        end
         local fill_x = sb_x1 + sb_w * frac
         if fill_x > sb_x1 + 1 then
             draw_rect(lines, sb_x1, sb_y1, fill_x, sb_y2, sb_h / 2, C_ORANGE, "00", C_ORANGE, "FF", 0)
@@ -1354,6 +1463,9 @@ render = function(force)
             action = function()
                 cc_menu_open = not cc_menu_open
                 sync_click_binding()
+                if not cc_menu_open then
+                    show_bar_temporarily(BAR_HIDE_DELAY)
+                end
                 render(true)
             end,
             rclick = function()
@@ -1411,6 +1523,7 @@ render = function(force)
                 action = function()
                     cc_menu_open = false
                     sync_click_binding()
+                    show_bar_temporarily(BAR_HIDE_DELAY)
                     render(true)
                 end,
             }
@@ -1687,13 +1800,25 @@ render = function(force)
     end
 end
 
+render = function(force)
+    if render_depth >= 2 then
+        return
+    end
+    render_depth = render_depth + 1
+    local ok, err = pcall(render_impl, force)
+    render_depth = render_depth - 1
+    if not ok then
+        msg.error("[render] " .. tostring(err))
+    end
+end
+
 -- ---------------------------------------------------------------------------
 -- Initialization & Event Hooks
 -- ---------------------------------------------------------------------------
 
 local function handle_tab_skip()
-    local live_pos = mp.get_property_number("time-pos", cur_pos)
-    if live_pos ~= nil then
+    local live_pos = mp.get_property_number("time-pos")
+    if is_finite_number(live_pos) and live_pos >= 0 then
         cur_pos = live_pos
     end
     local seg = current_active_segment(cur_pos)
@@ -1713,18 +1838,20 @@ end
 
 local function rebind_controls()
     mp.add_forced_key_binding("LEFT", "ani-seek-back-10", function()
-        seek_relative(-10)
+        safe_call("LEFT", seek_relative, -10)
     end, { repeatable = true })
     mp.add_forced_key_binding("RIGHT", "ani-seek-fwd-10", function()
-        seek_relative(10)
+        safe_call("RIGHT", seek_relative, 10)
     end, { repeatable = true })
-    mp.add_forced_key_binding("TAB", "ani-skip-intro", handle_tab_skip)
+    mp.add_forced_key_binding("TAB", "ani-skip-intro", function()
+        safe_call("TAB", handle_tab_skip)
+    end)
 
     if #episodes > 1 then
-        mp.add_key_binding("Shift+N", "ani-next-episode", function() switch_episode(1) end)
-        mp.add_key_binding(">", "ani-next-episode-gt", function() switch_episode(1) end)
-        mp.add_key_binding("Shift+P", "ani-prev-episode", function() switch_episode(-1) end)
-        mp.add_key_binding("<", "ani-prev-episode-lt", function() switch_episode(-1) end)
+        mp.add_key_binding("Shift+N", "ani-next-episode", function() safe_call("Shift+N", switch_episode, 1) end)
+        mp.add_key_binding(">", "ani-next-episode-gt", function() safe_call(">", switch_episode, 1) end)
+        mp.add_key_binding("Shift+P", "ani-prev-episode", function() safe_call("Shift+P", switch_episode, -1) end)
+        mp.add_key_binding("<", "ani-prev-episode-lt", function() safe_call("<", switch_episode, -1) end)
     end
 end
 
@@ -1758,42 +1885,61 @@ mp.observe_property("time-pos", "number", function(_, val)
     if dragging == "seekbar" then
         return
     end
-    if val ~= nil then
-        cur_pos = val
-    else
-        cur_pos = 0
+    if not is_finite_number(val) or val < 0 then
+        return
     end
+    if pending_seek_target ~= nil then
+        local now = mp.get_time()
+        if (is_seeking or (now - pending_seek_time) < 0.45) and math.abs(val - pending_seek_target) > 2.5 then
+            return
+        end
+        pending_seek_target = nil
+    end
+    cur_pos = val
     render(false)
 end)
 
 mp.observe_property("duration", "number", function(_, val)
-    if val and val > 0 then
+    if is_finite_number(val) and val > 0 then
         cur_dur = val
-    else
-        cur_dur = 0
+        render(false)
     end
-    render(false)
+end)
+
+mp.observe_property("demuxer-cache-time", "number", function(_, val)
+    if is_finite_number(val) and val >= 0 then
+        cur_cache_time = val
+        if bar_visible or is_paused or dragging ~= nil or hovered_id ~= nil then
+            render(false)
+        end
+    end
+end)
+
+mp.observe_property("seeking", "bool", function(_, val)
+    is_seeking = (val == true)
+    if not is_seeking and pending_seek_target ~= nil then
+        local now = mp.get_time()
+        if (now - pending_seek_time) >= 0.45 then
+            pending_seek_target = nil
+        end
+    end
 end)
 
 mp.observe_property("pause", "bool", function(_, val)
     is_paused = (val == true)
-    if is_paused then
-        show_bar_temporarily(BAR_HIDE_DELAY)
-    else
-        show_bar_temporarily(BAR_HIDE_DELAY)
-    end
+    show_bar_temporarily(BAR_HIDE_DELAY)
     render(true)
 end)
 
 mp.observe_property("speed", "number", function(_, val)
-    if val and val > 0 then
+    if is_finite_number(val) and val > 0 then
         cur_speed = val
         render(true)
     end
 end)
 
 mp.observe_property("volume", "number", function(_, val)
-    if val ~= nil then
+    if is_finite_number(val) then
         cur_vol = val
         render(true)
     end
@@ -1806,6 +1952,7 @@ end)
 
 mp.observe_property("fullscreen", "bool", function(_, val)
     is_fullscreen = (val == true)
+    last_render_key = ""
     render(true)
 end)
 
@@ -1815,7 +1962,7 @@ mp.observe_property("sub-visibility", "bool", function(_, val)
 end)
 
 mp.observe_property("sub-delay", "number", function(_, val)
-    if val ~= nil then
+    if is_finite_number(val) then
         local rounded = math.floor(val * 100 + 0.5) / 100
         if math.abs(rounded) < 0.005 then
             rounded = 0.0
@@ -1829,7 +1976,7 @@ mp.observe_property("sub-delay", "number", function(_, val)
 end)
 
 mp.observe_property("audio-delay", "number", function(_, val)
-    if val ~= nil then
+    if is_finite_number(val) then
         local rounded = math.floor(val * 100 + 0.5) / 100
         if math.abs(rounded) < 0.005 then
             rounded = 0.0
@@ -1840,7 +1987,7 @@ mp.observe_property("audio-delay", "number", function(_, val)
 end)
 
 mp.observe_property("avsync", "number", function(_, val)
-    if val == nil or is_paused or dragging ~= nil or is_loading or cur_pos <= 2 then
+    if not is_finite_number(val) or is_paused or dragging ~= nil or is_loading or cur_pos <= 2 then
         avsync_drift_started = nil
         return
     end
@@ -1851,7 +1998,7 @@ mp.observe_property("avsync", "number", function(_, val)
         elseif (now - avsync_drift_started) >= 1.8 and (now - last_auto_resync) >= 8.0 then
             avsync_drift_started = nil
             last_auto_resync = now
-            mp.commandv("seek", "0", "relative+exact")
+            mp.commandv("no-osd", "seek", "0", "relative+exact")
             mp.osd_message("Auto re-synced Voice & Video", 1.4)
         end
     else
@@ -1872,6 +2019,7 @@ mp.observe_property("media-title", "string", function(_, val)
 end)
 
 mp.observe_property("osd-dimensions", "native", function()
+    last_render_key = ""
     render(true)
 end)
 
@@ -1879,7 +2027,22 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
     if not pos then
         return
     end
-    local mx, my = pos.x or -1, pos.y or -1
+    if pos.hover == false and dragging == nil then
+        mouse_x, mouse_y = -1, -1
+        local had_hov = (hovered_id ~= nil)
+        hovered_id = nil
+        sync_click_binding()
+        if bar_visible and not is_paused and not is_loading and not cc_menu_open then
+            bar_timer.timeout = BAR_HIDE_DELAY
+            bar_timer:kill()
+            bar_timer:resume()
+        end
+        if had_hov then
+            render(true)
+        end
+        return
+    end
+    local mx, my = safe_number(pos.x, -1), safe_number(pos.y, -1)
     local moved = (mx ~= mouse_x or my ~= mouse_y)
     mouse_x, mouse_y = mx, my
 
@@ -1891,7 +2054,7 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
         return
     end
 
-    if moved then
+    if moved and mx >= 0 and my >= 0 then
         show_bar_temporarily(BAR_HIDE_DELAY)
     end
     local new_hov = hit_test(mx, my)
@@ -1904,6 +2067,21 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
     end
 end)
 
+mp.register_event("playback-restart", function()
+    is_seeking = false
+    pending_seek_target = nil
+    pending_seek_delta = 0
+    local live_pos = mp.get_property_number("time-pos")
+    if is_finite_number(live_pos) and live_pos >= 0 then
+        cur_pos = live_pos
+    end
+    local live_dur = mp.get_property_number("duration")
+    if is_finite_number(live_dur) and live_dur > 0 then
+        cur_dur = live_dur
+    end
+    render(false)
+end)
+
 mp.register_event("start-file", function()
     avsync_drift_started = nil
     segments = {}
@@ -1911,6 +2089,11 @@ mp.register_event("start-file", function()
     skipped_segs = {}
     cur_pos = 0
     cur_dur = 0
+    cur_cache_time = 0
+    is_seeking = false
+    pending_seek_target = nil
+    pending_seek_time = 0
+    pending_seek_delta = 0
     hovered_id = nil
     dragging = nil
     cc_menu_open = false
@@ -1927,6 +2110,10 @@ mp.register_event("file-loaded", function()
     hovered_id = nil
     cc_menu_open = false
     last_render_key = ""
+    is_seeking = false
+    pending_seek_target = nil
+    pending_seek_time = 0
+    pending_seek_delta = 0
     avsync_drift_started = nil
     last_auto_resync = mp.get_time()
     segments = {}
@@ -1937,19 +2124,20 @@ mp.register_event("file-loaded", function()
     mp.set_property("hr-seek", "yes")
     mp.set_property("force-seekable", "yes")
 
-    cur_pos = mp.get_property_number("time-pos", 0) or 0
-    cur_dur = mp.get_property_number("duration", 0) or 0
+    cur_pos = safe_number(mp.get_property_number("time-pos", 0), 0)
+    cur_dur = safe_number(mp.get_property_number("duration", 0), 0)
+    cur_cache_time = safe_number(mp.get_property_number("demuxer-cache-time", 0), 0)
     is_paused = mp.get_property_bool("pause", false)
-    cur_speed = mp.get_property_number("speed", 1.0) or 1.0
-    sub_delay = mp.get_property_number("sub-delay", 0) or 0
-    audio_delay = mp.get_property_number("audio-delay", 0) or 0
+    cur_speed = safe_number(mp.get_property_number("speed", 1.0), 1.0)
+    sub_delay = safe_number(mp.get_property_number("sub-delay", 0), 0)
+    audio_delay = safe_number(mp.get_property_number("audio-delay", 0), 0)
     sub_sync_manual = (math.abs(sub_delay) >= 0.02)
     format_sub_track_label(mp.get_property_native("track-list"))
     media_title = mp.get_property("media-title", "") or ""
     local mpos = mp.get_property_native("mouse-pos")
     if mpos then
-        mouse_x = mpos.x or -1
-        mouse_y = mpos.y or -1
+        mouse_x = safe_number(mpos.x, -1)
+        mouse_y = safe_number(mpos.y, -1)
     end
 
     if session then
@@ -1975,6 +2163,11 @@ mp.register_event("end-file", function()
     cc_menu_open = false
     cur_pos = 0
     cur_dur = 0
+    cur_cache_time = 0
+    is_seeking = false
+    pending_seek_target = nil
+    pending_seek_time = 0
+    pending_seek_delta = 0
     segments = {}
     active_seg = nil
     skipped_segs = {}

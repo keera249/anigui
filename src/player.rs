@@ -554,7 +554,7 @@ pub fn launch_playback(
     }
 }
 
-fn should_force_hls_demuxer(candidate: &StreamCandidate, sub_arg: Option<&str>) -> bool {
+pub fn should_force_hls_demuxer(candidate: &StreamCandidate, sub_arg: Option<&str>) -> bool {
     if !candidate.is_hls || sub_arg.is_some() {
         return false;
     }
@@ -590,7 +590,9 @@ fn build_mpv_args(
         "--demuxer-max-back-bytes=16MiB".to_string(),
         "--demuxer-readahead-secs=5".to_string(),
         "--autosync=30".to_string(),
+        "--hr-seek=yes".to_string(),
         "--hr-seek-framedrop=no".to_string(),
+        "--force-seekable=yes".to_string(),
         "--framedrop=vo".to_string(),
         "--demuxer-lavf-o=http_persistent=1".to_string(),
         "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4,reconnect_on_http_error=429".to_string(),

@@ -1,7 +1,9 @@
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
+use egui::{Color32, ColorImage, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 // Cinematic Dark Mode Palette (Crunchyroll / Plex / Stremio aesthetic)
-// Deep charcoal/slate canvases, crisp 1px borders, single Crimson accent.
+// Deep charcoal/slate canvases, crisp 1px borders, dynamic accent theme.
 pub const BG_CANVAS: Color32 = Color32::from_rgb(11, 13, 18); // #0B0D12
 pub const BG_SURFACE: Color32 = Color32::from_rgb(18, 20, 28); // #12141C
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(24, 27, 38); // #181B26
@@ -14,12 +16,193 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 244, 246); // #F3F4F6
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 163, 175); // #9CA3AF
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(107, 114, 128); // #6B7280
 
-pub const ACCENT: Color32 = Color32::from_rgb(225, 29, 72); // #E11D48 Vibrant Crimson
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
-pub const ACCENT_SUBTLE: Color32 = Color32::from_rgb(48, 18, 28);
-
 pub const BADGE_ARABIC: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E
 pub const BADGE_WARN: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppTheme {
+    #[default]
+    Crimson,
+    Cyan,
+    Purple,
+    Gold,
+    Emerald,
+}
+
+impl AppTheme {
+    pub const ALL: [AppTheme; 5] = [
+        AppTheme::Crimson,
+        AppTheme::Cyan,
+        AppTheme::Purple,
+        AppTheme::Gold,
+        AppTheme::Emerald,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            AppTheme::Crimson => "crimson",
+            AppTheme::Cyan => "cyan",
+            AppTheme::Purple => "purple",
+            AppTheme::Gold => "gold",
+            AppTheme::Emerald => "emerald",
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            AppTheme::Crimson => "theme.crimson",
+            AppTheme::Cyan => "theme.cyan",
+            AppTheme::Purple => "theme.purple",
+            AppTheme::Gold => "theme.gold",
+            AppTheme::Emerald => "theme.emerald",
+        }
+    }
+
+    pub fn primary_accent(self) -> Color32 {
+        match self {
+            AppTheme::Crimson => Color32::from_rgb(229, 9, 20),   // #E50914
+            AppTheme::Cyan => Color32::from_rgb(0, 229, 255),     // #00E5FF
+            AppTheme::Purple => Color32::from_rgb(168, 85, 247),  // #A855F7
+            AppTheme::Gold => Color32::from_rgb(245, 158, 11),    // #F59E0B
+            AppTheme::Emerald => Color32::from_rgb(16, 185, 129), // #10B981
+        }
+    }
+
+    pub fn accent_hover(self) -> Color32 {
+        match self {
+            AppTheme::Crimson => Color32::from_rgb(255, 59, 69),  // #FF3B45
+            AppTheme::Cyan => Color32::from_rgb(92, 242, 255),    // #5CF2FF
+            AppTheme::Purple => Color32::from_rgb(192, 132, 252), // #C084FC
+            AppTheme::Gold => Color32::from_rgb(251, 191, 36),    // #FBBF24
+            AppTheme::Emerald => Color32::from_rgb(52, 211, 153), // #34D399
+        }
+    }
+
+    pub fn accent_subtle(self) -> Color32 {
+        match self {
+            AppTheme::Crimson => Color32::from_rgb(51, 17, 21), // #331115
+            AppTheme::Cyan => Color32::from_rgb(13, 43, 51),    // #0D2B33
+            AppTheme::Purple => Color32::from_rgb(40, 22, 58),  // #28163A
+            AppTheme::Gold => Color32::from_rgb(51, 35, 10),    // #33230A
+            AppTheme::Emerald => Color32::from_rgb(12, 46, 36), // #0C2E24
+        }
+    }
+
+    pub fn soft_tint(self) -> Color32 {
+        let c = self.primary_accent();
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 42)
+    }
+
+    pub fn on_accent(self) -> Color32 {
+        match self {
+            AppTheme::Crimson | AppTheme::Purple => Color32::WHITE,
+            AppTheme::Cyan => Color32::from_rgb(6, 19, 24),   // #061318
+            AppTheme::Gold => Color32::from_rgb(20, 13, 2),   // #140D02
+            AppTheme::Emerald => Color32::from_rgb(4, 26, 18), // #041A12
+        }
+    }
+
+    pub fn logo_png_bytes(self) -> &'static [u8] {
+        match self {
+            AppTheme::Crimson => include_bytes!("../assets/ema_logo_crimson.png"),
+            AppTheme::Cyan => include_bytes!("../assets/ema_logo_cyan.png"),
+            AppTheme::Purple => include_bytes!("../assets/ema_logo_purple.png"),
+            AppTheme::Gold => include_bytes!("../assets/ema_logo_gold.png"),
+            AppTheme::Emerald => include_bytes!("../assets/ema_logo_emerald.png"),
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            AppTheme::Crimson => 0,
+            AppTheme::Cyan => 1,
+            AppTheme::Purple => 2,
+            AppTheme::Gold => 3,
+            AppTheme::Emerald => 4,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => AppTheme::Cyan,
+            2 => AppTheme::Purple,
+            3 => AppTheme::Gold,
+            4 => AppTheme::Emerald,
+            _ => AppTheme::Crimson,
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn active_theme() -> AppTheme {
+    AppTheme::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+pub fn set_active_theme(theme: AppTheme) {
+    ACTIVE_THEME.store(theme.to_u8(), Ordering::Relaxed);
+}
+
+pub fn accent() -> Color32 {
+    active_theme().primary_accent()
+}
+
+pub fn accent_hover() -> Color32 {
+    active_theme().accent_hover()
+}
+
+pub fn accent_subtle() -> Color32 {
+    active_theme().accent_subtle()
+}
+
+pub fn accent_soft_tint() -> Color32 {
+    active_theme().soft_tint()
+}
+
+pub fn on_accent() -> Color32 {
+    active_theme().on_accent()
+}
+
+pub fn draw_ema_brand_logo(ui: &mut egui::Ui, theme: AppTheme, size: f32) {
+    let tex_id = ui.make_persistent_id(("ema_brand_logo_tex", theme.id()));
+    let tex: Option<TextureHandle> = ui
+        .ctx()
+        .data(|d| d.get_temp::<TextureHandle>(tex_id))
+        .or_else(|| {
+            let img = image::load_from_memory(theme.logo_png_bytes()).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            let color_img =
+                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let handle = ui.ctx().load_texture(
+                format!("ema_brand_logo_{}", theme.id()),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+            Some(handle)
+        });
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let rounding = CornerRadius::same((size * 0.25).round().clamp(4.0, 12.0) as u8);
+    if let Some(handle) = tex {
+        ui.painter().image(
+            handle.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().rect_filled(rect, rounding, theme.primary_accent());
+    }
+    let c = theme.primary_accent();
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 122)),
+        StrokeKind::Inside,
+    );
+}
 
 pub fn apply_cinematic_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -33,8 +216,8 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = Color32::from_rgb(8, 9, 13);
     visuals.faint_bg_color = BG_ELEVATED;
 
-    visuals.selection.bg_fill = ACCENT_SUBTLE;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.selection.bg_fill = accent_subtle();
+    visuals.selection.stroke = Stroke::new(1.0, accent());
 
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
@@ -51,9 +234,9 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_fill = accent();
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent_hover());
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, on_accent());
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     style.visuals = visuals;
@@ -73,17 +256,17 @@ pub fn active_card() -> egui::Frame {
         .fill(BG_SURFACE)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(14, 12))
-        .stroke(Stroke::new(1.0, ACCENT))
+        .stroke(Stroke::new(1.0, accent()))
 }
 
 pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(label.into())
-            .color(Color32::WHITE)
+            .color(on_accent())
             .strong(),
     )
-    .fill(ACCENT)
-    .stroke(Stroke::new(1.0, ACCENT_HOVER))
+    .fill(accent())
+    .stroke(Stroke::new(1.0, accent_hover()))
     .corner_radius(CornerRadius::same(6))
 }
 
@@ -116,7 +299,7 @@ pub fn section_title_dir(ui: &mut egui::Ui, rtl: bool, kicker: &str, title: &str
             RichText::new(kicker)
                 .size(10.5)
                 .strong()
-                .color(ACCENT),
+                .color(accent()),
         );
         ui.label(
             RichText::new(title)

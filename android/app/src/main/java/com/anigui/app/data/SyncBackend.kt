@@ -29,13 +29,23 @@ object SyncBackend {
     data class SyncResult(
         val profile: PublicProfile?,
         val rev: Long,
-        val pushed: Boolean
+        val pushed: Boolean,
+        val throttled: Boolean = false
     )
 
     private fun baseUrl(raw: String): String = raw.trim().trimEnd('/')
 
+    private fun requireHttpsBaseUrl(raw: String): String {
+        val base = baseUrl(raw)
+        if (base.isBlank()) return ""
+        if (!base.startsWith("https://", ignoreCase = true)) {
+            throw IOException("Sync server URL must use HTTPS.")
+        }
+        return base
+    }
+
     fun checkHealth(serverUrl: String): Boolean {
-        val base = baseUrl(serverUrl)
+        val base = runCatching { requireHttpsBaseUrl(serverUrl) }.getOrNull() ?: return false
         if (base.isBlank()) return false
         return try {
             val txt = HttpClient.getText("$base/health", timeoutSec = 8, userAgent = HttpClient.SYNC_UA)
@@ -46,7 +56,7 @@ object SyncBackend {
     }
 
     fun fetchProfiles(serverUrl: String): List<PublicProfile> {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val txt = HttpClient.getText("$base/profiles", timeoutSec = 10, userAgent = HttpClient.SYNC_UA)
         val arr = JSONObject(txt).optJSONArray("profiles") ?: JSONArray()
         val out = mutableListOf<PublicProfile>()
@@ -57,7 +67,7 @@ object SyncBackend {
     }
 
     fun loginRemote(serverUrl: String, id: String, pinHash: String): LoginResult {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().put("id", id).put("pin_hash", pinHash).toString()
         val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
         val json = runCatching { JSONObject(body) }.getOrNull()
@@ -77,7 +87,7 @@ object SyncBackend {
         if (trimmed.isBlank() || !isValidPin(pin)) {
             throw AuthFailedException(GENERIC_LOGIN_ERROR)
         }
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().put("username", trimmed).put("pin", pin).toString()
         val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
         val json = runCatching { JSONObject(body) }.getOrNull()
@@ -104,7 +114,7 @@ object SyncBackend {
     }
 
     fun fetchStateRemote(serverUrl: String, id: String, pinHash: String, timeoutSec: Long = 12): LoginResult {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().put("id", id).put("pin_hash", pinHash).toString()
         val (code, body) = HttpClient.postJson("$base/state/get", payload, timeoutSec = timeoutSec, userAgent = HttpClient.SYNC_UA)
         if (code == 404 && body.contains("Not found", ignoreCase = true)) {
@@ -120,7 +130,7 @@ object SyncBackend {
     }
 
     sealed class PutStateResponse {
-        data class Ok(val rev: Long, val updatedAt: Long) : PutStateResponse()
+        data class Ok(val rev: Long, val updatedAt: Long, val throttled: Boolean = false) : PutStateResponse()
         data class Conflict(val currentRev: Long, val remoteState: ProfileSyncBundle?) : PutStateResponse()
     }
 
@@ -130,13 +140,15 @@ object SyncBackend {
         pinHash: String,
         state: ProfileSyncBundle,
         baseRev: Long?,
-        timeoutSec: Long = 12
+        timeoutSec: Long = 12,
+        force: Boolean = false
     ): PutStateResponse {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().apply {
             put("id", id)
             put("pin_hash", pinHash)
             put("state", state.toJson())
+            put("force", force)
             if (baseRev != null) put("base_rev", baseRev)
         }.toString()
         val (code, body) = HttpClient.postJson("$base/state/put", payload, timeoutSec = timeoutSec, userAgent = HttpClient.SYNC_UA)
@@ -148,11 +160,13 @@ object SyncBackend {
         if (code != 200 || json == null || !json.optBoolean("ok", false)) {
             throw IOException(json?.optString("error")?.ifBlank { null } ?: "State push failed (HTTP $code)")
         }
-        return PutStateResponse.Ok(json.optLong("rev", state.rev + 1), json.optLong("updated_at", nowUnix()))
+        val throttled = json.optBoolean("throttled", false)
+        val fallbackRev = if (throttled) (baseRev ?: state.rev) else (state.rev + 1)
+        return PutStateResponse.Ok(json.optLong("rev", fallbackRev), json.optLong("updated_at", nowUnix()), throttled)
     }
 
     fun updateAvatarRemote(serverUrl: String, id: String, pinHash: String, avatar: String?): PublicProfile {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().apply {
             put("id", id)
             put("pin_hash", pinHash)
@@ -169,7 +183,7 @@ object SyncBackend {
     class EndpointNotFoundException(message: String) : IOException(message)
 
     fun updatePinRemote(serverUrl: String, id: String, currentPinHash: String, newPinHash: String): PublicProfile {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().apply {
             put("id", id)
             put("pin_hash", currentPinHash)
@@ -187,7 +201,7 @@ object SyncBackend {
     }
 
     fun pushAdminAccounts(serverUrl: String, adminPinHash: String, accounts: List<AccountProfile>) {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().apply {
             put("admin_pin_hash", adminPinHash)
             put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson()) } })
@@ -556,9 +570,10 @@ object SyncBackend {
         profileId: String,
         pinHash: String,
         initialRemote: ProfileSyncBundle? = null,
-        timeoutSec: Long = 12
+        timeoutSec: Long = 12,
+        force: Boolean = true
     ): SyncResult {
-        val base = baseUrl(serverUrl)
+        val base = requireHttpsBaseUrl(serverUrl)
         if (base.isBlank()) return SyncResult(null, store.loadSyncSnapshot(profileId).rev, false)
 
         var remoteProfile: PublicProfile? = null
@@ -583,10 +598,10 @@ object SyncBackend {
                 return SyncResult(remoteProfile, rev, false)
             }
             val baseRev = remoteState?.rev ?: 0L
-            when (val res = putStateRemote(base, profileId, pinHash, merged, baseRev, timeoutSec)) {
+            when (val res = putStateRemote(base, profileId, pinHash, merged, baseRev, timeoutSec, force = force)) {
                 is PutStateResponse.Ok -> {
                     applyBundleToDisk(store, profileId, merged, res.rev)
-                    return SyncResult(remoteProfile, res.rev, true)
+                    return SyncResult(remoteProfile, res.rev, pushed = !res.throttled, throttled = res.throttled)
                 }
                 is PutStateResponse.Conflict -> {
                     remoteState = res.remoteState ?: fetchStateRemote(base, profileId, pinHash, timeoutSec).state

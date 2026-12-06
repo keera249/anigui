@@ -51,6 +51,13 @@ local function on_space(event)
     end
 end
 
+mp.register_event("file-loaded", function()
+    hold_timer:kill()
+    is_down = false
+    is_fast = false
+    mp.add_key_binding("SPACE", "hold-space-2x", on_space, { complex = true })
+end)
+
 mp.register_event("end-file", function()
     hold_timer:kill()
     is_down = false

@@ -4,7 +4,7 @@ local utils = require("mp.utils")
 
 local MAX_AGE = 30 * 24 * 60 * 60 -- 30 days (1 month max)
 local MIN_SAVE_POS = 5            -- ignore first 5 seconds
-local FINISH_RATIO = 0.92         -- >= 92% watched counts as finished
+local FINISH_RATIO = 0.90         -- >= 90% watched counts as finished
 
 local is_windows = package.config:sub(1, 1) == "\\"
 local home = os.getenv("HOME") or os.getenv("USERPROFILE") or "."
@@ -21,6 +21,10 @@ local current_pos = nil
 local current_duration = nil
 local loaded_ok = false
 local restored_pos = nil
+local seek_timer = nil
+local restore_timer = nil
+local file_gen = 0
+local completed_current = false
 
 local function ensure_dir(dir)
     local info = utils.file_info(dir)
@@ -143,11 +147,12 @@ local function read_resume(filepath)
     return pos
 end
 
-local function write_or_clear(end_reason)
+local function write_or_clear(end_reason, trigger)
     if not current_file or not loaded_ok or not current_pos then
         return
     end
     if end_reason == "eof" then
+        completed_current = true
         os.remove(current_file)
         return
     end
@@ -155,9 +160,13 @@ local function write_or_clear(end_reason)
         local ratio = current_pos / current_duration
         local remaining = current_duration - current_pos
         if ratio >= FINISH_RATIO or (current_duration > 180 and remaining <= 60) then
+            completed_current = true
             os.remove(current_file)
             return
         end
+    end
+    if completed_current then
+        return
     end
     if current_pos < MIN_SAVE_POS then
         return
@@ -174,6 +183,9 @@ local function write_or_clear(end_reason)
     end
     f:write(string.format("saved_at=%d\n", os.time()))
     f:write(string.format("pos_str=%s\n", format_time(current_pos)))
+    if trigger and trigger ~= "" then
+        f:write(string.format("trigger=%s\n", trigger))
+    end
     f:close()
     if is_windows then
         os.remove(current_file)
@@ -187,23 +199,33 @@ ensure_dir(RESUME_DIR)
 cleanup_expired()
 
 mp.observe_property("time-pos", "number", function(_, val)
-    if val ~= nil then
-        current_pos = val
-    end
+    current_pos = val
 end)
 
 mp.observe_property("duration", "number", function(_, val)
     if val ~= nil and val > 0 then
         current_duration = val
+    else
+        current_duration = nil
     end
 end)
 
 mp.add_hook("on_load", 50, function()
+    file_gen = file_gen + 1
+    if seek_timer then
+        seek_timer:kill()
+        seek_timer = nil
+    end
+    if restore_timer then
+        restore_timer:kill()
+        restore_timer = nil
+    end
     current_file = resolve_resume_path()
     current_pos = nil
     current_duration = nil
     loaded_ok = false
     restored_pos = nil
+    completed_current = false
 
     if not current_file then
         return
@@ -221,10 +243,19 @@ end)
 
 mp.register_event("file-loaded", function()
     loaded_ok = true
+    local my_gen = file_gen
+    if restore_timer then
+        restore_timer:kill()
+        restore_timer = nil
+    end
     if restored_pos then
         local target = restored_pos
         mp.osd_message("▶ Resumed at " .. format_time(target), 3.0)
-        mp.add_timeout(0.5, function()
+        restore_timer = mp.add_timeout(0.5, function()
+            restore_timer = nil
+            if my_gen ~= file_gen or not loaded_ok then
+                return
+            end
             local p = mp.get_property_number("time-pos")
             if p and p < (target - 5) then
                 mp.commandv("seek", tostring(target), "absolute")
@@ -235,26 +266,58 @@ end)
 
 mp.add_periodic_timer(10, function()
     if loaded_ok and not mp.get_property_bool("pause", false) then
-        write_or_clear(nil)
+        write_or_clear(nil, "periodic")
     end
 end)
 
 mp.observe_property("pause", "bool", function(_, paused)
     if paused and loaded_ok then
-        write_or_clear(nil)
+        write_or_clear(nil, "pause")
     end
 end)
 
+mp.register_event("seek", function()
+    if not loaded_ok then
+        return
+    end
+    if seek_timer then
+        seek_timer:kill()
+    end
+    seek_timer = mp.add_timeout(2.0, function()
+        seek_timer = nil
+        if loaded_ok then
+            write_or_clear(nil, "seek")
+        end
+    end)
+end)
+
 mp.register_event("end-file", function(ev)
-    write_or_clear(ev and ev.reason or nil)
+    if seek_timer then
+        seek_timer:kill()
+        seek_timer = nil
+    end
+    if restore_timer then
+        restore_timer:kill()
+        restore_timer = nil
+    end
+    write_or_clear(ev and ev.reason or nil, "exit")
     current_file = nil
     current_pos = nil
     current_duration = nil
     loaded_ok = false
     restored_pos = nil
+    completed_current = false
     cleanup_expired()
 end)
 
 mp.register_event("shutdown", function()
-    write_or_clear(nil)
+    if seek_timer then
+        seek_timer:kill()
+        seek_timer = nil
+    end
+    if restore_timer then
+        restore_timer:kill()
+        restore_timer = nil
+    end
+    write_or_clear(nil, "exit")
 end)

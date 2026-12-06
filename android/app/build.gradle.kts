@@ -1,11 +1,27 @@
 import org.gradle.api.GradleException
 import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun secretProp(key: String): String =
+    System.getenv(key)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: localProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ""
+
+fun quoteForBuildConfig(v: String): String =
+    "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "com.anigui.app"
@@ -18,23 +34,31 @@ android {
         versionCode = 106
         versionName = "1.0.6"
 
+        buildConfigField("String", "SUBDL_API_KEY", quoteForBuildConfig(secretProp("SUBDL_API_KEY")))
+        buildConfigField("String", "SUBSOURCE_API_KEY", quoteForBuildConfig(secretProp("SUBSOURCE_API_KEY")))
+
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
-    val releaseKeystoreFile: File = System.getenv("ANIGUI_KEYSTORE_PATH")
-        ?.takeIf { it.isNotBlank() }
-        ?.let { File(it) }
-        ?: rootProject.file("ani-gui-release.jks")
+    val releaseKeystorePath = secretProp("ANIGUI_KEYSTORE_PATH")
+    val releaseKeystoreFile: File = if (releaseKeystorePath.isNotEmpty()) {
+        File(releaseKeystorePath)
+    } else {
+        rootProject.file("ani-gui-release.jks")
+    }
+    val releaseStorePass = secretProp("ANIGUI_KEYSTORE_PASS")
+    val releaseKeyPass = secretProp("ANIGUI_KEY_PASS")
+    val releaseKeyAlias = secretProp("ANIGUI_KEY_ALIAS").ifEmpty { "anigui" }
 
     signingConfigs {
         create("release") {
-            if (releaseKeystoreFile.exists()) {
+            if (releaseKeystoreFile.exists() && releaseStorePass.isNotEmpty() && releaseKeyPass.isNotEmpty()) {
                 storeFile = releaseKeystoreFile
-                storePassword = System.getenv("ANIGUI_KEYSTORE_PASS")?.ifBlank { null } ?: "anigui520"
-                keyAlias = "anigui"
-                keyPassword = System.getenv("ANIGUI_KEY_PASS")?.ifBlank { null } ?: "anigui520"
+                storePassword = releaseStorePass
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPass
             }
         }
     }
@@ -55,6 +79,13 @@ android {
                     throw GradleException(
                         "Missing release keystore at ${releaseKeystoreFile.absolutePath}. " +
                             "Refusing to fall back to debug signing because mismatched signatures break in-app updates."
+                    )
+                }
+            } else if (releaseStorePass.isEmpty() || releaseKeyPass.isEmpty()) {
+                if (isReleaseTask) {
+                    throw GradleException(
+                        "Missing release signing credentials. Set ANIGUI_KEYSTORE_PASS and ANIGUI_KEY_PASS " +
+                            "in android/local.properties or environment variables."
                     )
                 }
             } else {

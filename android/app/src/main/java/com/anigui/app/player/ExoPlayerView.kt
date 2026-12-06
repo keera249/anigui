@@ -87,6 +87,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,6 +108,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -123,6 +127,7 @@ import com.anigui.app.data.AppSettings
 import com.anigui.app.data.ArabicSubOption
 import com.anigui.app.data.HttpClient
 import com.anigui.app.data.PlaybackSession
+import com.anigui.app.data.PlaybackSyncReason
 import com.anigui.app.data.RawSubtitleRef
 import com.anigui.app.data.ResolvedSubtitle
 import com.anigui.app.data.formatTimeMmSs
@@ -132,6 +137,7 @@ import com.anigui.app.ui.LocalStrings
 import com.anigui.app.ui.StatusPill
 import com.anigui.app.ui.SubtitleOverlayText
 import com.anigui.app.ui.SubtitleSettingsBody
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -166,7 +172,7 @@ fun NowPlayingScreen(
     onResetSubDelay: () -> Unit,
     onToggleCaptions: () -> Unit,
     onSetSpeed: (Float) -> Unit,
-    onSaveResume: (posSecs: Double, durSecs: Double, ended: Boolean) -> Unit,
+    onSaveResume: (posSecs: Double, durSecs: Double, ended: Boolean, reason: PlaybackSyncReason) -> Unit,
     onPlaybackStateActive: (Boolean) -> Unit,
     onUpdatePositionMs: (Long) -> Unit,
     onOpenDetails: () -> Unit,
@@ -187,8 +193,8 @@ fun NowPlayingScreen(
 
     val candidate = session.activeCandidate
 
-    // Build ExoPlayer instance keyed by active stream URL + episode
-    val exoPlayer = remember(candidate?.videoUrl, candidate?.audioUrl, session.episode) {
+    // Build ExoPlayer instance keyed by anime + episode + active stream URL
+    val exoPlayer = remember(session.anime.anilistId, session.episode, candidate?.videoUrl, candidate?.audioUrl) {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
         }
@@ -206,6 +212,7 @@ fun NowPlayingScreen(
     var isHolding2x by remember { mutableStateOf(false) }
     var isDraggingGesture by remember { mutableStateOf(false) }
     var centerBadge by remember { mutableStateOf<String?>(null) }
+    var centerBadgeSeq by remember { mutableIntStateOf(0) }
     var previousEpisode by remember { mutableStateOf(session.episode) }
     var switchingToEp by remember { mutableStateOf<String?>(null) }
     var startedEpisodeBanner by remember { mutableStateOf<String?>(null) }
@@ -225,6 +232,37 @@ fun NowPlayingScreen(
     var volumeHud by remember { mutableStateOf<Float?>(null) }
     var seekDragTargetMs by remember { mutableStateOf<Long?>(null) }
     var seekDragDeltaMs by remember { mutableLongStateOf(0L) }
+
+    val currentPlayer by rememberUpdatedState(exoPlayer)
+    val currentIsLocked by rememberUpdatedState(isLocked)
+    val currentActiveSheet by rememberUpdatedState(activeSheet)
+    val currentDurationMs by rememberUpdatedState(durationMs)
+
+    fun seekByDelta(deltaMs: Long) {
+        val player = currentPlayer
+        val dur = player.duration.takeIf { it > 0L } ?: currentDurationMs.takeIf { it > 0L }
+        val rawTarget = (player.currentPosition.coerceAtLeast(0L) + deltaMs).coerceAtLeast(0L)
+        val target = if (dur != null) rawTarget.coerceAtMost(dur) else rawTarget
+        player.seekTo(target)
+        positionMs = target
+        centerBadge = if (deltaMs >= 0L) "+10s ⏩" else "⏪ -10s"
+        centerBadgeSeq++
+    }
+
+    LaunchedEffect(exoPlayer, session.anime.anilistId, session.episode) {
+        positionMs = session.initialSeekMs.coerceAtLeast(0L)
+        durationMs = 0L
+        isBuffering = true
+        isPlaying = exoPlayer.isPlaying
+        isHolding2x = false
+        isDraggingGesture = false
+        brightnessHud = null
+        volumeHud = null
+        seekDragTargetMs = null
+        seekDragDeltaMs = 0L
+        centerBadge = null
+        playerError = null
+    }
 
     val resizeModes = listOf(
         AspectRatioFrameLayout.RESIZE_MODE_FIT to s.aspectFit,
@@ -291,7 +329,29 @@ fun NowPlayingScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
     }
 
-    // Listener + periodic resume save
+    // Listener + debounced seek + pause/exit/completion resume sync
+    var completionSynced by remember(session.anime.anilistId, session.episode) { mutableStateOf(false) }
+    var seekSyncJob by remember(exoPlayer) { mutableStateOf<Job?>(null) }
+    var initialSeekHandled by remember(exoPlayer) { mutableStateOf(session.initialSeekMs <= 5000L) }
+
+    fun scheduleSeekSettledSync() {
+        seekSyncJob?.cancel()
+        seekSyncJob = uiScope.launch {
+            delay(2_000L)
+            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            if (dur > 0L) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val reachedComplete = (pos.toDouble() / dur.toDouble()) >= 0.90
+                if (reachedComplete && !completionSynced) {
+                    completionSynced = true
+                    onSaveResume(pos / 1000.0, dur / 1000.0, true, PlaybackSyncReason.COMPLETED)
+                } else {
+                    onSaveResume(pos / 1000.0, dur / 1000.0, reachedComplete, PlaybackSyncReason.SEEK_SETTLED)
+                }
+            }
+        }
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -300,19 +360,38 @@ fun NowPlayingScreen(
                 onPlaybackStateActive(playing || st == Player.STATE_READY || st == Player.STATE_BUFFERING)
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 onUpdatePositionMs(pos)
-                if (!playing && exoPlayer.duration > 0L) {
-                    onSaveResume(pos / 1000.0, exoPlayer.duration / 1000.0, false)
+                if (!playing && !exoPlayer.playWhenReady && exoPlayer.duration > 0L) {
+                    onSaveResume(pos / 1000.0, exoPlayer.duration / 1000.0, completionSynced, PlaybackSyncReason.PAUSE)
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    if (!initialSeekHandled) {
+                        initialSeekHandled = true
+                    } else {
+                        scheduleSeekSettledSync()
+                    }
                 }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
                 when (state) {
-                    Player.STATE_READY -> onPlaybackStateActive(true)
+                    Player.STATE_READY -> {
+                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        onPlaybackStateActive(true)
+                    }
                     Player.STATE_ENDED -> {
                         onPlaybackStateActive(false)
-                        if (exoPlayer.duration > 0L) {
-                            onSaveResume(exoPlayer.duration / 1000.0, exoPlayer.duration / 1000.0, true)
+                        if (!completionSynced && exoPlayer.duration > 0L) {
+                            completionSynced = true
+                            onSaveResume(exoPlayer.duration / 1000.0, exoPlayer.duration / 1000.0, true, PlaybackSyncReason.COMPLETED)
                         }
                     }
                     Player.STATE_IDLE -> onPlaybackStateActive(false)
@@ -326,13 +405,34 @@ fun NowPlayingScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            seekSyncJob?.cancel()
             val posMsNow = exoPlayer.currentPosition.coerceAtLeast(0L)
             val pos = posMsNow / 1000.0
             val dur = exoPlayer.duration.coerceAtLeast(0L) / 1000.0
             onUpdatePositionMs(posMsNow)
-            if (dur > 0.0) onSaveResume(pos, dur, false)
+            if (dur > 0.0) onSaveResume(pos, dur, completionSynced, PlaybackSyncReason.LEAVE_OR_BG)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
+        }
+    }
+
+    // Immediate forced sync when app backgrounds (onPause/onStop) or screen locks
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val lifecycle = lifecycleOwner?.lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                val posMsNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val durMsNow = exoPlayer.duration.coerceAtLeast(0L)
+                onUpdatePositionMs(posMsNow)
+                if (durMsNow > 0L) {
+                    onSaveResume(posMsNow / 1000.0, durMsNow / 1000.0, completionSynced, PlaybackSyncReason.LEAVE_OR_BG)
+                }
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycle?.removeObserver(observer)
         }
     }
 
@@ -367,16 +467,30 @@ fun NowPlayingScreen(
         }
     }
 
-    // High-frequency ticker (50ms for crisp subtitle overlay + 10s auto-save)
+    // High-frequency ticker (50ms subtitle overlay + 10s local checkpoint + >=90% completion + 180s periodic cloud sync)
     LaunchedEffect(exoPlayer) {
-        var lastSavedAt = System.currentTimeMillis()
+        var lastLocalSavedAt = System.currentTimeMillis()
+        var lastPeriodicSyncAt = System.currentTimeMillis()
         while (true) {
             positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
             val now = System.currentTimeMillis()
-            if (exoPlayer.isPlaying && durationMs > 0L && now - lastSavedAt >= 10_000L) {
-                lastSavedAt = now
-                onSaveResume(positionMs / 1000.0, durationMs / 1000.0, false)
+            if (durationMs > 0L) {
+                if (!completionSynced && (positionMs.toDouble() / durationMs.toDouble()) >= 0.90) {
+                    completionSynced = true
+                    lastLocalSavedAt = now
+                    lastPeriodicSyncAt = now
+                    onSaveResume(positionMs / 1000.0, durationMs / 1000.0, true, PlaybackSyncReason.COMPLETED)
+                } else if (exoPlayer.isPlaying) {
+                    if (now - lastPeriodicSyncAt >= 180_000L && !completionSynced) {
+                        lastPeriodicSyncAt = now
+                        lastLocalSavedAt = now
+                        onSaveResume(positionMs / 1000.0, durationMs / 1000.0, false, PlaybackSyncReason.PERIODIC)
+                    } else if (now - lastLocalSavedAt >= 10_000L) {
+                        lastLocalSavedAt = now
+                        onSaveResume(positionMs / 1000.0, durationMs / 1000.0, false, PlaybackSyncReason.LOCAL_ONLY)
+                    }
+                }
             }
             delay(50L)
         }
@@ -398,7 +512,7 @@ fun NowPlayingScreen(
         }
     }
 
-    LaunchedEffect(centerBadge) {
+    LaunchedEffect(centerBadge, centerBadgeSeq) {
         if (centerBadge != null) {
             delay(900L)
             centerBadge = null
@@ -460,43 +574,43 @@ fun NowPlayingScreen(
         Box(
             modifier = modifier
                 .background(Color.Black)
-                .pointerInput(isLocked, activeSheet) {
+                .pointerInput(exoPlayer, session.anime.anilistId, session.episode, isLocked, activeSheet) {
                     detectTapGestures(
                         onTap = {
-                            if (activeSheet != null) {
+                            if (currentActiveSheet != null) {
                                 activeSheet = null
-                            } else if (isLocked) {
+                            } else if (currentIsLocked) {
                                 showUnlockButton = !showUnlockButton
                             } else {
                                 showControls = !showControls
                             }
                         },
                         onDoubleTap = { offset ->
-                            if (isLocked || activeSheet != null) return@detectTapGestures
+                            if (currentIsLocked || currentActiveSheet != null) return@detectTapGestures
                             val isRight = offset.x > size.width / 2f
-                            val delta = if (isRight) 10_000L else -10_000L
-                            val target = (exoPlayer.currentPosition + delta).coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
-                            exoPlayer.seekTo(target)
-                            centerBadge = if (isRight) "+10s ⏩" else "⏪ -10s"
+                            seekByDelta(if (isRight) 10_000L else -10_000L)
                         },
                         onPress = {
-                            if (isLocked || activeSheet != null) return@detectTapGestures
+                            if (currentIsLocked || currentActiveSheet != null) return@detectTapGestures
                             var activated = false
                             val holdWatcher = uiScope.launch {
                                 delay(320L)
                                 if (!isDraggingGesture) {
                                     activated = true
                                     isHolding2x = true
-                                    if (!exoPlayer.isPlaying) exoPlayer.play()
+                                    if (!currentPlayer.isPlaying) currentPlayer.play()
                                 }
                             }
-                            tryAwaitRelease()
-                            holdWatcher.cancel()
-                            if (activated) isHolding2x = false
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                holdWatcher.cancel()
+                                if (activated) isHolding2x = false
+                            }
                         }
                     )
                 }
-                .pointerInput(isLocked, activeSheet, durationMs) {
+                .pointerInput(exoPlayer, session.anime.anilistId, session.episode, isLocked, activeSheet) {
                     var mode = DragGestureMode.None
                     var startX = 0f
                     var accumX = 0f
@@ -507,7 +621,7 @@ fun NowPlayingScreen(
 
                     detectDragGestures(
                         onDragStart = { offset ->
-                            if (isLocked || activeSheet != null) return@detectDragGestures
+                            if (currentIsLocked || currentActiveSheet != null) return@detectDragGestures
                             isDraggingGesture = true
                             isHolding2x = false
                             mode = DragGestureMode.None
@@ -520,11 +634,12 @@ fun NowPlayingScreen(
                             val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
                             val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
                             initialVolumeFrac = curVol.toFloat() / maxVol.toFloat()
-                            initialSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            initialSeekMs = currentPlayer.currentPosition.coerceAtLeast(0L)
                         },
                         onDragEnd = {
                             if (mode == DragGestureMode.Seek && seekDragTargetMs != null) {
-                                exoPlayer.seekTo(seekDragTargetMs!!)
+                                currentPlayer.seekTo(seekDragTargetMs!!)
+                                positionMs = seekDragTargetMs!!
                             }
                             mode = DragGestureMode.None
                             isDraggingGesture = false
@@ -542,7 +657,7 @@ fun NowPlayingScreen(
                             seekDragDeltaMs = 0L
                         },
                         onDrag = { change, dragAmount ->
-                            if (isLocked || activeSheet != null) return@detectDragGestures
+                            if (currentIsLocked || currentActiveSheet != null) return@detectDragGestures
                             accumX += dragAmount.x
                             accumY += dragAmount.y
 
@@ -581,7 +696,7 @@ fun NowPlayingScreen(
                                     }
                                 }
                                 DragGestureMode.Seek -> {
-                                    val dur = exoPlayer.duration.coerceAtLeast(0L)
+                                    val dur = currentPlayer.duration.takeIf { it > 0L } ?: currentDurationMs.coerceAtLeast(0L)
                                     if (dur > 0L) {
                                         // Full width drag ~= 90s fine scrub (MX Player feel)
                                         val deltaMs = ((accumX / w) * 90_000f).toLong()
@@ -600,6 +715,8 @@ fun NowPlayingScreen(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
+                        isClickable = false
+                        isFocusable = false
                         subtitleView?.visibility = android.view.View.GONE
                         keepScreenOn = true
                         resizeMode = currentResizeMode
@@ -613,6 +730,9 @@ fun NowPlayingScreen(
                 update = { pv ->
                     if (pv.player !== exoPlayer) pv.player = exoPlayer
                     if (pv.resizeMode != currentResizeMode) pv.resizeMode = currentResizeMode
+                },
+                onRelease = { pv ->
+                    pv.player = null
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -898,7 +1018,12 @@ fun NowPlayingScreen(
                                 val curDur = exoPlayer.duration.coerceAtLeast(0L)
                                 onUpdatePositionMs(curPos)
                                 if (curDur > 0L) {
-                                    onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+                                    onSaveResume(
+                                        curPos / 1000.0,
+                                        curDur / 1000.0,
+                                        completionSynced,
+                                        if (isFullscreen) PlaybackSyncReason.LOCAL_ONLY else PlaybackSyncReason.LEAVE_OR_BG
+                                    )
                                 }
                                 if (isFullscreen) onToggleFullscreen() else onBack()
                             }
@@ -963,10 +1088,7 @@ fun NowPlayingScreen(
                             }
                         }
                         IconButton(
-                            onClick = {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                                centerBadge = "⏪ -10s"
-                            },
+                            onClick = { seekByDelta(-10_000L) },
                             modifier = Modifier.size(44.dp)
                         ) {
                             Icon(Icons.Default.FastRewind, null, tint = Color.White, modifier = Modifier.size(32.dp))
@@ -990,10 +1112,7 @@ fun NowPlayingScreen(
                             )
                         }
                         IconButton(
-                            onClick = {
-                                exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L).coerceAtMost(exoPlayer.duration.coerceAtLeast(0L)))
-                                centerBadge = "+10s ⏩"
-                            },
+                            onClick = { seekByDelta(10_000L) },
                             modifier = Modifier.size(44.dp)
                         ) {
                             Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
@@ -1012,8 +1131,8 @@ fun NowPlayingScreen(
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        var dragging by remember { mutableStateOf(false) }
-                        var dragFrac by remember { mutableFloatStateOf(0f) }
+                        var dragging by remember(exoPlayer, session.episode) { mutableStateOf(false) }
+                        var dragFrac by remember(exoPlayer, session.episode) { mutableFloatStateOf(0f) }
                         val frac = if (dragging) dragFrac else if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
                         Row(
@@ -1101,6 +1220,7 @@ fun NowPlayingScreen(
                                     onClick = {
                                         resizeModeIdx = (resizeModeIdx + 1) % resizeModes.size
                                         centerBadge = resizeModes[resizeModeIdx].second
+                                        centerBadgeSeq++
                                     },
                                     modifier = Modifier.size(34.dp)
                                 ) {
@@ -1113,7 +1233,7 @@ fun NowPlayingScreen(
                                         val curDur = exoPlayer.duration.coerceAtLeast(0L)
                                         onUpdatePositionMs(curPos)
                                         if (curDur > 0L) {
-                                            onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+                                            onSaveResume(curPos / 1000.0, curDur / 1000.0, completionSynced, PlaybackSyncReason.LOCAL_ONLY)
                                         }
                                         onToggleFullscreen()
                                     },
@@ -1348,7 +1468,7 @@ fun NowPlayingScreen(
         val curDur = exoPlayer.duration.coerceAtLeast(0L)
         onUpdatePositionMs(curPos)
         if (curDur > 0L) {
-            onSaveResume(curPos / 1000.0, curDur / 1000.0, false)
+            onSaveResume(curPos / 1000.0, curDur / 1000.0, completionSynced, PlaybackSyncReason.LOCAL_ONLY)
         }
         onToggleFullscreen()
     }

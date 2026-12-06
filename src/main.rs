@@ -154,6 +154,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut settings = AppSettings::default();
     apply_saved_gui_settings(&mut settings);
+    crate::theme::set_active_theme(settings.theme);
     if args.vlc {
         settings.player = PlayerKind::Vlc;
     }
@@ -215,6 +216,7 @@ fn main() -> anyhow::Result<()> {
             println!("refr=");
             println!("origin=");
             println!("hls=0");
+            println!("force_hls=0");
             println!("mal_id={mal}");
             println!("skip_times={}", saved.skip_times);
             return Ok(());
@@ -284,13 +286,16 @@ fn main() -> anyhow::Result<()> {
         let idx = select_quality_index(&candidates, quality)
             .ok_or_else(|| anyhow::anyhow!("No valid sources for episode {ep_no}!"))?;
         let chosen = &candidates[idx];
+        let sub_arg = sub.as_player_arg();
+        let force_hls = crate::player::should_force_hls_demuxer(chosen, sub_arg.as_deref());
         let _ = update_history(anime_id, ep_no, anime_title);
         println!("video_link={}", chosen.video_url);
         println!("audio_link={}", chosen.audio_url);
-        println!("sub_link={}", sub.as_player_arg().unwrap_or_default());
+        println!("sub_link={}", sub_arg.unwrap_or_default());
         println!("refr={}", chosen.referer);
         println!("origin={}", chosen.origin);
         println!("hls={}", u8::from(chosen.is_hls));
+        println!("force_hls={}", u8::from(force_hls));
         println!("mal_id={}", extract_mal_id(anime_id));
         println!("skip_times={}", chosen.skip_times);
         return Ok(());
@@ -354,7 +359,9 @@ fn main() -> anyhow::Result<()> {
         .with_app_id("ani-gui")
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([480.0, 420.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/ema_logo.png")) {
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(settings.theme.logo_png_bytes())
+        .or_else(|_| eframe::icon_data::from_png_bytes(include_bytes!("../assets/ema_logo.png")))
+    {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
 

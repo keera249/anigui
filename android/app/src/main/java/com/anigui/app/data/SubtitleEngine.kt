@@ -1,5 +1,6 @@
 package com.anigui.app.data
 
+import com.anigui.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -31,8 +32,10 @@ data class ArabicSubOption(
 )
 
 object SubtitleEngine {
-    private const val BUILTIN_SUBDL_API_KEY = "subdl_T5gcPjortmlJdbbLm8qgey5eU4Ahs4PYIvJAmem7uf8"
-    private const val BUILTIN_SUBSOURCE_API_KEY = "sk_6ea68dedb55e5da74e421a2c200cf26660585cc2750d87f2843fd7eaa46d0e8d"
+    private val SUBDL_API_KEY: String
+        get() = BuildConfig.SUBDL_API_KEY.trim()
+    private val SUBSOURCE_API_KEY: String
+        get() = BuildConfig.SUBSOURCE_API_KEY.trim()
     private const val RLM = "\u200F"
 
     private fun JSONObject.optCleanString(key: String): String {
@@ -286,8 +289,8 @@ object SubtitleEngine {
             }
         }
 
-        if (!strongFound) {
-            val ssHeaders = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+        if (!strongFound && SUBSOURCE_API_KEY.isNotBlank()) {
+            val ssHeaders = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
             val ssEntries = runCatching { querySubsourceRanked(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrDefault(emptyList())
             for ((_, dlUrl) in ssEntries.take(3)) {
                 val bytes = runCatching { HttpClient.getBytes(dlUrl, ssHeaders, timeoutSec = 15) }.getOrNull() ?: continue
@@ -643,6 +646,7 @@ object SubtitleEngine {
         imdbId: String? = null,
         titleAliases: List<String> = emptyList()
     ): List<Pair<String, String>> {
+        if (SUBDL_API_KEY.isBlank()) return emptyList()
         val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
         val allAliases = buildList {
             val seen = hashSetOf<String>()
@@ -655,7 +659,7 @@ object SubtitleEngine {
 
         fun buildUrl(qName: String, withSeason: Boolean, typeTv: Boolean, useImdb: Boolean): String = buildString {
             val encTitle = URLEncoder.encode(qName, "UTF-8").replace("+", "%20")
-            append("https://api.subdl.com/api/v1/subtitles?api_key=$BUILTIN_SUBDL_API_KEY")
+            append("https://api.subdl.com/api/v1/subtitles?api_key=$SUBDL_API_KEY")
             if (useImdb && !imdbId.isNullOrBlank()) {
                 append("&imdb_id=${URLEncoder.encode(imdbId, "UTF-8")}")
             } else {
@@ -806,8 +810,9 @@ object SubtitleEngine {
         imdbId: String? = null,
         titleAliases: List<String> = emptyList()
     ): List<Pair<String, String>> {
+        if (SUBSOURCE_API_KEY.isBlank()) return emptyList()
         val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
-        val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+        val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
         val allAliases = buildList {
             val seen = hashSetOf<String>()
             for (cand in listOf(title) + titleAliases) {
@@ -952,8 +957,9 @@ object SubtitleEngine {
         imdbId: String? = null,
         titleAliases: List<String> = emptyList()
     ): Pair<String, String>? {
+        if (SUBSOURCE_API_KEY.isBlank()) return null
         val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
-        val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+        val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
         for ((_, dlUrl) in querySubsourceRanked(title, season, epNo, isMovie, imdbId, titleAliases).take(5)) {
             val bytes = runCatching {
                 HttpClient.getBytes(dlUrl, headers, timeoutSec = 15)
@@ -1056,7 +1062,8 @@ object SubtitleEngine {
                 }
             }
             is ArabicSubOrigin.Subsource -> {
-                val headers = mapOf("X-API-Key" to BUILTIN_SUBSOURCE_API_KEY, "Accept" to "application/json")
+                if (SUBSOURCE_API_KEY.isBlank()) return ResolvedSubtitle.None
+                val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
                 val raw = HttpClient.getBytes(origin.dlUrl, headers, timeoutSec = 15)
                 val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
                 clearCachedSubtitles(store, animeTitle, epNo, mediaKind)

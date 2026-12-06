@@ -12,15 +12,80 @@ use egui::{
     UiBuilder, Vec2,
 };
 use egui_phosphor::regular as icons;
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
-const NETFLIX_RED: Color32 = Color32::from_rgb(229, 9, 20);
 const NETFLIX_GREEN: Color32 = Color32::from_rgb(70, 211, 105);
 const HERO_BG: Color32 = Color32::from_rgb(16, 17, 23);
 const SECTION_BG: Color32 = Color32::from_rgb(15, 16, 22);
 const TILE_BG: Color32 = Color32::from_rgb(24, 25, 34);
 const TILE_HOVER_BG: Color32 = Color32::from_rgb(34, 36, 48);
 const TRACK_BG: Color32 = Color32::from_rgb(56, 58, 68);
+
+fn recap_title_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(recaps?|summar(y|ies)|digest|compilation|soushuuhen|soshuhen|omnibus)\b")
+            .expect("valid recap regex")
+    })
+}
+
+fn is_side_content(entry: &FranchiseEntry) -> bool {
+    if let Some(ref fmt) = entry.format {
+        let fmt_up = fmt.trim().to_ascii_uppercase();
+        if matches!(
+            fmt_up.as_str(),
+            "OVA" | "ONA" | "SPECIAL" | "TV_SPECIAL" | "MUSIC" | "RECAP"
+        ) {
+            return true;
+        }
+    }
+
+    let rel_up = entry
+        .relation_type
+        .trim()
+        .to_ascii_uppercase()
+        .replace([' ', '-'], "_");
+    if matches!(
+        rel_up.as_str(),
+        "SUMMARY" | "SIDE_STORY" | "SPIN_OFF" | "OTHER" | "COMPILATION" | "RECAP"
+    ) {
+        return true;
+    }
+
+    let re = recap_title_regex();
+    re.is_match(&entry.title)
+        || entry.english_title.as_deref().is_some_and(|t| re.is_match(t))
+        || entry.romaji_title.as_deref().is_some_and(|t| re.is_match(t))
+}
+
+fn sort_franchise_entries(entries: &mut [FranchiseEntry]) {
+    let format_rank = |fmt: Option<&str>| -> u8 {
+        match fmt.unwrap_or("") {
+            "TV" => 0,
+            "TV_SHORT" => 1,
+            "MOVIE" => 2,
+            "OVA" => 3,
+            "ONA" => 4,
+            "SPECIAL" => 5,
+            _ => 6,
+        }
+    };
+    entries.sort_by_key(|e| {
+        let (y, m, d) = e.start_date;
+        let id_num = e.anilist_id.parse::<u64>().unwrap_or(u64::MAX);
+        (
+            is_side_content(e),
+            y.is_none(),
+            y.unwrap_or(9999),
+            m.unwrap_or(13),
+            d.unwrap_or(32),
+            format_rank(e.format.as_deref()),
+            id_num,
+        )
+    });
+}
 
 fn format_franchise_entry_meta(entry: &FranchiseEntry) -> String {
     let mut parts = Vec::new();
@@ -48,7 +113,7 @@ fn render_franchise_selector(
 ) {
     let lang = app.lang();
     let is_loading = app.franchise_loading_id.as_deref() == Some(anime.anilist_id.as_str());
-    let entries = app
+    let mut entries = app
         .franchise_cache
         .get(&anime.anilist_id)
         .cloned()
@@ -57,6 +122,9 @@ fn render_franchise_selector(
     if !is_loading && entries.len() <= 1 {
         return;
     }
+
+    sort_franchise_entries(&mut entries);
+    let first_side_idx = entries.iter().position(is_side_content);
 
     ui.add_space(10.0);
     let open_id = ui.make_persistent_id(("det_franchise_open", &anime.anilist_id));
@@ -123,7 +191,7 @@ fn render_franchise_selector(
         .stroke(Stroke::new(
             1.0,
             if is_open {
-                NETFLIX_RED
+                theme::accent()
             } else {
                 Color32::from_rgb(56, 58, 74)
             },
@@ -180,7 +248,7 @@ fn render_franchise_selector(
                                 RichText::new(t(lang, "details.franchise_header"))
                                     .size(10.5)
                                     .strong()
-                                    .color(NETFLIX_RED),
+                                    .color(theme::accent()),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -218,6 +286,44 @@ fn render_franchise_selector(
                             .max_height(scroll_max_h)
                             .show(ui, |ui| {
                                 for (idx, item) in entries.iter().enumerate() {
+                                    if first_side_idx == Some(idx) && idx > 0 {
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.set_width((drop_w - 22.0).max(200.0));
+                                            let avail = ui.available_width();
+                                            let label_text = "OVA / ONA / SPECIAL / RECAP";
+                                            let line_w = ((avail - 190.0) * 0.5).max(16.0);
+                                            let (lrect, _) = ui.allocate_exact_size(
+                                                Vec2::new(line_w, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(lrect.left(), lrect.center().y),
+                                                    Pos2::new(lrect.right(), lrect.center().y),
+                                                ],
+                                                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                            );
+                                            ui.label(
+                                                RichText::new(label_text)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            let (rrect, _) = ui.allocate_exact_size(
+                                                Vec2::new(line_w, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(rrect.left(), rrect.center().y),
+                                                    Pos2::new(rrect.right(), rrect.center().y),
+                                                ],
+                                                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
                                     let is_cur = item.anilist_id == anime.anilist_id;
                                     let row_id = ui.make_persistent_id((
                                         "det_fr_row",
@@ -235,14 +341,14 @@ fn render_franchise_selector(
                                         .unwrap_or(false);
 
                                     let row_bg = if is_cur {
-                                        Color32::from_rgb(44, 22, 28)
+                                        theme::accent_subtle()
                                     } else if was_hovered {
                                         Color32::from_rgb(36, 39, 54)
                                     } else {
                                         Color32::from_rgb(24, 26, 35)
                                     };
                                     let row_stroke = if is_cur {
-                                        Stroke::new(1.2, NETFLIX_RED)
+                                        Stroke::new(1.2, theme::accent())
                                     } else if was_hovered {
                                         Stroke::new(1.1, Color32::from_rgb(112, 118, 148))
                                     } else {
@@ -311,8 +417,8 @@ fn render_franchise_selector(
                                                             theme::pill_badge(
                                                                 ui,
                                                                 &viewing_lbl,
-                                                                Color32::WHITE,
-                                                                NETFLIX_RED,
+                                                                theme::on_accent(),
+                                                                theme::accent(),
                                                             );
                                                         }
                                                     });
@@ -381,7 +487,7 @@ fn draw_details_poster(
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0)),
             CornerRadius::ZERO,
-            NETFLIX_RED,
+            theme::accent(),
         );
         let initials: String = title
             .split_whitespace()
@@ -411,7 +517,7 @@ fn draw_details_poster(
         painter.rect_filled(
             Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_h)),
             CornerRadius::ZERO,
-            NETFLIX_RED,
+            theme::accent(),
         );
     }
 
@@ -460,18 +566,18 @@ fn render_episode_tile(
     let painter = ui.painter_at(rect);
 
     let bg = if is_selected {
-        Color32::from_rgb(52, 20, 28)
+        theme::accent_subtle()
     } else if was_hovered {
         TILE_HOVER_BG
     } else if is_current {
-        Color32::from_rgb(36, 20, 26)
+        theme::accent_soft_tint()
     } else {
         TILE_BG
     };
     let border = if is_selected {
         Stroke::new(1.8, Color32::WHITE)
     } else if was_hovered || is_current {
-        Stroke::new(1.2, NETFLIX_RED)
+        Stroke::new(1.2, theme::accent())
     } else {
         Stroke::new(1.0, Color32::from_rgb(40, 42, 54))
     };
@@ -493,7 +599,7 @@ fn render_episode_tile(
             box_sz,
         );
         let box_fill = if is_selected {
-            NETFLIX_RED
+            theme::accent()
         } else {
             Color32::from_rgb(28, 30, 40)
         };
@@ -510,7 +616,7 @@ fn render_episode_tile(
                 Align2::CENTER_CENTER,
                 icons::CHECK,
                 FontId::proportional(13.0),
-                Color32::WHITE,
+                theme::on_accent(),
             );
         }
     } else {
@@ -525,7 +631,7 @@ fn render_episode_tile(
             icons::DOWNLOAD_SIMPLE
         };
         let dl_fill = if dl_was_hovered {
-            NETFLIX_RED
+            theme::accent()
         } else if is_saved {
             Color32::from_rgb(26, 74, 48)
         } else if was_hovered {
@@ -562,7 +668,11 @@ fn render_episode_tile(
                         RichText::new(dl_icon.to_string())
                             .size(13.5)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(if dl_was_hovered {
+                                theme::on_accent()
+                            } else {
+                                Color32::WHITE
+                            }),
                     )
                     .fill(dl_fill)
                     .stroke(dl_stroke)
@@ -601,7 +711,7 @@ fn render_episode_tile(
     let (sub_label, sub_color) = if is_selected {
         (t(lang, "details.download_selected"), Color32::WHITE)
     } else if is_active_dl {
-        (format!("{} {}", icons::ARROW_LINE_DOWN, t(lang, "dl.downloading")), theme::ACCENT_HOVER)
+        (format!("{} {}", icons::ARROW_LINE_DOWN, t(lang, "dl.downloading")), theme::accent_hover())
     } else if is_saved {
         if let Some(r) = resume_info.filter(|r| !r.pos_str.trim().is_empty()) {
             (
@@ -614,12 +724,12 @@ fn render_episode_tile(
     } else if let Some(r) = resume_info.filter(|r| !r.pos_str.trim().is_empty()) {
         (
             format!("{} {}", icons::PLAY, r.pos_str),
-            Color32::from_rgb(255, 130, 138),
+            theme::accent_hover(),
         )
     } else if is_current {
         (
             format!("{} {}", icons::PLAY, t(lang, "home.cw_title")),
-            Color32::from_rgb(255, 130, 138),
+            theme::accent_hover(),
         )
     } else if is_watched {
         (t(lang, "common.play"), Color32::from_rgb(120, 124, 138))
@@ -645,17 +755,18 @@ fn render_episode_tile(
         painter.rect_filled(
             Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 3.5)),
             CornerRadius::ZERO,
-            NETFLIX_RED,
+            theme::accent(),
         );
     } else if is_current || is_watched {
         let bar_rect = Rect::from_min_max(
             Pos2::new(rect.left(), rect.bottom() - 3.0),
             rect.max,
         );
+        let ac = theme::accent();
         painter.rect_filled(
             bar_rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(229, 9, 20, if is_current { 180 } else { 85 }),
+            Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), if is_current { 180 } else { 85 }),
         );
     }
 
@@ -1218,9 +1329,9 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             ))
                                             .size(12.0)
                                             .strong()
-                                            .color(Color32::WHITE),
+                                            .color(theme::on_accent()),
                                         )
-                                        .fill(NETFLIX_RED)
+                                        .fill(theme::accent())
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(14))
                                     } else {
@@ -1453,10 +1564,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     if select_mode && !app.episodes.is_empty() {
                         ui.add_space(10.0);
                         egui::Frame::NONE
-                            .fill(Color32::from_rgb(28, 22, 28))
+                            .fill(theme::accent_subtle())
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(12, 8))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(84, 38, 48)))
+                            .stroke(Stroke::new(1.0, theme::accent()))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     let sel_msg = if rtl {
@@ -1584,9 +1695,9 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         RichText::new(lbl)
                                             .size(12.5)
                                             .strong()
-                                            .color(Color32::WHITE),
+                                            .color(theme::on_accent()),
                                     )
-                                    .fill(NETFLIX_RED)
+                                    .fill(theme::accent())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(14))
                                 } else {
@@ -1661,9 +1772,9 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             RichText::new(lbl)
                                                 .size(12.0)
                                                 .strong()
-                                                .color(Color32::WHITE),
+                                                .color(theme::on_accent()),
                                         )
-                                        .fill(NETFLIX_RED)
+                                        .fill(theme::accent())
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(5))
                                     } else {
@@ -1747,4 +1858,69 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         .data_mut(|d| d.insert_temp(select_set_id, selected_eps));
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(
+        id: &str,
+        title: &str,
+        format: Option<&str>,
+        relation_type: &str,
+        year: u32,
+        month: u32,
+        day: u32,
+    ) -> FranchiseEntry {
+        FranchiseEntry {
+            anilist_id: id.to_string(),
+            title: title.to_string(),
+            english_title: Some(title.to_string()),
+            romaji_title: None,
+            format: format.map(str::to_string),
+            relation_type: relation_type.to_string(),
+            season_year: Some(year),
+            start_date: (Some(year), Some(month), Some(day)),
+            total_episodes: Some(12),
+            score: Some(85),
+            cover_url: None,
+            genres: Vec::new(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn sorts_main_story_chronologically_and_pushes_side_content_to_bottom() {
+        let mut entries = vec![
+            mk_entry("10", "Show OVA", Some("OVA"), "SIDE_STORY", 2020, 6, 1),
+            mk_entry("20", "Show Season 3", Some("TV"), "SEQUEL", 2024, 1, 10),
+            mk_entry("30", "Show Recap Movie", Some("MOVIE"), "SUMMARY", 2022, 8, 1),
+            mk_entry("40", "Show Canon Movie", Some("MOVIE"), "SEQUEL", 2022, 11, 5),
+            mk_entry("50", "Show ONA", Some("ONA"), "SIDE_STORY", 2021, 3, 15),
+            mk_entry("60", "Show Season 1", Some("TV"), "PREQUEL", 2020, 4, 1),
+            mk_entry("70", "Show Special", Some("SPECIAL"), "SIDE_STORY", 2021, 9, 2),
+            mk_entry("80", "Show Digest Recap", Some("MOVIE"), "RELATED", 2023, 2, 1),
+            mk_entry("90", "Show Season 2", Some("TV"), "CURRENT", 2022, 4, 3),
+            mk_entry("100", "Show Spin-Off", Some("TV"), "Spin-Off", 2021, 12, 1),
+        ];
+
+        sort_franchise_entries(&mut entries);
+        let ordered: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "Show Season 1",
+                "Show Season 2",
+                "Show Canon Movie",
+                "Show Season 3",
+                "Show OVA",
+                "Show ONA",
+                "Show Special",
+                "Show Spin-Off",
+                "Show Recap Movie",
+                "Show Digest Recap",
+            ]
+        );
+    }
 }

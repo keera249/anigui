@@ -11,8 +11,6 @@ use egui::{
 use egui_phosphor::regular as icons;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const NETFLIX_RED: Color32 = Color32::from_rgb(229, 9, 20);
-const NETFLIX_RED_HOVER: Color32 = Color32::from_rgb(246, 30, 42);
 const NETFLIX_CARD_BG: Color32 = Color32::from_rgb(20, 20, 24);
 const NETFLIX_CARD_HOVER_BG: Color32 = Color32::from_rgb(28, 28, 35);
 const NETFLIX_HERO_BG: Color32 = Color32::from_rgb(17, 17, 22);
@@ -91,7 +89,7 @@ fn draw_netflix_poster(
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0)),
             CornerRadius::ZERO,
-            NETFLIX_RED,
+            theme::accent(),
         );
         let initials: String = title
             .split_whitespace()
@@ -166,7 +164,7 @@ fn render_netflix_cw_card(
     let play_center = poster_rect.center();
     let play_r = if was_hovered { 23.0 } else { 20.0 };
     let circle_fill = if was_hovered {
-        NETFLIX_RED_HOVER
+        theme::accent_hover()
     } else {
         Color32::from_rgba_unmultiplied(15, 15, 20, 175)
     };
@@ -177,7 +175,16 @@ fn render_netflix_cw_card(
     };
     painter.circle_filled(play_center, play_r, circle_fill);
     painter.circle_stroke(play_center, play_r, circle_stroke);
-    draw_painted_play_triangle(&painter, play_center, play_r * 0.62, Color32::WHITE);
+    draw_painted_play_triangle(
+        &painter,
+        play_center,
+        play_r * 0.62,
+        if was_hovered {
+            theme::on_accent()
+        } else {
+            Color32::WHITE
+        },
+    );
 
     // Iconic Netflix thin red progress bar pinned to bottom of poster
     let bar_h = 4.0_f32;
@@ -192,14 +199,15 @@ fn render_netflix_cw_card(
             bar_rect.min,
             Vec2::new((bar_rect.width() * frac).max(5.0), bar_h),
         );
-        painter.rect_filled(fill_rect, CornerRadius::ZERO, NETFLIX_RED);
+        painter.rect_filled(fill_rect, CornerRadius::ZERO, theme::accent());
     } else {
         // Episode completed; subtle indicator showing ready for next episode
         let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), bar_h));
+        let ac = theme::accent();
         painter.rect_filled(
             fill_rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(229, 9, 20, 110),
+            Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 110),
         );
     }
 
@@ -344,7 +352,7 @@ fn render_netflix_cw_card(
 
     // Outer border (subtle white/crimson ring on hover)
     let border_stroke = if was_hovered {
-        Stroke::new(1.5, NETFLIX_RED)
+        Stroke::new(1.5, theme::accent())
     } else {
         Stroke::new(1.0, Color32::from_rgb(38, 38, 48))
     };
@@ -469,12 +477,12 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         RichText::new(lbl)
                             .size(12.5)
                             .strong()
-                            .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                            .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
                     )
-                    .fill(if selected { NETFLIX_RED } else { theme::BG_SURFACE })
+                    .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
                     .stroke(Stroke::new(
                         1.0,
-                        if selected { NETFLIX_RED } else { theme::BORDER_SUBTLE },
+                        if selected { theme::accent() } else { theme::BORDER_SUBTLE },
                     ))
                     .corner_radius(CornerRadius::same(16))
                     .min_size(Vec2::new(68.0, 28.0));
@@ -810,7 +818,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         };
                                         ui.label(RichText::new(sub).size(11.5).color(
                                             if is_unwatched_new {
-                                                Color32::from_rgb(244, 114, 134)
+                                                theme::accent_hover()
                                             } else {
                                                 theme::TEXT_SECONDARY
                                             },

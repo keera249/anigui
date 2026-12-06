@@ -20,12 +20,19 @@ const MAX_BATCH_ITEMS: usize = 25;
 const MAX_WORKERS: usize = 4;
 const USER_AGENT_AR: &str = "ani-cli-ar v1.0";
 
-const BUILTIN_SUBDL_API_KEY: &str = "subdl_T5gcPjortmlJdbbLm8qgey5eU4Ahs4PYIvJAmem7uf8";
-const BUILTIN_SUBSOURCE_API_KEY: &str =
-    "sk_6ea68dedb55e5da74e421a2c200cf26660585cc2750d87f2843fd7eaa46d0e8d";
-const BUILTIN_OPENSUBTITLES_API_KEY: &str = "";
-const BUILTIN_OPENSUBTITLES_USERNAME: &str = "";
-const BUILTIN_OPENSUBTITLES_PASSWORD: &str = "";
+fn env_or_compile_secret(name: &str, compile_val: Option<&str>) -> String {
+    if let Ok(v) = std::env::var(name) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    compile_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let d = digest(&SHA256, data);
@@ -57,11 +64,23 @@ pub struct SubtitleProviderKeys {
 impl SubtitleProviderKeys {
     pub fn builtin() -> Self {
         Self {
-            subdl_api_key: BUILTIN_SUBDL_API_KEY.to_string(),
-            subsource_api_key: BUILTIN_SUBSOURCE_API_KEY.to_string(),
-            opensubtitles_api_key: BUILTIN_OPENSUBTITLES_API_KEY.to_string(),
-            opensubtitles_username: BUILTIN_OPENSUBTITLES_USERNAME.to_string(),
-            opensubtitles_password: BUILTIN_OPENSUBTITLES_PASSWORD.to_string(),
+            subdl_api_key: env_or_compile_secret("SUBDL_API_KEY", option_env!("SUBDL_API_KEY")),
+            subsource_api_key: env_or_compile_secret(
+                "SUBSOURCE_API_KEY",
+                option_env!("SUBSOURCE_API_KEY"),
+            ),
+            opensubtitles_api_key: env_or_compile_secret(
+                "OPENSUBTITLES_API_KEY",
+                option_env!("OPENSUBTITLES_API_KEY"),
+            ),
+            opensubtitles_username: env_or_compile_secret(
+                "OPENSUBTITLES_USERNAME",
+                option_env!("OPENSUBTITLES_USERNAME"),
+            ),
+            opensubtitles_password: env_or_compile_secret(
+                "OPENSUBTITLES_PASSWORD",
+                option_env!("OPENSUBTITLES_PASSWORD"),
+            ),
         }
     }
 
@@ -4179,17 +4198,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_subtitle_keys_always_available_and_user_overrides_ignored() {
+    fn subtitle_keys_load_from_build_or_env_without_hardcoded_secrets() {
         let prev = std::env::var_os("SUBDL_API_KEY");
-        unsafe { std::env::set_var("SUBDL_API_KEY", "user_override_key") };
+        let prev_ss = std::env::var_os("SUBSOURCE_API_KEY");
+        unsafe {
+            std::env::set_var("SUBDL_API_KEY", "test_env_subdl_key");
+            std::env::set_var("SUBSOURCE_API_KEY", "test_env_subsource_key");
+        }
         let loaded = SubtitleProviderKeys::load_merged(&AppSettings::default());
         match prev {
             Some(v) => unsafe { std::env::set_var("SUBDL_API_KEY", v) },
             None => unsafe { std::env::remove_var("SUBDL_API_KEY") },
         }
+        match prev_ss {
+            Some(v) => unsafe { std::env::set_var("SUBSOURCE_API_KEY", v) },
+            None => unsafe { std::env::remove_var("SUBSOURCE_API_KEY") },
+        }
         assert!(loaded.has_any());
-        assert_eq!(loaded.subdl_api_key, BUILTIN_SUBDL_API_KEY);
-        assert_eq!(loaded.subsource_api_key, BUILTIN_SUBSOURCE_API_KEY);
+        assert_eq!(loaded.subdl_api_key, "test_env_subdl_key");
+        assert_eq!(loaded.subsource_api_key, "test_env_subsource_key");
     }
 
     #[test]

@@ -346,6 +346,7 @@ fn relation_display_label(rel: &str) -> String {
         "SUMMARY" => "Summary".to_string(),
         "SPIN_OFF" => "Spin-Off".to_string(),
         "ALTERNATIVE" => "Alternative".to_string(),
+        "COMPILATION" => "Compilation".to_string(),
         _ => "Related".to_string(),
     }
 }
@@ -918,9 +919,9 @@ pub fn draw_poster_2_3(
     } else {
         // Fallback placeholder with strict 2:3 framing
         painter.rect_filled(rect, radius, theme::BG_ELEVATED);
-        // Subtle top crimson bar accent on fallback
+        // Subtle top accent bar on fallback
         let bar_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0));
-        painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::ACCENT);
+        painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::accent());
 
         let initials: String = title
             .split_whitespace()
@@ -978,7 +979,7 @@ pub fn draw_poster_2_3(
     }
 
     let border_stroke = if response.hovered() && sense.interactive() {
-        Stroke::new(1.5, theme::ACCENT)
+        Stroke::new(1.5, theme::accent())
     } else {
         Stroke::new(1.0, theme::BORDER_SUBTLE)
     };

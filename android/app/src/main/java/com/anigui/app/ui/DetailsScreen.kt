@@ -125,6 +125,15 @@ fun DetailsScreen(
             }
         }
     }
+
+    var showPosterViewer by remember(anime.animeId) { mutableStateOf(false) }
+    if (showPosterViewer && !anime.coverUrl.isNullOrBlank()) {
+        FullScreenPosterDialog(
+            imageUrl = anime.coverUrl!!,
+            title = anime.title,
+            onDismiss = { showPosterViewer = false }
+        )
+    }
     val latestEp = if (isMovieView) null else episodes.lastOrNull()
 
     var showFranchiseMenu by remember(anime.anilistId) { mutableStateOf(false) }
@@ -183,12 +192,15 @@ fun DetailsScreen(
                     coverUrl = anime.coverUrl,
                     title = anime.title,
                     bottomProgress = historyEntry?.resume?.fraction(),
-                    modifier = Modifier.width(114.dp)
+                    modifier = Modifier
+                        .width(114.dp)
+                        .clickable(enabled = !anime.coverUrl.isNullOrBlank()) { showPosterViewer = true }
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(anime.title, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-                    if (anime.romajiTitle.isNotBlank() && !anime.romajiTitle.equals(anime.title, ignoreCase = true)) {
-                        Text(anime.romajiTitle, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val subtitle = anime.romajiTitle.trim()
+                    if (subtitle.isNotBlank() && !subtitle.equals("null", ignoreCase = true) && !subtitle.equals(anime.title.trim(), ignoreCase = true)) {
+                        Text(subtitle, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         anime.averageScore?.let {
@@ -219,9 +231,11 @@ fun DetailsScreen(
                 }
             }
 
-            // Chronological Franchise Season / Movie Selector
-            if (ui.detailsFranchise.size > 1) {
-                val curIdx = ui.detailsFranchise.indexOfFirst { it.anilistId == anime.anilistId }
+            // Chronological Franchise Season / Movie Selector (Main Story first, Side Content last)
+            val sortedFranchise = remember(ui.detailsFranchise) { sortFranchiseEntries(ui.detailsFranchise) }
+            val firstSideIdx = remember(sortedFranchise) { sortedFranchise.indexOfFirst { it.isSideContent() } }
+            if (sortedFranchise.size > 1) {
+                val curIdx = sortedFranchise.indexOfFirst { it.anilistId == anime.anilistId }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -239,7 +253,7 @@ fun DetailsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "${s.seasonsMovies} (${if (curIdx >= 0) "${curIdx + 1}/${ui.detailsFranchise.size}" else ui.detailsFranchise.size})",
+                                "${s.seasonsMovies} (${if (curIdx >= 0) "${curIdx + 1}/${sortedFranchise.size}" else sortedFranchise.size})",
                                 color = AniColors.AccentHover,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp
@@ -266,7 +280,35 @@ fun DetailsScreen(
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            ui.detailsFranchise.forEachIndexed { idx, entry ->
+                            sortedFranchise.forEachIndexed { idx, entry ->
+                                if (idx == firstSideIdx && firstSideIdx > 0) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(1.dp)
+                                                .background(AniColors.BorderSubtle)
+                                        )
+                                        Text(
+                                            "OVA / ONA / SPECIAL / RECAP",
+                                            color = AniColors.TextMuted,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(1.dp)
+                                                .background(AniColors.BorderSubtle)
+                                        )
+                                    }
+                                }
                                 val isCur = entry.anilistId == anime.anilistId
                                 Row(
                                     modifier = Modifier
@@ -719,5 +761,94 @@ fun DetailsScreen(
             }
         }
         Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+    }
+}
+
+private val RECAP_TITLE_REGEX = Regex(
+    """\b(recaps?|summar(y|ies)|digest|compilation|soushuuhen|soshuhen|omnibus)\b""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun FranchiseEntry.isSideContent(): Boolean {
+    val fmt = format.trim().uppercase()
+    if (fmt in setOf("OVA", "ONA", "SPECIAL", "TV_SPECIAL", "MUSIC", "RECAP")) return true
+
+    val rel = relationType.trim().uppercase()
+    if (rel in setOf("SUMMARY", "SIDE_STORY", "SPIN_OFF", "OTHER", "COMPILATION")) return true
+
+    val combinedTitles = "$title $englishTitle $romajiTitle"
+    return RECAP_TITLE_REGEX.containsMatchIn(combinedTitles)
+}
+
+private fun sortFranchiseEntries(entries: List<FranchiseEntry>): List<FranchiseEntry> =
+    entries.sortedWith(
+        compareBy<FranchiseEntry>(
+            { if (it.isSideContent()) 1 else 0 },
+            { it.seasonYear ?: Int.MAX_VALUE },
+            { it.startMonth.takeIf { m -> m in 1..12 } ?: 13 },
+            { it.startDay.takeIf { d -> d in 1..31 } ?: 32 },
+            { it.anilistId }
+        )
+    )
+
+@Composable
+private fun FullScreenPosterDialog(
+    imageUrl: String,
+    title: String,
+    onDismiss: () -> Unit
+) {
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    val transformState = androidx.compose.foundation.gestures.rememberTransformableState { zoomChange, panChange, _ ->
+        val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+        scale = nextScale
+        offset = if (nextScale > 1f) offset + panChange else androidx.compose.ui.geometry.Offset.Zero
+    }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.92f))
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            coil.compose.AsyncImage(
+                model = imageUrl,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp)
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .androidx.compose.ui.graphics.graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+                    .androidx.compose.foundation.gestures.transformable(state = transformState)
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+            }
+        }
     }
 }

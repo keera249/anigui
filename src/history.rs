@@ -84,6 +84,28 @@ pub fn parse_resume_pos(text: &str) -> f64 {
     0.0
 }
 
+pub fn parse_resume_trigger(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("trigger=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_resume_filename_key(filename: &str) -> Option<(String, String)> {
+    let stem = filename.strip_suffix(".conf")?;
+    let rest = stem.strip_prefix("al_")?;
+    let (media_id, ep) = rest.split_once("_ep_")?;
+    if media_id.is_empty() || ep.is_empty() {
+        return None;
+    }
+    Some((media_id.to_string(), ep.to_string()))
+}
+
 pub fn parse_history_entries_raw(raw: &str) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     for line in raw.lines() {
@@ -883,5 +905,21 @@ mod tests {
         assert_eq!(sanitize_resume_pos_str("--:-5-", 125.0), "02:05");
         assert_eq!(sanitize_resume_pos_str("11:36", 696.0), "11:36");
         assert_eq!(sanitize_resume_pos_str("1:02:03", 3723.0), "1:02:03");
+    }
+
+    #[test]
+    fn parses_resume_trigger_and_filename_key() {
+        let body = "pos=124.50\nduration=1420.00\nsaved_at=1700000000\npos_str=02:04\ntrigger=pause\n";
+        assert_eq!(parse_resume_trigger(body).as_deref(), Some("pause"));
+        assert_eq!(parse_resume_trigger("pos=10.0\n"), None);
+        assert_eq!(
+            parse_resume_filename_key("al_167152_ep_9.conf"),
+            Some(("167152".to_string(), "9".to_string()))
+        );
+        assert_eq!(
+            parse_resume_filename_key("al_tv_tt12345_ep_S01E02.conf"),
+            Some(("tv_tt12345".to_string(), "S01E02".to_string()))
+        );
+        assert_eq!(parse_resume_filename_key("other.txt"), None);
     }
 }

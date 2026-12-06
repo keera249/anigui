@@ -1,0 +1,12 @@
+# Copy to android/local.properties (gitignored) and fill in build-time secrets.
+# Alternatively, provide these as environment variables.
+
+# External Arabic subtitle provider API keys (optional; omit to skip external subtitle lookup)
+SUBDL_API_KEY=
+SUBSOURCE_API_KEY=
+
+# Release APK signing credentials (required for assembleRelease)
+ANIGUI_KEYSTORE_PATH=
+ANIGUI_KEYSTORE_PASS=
+ANIGUI_KEY_PASS=
+ANIGUI_KEY_ALIAS=anigui

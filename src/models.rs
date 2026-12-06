@@ -1,4 +1,5 @@
 use crate::i18n::AppLanguage;
+use crate::theme::AppTheme;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -472,6 +473,8 @@ pub struct AppSettings {
     pub default_sub_delay_secs: f32,
     #[serde(default)]
     pub language: AppLanguage,
+    #[serde(default)]
+    pub theme: AppTheme,
 }
 
 pub fn legacy_plain_download_dir() -> Option<String> {
@@ -544,6 +547,7 @@ impl Default for AppSettings {
             auto_sub_sync: true,
             default_sub_delay_secs: 0.0,
             language: AppLanguage::English,
+            theme: AppTheme::default(),
         }
     }
 }

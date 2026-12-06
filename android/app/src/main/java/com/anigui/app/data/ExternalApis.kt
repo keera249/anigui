@@ -62,8 +62,8 @@ object ExternalApis {
         val med = safeAnilistImageUrl(coverObj?.optString("medium")?.takeIf { it != "null" && it.isNotBlank() })
         val large = safeAnilistImageUrl(coverObj?.optString("large")?.takeIf { it != "null" && it.isNotBlank() })
         val xLarge = safeAnilistImageUrl(coverObj?.optString("extraLarge")?.takeIf { it != "null" && it.isNotBlank() })
-        val cover = large ?: med ?: xLarge
-        val mediumThumb = med ?: large ?: xLarge
+        val cover = xLarge ?: large ?: med
+        val mediumThumb = large ?: xLarge ?: med
         val banner = safeAnilistImageUrl(m.optString("bannerImage").takeIf { it != "null" && it.isNotBlank() })
         val genres = mutableListOf<String>()
         m.optJSONArray("genres")?.let { arr ->
@@ -130,7 +130,7 @@ object ExternalApis {
         val fields = """
             id
             title { english romaji }
-            coverImage { large medium }
+            coverImage { extraLarge large medium }
             bannerImage
             averageScore
             format
@@ -182,7 +182,7 @@ object ExternalApis {
                 media(type: ANIME, isAdult: false, $filter) {
                   id
                   title { english romaji }
-                  coverImage { large medium }
+                  coverImage { extraLarge large medium }
                   bannerImage
                   averageScore
                   format
@@ -223,7 +223,7 @@ object ExternalApis {
                   startDate { year month day }
                   episodes
                   averageScore
-                  coverImage { large }
+                  coverImage { extraLarge large }
                   relations {
                     edges {
                       relationType
@@ -236,7 +236,7 @@ object ExternalApis {
                         startDate { year month day }
                         episodes
                         averageScore
-                        coverImage { large }
+                        coverImage { extraLarge large }
                       }
                     }
                   }
@@ -265,7 +265,12 @@ object ExternalApis {
                 startMonth = mo,
                 startDay = d,
                 episodesCount = if (node.isNull("episodes")) null else node.optInt("episodes"),
-                coverUrl = safeAnilistImageUrl(node.optJSONObject("coverImage")?.optString("large")),
+                coverUrl = safeAnilistImageUrl(
+                    node.optJSONObject("coverImage")?.let { ci ->
+                        ci.optString("extraLarge").takeIf { it != "null" && it.isNotBlank() }
+                            ?: ci.optString("large").takeIf { it != "null" && it.isNotBlank() }
+                    }
+                ),
                 averageScore = if (node.isNull("averageScore")) null else node.optInt("averageScore"),
                 relationType = rel
             )
@@ -394,6 +399,38 @@ object ExternalApis {
                     }
                 }
                 if (latestAt > 0L) out[id.toString()] = latestAt
+            }
+        }
+        return out
+    }
+
+    /** Fallback feed: recently aired anime episodes on AniList within the last 7 days. */
+    fun fetchRecentAiringAnime(nowUnix: Long, limit: Int = 12): Map<String, Long> {
+        val weekAgo = nowUnix - 7L * 86_400L
+        val query = """
+            query (${'$'}gt: Int, ${'$'}lt: Int) {
+              Page(page: 1, perPage: 30) {
+                airingSchedules(airingAt_greater: ${'$'}gt, airingAt_lesser: ${'$'}lt, sort: TIME_DESC) {
+                  airingAt
+                  media { id type isAdult }
+                }
+              }
+            }
+        """.trimIndent()
+        val data = runCatching {
+            postAnilist(query, JSONObject().put("gt", weekAgo).put("lt", nowUnix), 12)
+        }.getOrNull() ?: return emptyMap()
+        val arr = data.optJSONObject("Page")?.optJSONArray("airingSchedules") ?: return emptyMap()
+        val out = linkedMapOf<String, Long>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val media = item.optJSONObject("media") ?: continue
+            if (media.optString("type") != "ANIME" || media.optBoolean("isAdult", false)) continue
+            val id = media.optInt("id", 0)
+            val at = item.optLong("airingAt", 0L)
+            if (id > 0 && at > 0L && !out.containsKey(id.toString())) {
+                out[id.toString()] = at
+                if (out.size >= limit) break
             }
         }
         return out

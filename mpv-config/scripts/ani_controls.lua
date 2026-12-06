@@ -401,7 +401,53 @@ end
 -- Episode Switching & Playback Controls
 -- ---------------------------------------------------------------------------
 
+local function should_force_hls_demuxer(kv)
+    if kv.force_hls ~= nil and kv.force_hls ~= "" then
+        return kv.force_hls == "1"
+    end
+    if kv.hls ~= "1" or (kv.sub_link and kv.sub_link ~= "") then
+        return false
+    end
+    local lower = (kv.video_link or ""):lower()
+    return not (lower:find("%.m3u8", 1, true) or lower:find("vixsrc", 1, true) or lower:find("vidsrc", 1, true))
+end
+
+local function seek_relative(delta_sec)
+    if is_loading then
+        return
+    end
+    local live_pos = mp.get_property_number("time-pos")
+    local live_dur = mp.get_property_number("duration")
+    if live_dur and live_dur > 0 then
+        cur_dur = live_dur
+    end
+    if live_pos ~= nil then
+        local target = live_pos + delta_sec
+        if target < 0 then
+            target = 0
+        end
+        if cur_dur > 0 then
+            local max_t = math.max(0, cur_dur - 0.5)
+            if target > max_t then
+                target = max_t
+            end
+        end
+        cur_pos = target
+        mp.commandv("seek", string.format("%.2f", target), "absolute+exact")
+    else
+        mp.commandv("seek", tostring(delta_sec), "relative+exact")
+    end
+    if delta_sec >= 0 then
+        mp.osd_message(string.format("▶▶ +%ds", delta_sec), 1.0)
+    else
+        mp.osd_message(string.format("◀◀ %ds", delta_sec), 1.0)
+    end
+    show_bar_temporarily(BAR_HIDE_DELAY)
+    render(true)
+end
+
 local switch_episode -- forward declaration
+local sync_click_binding -- forward declaration
 
 local function show_bar_temporarily(duration_sec)
     bar_visible = true
@@ -505,19 +551,34 @@ switch_episode = function(delta)
         else
             mp.set_property_native("sub-files", {})
         end
-        if kv.hls == "1" and (not kv.sub_link or kv.sub_link == "") then
+        if should_force_hls_demuxer(kv) then
             mp.set_property("demuxer-lavf-format", "hls")
         else
             mp.set_property("demuxer-lavf-format", "")
         end
+        mp.set_property("hr-seek", "yes")
+        mp.set_property("force-seekable", "yes")
+        mp.set_property_number("audio-delay", 0.0)
+        mp.set_property_bool("pause", false)
         local new_title = session.anime_title .. " Episode " .. target_ep
         mp.set_property("force-media-title", new_title)
         media_title = new_title
         mp.set_property("start", "none")
 
+        load_gen = load_gen + 1
+        cur_pos = 0
+        cur_dur = 0
+        is_paused = false
+        audio_delay = 0.0
+        hovered_id = nil
+        dragging = nil
+        cc_menu_open = false
         segments = {}
         active_seg = nil
         skipped_segs = {}
+        avsync_drift_started = nil
+        last_render_key = ""
+        sync_click_binding()
         show_bar_temporarily(3.2)
         render(true)
 
@@ -526,6 +587,10 @@ switch_episode = function(delta)
 end
 
 local function skip_active_segment()
+    local live_pos = mp.get_property_number("time-pos", cur_pos)
+    if live_pos ~= nil then
+        cur_pos = live_pos
+    end
     local seg = current_active_segment(cur_pos)
     if not seg then
         return false
@@ -553,7 +618,11 @@ local function reset_speed()
     mp.set_property_number("speed", 1.0)
 end
 
-local function seek_to_mouse_x(x, force_now)
+local function seek_to_mouse_x(x, force_now, exact)
+    local live_dur = mp.get_property_number("duration")
+    if live_dur and live_dur > 0 then
+        cur_dur = live_dur
+    end
     if not seekbar_rect or cur_dur <= 0 then
         return
     end
@@ -565,7 +634,7 @@ local function seek_to_mouse_x(x, force_now)
     local frac = clamp((x - seekbar_rect.x1) / math.max(1, seekbar_rect.x2 - seekbar_rect.x1), 0, 1)
     local target = frac * cur_dur
     cur_pos = target
-    mp.commandv("seek", string.format("%.2f", target), "absolute+keyframes")
+    mp.commandv("seek", string.format("%.2f", target), exact and "absolute+exact" or "absolute+keyframes")
     render(true)
 end
 
@@ -799,7 +868,7 @@ local function on_mouse_left(ev)
     if ev.event == "down" then
         if hovered_id == "seekbar" then
             dragging = "seekbar"
-            seek_to_mouse_x(mouse_x, true)
+            seek_to_mouse_x(mouse_x, true, false)
             return
         elseif hovered_id == "volbar" then
             dragging = "volbar"
@@ -815,7 +884,7 @@ local function on_mouse_left(ev)
         end
     elseif ev.event == "up" then
         if dragging == "seekbar" then
-            seek_to_mouse_x(mouse_x, true)
+            seek_to_mouse_x(mouse_x, true, true)
         elseif dragging == "volbar" then
             set_volume_from_mouse_x(mouse_x)
         end
@@ -916,7 +985,7 @@ local function format_sub_track_label(tracks)
     sub_track_label = truncate_text(lbl, 14)
 end
 
-local function sync_click_binding()
+sync_click_binding = function()
     local want_bind = (hovered_id ~= nil or dragging ~= nil)
     if want_bind and not click_bound then
         mp.add_forced_key_binding("MBTN_LEFT", "ani-vlc-click", on_mouse_left, { complex = true })
@@ -1179,14 +1248,14 @@ render = function(force)
         add_icon_btn("seek_back", 34 * s, function(cx, cy, col)
             draw_seek_arrows(lines, cx, cy, 9.0 * s, false, col)
         end, true, function()
-            mp.commandv("seek", "-10")
+            seek_relative(-10)
         end)
 
         -- 4. Forward +10s (▶▶)
         add_icon_btn("seek_fwd", 34 * s, function(cx, cy, col)
             draw_seek_arrows(lines, cx, cy, 9.0 * s, true, col)
         end, true, function()
-            mp.commandv("seek", "10")
+            seek_relative(10)
         end)
 
         -- 5. Next Episode (▶|)
@@ -1622,13 +1691,52 @@ end
 -- Initialization & Event Hooks
 -- ---------------------------------------------------------------------------
 
+local function handle_tab_skip()
+    local live_pos = mp.get_property_number("time-pos", cur_pos)
+    if live_pos ~= nil then
+        cur_pos = live_pos
+    end
+    local seg = current_active_segment(cur_pos)
+    local next_ep = get_next_ep()
+    local near_end = (next_ep ~= nil and cur_dur > 120 and cur_pos > 0 and (cur_dur - cur_pos) <= NEAR_END_SECONDS)
+    if (seg and seg.kind == "ed" and next_ep) or near_end then
+        switch_episode(1)
+        return
+    end
+    if not skip_active_segment() then
+        local op_seg = segments["op"]
+        if op_seg and cur_pos < op_seg.start then
+            mp.osd_message("Intro starts at " .. format_time(op_seg.start), 1.5)
+        end
+    end
+end
+
+local function rebind_controls()
+    mp.add_forced_key_binding("LEFT", "ani-seek-back-10", function()
+        seek_relative(-10)
+    end, { repeatable = true })
+    mp.add_forced_key_binding("RIGHT", "ani-seek-fwd-10", function()
+        seek_relative(10)
+    end, { repeatable = true })
+    mp.add_forced_key_binding("TAB", "ani-skip-intro", handle_tab_skip)
+
+    if #episodes > 1 then
+        mp.add_key_binding("Shift+N", "ani-next-episode", function() switch_episode(1) end)
+        mp.add_key_binding(">", "ani-next-episode-gt", function() switch_episode(1) end)
+        mp.add_key_binding("Shift+P", "ani-prev-episode", function() switch_episode(-1) end)
+        mp.add_key_binding("<", "ani-prev-episode-lt", function() switch_episode(-1) end)
+    end
+end
+
 local function load_session()
     local sfile = mp.get_opt("ani_session_file")
     if not sfile or sfile == "" then
+        rebind_controls()
         return
     end
     local kv = read_kv_file(sfile)
     if not kv or not kv.anime_id or kv.anime_id == "" then
+        rebind_controls()
         return
     end
     session = kv
@@ -1643,42 +1751,28 @@ local function load_session()
             end
         end
     end
-    if #episodes > 1 then
-        mp.add_key_binding("Shift+N", "ani-next-episode", function() switch_episode(1) end)
-        mp.add_key_binding(">", "ani-next-episode-gt", function() switch_episode(1) end)
-        mp.add_key_binding("Shift+P", "ani-prev-episode", function() switch_episode(-1) end)
-        mp.add_key_binding("<", "ani-prev-episode-lt", function() switch_episode(-1) end)
-    end
+    rebind_controls()
 end
 
-mp.add_key_binding("TAB", "ani-skip-intro", function()
-    local seg = current_active_segment(cur_pos)
-    local next_ep = get_next_ep()
-    local near_end = (next_ep ~= nil and cur_dur > 120 and cur_pos > 0 and (cur_dur - cur_pos) <= NEAR_END_SECONDS)
-    if (seg and seg.kind == "ed" and next_ep) or near_end then
-        switch_episode(1)
+mp.observe_property("time-pos", "number", function(_, val)
+    if dragging == "seekbar" then
         return
     end
-    if not skip_active_segment() then
-        local op_seg = segments["op"]
-        if op_seg and cur_pos < op_seg.start then
-            mp.osd_message("Intro starts at " .. format_time(op_seg.start), 1.5)
-        end
-    end
-end)
-
-mp.observe_property("time-pos", "number", function(_, val)
-    if val ~= nil and dragging ~= "seekbar" then
+    if val ~= nil then
         cur_pos = val
-        render(false)
+    else
+        cur_pos = 0
     end
+    render(false)
 end)
 
 mp.observe_property("duration", "number", function(_, val)
     if val and val > 0 then
         cur_dur = val
-        render(false)
+    else
+        cur_dur = 0
     end
+    render(false)
 end)
 
 mp.observe_property("pause", "bool", function(_, val)
@@ -1790,7 +1884,7 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
     mouse_x, mouse_y = mx, my
 
     if dragging == "seekbar" then
-        seek_to_mouse_x(mx, false)
+        seek_to_mouse_x(mx, false, false)
         return
     elseif dragging == "volbar" then
         set_volume_from_mouse_x(mx)
@@ -1810,21 +1904,53 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
     end
 end)
 
+mp.register_event("start-file", function()
+    avsync_drift_started = nil
+    segments = {}
+    active_seg = nil
+    skipped_segs = {}
+    cur_pos = 0
+    cur_dur = 0
+    hovered_id = nil
+    dragging = nil
+    cc_menu_open = false
+    last_render_key = ""
+    sync_click_binding()
+end)
+
 mp.register_event("file-loaded", function()
     load_gen = load_gen + 1
     local my_gen = load_gen
+    is_loading = false
+    loading_label = ""
+    dragging = nil
+    hovered_id = nil
+    cc_menu_open = false
+    last_render_key = ""
     avsync_drift_started = nil
     last_auto_resync = mp.get_time()
     segments = {}
     active_seg = nil
     skipped_segs = {}
+
+    mp.set_property("demuxer-lavf-format", "")
+    mp.set_property("hr-seek", "yes")
+    mp.set_property("force-seekable", "yes")
+
     cur_pos = mp.get_property_number("time-pos", 0) or 0
     cur_dur = mp.get_property_number("duration", 0) or 0
+    is_paused = mp.get_property_bool("pause", false)
+    cur_speed = mp.get_property_number("speed", 1.0) or 1.0
     sub_delay = mp.get_property_number("sub-delay", 0) or 0
     audio_delay = mp.get_property_number("audio-delay", 0) or 0
     sub_sync_manual = (math.abs(sub_delay) >= 0.02)
     format_sub_track_label(mp.get_property_native("track-list"))
     media_title = mp.get_property("media-title", "") or ""
+    local mpos = mp.get_property_native("mouse-pos")
+    if mpos then
+        mouse_x = mpos.x or -1
+        mouse_y = mpos.y or -1
+    end
 
     if session then
         parse_miruro_skip_times(session.skip_times)
@@ -1837,6 +1963,8 @@ mp.register_event("file-loaded", function()
             render(true)
         end
     end)
+    rebind_controls()
+    sync_click_binding()
     show_bar_temporarily(3.2)
     render(true)
 end)
@@ -1844,6 +1972,14 @@ end)
 mp.register_event("end-file", function()
     hovered_id = nil
     dragging = nil
+    cc_menu_open = false
+    cur_pos = 0
+    cur_dur = 0
+    segments = {}
+    active_seg = nil
+    skipped_segs = {}
+    avsync_drift_started = nil
+    last_render_key = ""
     sync_click_binding()
 end)
 

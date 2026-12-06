@@ -454,6 +454,10 @@ fun AniGuiRoot(
                     }
                 }
             ) { padding ->
+                val searchGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+                LaunchedEffect(ui.searchQuery, ui.mediaFilter) {
+                    searchGridState.scrollToItem(0)
+                }
                 Box(
                     modifier = if (inFullscreenPlayer) {
                         Modifier.fillMaxSize()
@@ -479,6 +483,7 @@ fun AniGuiRoot(
                         )
                         NavTab.Search -> SearchDiscoverScreen(
                             ui = ui,
+                            searchGridState = searchGridState,
                             onSelectDiscoverKind = { vm.setDiscoverKind(it) },
                             onSelectMediaFilter = { vm.setMediaFilter(it) },
                             onRefreshDiscover = { vm.refreshDiscoveryFeed() },

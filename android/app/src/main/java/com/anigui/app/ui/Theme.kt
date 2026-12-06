@@ -81,13 +81,13 @@ object AniColors {
         private set
 
     fun applyTheme(theme: AppTheme) {
-        Accent = theme.primaryAccent
-        AccentHover = theme.accentHover
-        AccentSubtle = theme.accentSubtle
-        AccentSoftTint = theme.softTint
-        OnAccent = theme.onAccent
-        NetflixRed = theme.primaryAccent
-        NetflixRedHover = theme.accentHover
+        if (Accent != theme.primaryAccent) Accent = theme.primaryAccent
+        if (AccentHover != theme.accentHover) AccentHover = theme.accentHover
+        if (AccentSubtle != theme.accentSubtle) AccentSubtle = theme.accentSubtle
+        if (AccentSoftTint != theme.softTint) AccentSoftTint = theme.softTint
+        if (OnAccent != theme.onAccent) OnAccent = theme.onAccent
+        if (NetflixRed != theme.primaryAccent) NetflixRed = theme.primaryAccent
+        if (NetflixRedHover != theme.accentHover) NetflixRedHover = theme.accentHover
     }
 
     val BadgeArabic = Color(0xFF22C55E)
@@ -140,20 +140,22 @@ fun AniGuiTheme(
             labelMedium = TextStyle(fontFamily = fontFamily, fontWeight = FontWeight.Bold, fontSize = 11.sp)
         )
     }
-    val colors = darkColorScheme(
-        primary = appTheme.primaryAccent,
-        onPrimary = appTheme.onAccent,
-        secondary = appTheme.accentHover,
-        background = AniColors.BgCanvas,
-        onBackground = AniColors.TextPrimary,
-        surface = AniColors.BgSurface,
-        onSurface = AniColors.TextPrimary,
-        surfaceVariant = AniColors.BgElevated,
-        onSurfaceVariant = AniColors.TextSecondary,
-        outline = AniColors.BorderSubtle,
-        error = appTheme.primaryAccent,
-        onError = appTheme.onAccent
-    )
+    val colors = remember(appTheme) {
+        darkColorScheme(
+            primary = appTheme.primaryAccent,
+            onPrimary = appTheme.onAccent,
+            secondary = appTheme.accentHover,
+            background = AniColors.BgCanvas,
+            onBackground = AniColors.TextPrimary,
+            surface = AniColors.BgSurface,
+            onSurface = AniColors.TextPrimary,
+            surfaceVariant = AniColors.BgElevated,
+            onSurfaceVariant = AniColors.TextSecondary,
+            outline = AniColors.BorderSubtle,
+            error = appTheme.primaryAccent,
+            onError = appTheme.onAccent
+        )
+    }
     CompositionLocalProvider(LocalAppTheme provides appTheme) {
         MaterialTheme(colorScheme = colors, typography = typography, content = content)
     }

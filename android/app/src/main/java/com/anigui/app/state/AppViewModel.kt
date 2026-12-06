@@ -14,6 +14,7 @@ import com.anigui.app.ui.stringsFor
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 data class LoginLoadingState(
     val profile: PublicProfile,
@@ -153,12 +155,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
+    private data class SyncedPlaybackMark(
+        val mediaId: String,
+        val episode: String,
+        val positionSec: Double,
+        val completed: Boolean
+    )
+
     private var autocompleteJob: Job? = null
     private var debouncedSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var subtitleBgJob: Job? = null
     private var toastDismissJob: Job? = null
     private var pendingDownloadRequest: Pair<AnimeSearchResult, List<String>>? = null
+    @Volatile private var lastSyncedPlayback: SyncedPlaybackMark? = null
 
     init {
         val settings = store.loadSettings()
@@ -633,6 +643,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun logout(expiredMessage: String? = null) {
         periodicSyncJob?.cancel()
+        lastSyncedPlayback = null
         val prof = _ui.value.activeProfile
         val pinHash = _ui.value.activePinHash
         val url = _ui.value.syncServerUrl
@@ -664,8 +675,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         periodicSyncJob?.cancel()
         periodicSyncJob = viewModelScope.launch(Dispatchers.IO) {
             while (true) {
-                delay(5 * 60_000L)
-                syncNow(silent = true)
+                delay(180_000L)
+                if (_ui.value.activeSession == null) {
+                    syncNow(silent = true, force = false)
+                }
             }
         }
     }
@@ -674,11 +687,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         debouncedSyncJob?.cancel()
         debouncedSyncJob = viewModelScope.launch(Dispatchers.IO) {
             delay(2000L)
-            syncNow(silent = true)
+            syncNow(silent = true, force = true)
         }
     }
 
-    fun syncNow(silent: Boolean = false) {
+    fun syncNow(silent: Boolean = false, force: Boolean = true) {
         val prof = _ui.value.activeProfile ?: return
         val pinHash = _ui.value.activePinHash
         val url = _ui.value.syncServerUrl
@@ -686,7 +699,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(isSyncing = true) }
             try {
-                val res = SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash)
+                val res = SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash, force = force)
                 val lib = store.loadLibrary(prof.id)
                 val hist = store.loadHistory(prof.id)
                 val hidden = store.loadCwHidden(prof.id)
@@ -698,7 +711,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         library = lib,
                         history = hist,
                         cwHidden = hidden,
-                        lastSyncMessage = "Synced (rev ${res.rev})"
+                        lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
                     )
                 }
                 val updatedProf = res.profile ?: _ui.value.activeProfile
@@ -720,6 +733,93 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
                 if (!silent) showError("Sync failed: ${e.message}")
             }
+        }
+    }
+
+    private fun shouldSkipPlaybackSync(
+        mediaId: String,
+        episode: String,
+        posSecs: Double,
+        completed: Boolean
+    ): Boolean {
+        val prev = lastSyncedPlayback ?: return false
+        if (prev.mediaId != mediaId || prev.episode != episode || prev.completed != completed) {
+            return false
+        }
+        return completed || abs(posSecs - prev.positionSec) < 2.0
+    }
+
+    private fun syncPlaybackProgress(
+        mediaId: String,
+        episode: String,
+        posSecs: Double,
+        completed: Boolean,
+        force: Boolean
+    ) {
+        if (shouldSkipPlaybackSync(mediaId, episode, posSecs, completed)) return
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                if (shouldSkipPlaybackSync(mediaId, episode, posSecs, completed)) return@withContext
+                _ui.update { it.copy(isSyncing = true) }
+                try {
+                    val res = SyncBackend.syncProfileBidirectional(
+                        store = store,
+                        serverUrl = url,
+                        profileId = prof.id,
+                        pinHash = pinHash,
+                        force = force
+                    )
+                    if (!res.throttled) {
+                        lastSyncedPlayback = SyncedPlaybackMark(mediaId, episode, posSecs, completed)
+                    }
+                    val lib = store.loadLibrary(prof.id)
+                    val hist = store.loadHistory(prof.id)
+                    val hidden = store.loadCwHidden(prof.id)
+                    _ui.update {
+                        it.copy(
+                            isSyncing = false,
+                            cloudConnected = true,
+                            activeProfile = res.profile ?: it.activeProfile,
+                            library = lib,
+                            history = hist,
+                            cwHidden = hidden,
+                            lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
+                        )
+                    }
+                    val updatedProf = res.profile ?: _ui.value.activeProfile
+                    if (_ui.value.sessionPersisted && updatedProf != null) {
+                        store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
+                    }
+                } catch (e: Exception) {
+                    val msg = e.message.orEmpty()
+                    val isAuthRejected = e is SyncBackend.AuthFailedException ||
+                        msg.contains("Unauthorized", ignoreCase = true) ||
+                        msg.contains("User not found", ignoreCase = true) ||
+                        msg.contains("Invalid username or password", ignoreCase = true)
+                    if (isAuthRejected) {
+                        _ui.update { it.copy(isSyncing = false) }
+                        logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
+                        return@withContext
+                    }
+                    _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        val prof = _ui.value.activeProfile ?: return
+        val s = _ui.value.activeSession ?: return
+        if (s.anime.anilistId.isBlank()) return
+        val savedPos = store.loadResumeFor(prof.id, s.anime.anilistId, s.episode)?.posSecs
+        val posSecs = savedPos ?: (s.initialSeekMs.coerceAtLeast(0L) / 1000.0)
+        if (posSecs >= 5.0) {
+            syncPlaybackProgress(s.anime.anilistId, s.episode, posSecs, completed = false, force = true)
         }
     }
 
@@ -929,27 +1029,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.value.history.forEach { trackedIds.add(it.anilistId) }
             lib.statusLists.firstOrNull { it.id == "watching" }?.items?.forEach { trackedIds.add(it) }
             lib.collections.forEach { col -> col.items.forEach { trackedIds.add(it) } }
-            val animeTrackedIds = trackedIds.filter { !it.startsWith("mv_") && !it.startsWith("tv_") }
-            if (animeTrackedIds.isEmpty()) {
-                _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
-                return@launch
-            }
+            val animeTrackedIds = trackedIds
+                .filter { !it.startsWith("mv_") && !it.startsWith("tv_") }
+                .map { it.removePrefix("al:").trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
             _ui.update { it.copy(checkingLatest = true) }
             try {
-                val airing = ExternalApis.fetchLatestAiringTimes(animeTrackedIds)
                 val now = nowUnix()
-                val recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= ONE_WEEK_SECS }.keys.toList()
+                val airing = if (animeTrackedIds.isNotEmpty()) {
+                    ExternalApis.fetchLatestAiringTimes(animeTrackedIds)
+                } else emptyMap()
+                // 1) Tracked anime aired in the last 7 days
+                var recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= ONE_WEEK_SECS }.keys.toList()
+                // 2) Fallback: expand window to 30 days for tracked anime
+                if (recentIds.isEmpty() && airing.isNotEmpty()) {
+                    recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= 30L * 86_400L }.keys.toList()
+                }
+                // 3) Fallback: recently aired episodes on AniList if tracked list has nothing recent
+                val fallbackAiring: Map<String, Long> = if (recentIds.isEmpty()) {
+                    ExternalApis.fetchRecentAiringAnime(now, limit = 12)
+                } else emptyMap()
+                if (recentIds.isEmpty()) {
+                    recentIds = fallbackAiring.keys.toList()
+                }
+                val effectiveAiring = if (fallbackAiring.isNotEmpty()) fallbackAiring else airing
                 if (recentIds.isEmpty()) {
                     _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
                     return@launch
                 }
-                val metaMap = ExternalApis.fetchAnilistMetadataBatch(recentIds.filter { lib.catalog[it]?.coverUrl.isNullOrBlank() })
+                val metaMap = ExternalApis.fetchAnilistMetadataBatch(recentIds.filter {
+                    (lib.catalog[it]?.coverUrl ?: lib.catalog["al:$it"]?.coverUrl).isNullOrBlank()
+                })
                 val miruroBase = _ui.value.settings.miruroBase
                 val alerts = coroutineScope {
                     recentIds.chunked(4).flatMap { wave ->
                         wave.map { alId ->
                             async(Dispatchers.IO) {
-                                var anime = lib.catalog[alId] ?: metaMap[alId] ?: histMap[alId]?.let {
+                                var anime = lib.catalog[alId] ?: lib.catalog["al:$alId"] ?: metaMap[alId] ?: (histMap[alId] ?: histMap["al:$alId"])?.let {
                                     AnimeSearchResult("$alId::", alId, title = it.title)
                                 } ?: return@async null
                                 metaMap[alId]?.let { anime = anime.mergeWith(it) }
@@ -962,7 +1079,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     runCatching { MiruroClient.fetchEpisodes(miruroBase, anime.miruroId) }.getOrDefault(emptyList())
                                 } else emptyList()
                                 val latestEp = eps.lastOrNull() ?: return@async null
-                                val watchedEp = histMap[alId]?.epNo
+                                val watchedEp = (histMap[alId] ?: histMap["al:$alId"])?.epNo
                                 val watchedNum = watchedEp?.toDoubleOrNull() ?: 0.0
                                 val latestNum = latestEp.toDoubleOrNull() ?: 0.0
                                 val hasNew = watchedEp == null || latestNum > watchedNum
@@ -973,7 +1090,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     totalEpisodes = eps.size,
                                     watchedEp = watchedEp,
                                     hasNew = hasNew,
-                                    airedAtUnix = airing[alId] ?: now
+                                    airedAtUnix = effectiveAiring[alId] ?: now
                                 )
                             }
                         }.awaitAll().filterNotNull()
@@ -1060,11 +1177,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (filter == MediaFilter.Movie || filter == MediaFilter.Series) return@coroutineScope cList
 
         val out = mutableListOf<AnimeSearchResult>()
-        val seen = mutableSetOf<String>()
-        val maxLen = maxOf(aList.size, cList.size)
+        val seenIds = mutableSetOf<String>()
+        val seenTitleKeys = mutableSetOf<String>()
+        fun normKey(item: AnimeSearchResult): String {
+            val base = item.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+            val yr = item.seasonYear?.toString().orEmpty()
+            return "$base|$yr"
+        }
+        // Prioritize Anime provider entries over Series/Movie entries when deduplicating
+        val animeKeys = aList.map { normKey(it) }.toSet()
+        val animeBaseTitles = aList.map { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }.toSet()
+        val filteredCinema = cList.filter { item ->
+            if (item.mediaKind == MediaKind.Series) {
+                val k = normKey(item)
+                val base = item.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                k !in animeKeys && base !in animeBaseTitles
+            } else true
+        }
+        val maxLen = maxOf(aList.size, filteredCinema.size)
         for (i in 0 until maxLen) {
-            cList.getOrNull(i)?.let { if (seen.add(it.anilistId)) out.add(it) }
-            aList.getOrNull(i)?.let { if (seen.add(it.anilistId)) out.add(it) }
+            aList.getOrNull(i)?.let {
+                if (seenIds.add(it.anilistId) && seenTitleKeys.add(normKey(it))) out.add(it)
+            }
+            filteredCinema.getOrNull(i)?.let {
+                if (seenIds.add(it.anilistId) && seenTitleKeys.add(normKey(it))) out.add(it)
+            }
         }
         out
     }
@@ -1972,37 +2109,65 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(activeSession = null, miniPlayerActive = false, isPlayerFullscreen = false) }
     }
 
-    fun onSaveResumePosition(posSecs: Double, durSecs: Double, ended: Boolean) {
+    fun onSaveResumePosition(
+        posSecs: Double,
+        durSecs: Double,
+        ended: Boolean,
+        reason: PlaybackSyncReason = PlaybackSyncReason.LOCAL_ONLY
+    ) {
         val prof = _ui.value.activeProfile ?: return
         val s = _ui.value.activeSession ?: return
         if (s.anime.anilistId.isBlank()) return
         val safePosSecs = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
         val safeDurSecs = if (durSecs.isFinite() && durSecs > 0.0) durSecs else 0.0
+        val isCompleted = ended || (safeDurSecs > 0.0 && (safePosSecs / safeDurSecs) >= 0.90)
+        val atPlaybackEnd = ended && safeDurSecs > 0.0 && safePosSecs >= (safeDurSecs - 1.0)
         _ui.update { cur ->
             val curSess = cur.activeSession ?: return@update cur
             if (curSess.anime.anilistId == s.anime.anilistId && curSess.episode == s.episode) {
                 cur.copy(
                     activeSession = curSess.copy(
-                        initialSeekMs = if (ended) 0L else (safePosSecs * 1000.0).toLong()
+                        initialSeekMs = if (atPlaybackEnd) 0L else (safePosSecs * 1000.0).toLong()
                     ),
-                    miniPlayerActive = if (ended) false else cur.miniPlayerActive
+                    miniPlayerActive = if (atPlaybackEnd) false else cur.miniPlayerActive
                 )
             } else cur
         }
         viewModelScope.launch(Dispatchers.IO) {
-            if (ended) {
-                store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
-                // Auto-hide if it was the final episode
-                val isFinal = s.allEpisodes.lastOrNull() == s.episode
-                if (isFinal) {
-                    val entry = store.loadHistory(prof.id).firstOrNull { it.anilistId == s.anime.anilistId }
-                    if (entry != null) store.hideFromContinueWatching(prof.id, entry)
+            withContext(NonCancellable) {
+                if (isCompleted) {
+                    store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
+                    // Auto-hide if it was the final episode
+                    val isFinal = s.allEpisodes.lastOrNull() == s.episode
+                    if (isFinal) {
+                        val entry = store.loadHistory(prof.id).firstOrNull { it.anilistId == s.anime.anilistId }
+                        if (entry != null) store.hideFromContinueWatching(prof.id, entry)
+                    }
+                } else if (safeDurSecs > 0.0) {
+                    store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, safePosSecs, safeDurSecs)
                 }
-            } else if (safeDurSecs > 0.0) {
-                store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, safePosSecs, safeDurSecs)
+                _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                when (reason) {
+                    PlaybackSyncReason.LOCAL_ONLY -> Unit
+                    PlaybackSyncReason.PERIODIC -> syncPlaybackProgress(
+                        mediaId = s.anime.anilistId,
+                        episode = s.episode,
+                        posSecs = safePosSecs,
+                        completed = isCompleted,
+                        force = false
+                    )
+                    PlaybackSyncReason.PAUSE,
+                    PlaybackSyncReason.LEAVE_OR_BG,
+                    PlaybackSyncReason.SEEK_SETTLED,
+                    PlaybackSyncReason.COMPLETED -> syncPlaybackProgress(
+                        mediaId = s.anime.anilistId,
+                        episode = s.episode,
+                        posSecs = safePosSecs,
+                        completed = isCompleted,
+                        force = true
+                    )
+                }
             }
-            _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
-            scheduleDebouncedSync()
         }
     }
 

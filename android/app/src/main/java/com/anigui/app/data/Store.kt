@@ -390,8 +390,8 @@ class Store(private val context: Context) {
     fun saveResumePosition(profileId: String, anilistId: String, epNo: String, posSecs: Double, durationSecs: Double) {
         val key = resumeKey(anilistId, epNo)
         val file = File(resumeDir(profileId), key)
-        // Finished thresholds matching resume_playback.lua
-        val finished = (durationSecs > 0.0 && (posSecs / durationSecs) >= 0.92) ||
+        // Finished thresholds (>= 90% watched or <= 60s remaining on > 3m episodes)
+        val finished = (durationSecs > 0.0 && (posSecs / durationSecs) >= 0.90) ||
             (durationSecs > 180.0 && (durationSecs - posSecs) <= 60.0)
         if (finished) {
             if (file.exists()) file.delete()

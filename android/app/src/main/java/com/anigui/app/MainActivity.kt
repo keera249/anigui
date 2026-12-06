@@ -26,6 +26,7 @@ class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var pendingAvatarProfileId: String? = null
     private var promptedNotificationsThisSession = false
+    private var launchingExternalActivity = false
 
     private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val target = pendingAvatarProfileId ?: return@registerForActivityResult
@@ -60,7 +61,10 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 promptedNotificationsThisSession = true
-                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                launchingExternalActivity = true
+                runCatching {
+                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }.onFailure { launchingExternalActivity = false }
             }
         }
     }
@@ -114,16 +118,24 @@ class MainActivity : ComponentActivity() {
                     Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                     Uri.parse("package:$packageName")
                 )
+                launchingExternalActivity = true
                 runCatching { startActivity(intent) }.onFailure {
+                    launchingExternalActivity = true
                     runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                        .onFailure { launchingExternalActivity = false }
                 }
             } else if (!vm.store.hasStorageAccessFor()) {
-                folderPicker.launch(null)
+                launchingExternalActivity = true
+                runCatching { folderPicker.launch(null) }
+                    .onFailure { launchingExternalActivity = false }
             } else {
                 vm.onStoragePermissionCompleted()
             }
         } else {
-            legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            launchingExternalActivity = true
+            runCatching {
+                legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }.onFailure { launchingExternalActivity = false }
         }
     }
 
@@ -137,16 +149,22 @@ class MainActivity : ComponentActivity() {
                 vm = vm,
                 onPickAvatarPhoto = { profileId ->
                     pendingAvatarProfileId = profileId
-                    photoPicker.launch("image/*")
+                    launchingExternalActivity = true
+                    runCatching { photoPicker.launch("image/*") }
+                        .onFailure { launchingExternalActivity = false }
                 },
                 onPickSubtitleFile = {
-                    subtitlePicker.launch(arrayOf("*/*"))
+                    launchingExternalActivity = true
+                    runCatching { subtitlePicker.launch(arrayOf("*/*")) }
+                        .onFailure { launchingExternalActivity = false }
                 },
                 onPickDownloadFolder = {
                     if (!vm.store.hasStorageAccessFor()) {
                         requestStorageAccess()
                     } else {
-                        folderPicker.launch(null)
+                        launchingExternalActivity = true
+                        runCatching { folderPicker.launch(null) }
+                            .onFailure { launchingExternalActivity = false }
                     }
                 },
                 onRequestStorageAccess = {
@@ -167,8 +185,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        launchingExternalActivity = false
         vm.onStoragePermissionCompleted()
         vm.resumePendingApkInstall()
         vm.syncNow(silent = true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        vm.onAppBackgrounded()
+        if (!isChangingConfigurations && !launchingExternalActivity) {
+            vm.themeManager.applyPendingLauncherIconIfNeeded()
+        }
     }
 }

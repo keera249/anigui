@@ -66,7 +66,7 @@ fn render_discovery_card(
     let frame = if was_hovered {
         theme::surface_card()
             .fill(theme::BG_ELEVATED)
-            .stroke(Stroke::new(1.0, theme::ACCENT))
+            .stroke(Stroke::new(1.0, theme::accent()))
     } else {
         theme::surface_card()
     };
@@ -127,8 +127,8 @@ fn render_discovery_card(
                     theme::pill_badge(
                         ui,
                         st,
-                        theme::ACCENT_HOVER,
-                        theme::ACCENT_SUBTLE,
+                        theme::accent_hover(),
+                        theme::accent_subtle(),
                     );
                 }
             });
@@ -470,12 +470,12 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     RichText::new(media_kind_label(lang, k))
                         .size(13.0)
                         .strong()
-                        .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                        .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
                 )
-                .fill(if selected { theme::ACCENT } else { theme::BG_SURFACE })
+                .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
                 .stroke(Stroke::new(
                     1.0,
-                    if selected { theme::ACCENT_HOVER } else { theme::BORDER_SUBTLE },
+                    if selected { theme::accent_hover() } else { theme::BORDER_SUBTLE },
                 ))
                 .corner_radius(CornerRadius::same(16))
                 .min_size(Vec2::new(82.0, 30.0));
@@ -600,12 +600,12 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 RichText::new(media_filter_label(lang, *f))
                     .size(12.5)
                     .strong()
-                    .color(if selected { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                    .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
             )
-            .fill(if selected { theme::ACCENT } else { theme::BG_SURFACE })
+            .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
             .stroke(Stroke::new(
                 1.0,
-                if selected { theme::ACCENT_HOVER } else { theme::BORDER_SUBTLE },
+                if selected { theme::accent_hover() } else { theme::BORDER_SUBTLE },
             ))
             .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(72.0, 28.0));
@@ -714,8 +714,8 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         theme::pill_badge(
                                             ui,
                                             st,
-                                            theme::ACCENT_HOVER,
-                                            theme::ACCENT_SUBTLE,
+                                            theme::accent_hover(),
+                                            theme::accent_subtle(),
                                         );
                                     } else if col_count > 0 {
                                         ui.add_space(4.0);

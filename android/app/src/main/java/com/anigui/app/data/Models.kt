@@ -364,7 +364,7 @@ data class AnimeSearchResult(
     fun isCinema(): Boolean = inferredMediaKind().isCinema()
 
     /** Medium-resolution thumbnail URL optimized for fast list/grid/autocomplete rendering. */
-    fun thumbnailUrl(): String? = mediumCoverUrl?.ifBlank { null } ?: coverUrl?.ifBlank { null }
+    fun thumbnailUrl(): String? = coverUrl?.ifBlank { null } ?: mediumCoverUrl?.ifBlank { null }
 
     fun mergeWith(other: AnimeSearchResult): AnimeSearchResult = AnimeSearchResult(
         animeId = if (other.miruroId.isNotBlank() && miruroId.isBlank()) other.animeId else animeId.ifBlank { other.animeId },
@@ -930,6 +930,15 @@ data class SavedDownload(
             hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false)
         )
     }
+}
+
+enum class PlaybackSyncReason {
+    LOCAL_ONLY,
+    PERIODIC,
+    PAUSE,
+    LEAVE_OR_BG,
+    SEEK_SETTLED,
+    COMPLETED
 }
 
 data class PlaybackSession(

@@ -71,7 +71,7 @@ pub fn render_episode_transition_pill(
     let accent = if is_started {
         theme::BADGE_ARABIC
     } else {
-        theme::ACCENT_HOVER
+        theme::accent_hover()
     };
     let fill = Color32::from_rgba_unmultiplied(
         accent.r(),
@@ -214,7 +214,7 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                             } else {
                                 format!("Episode {}", session.episode)
                             };
-                            theme::pill_badge(ui, &ep_badge, Color32::WHITE, theme::ACCENT);
+                            theme::pill_badge(ui, &ep_badge, theme::on_accent(), theme::accent());
                             theme::pill_badge(
                                 ui,
                                 &session.mode.as_str().to_uppercase(),
@@ -857,10 +857,10 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(hdr).size(11.5).strong().color(theme::ACCENT));
+                            ui.label(RichText::new(hdr).size(11.5).strong().color(theme::accent()));
                         });
                     } else {
-                        ui.label(RichText::new(hdr).size(11.5).strong().color(theme::ACCENT));
+                        ui.label(RichText::new(hdr).size(11.5).strong().color(theme::accent()));
                         if !any_active && any_failed {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(theme::secondary_button(t(lang, "dl.dismiss_failed"))).clicked() {
@@ -943,8 +943,8 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                 ),
                                 DownloadStatus::Downloading => (
                                     t(lang, "dl.downloading"),
-                                    Color32::WHITE,
-                                    theme::ACCENT,
+                                    theme::on_accent(),
+                                    theme::accent(),
                                 ),
                                 DownloadStatus::Paused => (
                                     t(lang, "dl.paused"),
@@ -1030,7 +1030,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                             .fill(if matches!(item.status, DownloadStatus::Paused) {
                                 theme::BADGE_WARN
                             } else {
-                                theme::ACCENT
+                                theme::accent()
                             })
                             .desired_height(8.0);
                         ui.add(pb);
@@ -1215,7 +1215,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                     let size_str = format_file_size(item.file_size_bytes);
 
                     let card = if app.downloads_select_mode && is_selected {
-                        theme::surface_card().stroke(egui::Stroke::new(1.5, theme::ACCENT))
+                        theme::surface_card().stroke(egui::Stroke::new(1.5, theme::accent()))
                     } else {
                         theme::surface_card()
                     };
@@ -1497,14 +1497,188 @@ pub fn render_schedule(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
     });
 }
 
+pub fn render_appearance_theme_rows(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let active_theme = app.settings.theme;
+
+    for t_opt in theme::AppTheme::ALL {
+        let selected = t_opt == active_theme;
+        let row_id = ui.make_persistent_id(("appearance_theme_row", t_opt.id()));
+        let hover_id = ui.make_persistent_id(("appearance_theme_row_hover", t_opt.id()));
+        let was_hovered = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(hover_id))
+            .unwrap_or(false);
+
+        let row_bg = if selected {
+            t_opt.soft_tint()
+        } else if was_hovered {
+            theme::BG_HOVER
+        } else {
+            theme::BG_ELEVATED
+        };
+        let row_border = if selected {
+            egui::Stroke::new(1.5, t_opt.primary_accent())
+        } else if was_hovered {
+            egui::Stroke::new(1.0, theme::BORDER_STRONG)
+        } else {
+            egui::Stroke::new(1.0, theme::BORDER_SUBTLE)
+        };
+
+        let frame_resp = egui::Frame::NONE
+            .fill(row_bg)
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .stroke(row_border)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let draw_row = |ui: &mut egui::Ui| {
+                    let (swatch_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        swatch_rect.center(),
+                        14.0,
+                        t_opt.primary_accent(),
+                    );
+                    let border_alpha = if selected { 230u8 } else { 64u8 };
+                    ui.painter().circle_stroke(
+                        swatch_rect.center(),
+                        14.0,
+                        egui::Stroke::new(
+                            2.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
+                        ),
+                    );
+                    if selected {
+                        ui.painter().text(
+                            swatch_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icons::CHECK,
+                            egui::FontId::proportional(14.0),
+                            t_opt.on_accent(),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    theme::draw_ema_brand_logo(ui, t_opt, 24.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(t(lang, t_opt.i18n_key()))
+                            .size(13.5)
+                            .strong()
+                            .color(if selected {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
+                    );
+                };
+
+                let draw_active_pill = |ui: &mut egui::Ui| {
+                    if selected {
+                        egui::Frame::NONE
+                            .fill(t_opt.primary_accent())
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("●")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(t_opt.on_accent()),
+                                );
+                            });
+                    }
+                };
+
+                if rtl {
+                    egui::Sides::new().show(ui, draw_active_pill, |ui| {
+                        ui.horizontal(|ui| draw_row(ui));
+                    });
+                } else {
+                    egui::Sides::new().show(ui, |ui| {
+                        ui.horizontal(|ui| draw_row(ui));
+                    }, draw_active_pill);
+                }
+            })
+            .response;
+
+        let resp = ui.interact(frame_resp.rect, row_id, Sense::click());
+        ui.ctx().data_mut(|d| d.insert_temp(hover_id, resp.hovered()));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            app.select_theme_action(t_opt, ctx);
+        }
+        ui.add_space(6.0);
+    }
+}
+
+pub fn render_appearance_theme_card(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    theme::section_title_dir(ui, rtl, &t(lang, "theme.kicker"), &t(lang, "theme.title"));
+    ui.add_space(6.0);
+    theme::surface_card().show(ui, |ui| {
+        let draw_header = |ui: &mut egui::Ui| {
+            theme::draw_ema_brand_logo(ui, app.settings.theme, 34.0);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(icons::PALETTE)
+                            .size(17.0)
+                            .color(theme::accent()),
+                    );
+                    ui.label(
+                        RichText::new(t(lang, "theme.title"))
+                            .size(15.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+                ui.label(
+                    RichText::new(t(lang, "theme.desc"))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        };
+        if rtl {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_header(ui);
+            });
+        } else {
+            ui.horizontal(|ui| draw_header(ui));
+        }
+        ui.add_space(10.0);
+        render_appearance_theme_rows(app, ui, ctx);
+    });
+}
+
 pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     egui::ScrollArea::vertical().show(ui, |ui| {
         if !app.is_admin_logged_in() {
             crate::views::accounts::render_my_profile_card(app, ui, ctx);
+            ui.add_space(14.0);
+            render_appearance_theme_card(app, ui, ctx);
             return;
         }
+
+        render_appearance_theme_card(app, ui, ctx);
+        ui.add_space(16.0);
 
         theme::section_title_dir(ui, rtl, &t(lang, "settings.kicker"), &t(lang, "settings.title"));
         ui.add_space(8.0);

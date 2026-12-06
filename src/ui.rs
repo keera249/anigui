@@ -5,7 +5,8 @@ use crate::accounts::{
     encode_custom_avatar_from_path, fetch_remote_profiles, hash_pin, is_valid_pin, merge_bundles,
     migrate_legacy_keera_state_if_needed, pick_avatar_image_file, pick_download_directory,
     push_admin_accounts, push_user_avatar, push_user_pin, remote_login_with_credentials,
-    set_active_profile_id, sync_profile_bidirectional, test_sync_server, touch_profile_local_update,
+    set_active_profile_id, should_skip_playback_sync, sync_profile_bidirectional,
+    sync_profile_bidirectional_ex, test_sync_server, touch_profile_local_update,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
 use crate::cinema::{
@@ -18,7 +19,8 @@ use crate::downloads::{
 };
 use crate::history::{
     HiddenCwEntry, hide_all_cw_entries, hide_cw_entry, hist_file_path, is_entry_hidden_from_cw,
-    load_cw_hidden, load_history, next_episode_after, prev_episode_before,
+    load_cw_hidden, load_history, next_episode_after, parse_resume_filename_key,
+    parse_resume_pos, parse_resume_saved_at, parse_resume_trigger, prev_episode_before,
     resolve_episode_selection, resume_dir, should_auto_hide_finished_entry, state_home_dir,
     unix_now,
 };
@@ -373,10 +375,16 @@ pub struct AniGuiApp {
     pub sync_url_input: String,
     pub sync_in_flight: bool,
     pub sync_pending_again: bool,
+    pub sync_pending_force: bool,
     pub pending_offline_sync: bool,
     pub last_cloud_sync_at: Option<Instant>,
     pub pending_sync_debounce_at: Option<Instant>,
     pub last_sync_status: Option<String>,
+    pub last_synced_playback: Option<(String, String, f64, bool)>,
+    pub pending_playback_sync_mark: Option<(String, String, f64, bool)>,
+    pub last_resume_files_snapshot: HashMap<String, (f64, u64, String)>,
+    pub last_hist_file_mtime: Option<SystemTime>,
+    pub last_periodic_playback_sync_at: Option<Instant>,
     pub admin_new_user_name: String,
     pub admin_new_user_pin: String,
     pub admin_new_user_avatar: Option<String>,
@@ -392,6 +400,7 @@ pub struct AniGuiApp {
     pub update_installing: bool,
     pub update_progress: Option<Arc<UpdateProgress>>,
     pub update_error: Option<String>,
+    pub show_theme_modal: bool,
     pending_startup_query: Option<String>,
     egui_ctx_cache: egui::Context,
 }
@@ -403,9 +412,9 @@ impl AniGuiApp {
         startup: StartupOptions,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
-        theme::apply_cinematic_theme(&cc.egui_ctx);
-
         apply_saved_gui_settings(&mut settings);
+        theme::set_active_theme(settings.theme);
+        theme::apply_cinematic_theme(&cc.egui_ctx);
         set_active_profile_id(None);
 
         let accounts = AccountsStore::load();
@@ -534,10 +543,16 @@ impl AniGuiApp {
             sync_url_input,
             sync_in_flight: false,
             sync_pending_again: false,
+            sync_pending_force: false,
             pending_offline_sync: false,
             last_cloud_sync_at: None,
             pending_sync_debounce_at: None,
             last_sync_status: None,
+            last_synced_playback: None,
+            pending_playback_sync_mark: None,
+            last_resume_files_snapshot: HashMap::new(),
+            last_hist_file_mtime: None,
+            last_periodic_playback_sync_at: None,
             admin_new_user_name: String::new(),
             admin_new_user_pin: String::new(),
             admin_new_user_avatar: None,
@@ -553,6 +568,7 @@ impl AniGuiApp {
             update_installing: false,
             update_progress: None,
             update_error: None,
+            show_theme_modal: false,
             pending_startup_query: startup.initial_query,
             egui_ctx_cache: cc.egui_ctx.clone(),
         };
@@ -690,11 +706,33 @@ impl AniGuiApp {
     }
 
     pub fn sync_active_profile_now(&mut self, ctx: egui::Context) {
+        self.sync_active_profile_with_force(ctx, true, None);
+    }
+
+    pub fn sync_active_profile_with_force(
+        &mut self,
+        ctx: egui::Context,
+        force: bool,
+        playback_mark: Option<(String, String, f64, bool)>,
+    ) {
+        if let Some((ref media_id, ref ep, pos, completed)) = playback_mark {
+            if should_skip_playback_sync(
+                self.last_synced_playback.as_ref(),
+                media_id,
+                ep,
+                pos,
+                completed,
+            ) {
+                return;
+            }
+        }
         let Some(user) = self.logged_in_user.clone() else {
             return;
         };
         let Some(base_url) = self.sync_config.normalized_url() else {
-            self.set_status("No Sync Server URL configured.", true);
+            if playback_mark.is_none() {
+                self.set_status("No Sync Server URL configured.", true);
+            }
             return;
         };
         let Some(pin_hash) = self.logged_in_pin_hash.clone() else {
@@ -702,13 +740,19 @@ impl AniGuiApp {
         };
         if self.sync_in_flight {
             self.sync_pending_again = true;
+            self.sync_pending_force |= force;
+            if let Some(mark) = playback_mark {
+                self.pending_playback_sync_mark = Some(mark);
+            }
             return;
         }
         self.sync_in_flight = true;
         self.sync_pending_again = false;
+        self.sync_pending_force = false;
+        self.pending_playback_sync_mark = playback_mark;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 12)
+            let res = sync_profile_bidirectional_ex(&base_url, &user.id, &pin_hash, 12, force)
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::ProfileSynced {
                 profile_id: user.id,
@@ -736,7 +780,12 @@ impl AniGuiApp {
             self.set_status("Only Keera (Admin) can edit the sync server.", true);
             return;
         }
-        self.sync_config.server_url = self.sync_url_input.trim().trim_end_matches('/').to_string();
+        let candidate = self.sync_url_input.trim().trim_end_matches('/').to_string();
+        if !candidate.is_empty() && !candidate.to_ascii_lowercase().starts_with("https://") {
+            self.set_status("Sync server URL must start with https://", true);
+            return;
+        }
+        self.sync_config.server_url = candidate;
         self.sync_url_input = self.sync_config.server_url.clone();
         if let Err(e) = self.sync_config.save() {
             self.set_status(format!("Failed saving sync URL: {e}"), true);
@@ -829,7 +878,11 @@ impl AniGuiApp {
         self.last_cloud_sync_at = Some(Instant::now());
         self.pending_sync_debounce_at = None;
         self.sync_pending_again = false;
+        self.sync_pending_force = false;
         self.pending_offline_sync = false;
+        self.last_synced_playback = None;
+        self.pending_playback_sync_mark = None;
+        self.last_periodic_playback_sync_at = None;
         self.login_username_input.clear();
         self.login_password_input.clear();
         self.login_show_password = false;
@@ -853,6 +906,8 @@ impl AniGuiApp {
         self.history = load_history();
         self.cw_hidden = load_cw_hidden();
         self.last_history_sig = history_fs_signature();
+        self.last_resume_files_snapshot = snapshot_resume_files();
+        self.last_hist_file_mtime = hist_file_mtime();
         self.watching_alerts.clear();
         self.active_session = None;
         self.selected_anime = None;
@@ -896,6 +951,13 @@ impl AniGuiApp {
         self.logged_in_user = None;
         self.logged_in_pin_hash = None;
         self.active_session = None;
+        self.sync_pending_again = false;
+        self.sync_pending_force = false;
+        self.last_synced_playback = None;
+        self.pending_playback_sync_mark = None;
+        self.last_resume_files_snapshot.clear();
+        self.last_hist_file_mtime = None;
+        self.last_periodic_playback_sync_at = None;
         self.selected_anime = None;
         self.episodes.clear();
         self.watching_alerts.clear();
@@ -1389,6 +1451,8 @@ impl AniGuiApp {
         self.history = load_history();
         self.cw_hidden = load_cw_hidden();
         self.last_history_sig = history_fs_signature();
+        self.last_resume_files_snapshot = snapshot_resume_files();
+        self.last_hist_file_mtime = hist_file_mtime();
         for alert in &mut self.watching_alerts {
             alert.watched_ep = self
                 .history
@@ -1402,17 +1466,36 @@ impl AniGuiApp {
     fn poll_history_changes(&mut self, ctx: &egui::Context) {
         let focused_now = ctx.input(|i| i.focused);
         let gained_focus = focused_now && !self.was_window_focused;
+        let lost_focus = !focused_now && self.was_window_focused;
         self.was_window_focused = focused_now;
 
         if self.active_session.is_some() {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
 
+        if lost_focus
+            && self.active_session.is_some()
+            && self.logged_in_user.is_some()
+            && self.sync_config.normalized_url().is_some()
+        {
+            if let Some(ref session) = self.active_session {
+                let al = extract_anilist_id(&session.anime.anilist_id).to_string();
+                let fname = format!("al_{al}_ep_{}.conf", session.episode);
+                let mark = snapshot_resume_files()
+                    .get(&fname)
+                    .map(|(pos, _, _)| (al.clone(), session.episode.clone(), *pos, false));
+                if let Some(m) = mark {
+                    self.sync_active_profile_with_force(ctx.clone(), true, Some(m));
+                }
+            }
+        }
+
         if let Some(debounce_at) = self.pending_sync_debounce_at {
             if debounce_at.elapsed() >= Duration::from_secs(2) && self.logged_in_user.is_some() {
                 self.pending_sync_debounce_at = None;
                 if self.sync_config.normalized_url().is_some() {
-                    self.sync_active_profile_now(ctx.clone());
+                    let mark = self.pending_playback_sync_mark.take();
+                    self.sync_active_profile_with_force(ctx.clone(), true, mark);
                 }
             }
         }
@@ -1430,6 +1513,41 @@ impl AniGuiApp {
         });
         if sig != self.last_history_sig || gained_focus {
             let changed = sig != self.last_history_sig;
+            let mut immediate_force_mark: Option<(String, String, f64, bool)> = None;
+            let mut periodic_mark: Option<(String, String, f64, bool)> = None;
+            let mut hist_changed = false;
+
+            if changed {
+                let new_snap = snapshot_resume_files();
+                let new_hist_mtime = hist_file_mtime();
+                hist_changed = new_hist_mtime != self.last_hist_file_mtime;
+
+                for (fname, _) in &self.last_resume_files_snapshot {
+                    if !new_snap.contains_key(fname) {
+                        if let Some((media_id, ep)) = parse_resume_filename_key(fname) {
+                            immediate_force_mark = Some((media_id, ep, 0.0, true));
+                        }
+                    }
+                }
+                for (fname, (pos, saved_at, trigger)) in &new_snap {
+                    let prev = self.last_resume_files_snapshot.get(fname);
+                    let file_changed = prev
+                        .map(|(p_pos, p_ts, p_trig)| {
+                            (*pos - *p_pos).abs() >= 0.5 || saved_at != p_ts || trigger != p_trig
+                        })
+                        .unwrap_or(true);
+                    if file_changed {
+                        if let Some((media_id, ep)) = parse_resume_filename_key(fname) {
+                            if matches!(trigger.as_str(), "pause" | "seek" | "exit") {
+                                immediate_force_mark = Some((media_id, ep, *pos, false));
+                            } else {
+                                periodic_mark = Some((media_id, ep, *pos, false));
+                            }
+                        }
+                    }
+                }
+            }
+
             self.refresh_history();
             self.check_missing_history_episodes(ctx.clone());
             if changed {
@@ -1439,9 +1557,20 @@ impl AniGuiApp {
                 if self.logged_in_user.is_some() && self.sync_config.normalized_url().is_some() {
                     if gained_focus {
                         self.pending_sync_debounce_at = None;
-                        self.sync_active_profile_now(ctx.clone());
-                    } else {
+                        self.sync_active_profile_with_force(ctx.clone(), true, immediate_force_mark);
+                    } else if let Some(mark) = immediate_force_mark {
+                        self.pending_sync_debounce_at = None;
+                        self.sync_active_profile_with_force(ctx.clone(), true, Some(mark));
+                    } else if hist_changed {
                         self.pending_sync_debounce_at = Some(Instant::now());
+                    } else if let Some(pmark) = periodic_mark {
+                        if self
+                            .last_periodic_playback_sync_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(180))
+                        {
+                            self.last_periodic_playback_sync_at = Some(Instant::now());
+                            self.sync_active_profile_with_force(ctx.clone(), false, Some(pmark));
+                        }
                     }
                 }
             } else if gained_focus
@@ -1464,9 +1593,10 @@ impl AniGuiApp {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(20)))
                 || self
                     .last_cloud_sync_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(300)))
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(180)))
         {
-            self.sync_active_profile_now(ctx.clone());
+            let force_retry = self.pending_offline_sync;
+            self.sync_active_profile_with_force(ctx.clone(), force_retry, None);
         }
     }
 
@@ -3584,6 +3714,17 @@ impl AniGuiApp {
         });
     }
 
+    pub fn select_theme_action(&mut self, chosen: crate::theme::AppTheme, ctx: &egui::Context) {
+        self.settings.theme = chosen;
+        theme::set_active_theme(chosen);
+        theme::apply_cinematic_theme(ctx);
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(chosen.logo_png_bytes()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+        }
+        let _ = save_gui_settings_file(&self.settings);
+        ctx.request_repaint();
+    }
+
     pub fn save_settings_action(&mut self) {
         let trimmed = self.settings.download_dir.trim().to_string();
         if trimmed.is_empty() {
@@ -4485,13 +4626,24 @@ impl AniGuiApp {
                             if is_active {
                                 self.pending_offline_sync = false;
                             }
+                            if !outcome.throttled {
+                                if let Some(mark) = self.pending_playback_sync_mark.take() {
+                                    if is_active {
+                                        self.last_synced_playback = Some(mark);
+                                    }
+                                }
+                            } else {
+                                self.pending_playback_sync_mark = None;
+                            }
                             if is_active && outcome.pulled_changes {
                                 self.library = LibraryState::load();
                                 self.refresh_history();
                                 self.check_missing_history_episodes(ctx.clone());
                                 self.request_missing_posters(&ctx);
                             }
-                            self.last_sync_status = Some(if outcome.pulled_changes && outcome.pushed {
+                            self.last_sync_status = Some(if outcome.throttled {
+                                "Cloud sync deferred (throttled).".to_string()
+                            } else if outcome.pulled_changes && outcome.pushed {
                                 "Merged local & cloud progress.".to_string()
                             } else if outcome.pulled_changes {
                                 "Updated from cloud progress.".to_string()
@@ -4501,8 +4653,11 @@ impl AniGuiApp {
                                 "Cloud sync up to date.".to_string()
                             });
                             if is_active && self.sync_pending_again {
+                                let next_force = self.sync_pending_force;
+                                let next_mark = self.pending_playback_sync_mark.take();
                                 self.sync_pending_again = false;
-                                self.sync_active_profile_now(ctx.clone());
+                                self.sync_pending_force = false;
+                                self.sync_active_profile_with_force(ctx.clone(), next_force, next_mark);
                             }
                         }
                         Err(err) => {
@@ -4520,6 +4675,8 @@ impl AniGuiApp {
                                 self.pending_offline_sync = true;
                             }
                             self.sync_pending_again = false;
+                            self.sync_pending_force = false;
+                            self.pending_playback_sync_mark = None;
                             self.last_sync_status = Some(format!("Cloud sync queued (offline): {err}"));
                         }
                     }
@@ -4975,8 +5132,9 @@ impl AniGuiApp {
             .show(root_ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 let draw_brand_and_search = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    theme::draw_ema_brand_logo(ui, app.settings.theme, 26.0);
                     ui.label(
-                        RichText::new(format!("{} E-MA", icons::FILM_STRIP))
+                        RichText::new("E-MA")
                             .size(17.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
@@ -4988,7 +5146,7 @@ impl AniGuiApp {
                         .stroke(Stroke::new(
                             1.0,
                             if app.search_input_error {
-                                theme::ACCENT
+                                theme::accent()
                             } else {
                                 theme::BORDER_SUBTLE
                             },
@@ -5049,6 +5207,29 @@ impl AniGuiApp {
                 };
 
                 let draw_user_controls = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    let theme_btn = egui::Button::new(
+                        RichText::new(format!("{} {}", icons::PALETTE, "●"))
+                            .size(13.5)
+                            .color(app.settings.theme.primary_accent()),
+                    )
+                    .fill(theme::BG_ELEVATED)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if app.show_theme_modal {
+                            app.settings.theme.primary_accent()
+                        } else {
+                            theme::BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(theme_btn)
+                        .on_hover_text(app.tr("theme.title"))
+                        .clicked()
+                    {
+                        app.show_theme_modal = !app.show_theme_modal;
+                    }
+
                     let lang_btn_label = if rtl { "EN" } else { "عربي" };
                     if ui
                         .add(theme::secondary_button(ui_text(lang, lang_btn_label)))
@@ -5097,7 +5278,7 @@ impl AniGuiApp {
                                     ui,
                                     &badge_label,
                                     if active_user.is_admin {
-                                        theme::ACCENT_HOVER
+                                        theme::accent_hover()
                                     } else {
                                         theme::TEXT_PRIMARY
                                     },
@@ -5142,7 +5323,7 @@ impl AniGuiApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(if is_err {
-                            theme::ACCENT_SUBTLE
+                            theme::accent_subtle()
                         } else {
                             theme::BG_SURFACE
                         })
@@ -5150,7 +5331,7 @@ impl AniGuiApp {
                         .stroke(Stroke::new(
                             1.0,
                             if is_err {
-                                theme::ACCENT
+                                theme::accent()
                             } else {
                                 theme::BORDER_SUBTLE
                             },
@@ -5266,18 +5447,18 @@ impl AniGuiApp {
                         RichText::new(label)
                             .size(13.5)
                             .color(if selected {
-                                Color32::WHITE
+                                theme::on_accent()
                             } else {
                                 theme::TEXT_SECONDARY
                             }),
                     )
                     .fill(if selected {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
                         Color32::TRANSPARENT
                     })
                     .stroke(if selected {
-                        Stroke::new(1.0, theme::ACCENT_HOVER)
+                        Stroke::new(1.0, theme::accent_hover())
                     } else {
                         Stroke::NONE
                     })
@@ -5338,6 +5519,9 @@ impl AniGuiApp {
 
         // Download Quality Selection Modal (Single & Batch)
         self.render_download_quality_modal(&ctx);
+
+        // Theme Switcher Modal
+        self.render_theme_modal(&ctx);
     }
 }
 
@@ -5412,7 +5596,7 @@ impl AniGuiApp {
                             ui.label(
                                 RichText::new(ep_label)
                                     .size(11.5)
-                                    .color(theme::ACCENT_HOVER),
+                                    .color(theme::accent_hover()),
                             );
                         })
                         .response
@@ -5936,6 +6120,97 @@ impl AniGuiApp {
             self.download_prompt = Some(prompt);
         }
     }
+
+    fn render_theme_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_theme_modal {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_theme_modal = false;
+            return;
+        }
+
+        let screen_rect = ctx.input(|i| i.content_rect());
+        egui::Area::new(egui::Id::new("theme_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 185),
+                );
+                if resp.clicked() {
+                    self.show_theme_modal = false;
+                }
+            });
+
+        let lang = self.lang();
+        let rtl = self.is_rtl();
+        let modal_w = (screen_rect.width() - 32.0).clamp(280.0, 420.0);
+        egui::Window::new("Appearance & Themes")
+            .id(egui::Id::new("theme_modal_window"))
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .max_width(modal_w)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18))
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((modal_w - 36.0).max(240.0));
+                theme::header_row_dir(
+                    ui,
+                    rtl,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            theme::draw_ema_brand_logo(ui, self.settings.theme, 28.0);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(t(lang, "theme.title"))
+                                    .size(16.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if ui
+                            .add(theme::secondary_button(icons::X.to_string()))
+                            .clicked()
+                        {
+                            self.show_theme_modal = false;
+                        }
+                    },
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t(lang, "theme.desc"))
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(10.0);
+                views::utility::render_appearance_theme_rows(self, ui, ctx);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::primary_button(t(lang, "common.close")))
+                            .clicked()
+                        {
+                            self.show_theme_modal = false;
+                        }
+                    });
+                });
+            });
+    }
 }
 
 fn unified_search(
@@ -6150,6 +6425,7 @@ pub fn apply_saved_gui_settings(settings: &mut AppSettings) {
         settings.auto_sub_sync = saved.auto_sub_sync;
         settings.default_sub_delay_secs = saved.default_sub_delay_secs;
         settings.language = saved.language;
+        settings.theme = saved.theme;
         if std::env::var("ANI_CLI_QUALITY").is_err() {
             settings.quality = saved.quality;
         }
@@ -6215,6 +6491,39 @@ StartupWMClass=ani-gui\n",
     );
     std::fs::write(&target, content)?;
     Ok(target)
+}
+
+fn hist_file_mtime() -> Option<SystemTime> {
+    std::fs::metadata(hist_file_path())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+fn snapshot_resume_files() -> HashMap<String, (f64, u64, String)> {
+    let mut out = HashMap::new();
+    let rdir = resume_dir();
+    let Ok(entries) = std::fs::read_dir(&rdir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".conf") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let pos = parse_resume_pos(&text);
+            let saved_at = parse_resume_saved_at(&text);
+            let trigger = parse_resume_trigger(&text).unwrap_or_else(|| "periodic".to_string());
+            out.insert(fname.to_string(), (pos, saved_at, trigger));
+        }
+    }
+    out
 }
 
 fn history_fs_signature() -> (Option<SystemTime>, Option<SystemTime>) {
@@ -6874,10 +7183,16 @@ mod tests {
             sync_url_input: String::new(),
             sync_in_flight: false,
             sync_pending_again: false,
+            sync_pending_force: false,
             pending_offline_sync: false,
             last_cloud_sync_at: None,
             pending_sync_debounce_at: None,
             last_sync_status: None,
+            last_synced_playback: None,
+            pending_playback_sync_mark: None,
+            last_resume_files_snapshot: HashMap::new(),
+            last_hist_file_mtime: None,
+            last_periodic_playback_sync_at: None,
             admin_new_user_name: String::new(),
             admin_new_user_pin: String::new(),
             admin_new_user_avatar: None,
@@ -6893,6 +7208,7 @@ mod tests {
             update_installing: false,
             update_progress: None,
             update_error: None,
+            show_theme_modal: false,
             pending_startup_query: None,
             egui_ctx_cache: ctx.clone(),
         };

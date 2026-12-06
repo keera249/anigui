@@ -94,6 +94,19 @@ object CinemaClient {
                 if (g.isNotBlank()) genres.add(g)
             }
         }
+        if (kind == MediaKind.Series) {
+            val isAnimeGenre = genres.any { it.equals("Anime", ignoreCase = true) }
+            val isAnimation = genres.any { it.equals("Animation", ignoreCase = true) }
+            val country = m.optString("country", "").trim()
+            val origCountry = m.optJSONArray("origin_country")?.toString().orEmpty()
+            val origLang = m.optString("original_language", "").ifBlank { m.optString("language", "") }.trim()
+            val isJapanese = country.contains("Japan", ignoreCase = true) ||
+                country.equals("JP", ignoreCase = true) ||
+                origCountry.contains("\"JP\"", ignoreCase = true) ||
+                origLang.equals("ja", ignoreCase = true) ||
+                origLang.contains("Japanese", ignoreCase = true)
+            if (isAnimeGenre || (isAnimation && isJapanese)) return null
+        }
         val description = m.optString("description", "").takeIf { it != "null" }?.trim().orEmpty()
         val canonical = cinemaCanonicalId(imdbId, kind)
         val format = if (kind == MediaKind.Movie) "MOVIE" else "SERIES"

@@ -475,6 +475,8 @@ impl SyncConfig {
         let trimmed = self.server_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             None
+        } else if !trimmed.to_ascii_lowercase().starts_with("https://") {
+            None
         } else {
             Some(trimmed.to_string())
         }
@@ -1312,6 +1314,7 @@ pub enum PushStateOutcome {
     Pushed {
         rev: u64,
         updated_at: u64,
+        throttled: bool,
     },
     Conflict {
         remote_state: Option<ProfileSyncBundle>,
@@ -1322,6 +1325,23 @@ pub enum PushStateOutcome {
 pub struct SyncOutcome {
     pub pulled_changes: bool,
     pub pushed: bool,
+    pub throttled: bool,
+}
+
+pub fn should_skip_playback_sync(
+    last: Option<&(String, String, f64, bool)>,
+    media_id: &str,
+    episode: &str,
+    pos_secs: f64,
+    completed: bool,
+) -> bool {
+    let Some((prev_id, prev_ep, prev_pos, prev_completed)) = last else {
+        return false;
+    };
+    if prev_id != media_id || prev_ep != episode || *prev_completed != completed {
+        return false;
+    }
+    completed || (pos_secs - *prev_pos).abs() < 2.0
 }
 
 pub fn fetch_remote_state_with_timeout(
@@ -1351,12 +1371,14 @@ pub fn push_remote_state_v2(
     bundle: &ProfileSyncBundle,
     base_rev: Option<u64>,
     timeout_secs: u64,
+    force: bool,
 ) -> Result<PushStateOutcome> {
     let url = format!("{}/state/put", base_url.trim_end_matches('/'));
     let mut payload = serde_json::json!({
         "id": id,
         "pin_hash": pin_hash,
         "state": bundle,
+        "force": force,
     });
     if let Some(r) = base_rev {
         payload["base_rev"] = serde_json::json!(r);
@@ -1372,12 +1394,25 @@ pub fn push_remote_state_v2(
             let text = resp.into_string()?;
             let v: serde_json::Value = serde_json::from_str(&text)
                 .with_context(|| format!("Invalid JSON from {url}"))?;
-            let rev = v.get("rev").and_then(|r| r.as_u64()).unwrap_or(bundle.rev + 1);
+            let throttled = v
+                .get("throttled")
+                .and_then(|t| t.as_bool())
+                .unwrap_or(false);
+            let default_rev = if throttled {
+                base_rev.unwrap_or(bundle.rev)
+            } else {
+                bundle.rev + 1
+            };
+            let rev = v.get("rev").and_then(|r| r.as_u64()).unwrap_or(default_rev);
             let updated_at = v
                 .get("updated_at")
                 .and_then(|u| u.as_u64())
                 .unwrap_or(bundle.updated_at);
-            Ok(PushStateOutcome::Pushed { rev, updated_at })
+            Ok(PushStateOutcome::Pushed {
+                rev,
+                updated_at,
+                throttled,
+            })
         }
         Err(ureq::Error::Status(409, resp)) => {
             let body = resp.into_string().unwrap_or_default();
@@ -1398,6 +1433,16 @@ pub fn sync_profile_bidirectional(
     profile_id: &str,
     pin_hash: &str,
     timeout_secs: u64,
+) -> Result<SyncOutcome> {
+    sync_profile_bidirectional_ex(base_url, profile_id, pin_hash, timeout_secs, true)
+}
+
+pub fn sync_profile_bidirectional_ex(
+    base_url: &str,
+    profile_id: &str,
+    pin_hash: &str,
+    timeout_secs: u64,
+    force: bool,
 ) -> Result<SyncOutcome> {
     if profile_id == ADMIN_USER_ID {
         migrate_legacy_keera_state_if_needed();
@@ -1441,6 +1486,7 @@ pub fn sync_profile_bidirectional(
                     return Ok(SyncOutcome {
                         pulled_changes,
                         pushed: false,
+                        throttled: false,
                     });
                 }
 
@@ -1452,13 +1498,19 @@ pub fn sync_profile_bidirectional(
                     &merged,
                     Some(remote.rev),
                     timeout_secs,
+                    force,
                 )? {
-                    PushStateOutcome::Pushed { rev, updated_at } => {
+                    PushStateOutcome::Pushed {
+                        rev,
+                        updated_at,
+                        throttled,
+                    } => {
                         merged.updated_at = updated_at;
                         apply_merged_bundle(profile_id, &merged, rev)?;
                         return Ok(SyncOutcome {
                             pulled_changes,
-                            pushed: true,
+                            pushed: !throttled,
+                            throttled,
                         });
                     }
                     PushStateOutcome::Conflict { remote_state } => {
@@ -1480,6 +1532,7 @@ pub fn sync_profile_bidirectional(
                     return Ok(SyncOutcome {
                         pulled_changes: false,
                         pushed: false,
+                        throttled: false,
                     });
                 }
                 let mut payload = local.clone();
@@ -1492,13 +1545,19 @@ pub fn sync_profile_bidirectional(
                     &payload,
                     Some(0),
                     timeout_secs,
+                    force,
                 )? {
-                    PushStateOutcome::Pushed { rev, updated_at } => {
+                    PushStateOutcome::Pushed {
+                        rev,
+                        updated_at,
+                        throttled,
+                    } => {
                         payload.updated_at = updated_at;
                         apply_merged_bundle(profile_id, &payload, rev)?;
                         return Ok(SyncOutcome {
                             pulled_changes: false,
-                            pushed: true,
+                            pushed: !throttled,
+                            throttled,
                         });
                     }
                     PushStateOutcome::Conflict { remote_state } => {
@@ -2155,5 +2214,40 @@ mod tests {
         assert_eq!(store.find_by_username(&ali.id).unwrap().id, ali.id);
         assert!(store.find_by_username("unknown_user").is_none());
         assert!(store.find_by_username("   ").is_none());
+    }
+
+    #[test]
+    fn sync_config_rejects_cleartext_http_urls() {
+        let http_cfg = SyncConfig {
+            server_url: "http://example.com/".to_string(),
+        };
+        assert_eq!(http_cfg.normalized_url(), None);
+
+        let https_cfg = SyncConfig {
+            server_url: "https://ani-gui-sync.example.workers.dev/".to_string(),
+        };
+        assert_eq!(
+            https_cfg.normalized_url().as_deref(),
+            Some("https://ani-gui-sync.example.workers.dev")
+        );
+    }
+
+    #[test]
+    fn deduplicates_playback_sync_within_two_seconds() {
+        let prev = ("167152".to_string(), "9".to_string(), 120.0, false);
+        assert!(should_skip_playback_sync(Some(&prev), "167152", "9", 121.5, false));
+        assert!(!should_skip_playback_sync(Some(&prev), "167152", "9", 122.1, false));
+        assert!(!should_skip_playback_sync(Some(&prev), "167152", "10", 120.0, false));
+        assert!(!should_skip_playback_sync(Some(&prev), "999", "9", 120.0, false));
+        assert!(!should_skip_playback_sync(Some(&prev), "167152", "9", 120.5, true));
+        let completed_prev = ("167152".to_string(), "9".to_string(), 1300.0, true);
+        assert!(should_skip_playback_sync(
+            Some(&completed_prev),
+            "167152",
+            "9",
+            1310.0,
+            true
+        ));
+        assert!(!should_skip_playback_sync(None, "167152", "9", 120.0, false));
     }
 }

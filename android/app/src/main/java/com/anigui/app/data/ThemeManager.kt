@@ -95,54 +95,88 @@ class ThemeManager(context: Context) {
     private val _syncAppIcon = MutableStateFlow(prefs.getBoolean(KEY_SYNC_APP_ICON, true))
     val syncAppIcon: StateFlow<Boolean> = _syncAppIcon.asStateFlow()
 
+    @Volatile
+    private var pendingLauncherIconTheme: AppTheme? = null
+
     fun selectTheme(theme: AppTheme) {
-        prefs.edit().putString(KEY_THEME_ID, theme.id).commit()
+        prefs.edit().putString(KEY_THEME_ID, theme.id).apply()
         _activeTheme.value = theme
         if (_syncAppIcon.value) {
-            applyLauncherIcon(theme)
+            queueLauncherIconUpdate(theme)
         }
     }
 
     fun setSyncAppIcon(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_SYNC_APP_ICON, enabled).commit()
+        prefs.edit().putBoolean(KEY_SYNC_APP_ICON, enabled).apply()
         _syncAppIcon.value = enabled
-        applyLauncherIcon(if (enabled) _activeTheme.value else AppTheme.Crimson)
+        queueLauncherIconUpdate(if (enabled) _activeTheme.value else AppTheme.Crimson)
     }
 
+    /**
+     * Defers launcher `<activity-alias>` mutations until the app moves cleanly to the background,
+     * preventing MIUI/HyperOS and other OEM launchers from killing/minimizing the foreground Activity.
+     */
     fun applyLauncherIcon(targetTheme: AppTheme) {
+        queueLauncherIconUpdate(targetTheme)
+    }
+
+    fun applyPendingLauncherIconIfNeeded() {
+        val target = pendingLauncherIconTheme ?: return
+        pendingLauncherIconTheme = null
+        applyLauncherIconNow(target)
+    }
+
+    private fun queueLauncherIconUpdate(targetTheme: AppTheme) {
+        if (!isLauncherIconMatched(targetTheme)) {
+            pendingLauncherIconTheme = targetTheme
+        } else if (pendingLauncherIconTheme != null) {
+            pendingLauncherIconTheme = null
+        }
+    }
+
+    private fun isEnabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
+        val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
+        return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry == AppTheme.Crimson)
+    }
+
+    private fun isDisabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
+        val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
+        return state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry != AppTheme.Crimson)
+    }
+
+    private fun isLauncherIconMatched(targetTheme: AppTheme): Boolean =
         runCatching {
             val pm = appContext.packageManager
             val pkg = appContext.packageName
+            isEnabledInLauncher(pm, pkg, targetTheme) &&
+                AppTheme.entries.filter { it != targetTheme }.all { isDisabledInLauncher(pm, pkg, it) }
+        }.getOrDefault(true)
 
-            fun isEnabledInLauncher(entry: AppTheme): Boolean {
-                val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
-                return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
-                    (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry == AppTheme.Crimson)
-            }
-
-            fun isDisabledInLauncher(entry: AppTheme): Boolean {
-                val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
-                return state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
-                    (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry != AppTheme.Crimson)
-            }
-
-            val alreadyMatched = isEnabledInLauncher(targetTheme) &&
-                AppTheme.entries.filter { it != targetTheme }.all { isDisabledInLauncher(it) }
-            if (alreadyMatched) return@runCatching
+    fun applyLauncherIconNow(targetTheme: AppTheme) {
+        runCatching {
+            if (isLauncherIconMatched(targetTheme)) return@runCatching
+            val pm = appContext.packageManager
+            val pkg = appContext.packageName
 
             // Enable chosen alias FIRST so the launcher never sees zero active MAIN/LAUNCHER aliases.
-            pm.setComponentEnabledSetting(
-                ComponentName(pkg, targetTheme.aliasClassName),
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                PackageManager.DONT_KILL_APP
-            )
-            for (entry in AppTheme.entries) {
-                if (entry == targetTheme) continue
+            if (!isEnabledInLauncher(pm, pkg, targetTheme)) {
                 pm.setComponentEnabledSetting(
-                    ComponentName(pkg, entry.aliasClassName),
-                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    ComponentName(pkg, targetTheme.aliasClassName),
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                     PackageManager.DONT_KILL_APP
                 )
+            }
+            for (entry in AppTheme.entries) {
+                if (entry == targetTheme) continue
+                if (!isDisabledInLauncher(pm, pkg, entry)) {
+                    pm.setComponentEnabledSetting(
+                        ComponentName(pkg, entry.aliasClassName),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
             }
         }
     }

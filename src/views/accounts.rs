@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 fn avatar_color(id: &str, is_admin: bool) -> Color32 {
     if is_admin || id == ADMIN_USER_ID {
-        return theme::ACCENT;
+        return theme::accent();
     }
     const PALETTE: [Color32; 8] = [
         Color32::from_rgb(37, 99, 235),  // Blue
@@ -128,7 +128,7 @@ pub fn draw_avatar_from_value(
                 Color32::WHITE,
             );
             let ring_color = if is_admin {
-                theme::ACCENT
+                theme::accent()
             } else {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 70)
             };
@@ -184,7 +184,7 @@ fn draw_preset_avatar_picker(
                         );
                     }
                     let ring = if selected {
-                        Stroke::new(2.5, theme::ACCENT)
+                        Stroke::new(2.5, theme::accent())
                     } else if resp.hovered() {
                         Stroke::new(2.0, Color32::WHITE)
                     } else {
@@ -267,12 +267,8 @@ pub fn render_login_loading_screen(
                             alpha,
                         )
                     } else {
-                        Color32::from_rgba_unmultiplied(
-                            theme::ACCENT.r(),
-                            theme::ACCENT.g(),
-                            theme::ACCENT.b(),
-                            alpha,
-                        )
+                        let ac = theme::accent();
+                        Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), alpha)
                     };
                     ui.painter()
                         .circle_stroke(center, ripple_r, Stroke::new(2.0, ripple_color));
@@ -308,7 +304,7 @@ pub fn render_login_loading_screen(
                         pts.push(center + Vec2::new(a.cos(), a.sin()) * ring_r);
                     }
                     ui.painter()
-                        .add(egui::Shape::line(pts, Stroke::new(3.5, theme::ACCENT_HOVER)));
+                        .add(egui::Shape::line(pts, Stroke::new(3.5, theme::accent_hover())));
                 }
 
                 ui.add_space(18.0);
@@ -371,7 +367,7 @@ pub fn render_login_loading_screen(
                         Vec2::new(seg_w, bar_h),
                     );
                     ui.painter()
-                        .rect_filled(seg_rect, CornerRadius::same(3), theme::ACCENT);
+                        .rect_filled(seg_rect, CornerRadius::same(3), theme::accent());
                 }
             });
         });
@@ -384,6 +380,7 @@ pub fn render_login_screen(
 ) {
     let lang = app.lang();
     let rtl = app.is_rtl();
+    let active_theme = app.settings.theme;
     let sync_url = app.sync_config.normalized_url();
     // Top bar on login screen
     egui::Panel::top("login_top_header")
@@ -398,12 +395,16 @@ pub fn render_login_screen(
                 ui,
                 rtl,
                 |ui| {
-                    ui.label(
-                        RichText::new(format!("{} E-MA", icons::FILM_STRIP))
-                            .size(18.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
+                    ui.horizontal(|ui| {
+                        theme::draw_ema_brand_logo(ui, active_theme, 24.0);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("E-MA")
+                                .size(18.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
                     ui.add_space(8.0);
                     if sync_url.is_some() {
                         theme::pill_badge(
@@ -478,18 +479,18 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             ui.vertical_centered(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(icon_rect.center(), 32.0, theme::ACCENT_SUBTLE);
+                    .circle_filled(icon_rect.center(), 32.0, theme::accent_subtle());
                 ui.painter().circle_stroke(
                     icon_rect.center(),
                     32.0,
-                    Stroke::new(1.5, theme::ACCENT),
+                    Stroke::new(1.5, theme::accent()),
                 );
                 ui.painter().text(
                     icon_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     icons::LOCK_KEY,
                     egui::FontId::proportional(28.0),
-                    theme::ACCENT_HOVER,
+                    theme::accent_hover(),
                 );
 
                 ui.add_space(12.0);
@@ -664,8 +665,8 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
                         theme::pill_badge(
                             ui,
                             &icon_label(lang, icons::CROWN, t_raw(lang, "accounts.admin")),
-                            theme::ACCENT_HOVER,
-                            theme::ACCENT_SUBTLE,
+                            theme::accent_hover(),
+                            theme::accent_subtle(),
                         );
                     }
                 });
@@ -1070,8 +1071,8 @@ pub fn render_admin_users_view(
                                     theme::pill_badge(
                                         ui,
                                         &format!("{} Admin", icons::CROWN),
-                                        theme::ACCENT_HOVER,
-                                        theme::ACCENT_SUBTLE,
+                                        theme::accent_hover(),
+                                        theme::accent_subtle(),
                                     );
                                 }
                                 if is_active {

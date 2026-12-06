@@ -5,10 +5,15 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.anigui.app.data.DownloadManager
 import com.anigui.app.data.HttpClient
+import com.anigui.app.data.Store
 import okhttp3.Cache
 
 class AniGuiApp : Application(), ImageLoaderFactory {
+    val store: Store by lazy { Store(this) }
+    val downloadManager: DownloadManager by lazy { DownloadManager(this, store) }
+
     override fun newImageLoader(): ImageLoader {
         val imageHttpClient = HttpClient.client.newBuilder()
             .cache(Cache(cacheDir.resolve("poster_http_cache"), 120L * 1024L * 1024L))

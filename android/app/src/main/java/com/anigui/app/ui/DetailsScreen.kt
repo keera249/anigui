@@ -621,7 +621,9 @@ fun DetailsScreen(
                             val isSaved = savedDownloads.any { it.anilistId == anime.anilistId && it.episode == ep }
                             val isDownloading = activeJobs.any {
                                 it.anilistId == anime.anilistId && it.episode == ep &&
-                                    (it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued)
+                                    (it.status == DownloadStatus.Downloading ||
+                                        it.status == DownloadStatus.Queued ||
+                                        it.status == DownloadStatus.Muxing)
                             }
                             val isResumed = historyEntry?.epNo == ep && historyEntry.resume != null
                             val isSelected = ep in selectedEps

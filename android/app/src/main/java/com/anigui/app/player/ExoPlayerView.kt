@@ -600,6 +600,7 @@ fun NowPlayingScreen(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
+                        subtitleView?.visibility = android.view.View.GONE
                         keepScreenOn = true
                         resizeMode = currentResizeMode
                         layoutParams = FrameLayout.LayoutParams(

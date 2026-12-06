@@ -130,6 +130,7 @@ data class UiState(
     val downloadsPath: String = "",
     val hasStorageAccess: Boolean = true,
     val storagePermissionPromptNonce: Int = 0,
+    val notificationPermissionPromptNonce: Int = 0,
 
     // Theme & Dynamic App Icon
     val activeTheme: AppTheme = AppTheme.Crimson,
@@ -144,9 +145,10 @@ data class UiState(
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
-    val store = Store(app)
+    private val aniApp = app as com.anigui.app.AniGuiApp
+    val store = aniApp.store
     val themeManager = ThemeManager(app)
-    val downloadManager = DownloadManager(store)
+    val downloadManager = aniApp.downloadManager
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -1562,7 +1564,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else ResolvedSubtitle.None
 
         viewModelScope.launch(Dispatchers.IO) {
-            val cues = SubtitleEngine.loadCuesForResolved(resolvedSub)
+            val (effectiveSub, cues) = if (resolvedSub != ResolvedSubtitle.None) {
+                resolvedSub to SubtitleEngine.loadCuesForResolved(resolvedSub)
+            } else {
+                val embeddedCues = MediaMuxerHelper.extractEmbeddedSubtitles(File(saved.videoPath))
+                if (embeddedCues.isNotEmpty()) {
+                    ResolvedSubtitle.LocalExternalArabic(saved.videoPath, "Embedded AR") to embeddedCues
+                } else {
+                    ResolvedSubtitle.None to emptyList()
+                }
+            }
             val skipSegs = MiruroClient.parseSkipSegments(saved.skipTimes)
             if (prof != null && anime.anilistId.isNotBlank()) {
                 store.updateHistory(prof.id, anime.anilistId, saved.episode, anime.title)
@@ -1576,7 +1587,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 mode = _ui.value.settings.mode,
                 candidates = listOf(cand),
                 selectedIndex = 0,
-                resolvedSubtitle = resolvedSub,
+                resolvedSubtitle = effectiveSub,
                 subtitleCues = cues,
                 skipSegments = skipSegs,
                 isOffline = true,
@@ -1722,7 +1733,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Background full Arabic subtitle fetch/auto-sync/GTX translation & hot-attach!
                 if (needsBg) {
                     subtitleBgJob = launch {
-                        val fullSub = SubtitleEngine.resolveFull(store, resolved.title, epNo, settings.mode, chosen, candidates, settings, mediaKind, imdbId)
+                        val fullSub = SubtitleEngine.resolveFull(
+                            store,
+                            resolved.title,
+                            epNo,
+                            settings.mode,
+                            chosen,
+                            candidates,
+                            settings,
+                            mediaKind,
+                            imdbId,
+                            SubtitleEngine.buildTitleAliases(resolved)
+                        )
                         val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
                         _ui.update { cur ->
                             val s = cur.activeSession ?: return@update cur
@@ -1754,7 +1776,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 s.candidates,
                 _ui.value.settings,
                 s.anime.inferredMediaKind(),
-                CinemaClient.extractImdbId(s.anime)
+                CinemaClient.extractImdbId(s.anime),
+                SubtitleEngine.buildTitleAliases(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             if (fullSub != ResolvedSubtitle.None) {
@@ -1791,7 +1814,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     s.candidates,
                     s.selectedIndex,
                     s.anime.inferredMediaKind(),
-                    CinemaClient.extractImdbId(s.anime)
+                    CinemaClient.extractImdbId(s.anime),
+                    SubtitleEngine.buildTitleAliases(s.anime)
                 )
             }.getOrDefault(emptyList())
             _ui.update { cur ->
@@ -1867,7 +1891,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 s.candidates,
                 _ui.value.settings,
                 mediaKind,
-                CinemaClient.extractImdbId(s.anime)
+                CinemaClient.extractImdbId(s.anime),
+                SubtitleEngine.buildTitleAliases(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             if (fullSub != ResolvedSubtitle.None) {
@@ -2077,7 +2102,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val settings = _ui.value.settings
-        _ui.update { it.copy(downloadModal = null) }
+        _ui.update {
+            it.copy(
+                downloadModal = null,
+                notificationPermissionPromptNonce = it.notificationPermissionPromptNonce + 1
+            )
+        }
         if (m.episodes.size == 1) {
             val cand = m.candidates.getOrNull(m.selectedCandidateIndex)
             val est = m.estimatedSizes[m.selectedCandidateIndex] ?: 0L

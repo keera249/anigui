@@ -670,6 +670,7 @@ pub struct DownloadArtifact {
     pub season_name: String,
     pub skip_times: String,
     pub duration_secs: Option<f64>,
+    pub has_embedded_subtitle: bool,
 }
 
 pub fn build_local_playback_candidate_and_sub(
@@ -884,10 +885,30 @@ impl DownloadControl {
         }
     }
 
+    pub fn request_pause_async(self: &Arc<Self>) {
+        self.pause_requested.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.progress.lock() {
+            g.speed_bytes_per_sec = 0.0;
+        }
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            me.kill_active_child();
+        });
+    }
+
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.kill_active_child();
         cleanup_staging_dir(&self.part_dir);
+    }
+
+    pub fn request_cancel_async(self: &Arc<Self>) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            me.kill_active_child();
+            cleanup_staging_dir(&me.part_dir);
+        });
     }
 
     fn set_child(&self, child: Option<Child>) {
@@ -1065,20 +1086,55 @@ fn finalize_staged_download(
     if meta.len() == 0 {
         bail!("Downloaded video file is empty (0 bytes)");
     }
-    let out_mp4 = target_dir.join(format!("{safe_stem}.mp4"));
-    move_file_verified(staged_video, &out_mp4)?;
 
-    let mut final_sub = None;
-    if let Some(sub_src) = staged_sub.filter(|p| p.is_file()) {
-        let ext = sub_src.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
-        let dest_sub = target_dir.join(format!("{safe_stem}.{ext}"));
-        if move_file_verified(sub_src, &dest_sub).is_ok() {
-            final_sub = Some(dest_sub);
+    let mut out_path = target_dir.join(format!("{safe_stem}.mp4"));
+    let mut resolved_sub_path: Option<PathBuf> = None;
+    let mut has_embedded_subtitle = false;
+
+    if let Some(sub_src) = staged_sub.filter(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)) {
+        let merged_mkv = part_dir.join(format!("{safe_stem}.merged.mkv"));
+        if which_binary("ffmpeg").is_some()
+            && crate::downloads::mux_streams_to_single_file(staged_video, None, Some(sub_src), &merged_mkv).is_ok()
+            && std::fs::metadata(&merged_mkv).is_ok_and(|m| m.len() > 0)
+        {
+            out_path = target_dir.join(format!("{safe_stem}.mkv"));
+            move_file_verified(&merged_mkv, &out_path)?;
+            let _ = std::fs::remove_file(staged_video);
+            let _ = std::fs::remove_file(sub_src);
+            // Clean up any stale unmerged video or companion subtitle files for this episode
+            let stale_mp4 = target_dir.join(format!("{safe_stem}.mp4"));
+            if stale_mp4.is_file() {
+                let _ = std::fs::remove_file(stale_mp4);
+            }
+            for ext in ["ass", "srt", "vtt"] {
+                let stale_sub = target_dir.join(format!("{safe_stem}.{ext}"));
+                if stale_sub.is_file() {
+                    let _ = std::fs::remove_file(stale_sub);
+                }
+            }
+            has_embedded_subtitle = true;
+        } else {
+            let _ = std::fs::remove_file(&merged_mkv);
+            move_file_verified(staged_video, &out_path)?;
+            let ext = sub_src.extension().and_then(|e| e.to_str()).unwrap_or("vtt");
+            let dest_sub = target_dir.join(format!("{safe_stem}.{ext}"));
+            if move_file_verified(sub_src, &dest_sub).is_ok() {
+                resolved_sub_path = Some(dest_sub);
+            } else {
+                resolved_sub_path = find_companion_subtitle(&out_path);
+            }
         }
+    } else {
+        move_file_verified(staged_video, &out_path)?;
+        let stale_mkv = target_dir.join(format!("{safe_stem}.mkv"));
+        if stale_mkv.is_file() {
+            let _ = std::fs::remove_file(stale_mkv);
+        }
+        resolved_sub_path = find_companion_subtitle(&out_path);
     }
-    let resolved_sub_path = final_sub.or_else(|| find_companion_subtitle(&out_mp4));
+
     write_episode_sidecar(
-        &out_mp4,
+        &out_path,
         &EpisodeSidecarMeta {
             anime_id: anime.anime_id.clone(),
             anilist_id: anime.anilist_id.clone(),
@@ -1088,16 +1144,18 @@ fn finalize_staged_download(
             episode: ep_no.to_string(),
             skip_times: skip_times.clone(),
             duration_secs,
+            has_embedded_subtitle,
         },
     );
     cleanup_staging_dir(part_dir);
 
     Ok(DownloadArtifact {
-        video_path: out_mp4,
+        video_path: out_path,
         subtitle_path: resolved_sub_path,
         season_name,
         skip_times,
         duration_secs,
+        has_embedded_subtitle,
     })
 }
 
@@ -3277,6 +3335,7 @@ mod tests {
             skip_times: "op:85.0-175.0,ed:1300.0-1390.0".to_string(),
             duration_secs: Some(1420.0),
             mal_id: "1".to_string(),
+            has_embedded_subtitle: false,
         };
         let (cand, resolved_sub) = build_local_playback_candidate_and_sub(&saved);
         assert_eq!(cand.skip_times, "op:85.0-175.0,ed:1300.0-1390.0");

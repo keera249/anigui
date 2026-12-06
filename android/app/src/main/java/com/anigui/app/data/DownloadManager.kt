@@ -1,5 +1,6 @@
 package com.anigui.app.data
 
+import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +33,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class DownloadManager(private val store: Store) {
+class DownloadManager(private val appContext: Context, private val store: Store) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val concurrency = Semaphore(3)
     private val nextJobId = AtomicLong(1L)
@@ -62,6 +63,7 @@ class DownloadManager(private val store: Store) {
     }
 
     private val controls = ConcurrentHashMap<Long, JobControl>()
+    private val jobAnimeMeta = ConcurrentHashMap<Long, AnimeSearchResult>()
 
     init {
         refreshSavedDownloads()
@@ -256,7 +258,7 @@ class DownloadManager(private val store: Store) {
         val existingActive = _activeJobs.value.firstOrNull {
             (it.anilistId.ifBlank { sanitizePathComponent(it.title) }) == keyAl &&
                 it.episode == episode &&
-                (it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading)
+                (it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Muxing)
         }
         if (existingActive != null) return null
 
@@ -266,6 +268,7 @@ class DownloadManager(private val store: Store) {
                 it.status == DownloadStatus.Paused
         }
         if (existingPaused != null) {
+            jobAnimeMeta[existingPaused.id] = anime
             resume(existingPaused.id, anime, settings)
             return existingPaused.id
         }
@@ -281,6 +284,7 @@ class DownloadManager(private val store: Store) {
 
         val id = nextJobId.getAndIncrement()
         val ctrl = controls.getOrPut(id) { JobControl() }
+        jobAnimeMeta[id] = anime
         if (estimatedTotalBytes > 0L) {
             ctrl.authoritativeTotal.set(true)
         }
@@ -299,6 +303,7 @@ class DownloadManager(private val store: Store) {
             candidate = explicitCandidate
         )
         _activeJobs.update { it + job }
+        DownloadForegroundService.ensureRunning(appContext)
         startJobWorker(id, anime, qualityPref, settings, explicitCandidate)
         return id
     }
@@ -396,7 +401,8 @@ class DownloadManager(private val store: Store) {
                                         candPool,
                                         settings,
                                         mediaKind = resolvedAnime.inferredMediaKind(),
-                                        imdbId = CinemaClient.extractImdbId(resolvedAnime)
+                                        imdbId = CinemaClient.extractImdbId(resolvedAnime),
+                                        titleAliases = SubtitleEngine.buildTitleAliases(resolvedAnime)
                                     )
                                     stageCompanionSubtitle(resolvedSub, stage, stem, candidate)
                                 }.getOrNull()
@@ -491,35 +497,69 @@ class DownloadManager(private val store: Store) {
                         val (videoStageFile, audioStageFile, stagedSub) = resultTriple
                             ?: throw (lastErr ?: IOException("No valid stream found"))
 
-                        // Finalize files into organized Anime/Season folder
-                        val finalVideoExt = when {
-                            videoStageFile.name.endsWith(".mp4") || videoStageFile.name.endsWith(".mp4.part") -> "mp4"
-                            videoStageFile.name.contains(".ts") -> "ts"
-                            else -> "mp4"
-                        }
-                        val finalVideo = File(targetDir, "$stem.$finalVideoExt")
-                        if (finalVideo.exists()) finalVideo.delete()
-                        moveFile(videoStageFile, finalVideo)
+                        // Merge video, separate audio (if any), and Arabic subtitles into a single clean MP4 container
+                        updateJob(jobId) { it.copy(status = DownloadStatus.Muxing, speedBytesPerSec = 0.0) }
+                        val mergedStageMp4 = File(stage, "$stem.merged.mp4")
+                        val hasSubtitleInput = stagedSub != null && stagedSub.exists() && stagedSub.length() > 0L
+                        val muxedOk = MediaMuxerHelper.muxToSingleMp4(
+                            videoFile = videoStageFile,
+                            audioFile = audioStageFile,
+                            subtitleFile = stagedSub,
+                            outputFile = mergedStageMp4
+                        )
 
+                        val finalVideo: File
                         var finalAudio: File? = null
-                        if (audioStageFile != null && audioStageFile.exists()) {
-                            val aExt = when {
-                                audioStageFile.name.endsWith(".m4a") || audioStageFile.name.endsWith(".mp4") || audioStageFile.name.endsWith(".mp4.part") -> "m4a"
-                                audioStageFile.name.contains(".ts") -> "ts"
-                                else -> "m4a"
-                            }
-                            val destA = File(targetDir, "$stem.audio.$aExt")
-                            if (destA.exists()) destA.delete()
-                            moveFile(audioStageFile, destA)
-                            finalAudio = destA
-                        }
-
                         var finalSub: File? = null
-                        if (stagedSub != null && stagedSub.exists()) {
-                            val destS = File(targetDir, "$stem.${stagedSub.extension}")
-                            if (destS.exists()) destS.delete()
-                            moveFile(stagedSub, destS)
-                            finalSub = destS
+                        var hasEmbeddedSub = false
+
+                        if (muxedOk && mergedStageMp4.exists() && mergedStageMp4.length() > 0L) {
+                            finalVideo = File(targetDir, "$stem.mp4")
+                            if (finalVideo.exists()) finalVideo.delete()
+                            moveFile(mergedStageMp4, finalVideo)
+                            // Remove any stale unmerged video, audio, or external subtitle files for this episode
+                            listOf("ts", "mkv", "webm", "m4v").forEach { oldExt ->
+                                File(targetDir, "$stem.$oldExt").takeIf { it.exists() }?.delete()
+                            }
+                            listOf("ts", "m4a", "mp4").forEach { oldAExt ->
+                                File(targetDir, "$stem.audio.$oldAExt").takeIf { it.exists() }?.delete()
+                            }
+                            listOf("ass", "srt", "vtt").forEach { oldSExt ->
+                                File(targetDir, "$stem.$oldSExt").takeIf { it.exists() }?.delete()
+                            }
+                            runCatching { videoStageFile.delete() }
+                            runCatching { audioStageFile?.delete() }
+                            runCatching { stagedSub?.delete() }
+                            hasEmbeddedSub = hasSubtitleInput && MediaMuxerHelper.extractEmbeddedSubtitles(finalVideo).isNotEmpty()
+                        } else {
+                            // Fallback if stream uses an unsupported container/codec for MediaMuxer
+                            val finalVideoExt = when {
+                                videoStageFile.name.endsWith(".mp4") || videoStageFile.name.endsWith(".mp4.part") -> "mp4"
+                                videoStageFile.name.contains(".ts") -> "ts"
+                                else -> "mp4"
+                            }
+                            finalVideo = File(targetDir, "$stem.$finalVideoExt")
+                            if (finalVideo.exists()) finalVideo.delete()
+                            moveFile(videoStageFile, finalVideo)
+
+                            if (audioStageFile != null && audioStageFile.exists()) {
+                                val aExt = when {
+                                    audioStageFile.name.endsWith(".m4a") || audioStageFile.name.endsWith(".mp4") || audioStageFile.name.endsWith(".mp4.part") -> "m4a"
+                                    audioStageFile.name.contains(".ts") -> "ts"
+                                    else -> "m4a"
+                                }
+                                val destA = File(targetDir, "$stem.audio.$aExt")
+                                if (destA.exists()) destA.delete()
+                                moveFile(audioStageFile, destA)
+                                finalAudio = destA
+                            }
+
+                            if (stagedSub != null && stagedSub.exists()) {
+                                val destS = File(targetDir, "$stem.${stagedSub.extension}")
+                                if (destS.exists()) destS.delete()
+                                moveFile(stagedSub, destS)
+                                finalSub = destS
+                            }
                         }
 
                         // Merge skip times (Miruro + AniSkip v2 fallback)
@@ -533,7 +573,8 @@ class DownloadManager(private val store: Store) {
                             seasonName = seasonFolder,
                             episode = epNo,
                             skipTimes = mergedSkip,
-                            durationSecs = 0.0
+                            durationSecs = 0.0,
+                            hasEmbeddedSubtitle = hasEmbeddedSub
                         )
                         store.writeAtomic(sidecarFile, sidecar.toJson().toString(2))
 
@@ -553,7 +594,8 @@ class DownloadManager(private val store: Store) {
                             sidecarPath = sidecarFile.absolutePath,
                             fileSizeBytes = finalVideo.length() + (finalAudio?.length() ?: 0L),
                             skipTimes = mergedSkip,
-                            coverUrl = resolvedAnime.coverUrl
+                            coverUrl = resolvedAnime.coverUrl,
+                            hasEmbeddedSubtitle = hasEmbeddedSub
                         )
 
                         _savedDownloads.update { cur ->
@@ -563,6 +605,7 @@ class DownloadManager(private val store: Store) {
                         }
                         _activeJobs.update { list -> list.filterNot { it.id == jobId } }
                         controls.remove(jobId)
+                        jobAnimeMeta.remove(jobId)
                     }
                 }
             } catch (e: CancellationException) {
@@ -581,6 +624,7 @@ class DownloadManager(private val store: Store) {
             cleanupStaging(jobId)
             _activeJobs.update { list -> list.filterNot { it.id == jobId } }
             controls.remove(jobId)
+            jobAnimeMeta.remove(jobId)
         } else if (ctrl.pauseRequested.get()) {
             updateJob(jobId) { it.copy(status = DownloadStatus.Paused, speedBytesPerSec = 0.0) }
         } else {
@@ -597,8 +641,48 @@ class DownloadManager(private val store: Store) {
 
     fun resume(jobId: Long, anime: AnimeSearchResult, settings: AppSettings) {
         val job = getJob(jobId) ?: return
+        jobAnimeMeta[jobId] = anime
         updateJob(jobId) { it.copy(status = DownloadStatus.Queued, error = null) }
+        DownloadForegroundService.ensureRunning(appContext)
         startJobWorker(jobId, anime, job.quality, settings, job.candidate)
+    }
+
+    fun resume(jobId: Long) {
+        val job = getJob(jobId) ?: return
+        val anime = jobAnimeMeta[jobId] ?: AnimeSearchResult(
+            animeId = job.animeId.ifBlank { job.anilistId },
+            anilistId = job.anilistId,
+            malId = job.malId,
+            title = job.title,
+            format = job.format
+        )
+        resume(jobId, anime, store.loadSettings())
+    }
+
+    fun pauseAll() {
+        _activeJobs.value
+            .filter { it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued }
+            .forEach { pause(it.id) }
+    }
+
+    fun resumeAll() {
+        val settings = store.loadSettings()
+        _activeJobs.value
+            .filter { it.status == DownloadStatus.Paused }
+            .forEach { job ->
+                val anime = jobAnimeMeta[job.id] ?: AnimeSearchResult(
+                    animeId = job.animeId.ifBlank { job.anilistId },
+                    anilistId = job.anilistId,
+                    malId = job.malId,
+                    title = job.title,
+                    format = job.format
+                )
+                resume(job.id, anime, settings)
+            }
+    }
+
+    fun cancelAll() {
+        _activeJobs.value.map { it.id }.forEach { cancel(it) }
     }
 
     fun retry(jobId: Long, anime: AnimeSearchResult, settings: AppSettings) {
@@ -607,6 +691,7 @@ class DownloadManager(private val store: Store) {
 
     fun cancel(jobId: Long) {
         val ctrl = controls.remove(jobId)
+        jobAnimeMeta.remove(jobId)
         ctrl?.cancelRequested?.set(true)
         val running = ctrl?.coroutineJob
         running?.cancel()
@@ -619,7 +704,7 @@ class DownloadManager(private val store: Store) {
 
     fun dismissFailed() {
         val failedIds = _activeJobs.value.filter { it.status == DownloadStatus.Failed }.map { it.id }
-        failedIds.forEach { cleanupStaging(it); controls.remove(it) }
+        failedIds.forEach { cleanupStaging(it); controls.remove(it); jobAnimeMeta.remove(it) }
         _activeJobs.update { list -> list.filterNot { it.status == DownloadStatus.Failed } }
     }
 
@@ -1197,7 +1282,8 @@ class DownloadManager(private val store: Store) {
                         fileSizeBytes = f.length() + (audioFile?.length() ?: 0L),
                         skipTimes = meta?.skipTimes.orEmpty(),
                         durationSecs = meta?.durationSecs ?: 0.0,
-                        coverUrl = catEntry?.coverUrl
+                        coverUrl = catEntry?.coverUrl,
+                        hasEmbeddedSubtitle = meta?.hasEmbeddedSubtitle ?: false
                     )
                 }
             }

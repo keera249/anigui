@@ -2,6 +2,7 @@ package com.anigui.app
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
+import com.anigui.app.data.DownloadForegroundService
+import com.anigui.app.data.NavTab
 import com.anigui.app.state.AppViewModel
 import com.anigui.app.ui.AniGuiRoot
 import java.io.File
@@ -21,6 +25,7 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var pendingAvatarProfileId: String? = null
+    private var promptedNotificationsThisSession = false
 
     private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val target = pendingAvatarProfileId ?: return@registerForActivityResult
@@ -42,6 +47,28 @@ class MainActivity : ComponentActivity() {
 
     private val legacyStoragePermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.onStoragePermissionCompleted()
+    }
+
+    private val notificationPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (promptedNotificationsThisSession) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                promptedNotificationsThisSession = true
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        if (intent?.getStringExtra(DownloadForegroundService.EXTRA_OPEN_TAB) == "downloads") {
+            vm.navigate(NavTab.Downloads)
+        }
     }
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -104,6 +131,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         vm.refreshStorageState()
+        handleDeepLinkIntent(intent)
         setContent {
             AniGuiRoot(
                 vm = vm,
@@ -123,9 +151,18 @@ class MainActivity : ComponentActivity() {
                 },
                 onRequestStorageAccess = {
                     requestStorageAccess()
+                },
+                onRequestNotificationPermission = {
+                    requestNotificationPermissionIfNeeded()
                 }
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
     }
 
     override fun onResume() {

@@ -808,6 +808,7 @@ data class TimedCue(
 enum class DownloadStatus {
     Queued,
     Downloading,
+    Muxing,
     Paused,
     Completed,
     Failed
@@ -842,7 +843,8 @@ data class EpisodeSidecarMeta(
     val seasonName: String,
     val episode: String,
     val skipTimes: String = "",
-    val durationSecs: Double = 0.0
+    val durationSecs: Double = 0.0,
+    val hasEmbeddedSubtitle: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("anime_id", animeId)
@@ -853,6 +855,7 @@ data class EpisodeSidecarMeta(
         put("episode", episode)
         put("skip_times", skipTimes)
         put("duration_secs", durationSecs)
+        put("has_embedded_subtitle", hasEmbeddedSubtitle)
     }
 
     companion object {
@@ -864,7 +867,8 @@ data class EpisodeSidecarMeta(
             seasonName = o.optString("season_name", "Season 1"),
             episode = o.optString("episode", "1"),
             skipTimes = o.optString("skip_times", ""),
-            durationSecs = o.optDouble("duration_secs", 0.0)
+            durationSecs = o.optDouble("duration_secs", 0.0),
+            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false)
         )
     }
 }
@@ -884,7 +888,8 @@ data class SavedDownload(
     val fileSizeBytes: Long = 0L,
     val skipTimes: String = "",
     val durationSecs: Double = 0.0,
-    val coverUrl: String? = null
+    val coverUrl: String? = null,
+    val hasEmbeddedSubtitle: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -902,6 +907,7 @@ data class SavedDownload(
         put("skip_times", skipTimes)
         put("duration_secs", durationSecs)
         put("cover_url", coverUrl ?: JSONObject.NULL)
+        put("has_embedded_subtitle", hasEmbeddedSubtitle)
     }
 
     companion object {
@@ -920,7 +926,8 @@ data class SavedDownload(
             fileSizeBytes = o.optLong("file_size_bytes", 0L),
             skipTimes = o.optString("skip_times", ""),
             durationSecs = o.optDouble("duration_secs", 0.0),
-            coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null }
+            coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
+            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false)
         )
     }
 }

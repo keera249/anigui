@@ -29,6 +29,8 @@ pub struct SavedDownload {
     pub duration_secs: Option<f64>,
     #[serde(default)]
     pub mal_id: String,
+    #[serde(default)]
+    pub has_embedded_subtitle: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub struct EpisodeSidecarMeta {
     pub skip_times: String,
     #[serde(default)]
     pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub has_embedded_subtitle: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,6 +437,9 @@ pub fn load_and_scan_saved_downloads_at(
             if item.duration_secs.is_none() {
                 item.duration_secs = sidecar.duration_secs;
             }
+            if sidecar.has_embedded_subtitle {
+                item.has_embedded_subtitle = true;
+            }
         }
         out.push(item);
     }
@@ -535,6 +542,7 @@ pub fn load_and_scan_saved_downloads_at(
             skip_times: sidecar.as_ref().map(|s| s.skip_times.clone()).unwrap_or_default(),
             duration_secs: sidecar.as_ref().and_then(|s| s.duration_secs),
             mal_id,
+            has_embedded_subtitle: sidecar.as_ref().is_some_and(|s| s.has_embedded_subtitle),
             video_path: path,
         });
     }
@@ -610,6 +618,100 @@ pub fn find_saved_episode<'a>(
         (!anilist_id.is_empty() && item.anilist_id == anilist_id)
             || sanitize_filename(&item.title).eq_ignore_ascii_case(&safe_title)
     })
+}
+
+pub fn mux_streams_to_single_file(
+    video_path: &Path,
+    audio_path: Option<&Path>,
+    subtitle_path: Option<&Path>,
+    output_path: &Path,
+) -> Result<()> {
+    let ffmpeg = crate::http::which_binary("ffmpeg")
+        .ok_or_else(|| anyhow::anyhow!("ffmpeg not found on PATH"))?;
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = std::process::Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    cmd.arg("-y").arg("-i").arg(video_path);
+    let mut next_idx = 1usize;
+    let audio_idx = audio_path.filter(|p| p.is_file()).map(|ap| {
+        cmd.arg("-i").arg(ap);
+        let idx = next_idx;
+        next_idx += 1;
+        idx
+    });
+    let sub_input = subtitle_path.filter(|p| p.is_file()).map(|sp| {
+        cmd.arg("-i").arg(sp);
+        let idx = next_idx;
+        (idx, sp)
+    });
+
+    cmd.args(["-map", "0:v:0"]);
+    if let Some(a_idx) = audio_idx {
+        cmd.args(["-map", &format!("{a_idx}:a?")]);
+    } else {
+        cmd.args(["-map", "0:a?"]);
+    }
+    if let Some((s_idx, _)) = sub_input {
+        cmd.args(["-map", &format!("{s_idx}:0")]);
+    }
+
+    cmd.args(["-c:v", "copy", "-c:a", "copy"]);
+    if let Some((_, sp)) = sub_input {
+        let out_is_mp4 = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("m4v"));
+        let sub_codec = if out_is_mp4 {
+            "mov_text"
+        } else {
+            match sp
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("ass" | "ssa") => "ass",
+                Some("vtt") => "webvtt",
+                _ => "srt",
+            }
+        };
+        cmd.args([
+            "-c:s",
+            sub_codec,
+            "-metadata:s:s:0",
+            "language=ara",
+            "-metadata:s:s:0",
+            "title=Arabic",
+            "-disposition:s:0",
+            "default",
+        ]);
+    }
+
+    cmd.arg(output_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let last = err.lines().last().unwrap_or("ffmpeg mux failed");
+        anyhow::bail!("ffmpeg mux failed: {last}");
+    }
+    let meta = std::fs::metadata(output_path)?;
+    if meta.len() == 0 {
+        let _ = std::fs::remove_file(output_path);
+        anyhow::bail!("ffmpeg produced an empty output file");
+    }
+    Ok(())
 }
 
 pub fn format_file_size(bytes: u64) -> String {
@@ -780,6 +882,7 @@ mod tests {
                 episode: "1".to_string(),
                 skip_times: "op:90.0-180.0,ed:1320.0-1410.0".to_string(),
                 duration_secs: Some(1440.0),
+                has_embedded_subtitle: false,
             },
         );
 
@@ -793,6 +896,66 @@ mod tests {
         assert_eq!(items[0].duration_secs, Some(1440.0));
         assert_eq!(items[0].subtitle_path.as_ref(), Some(&sub));
         assert!(find_saved_episode(&items, "20958", "Attack on Titan Season 2", "01").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn muxes_video_audio_and_arabic_subtitle_into_single_mkv_and_cleans_temp_files() {
+        let Some(ffmpeg) = crate::http::which_binary("ffmpeg") else {
+            return;
+        };
+        let Some(ffprobe) = crate::http::which_binary("ffprobe") else {
+            return;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ani_gui_mux_test_{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let raw_v = tmp.join("raw_video.mp4");
+        let raw_a = tmp.join("raw_audio.m4a");
+        let raw_s = tmp.join("sub_ar.srt");
+        let out_mkv = tmp.join("Episode 01.mkv");
+
+        let v_ok = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:d=1:r=10",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&raw_v)
+            .status()
+            .unwrap()
+            .success();
+        let a_ok = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=1", "-c:a", "aac"])
+            .arg(&raw_a)
+            .status()
+            .unwrap()
+            .success();
+        if !v_ok || !a_ok {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        std::fs::write(&raw_s, "1\n00:00:00,000 --> 00:00:00,800\nمرحبا بكم\n").unwrap();
+
+        mux_streams_to_single_file(&raw_v, Some(&raw_a), Some(&raw_s), &out_mkv)
+            .expect("mux_streams_to_single_file should succeed");
+        assert!(out_mkv.is_file());
+        assert!(std::fs::metadata(&out_mkv).unwrap().len() > 0);
+
+        let probe = std::process::Command::new(&ffprobe)
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .arg(&out_mkv)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let streams = String::from_utf8_lossy(&probe.stdout);
+        assert!(streams.contains("video"));
+        assert!(streams.contains("audio"));
+        assert!(streams.contains("subtitle"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

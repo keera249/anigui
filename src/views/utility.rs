@@ -1294,7 +1294,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                             Color32::WHITE,
                                             Color32::from_rgb(28, 84, 52),
                                         );
-                                        if item.subtitle_path.is_some() {
+                                        if item.subtitle_path.is_some() || item.has_embedded_subtitle {
                                             theme::pill_badge(
                                                 ui,
                                                 &t(lang, "dl.ar_sub"),

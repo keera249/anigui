@@ -109,7 +109,8 @@ fun AniGuiRoot(
     onPickAvatarPhoto: (String) -> Unit,
     onPickSubtitleFile: () -> Unit,
     onPickDownloadFolder: () -> Unit,
-    onRequestStorageAccess: () -> Unit
+    onRequestStorageAccess: () -> Unit,
+    onRequestNotificationPermission: () -> Unit = {}
 ) {
     val ui by vm.ui.collectAsState()
     val activeJobs by vm.downloadManager.activeJobs.collectAsState()
@@ -160,6 +161,11 @@ fun AniGuiRoot(
                     onRequestStorageAccess()
                 }
             }
+            LaunchedEffect(ui.notificationPermissionPromptNonce) {
+                if (ui.notificationPermissionPromptNonce > 0) {
+                    onRequestNotificationPermission()
+                }
+            }
             val showSearchHeader = ui.currentTab == NavTab.Home || ui.currentTab == NavTab.Search
             LaunchedEffect(ui.currentTab) {
                 if (!showSearchHeader) {
@@ -184,7 +190,11 @@ fun AniGuiRoot(
             val inFullscreenPlayer = ui.currentTab == NavTab.NowPlaying && ui.activeSession != null && ui.isPlayerFullscreen
             var moreMenuOpen by remember { mutableStateOf(false) }
             var showThemeDialog by remember { mutableStateOf(false) }
-            val activeDlCount = activeJobs.count { it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued }
+            val activeDlCount = activeJobs.count {
+                it.status == DownloadStatus.Downloading ||
+                    it.status == DownloadStatus.Queued ||
+                    it.status == DownloadStatus.Muxing
+            }
             val isAdmin = ui.activeProfile?.isAdmin == true
 
             if (showThemeDialog) {

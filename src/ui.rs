@@ -3040,11 +3040,22 @@ impl AniGuiApp {
         let tx = self.tx.clone();
         let sem = Arc::clone(download_slot_semaphore());
         thread::spawn(move || {
+            struct DownloadSlotGuard(Arc<(Mutex<usize>, Condvar)>);
+            impl Drop for DownloadSlotGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    if let Ok(mut active) = lock.lock() {
+                        *active = active.saturating_sub(1);
+                    }
+                    cvar.notify_one();
+                }
+            }
+
             let _worker_guard = item.control.acquire_worker_guard();
             if item.control.is_stale_generation(gen_id) {
                 return;
             }
-            {
+            let _slot_guard = {
                 let (lock, cvar) = &*sem;
                 let mut active = lock.lock().unwrap();
                 while *active >= 3 && !item.control.should_stop_for_generation(gen_id) {
@@ -3073,7 +3084,8 @@ impl AniGuiApp {
                     return;
                 }
                 *active += 1;
-            }
+                DownloadSlotGuard(Arc::clone(&sem))
+            };
 
             let _ = tx.send(WorkerEvent::DownloadStarted { id: item.id, gen_id });
             ctx.request_repaint();
@@ -3178,12 +3190,7 @@ impl AniGuiApp {
                 try_candidate_list(&list, &ordered_indices, failed_url.is_some())
             })();
 
-            {
-                let (lock, cvar) = &*sem;
-                let mut active = lock.lock().unwrap();
-                *active = active.saturating_sub(1);
-                cvar.notify_one();
-            }
+            drop(_slot_guard);
             if !item.control.is_stale_generation(gen_id) {
                 let _ = tx.send(WorkerEvent::DownloadFinished {
                     id: item.id,
@@ -3197,7 +3204,7 @@ impl AniGuiApp {
 
     pub fn pause_download(&mut self, id: u64) {
         if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
-            item.control.request_pause();
+            item.control.request_pause_async();
             item.status = DownloadStatus::Paused;
             download_slot_semaphore().1.notify_all();
         }
@@ -3216,7 +3223,7 @@ impl AniGuiApp {
     pub fn cancel_download(&mut self, id: u64) {
         if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
             let item = self.downloads.remove(pos);
-            item.control.request_cancel();
+            item.control.request_cancel_async();
             download_slot_semaphore().1.notify_all();
             self.refresh_saved_downloads();
         }
@@ -4020,6 +4027,7 @@ impl AniGuiApp {
                                     skip_times: artifact.skip_times,
                                     duration_secs: artifact.duration_secs,
                                     mal_id: extract_mal_id(&item.anime.anime_id).to_string(),
+                                    has_embedded_subtitle: artifact.has_embedded_subtitle,
                                 });
                                 banner = Some((
                                     if item.anime.is_movie_display() {
@@ -6505,6 +6513,7 @@ mod tests {
                 skip_times: String::new(),
                 duration_secs: None,
                 mal_id: String::new(),
+                has_embedded_subtitle: false,
             },
             SavedDownload {
                 anime_id: "101".to_string(),
@@ -6519,6 +6528,7 @@ mod tests {
                 skip_times: String::new(),
                 duration_secs: None,
                 mal_id: String::new(),
+                has_embedded_subtitle: false,
             },
         ];
         saved.retain(|s| {
@@ -6704,6 +6714,7 @@ mod tests {
             skip_times: "op:85.0-175.0,ed:1300.0-1390.0".to_string(),
             duration_secs: Some(1420.0),
             mal_id: "52299".to_string(),
+            has_embedded_subtitle: false,
         };
 
         let mut app = AniGuiApp {
@@ -7127,6 +7138,7 @@ mod tests {
                 skip_times: String::new(),
                 duration_secs: None,
                 mal_id: String::new(),
+                has_embedded_subtitle: false,
             }
         };
 

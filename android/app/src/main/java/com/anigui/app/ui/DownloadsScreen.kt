@@ -144,7 +144,12 @@ fun DownloadsScreen(
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
     var confirmBulkDelete by remember { mutableStateOf(false) }
     val activeKeys = activeJobs
-        .filter { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Paused }
+        .filter {
+            it.status == DownloadStatus.Queued ||
+                it.status == DownloadStatus.Downloading ||
+                it.status == DownloadStatus.Muxing ||
+                it.status == DownloadStatus.Paused
+        }
         .map { "${it.anilistId}:${it.episode}" }
         .toSet()
     val visibleSaved = savedDownloads.filterNot { "${it.anilistId}:${it.episode}" in activeKeys }
@@ -331,6 +336,7 @@ private fun ActiveDownloadCard(
     val (statusLabel, statusColor) = when (job.status) {
         DownloadStatus.Queued -> s.queued to AniColors.TextSecondary
         DownloadStatus.Downloading -> s.downloading to AniColors.Accent
+        DownloadStatus.Muxing -> s.merging to AniColors.BadgeBlue
         DownloadStatus.Paused -> s.paused to AniColors.BadgeWarn
         DownloadStatus.Failed -> s.failed to AniColors.DestructiveFill
         DownloadStatus.Completed -> s.offlineReady to AniColors.BadgeArabic
@@ -339,7 +345,15 @@ private fun ActiveDownloadCard(
         modifier = Modifier
             .fillMaxWidth()
             .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-            .border(1.dp, if (job.status == DownloadStatus.Downloading) AniColors.Accent else AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .border(
+                1.dp,
+                when (job.status) {
+                    DownloadStatus.Downloading -> AniColors.Accent
+                    DownloadStatus.Muxing -> AniColors.BadgeBlue
+                    else -> AniColors.BorderSubtle
+                },
+                RoundedCornerShape(10.dp)
+            )
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -381,7 +395,16 @@ private fun ActiveDownloadCard(
             }
         }
 
-        if (job.totalBytes > 0L) {
+        if (job.status == DownloadStatus.Muxing) {
+            LinearProgressIndicator(
+                color = AniColors.BadgeBlue,
+                trackColor = AniColors.TrackBg,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+            )
+        } else if (job.totalBytes > 0L) {
             LinearProgressIndicator(
                 progress = { job.progressFraction },
                 color = if (job.status == DownloadStatus.Paused) AniColors.BadgeWarn else AniColors.Accent,
@@ -473,7 +496,7 @@ private fun SavedDownloadCard(
             Text(savedEpMeta, color = AniColors.TextSecondary, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusPill(s.offlineReady, AniColors.BadgeArabic)
-                if (!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) {
+                if ((!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) || item.hasEmbeddedSubtitle) {
                     StatusPill("AR Sub", AniColors.BadgeBlue)
                 }
             }

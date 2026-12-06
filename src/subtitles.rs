@@ -393,6 +393,26 @@ fn cached_synced_external(
 /// Resolves subtitles for an episode following the exact priority chain of edited `ani-cli`,
 /// and automatically time-syncs external Arabic subtitles against the stream's own reference
 /// subtitle track when timing differs.
+pub fn collect_title_aliases(anime: &AnimeSearchResult) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in [
+        Some(anime.title.as_str()),
+        anime.english_title.as_deref(),
+        anime.romaji_title.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (clean, _) = parse_title_season(raw);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 pub fn resolve_episode_subtitle_with_candidates(
     anime_title: &str,
     ep_no: &str,
@@ -403,6 +423,7 @@ pub fn resolve_episode_subtitle_with_candidates(
 ) -> ResolvedSubtitle {
     resolve_subtitle_inner(
         anime_title,
+        &[],
         ep_no,
         MediaKind::Anime,
         None,
@@ -422,8 +443,10 @@ pub fn resolve_media_subtitle_with_candidates(
     settings: &AppSettings,
 ) -> ResolvedSubtitle {
     let imdb = crate::cinema::extract_imdb_id_from_result(anime);
+    let aliases = collect_title_aliases(anime);
     resolve_subtitle_inner(
         &anime.title,
+        &aliases,
         ep_no,
         anime.inferred_media_kind(),
         imdb.as_deref(),
@@ -507,6 +530,7 @@ fn apply_and_cache_sync_with_assessment(
 #[allow(clippy::too_many_arguments)]
 fn fetch_verified_external_sub_ar(
     anime_title: &str,
+    title_aliases: &[String],
     ep_no: &str,
     media_kind: MediaKind,
     imdb_id: Option<&str>,
@@ -568,6 +592,7 @@ fn fetch_verified_external_sub_ar(
     if !keys.subdl_api_key.is_empty() {
         let entries = query_subdl_ranked(
             &clean_title,
+            title_aliases,
             season,
             ep_int,
             is_movie,
@@ -593,6 +618,7 @@ fn fetch_verified_external_sub_ar(
         ];
         if let Ok(entries) = query_subsource_ranked(
             &clean_title,
+            title_aliases,
             season,
             ep_int,
             is_movie,
@@ -603,11 +629,20 @@ fn fetch_verified_external_sub_ar(
                 if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
                     if let Some((ext, text)) = extract_sub_payload_for_season(&raw, season, ep_int) {
                         if consider(ext, text, "SubSource") {
+                            strong_found = true;
                             break;
                         }
                     }
                 }
             }
+        }
+    }
+
+    if !strong_found && !keys.opensubtitles_api_key.is_empty() {
+        if let Ok(Some((ext, text))) =
+            fetch_opensubtitles(&clean_title, title_aliases, season, ep_int, is_movie, imdb_id, keys)
+        {
+            let _ = consider(ext, text, "OpenSubtitles");
         }
     }
 
@@ -632,6 +667,7 @@ fn fetch_verified_external_sub_ar(
 #[allow(clippy::too_many_arguments)]
 fn resolve_subtitle_inner(
     anime_title: &str,
+    title_aliases: &[String],
     ep_no: &str,
     media_kind: MediaKind,
     imdb_id: Option<&str>,
@@ -702,6 +738,7 @@ fn resolve_subtitle_inner(
         None
     };
 
+    let mut external_api_queried = false;
     if let Some((ref ref_cues, ref ref_hash)) = ref_cues_and_hash {
         let mut unverified_fallback: Option<(PathBuf, String)> = None;
         if let Some((cached_path, cached_provider)) =
@@ -742,26 +779,28 @@ fn resolve_subtitle_inner(
                 }
             }
             unverified_fallback = Some((cached_path, cached_provider));
-        }
-
-        if let Some((path, provider, note, verified)) = fetch_verified_external_sub_ar(
-            anime_title,
-            ep_no,
-            media_kind,
-            imdb_id,
-            ref_cues,
-            ref_hash,
-            &cache_dir,
-            &keys,
-        ) {
-            if verified {
-                return ResolvedSubtitle::LocalExternalArabic {
-                    path,
-                    provider,
-                    sync_note: note,
-                };
+        } else {
+            external_api_queried = true;
+            if let Some((path, provider, note, verified)) = fetch_verified_external_sub_ar(
+                anime_title,
+                title_aliases,
+                ep_no,
+                media_kind,
+                imdb_id,
+                ref_cues,
+                ref_hash,
+                &cache_dir,
+                &keys,
+            ) {
+                if verified {
+                    return ResolvedSubtitle::LocalExternalArabic {
+                        path,
+                        provider,
+                        sync_note: note,
+                    };
+                }
+                unverified_fallback = Some((path, provider));
             }
-            unverified_fallback = Some((path, provider));
         }
 
         // No external Arabic subtitle matched this video cut: auto-translate stream's 100%-synced English track!
@@ -782,22 +821,30 @@ fn resolve_subtitle_inner(
         }
     }
 
-    if let Ok(Some((path, provider))) =
-        fetch_external_sub_ar_for_media(anime_title, ep_no, media_kind, imdb_id, &cache_dir, &keys)
-    {
-        let (final_path, sync_note) = if settings.auto_sub_sync {
-            maybe_auto_sync_external(&path, candidate, candidates, &cache_dir)
-        } else {
-            (
-                path,
-                Some(format!("Manual ({:+.2}s)", settings.default_sub_delay_secs)),
-            )
-        };
-        return ResolvedSubtitle::LocalExternalArabic {
-            path: final_path,
-            provider,
-            sync_note,
-        };
+    if !external_api_queried {
+        if let Ok(Some((path, provider))) = fetch_external_sub_ar_for_media_with_aliases(
+            anime_title,
+            title_aliases,
+            ep_no,
+            media_kind,
+            imdb_id,
+            &cache_dir,
+            &keys,
+        ) {
+            let (final_path, sync_note) = if settings.auto_sub_sync {
+                maybe_auto_sync_external(&path, candidate, candidates, &cache_dir)
+            } else {
+                (
+                    path,
+                    Some(format!("Manual ({:+.2}s)", settings.default_sub_delay_secs)),
+                )
+            };
+            return ResolvedSubtitle::LocalExternalArabic {
+                path: final_path,
+                provider,
+                sync_note,
+            };
+        }
     }
 
     if let Some((en_url, en_ref, en_orig)) = find_english_sub_source(candidate, candidates) {
@@ -1344,13 +1391,14 @@ fn extract_explicit_season_from_name(name: &str) -> Option<u32> {
         .unwrap_or(name);
     static RE_SEASON: OnceLock<Regex> = OnceLock::new();
     let re = RE_SEASON.get_or_init(|| {
-        Regex::new(r"(?i)(?:S(\d{1,2})\s*E\d{1,4}|\b(\d{1,2})x\d{1,4}\b|\bSeason[\s._-]*(\d{1,2})\b)")
-            .unwrap()
+        Regex::new(
+            r"(?i)(?:S(\d{1,2})\s*E\d{1,4}|\b(\d{1,2})x\d{1,4}\b|\bSeason[\s._-]*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+Season\b|\bS(\d{1,2})\b)",
+        )
+        .unwrap()
     });
     let cap = re.captures(base)?;
-    cap.get(1)
-        .or_else(|| cap.get(2))
-        .or_else(|| cap.get(3))
+    (1..=5)
+        .find_map(|i| cap.get(i))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
 
@@ -1498,6 +1546,26 @@ pub fn fetch_external_sub_ar_for_media(
     cache_dir: &Path,
     keys: &SubtitleProviderKeys,
 ) -> Result<Option<(PathBuf, String)>> {
+    fetch_external_sub_ar_for_media_with_aliases(
+        anime_title,
+        &[],
+        ep_no,
+        media_kind,
+        imdb_id,
+        cache_dir,
+        keys,
+    )
+}
+
+fn fetch_external_sub_ar_for_media_with_aliases(
+    anime_title: &str,
+    title_aliases: &[String],
+    ep_no: &str,
+    media_kind: MediaKind,
+    imdb_id: Option<&str>,
+    cache_dir: &Path,
+    keys: &SubtitleProviderKeys,
+) -> Result<Option<(PathBuf, String)>> {
     let (clean_title, title_season) = parse_title_season(anime_title);
     let is_movie = media_kind == MediaKind::Movie;
     let (season, ep_int) = if is_movie {
@@ -1521,9 +1589,15 @@ pub fn fetch_external_sub_ar_for_media(
     }
 
     if !keys.subdl_api_key.is_empty() {
-        if let Ok(Some((ext, text))) =
-            fetch_subdl(&clean_title, season, ep_int, is_movie, imdb_id, &keys.subdl_api_key)
-        {
+        if let Ok(Some((ext, text))) = fetch_subdl(
+            &clean_title,
+            title_aliases,
+            season,
+            ep_int,
+            is_movie,
+            imdb_id,
+            &keys.subdl_api_key,
+        ) {
             let saved = save_subtitle_atomic(cache_dir, &stem, &ext, &text)?;
             return Ok(Some((saved, "SubDL".to_string())));
         }
@@ -1532,6 +1606,7 @@ pub fn fetch_external_sub_ar_for_media(
     if !keys.subsource_api_key.is_empty() {
         if let Ok(Some((ext, text))) = fetch_subsource(
             &clean_title,
+            title_aliases,
             season,
             ep_int,
             is_movie,
@@ -1545,7 +1620,7 @@ pub fn fetch_external_sub_ar_for_media(
 
     if !keys.opensubtitles_api_key.is_empty() {
         if let Ok(Some((ext, text))) =
-            fetch_opensubtitles(&clean_title, season, ep_int, is_movie, imdb_id, keys)
+            fetch_opensubtitles(&clean_title, title_aliases, season, ep_int, is_movie, imdb_id, keys)
         {
             let saved = save_subtitle_atomic(cache_dir, &stem, &ext, &text)?;
             return Ok(Some((saved, "OpenSubtitles".to_string())));
@@ -1560,11 +1635,24 @@ fn subdl_entry_matches_episode(entry: &serde_json::Value, ep_int: Option<u32>) -
         return (true, false);
     };
     let ep_i64 = ep as i64;
-    let ep_from = entry.get("episode_from").and_then(|v| v.as_i64());
-    let ep_to = entry.get("episode_to").and_then(|v| v.as_i64());
-    let ep_single = entry.get("episode").and_then(|v| v.as_i64());
+    let ep_from = entry
+        .get("episode_from")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0);
+    let ep_to = entry
+        .get("episode_to")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0);
+    let ep_single = entry
+        .get("episode")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0);
+    let rel = subdl_entry_release_text(entry);
     if let (Some(f), Some(t)) = (ep_from, ep_to) {
         if ep_i64 < f || ep_i64 > t {
+            return (false, false);
+        }
+        if filename_explicitly_other_episode(&rel, ep_int) {
             return (false, false);
         }
         return (true, f == ep_i64 && t == ep_i64);
@@ -1575,15 +1663,10 @@ fn subdl_entry_matches_episode(entry: &serde_json::Value, ep_int: Option<u32>) -
         }
         return (true, true);
     }
-    let rel = entry
-        .get("release_name")
-        .or_else(|| entry.get("name"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if filename_explicitly_other_episode(rel, ep_int) {
+    if filename_explicitly_other_episode(&rel, ep_int) {
         return (false, false);
     }
-    (true, filename_matches_episode(rel, ep_int))
+    (true, filename_matches_episode(&rel, ep_int))
 }
 
 fn streaming_release_score(rel: &str) -> i32 {
@@ -1636,20 +1719,16 @@ fn subdl_entry_release_text(entry: &serde_json::Value) -> String {
         .to_string()
 }
 
-fn subdl_entry_title_score(entry: &serde_json::Value, title: &str) -> i32 {
-    let rel = entry
-        .get("release_name")
-        .or_else(|| entry.get("name"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if rel.is_empty() || title.trim().is_empty() {
+fn title_match_score_text(haystack: &str, title: &str) -> i32 {
+    let hay = haystack.to_ascii_lowercase();
+    if hay.is_empty() || title.trim().is_empty() {
         return 0;
     }
-    let norm_rel: String = rel
+    let norm_hay: String = hay
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect();
+    let hay_words: Vec<&str> = norm_hay.split_whitespace().collect();
     let all_words: Vec<String> = title
         .to_ascii_lowercase()
         .chars()
@@ -1658,11 +1737,7 @@ fn subdl_entry_title_score(entry: &serde_json::Value, title: &str) -> i32 {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let mut words: Vec<String> = all_words
-        .iter()
-        .filter(|w| w.len() >= 3)
-        .cloned()
-        .collect();
+    let mut words: Vec<String> = all_words.iter().filter(|w| w.len() >= 3).cloned().collect();
     if words.is_empty() {
         words = all_words;
     }
@@ -1671,49 +1746,171 @@ fn subdl_entry_title_score(entry: &serde_json::Value, title: &str) -> i32 {
     }
     let hits = words
         .iter()
-        .filter(|w| norm_rel.split_whitespace().any(|rw| rw == w.as_str()))
+        .filter(|w| hay_words.iter().any(|rw| *rw == w.as_str()))
         .count();
     if hits == words.len() {
         2
-    } else if hits > 0 {
+    } else if hits > 0 && (words.len() <= 2 || hits * 2 >= words.len()) {
         1
     } else {
         0
     }
 }
 
+fn subdl_entry_title_score(entry: &serde_json::Value, title: &str) -> i32 {
+    let rel = subdl_entry_release_text(entry);
+    title_match_score_text(&rel, title)
+}
+
+fn subdl_entry_title_score_with_aliases(
+    entry: &serde_json::Value,
+    show_name: &str,
+    aliases: &[String],
+) -> i32 {
+    let rel = subdl_entry_release_text(entry);
+    let combined = if show_name.is_empty() {
+        rel
+    } else {
+        format!("{rel} {show_name}")
+    };
+    aliases
+        .iter()
+        .map(|a| title_match_score_text(&combined, a))
+        .max()
+        .unwrap_or(0)
+}
+
+fn subdl_entry_season_rank_strict(
+    entry: &serde_json::Value,
+    season: Option<u32>,
+    ep_int: Option<u32>,
+    is_movie: bool,
+) -> i32 {
+    let rel = subdl_entry_release_text(entry);
+    let json_s = entry
+        .get("season")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .filter(|&n| n > 0);
+    let name_s = extract_explicit_season_from_name(&rel).filter(|&n| n > 0);
+
+    if let Some(want) = season {
+        if let Some(s) = json_s {
+            if s != want {
+                return -1;
+            }
+        }
+        if let Some(ns) = name_s {
+            if ns != want {
+                return -1;
+            }
+        }
+        if json_s == Some(want) || name_s == Some(want) {
+            2
+        } else if want == 1 {
+            1
+        } else {
+            0
+        }
+    } else {
+        if !is_movie && ep_int.is_some_and(|e| e <= 26) {
+            if json_s.is_some_and(|s| s > 1) || name_s.is_some_and(|s| s > 1) {
+                return -1;
+            }
+        }
+        0
+    }
+}
+
+#[allow(dead_code)]
 fn subdl_entry_season_rank(entry: &serde_json::Value, season: Option<u32>) -> i32 {
-    let Some(want) = season else {
+    subdl_entry_season_rank_strict(entry, season, None, false)
+}
+
+fn json_number_as_i64_scaled(val: Option<&serde_json::Value>, scale: f64) -> i64 {
+    let Some(v) = val else {
         return 0;
     };
-    let es = entry.get("season").and_then(|v| v.as_u64()).map(|n| n as u32);
-    match es {
-        Some(s) if s == want => 2,
-        Some(0) | None => 1,
-        Some(_) => -1,
+    if let Some(f) = v.as_f64() {
+        (f * scale).round() as i64
+    } else if let Some(s) = v.as_str() {
+        s.trim()
+            .parse::<f64>()
+            .map(|f| (f * scale).round() as i64)
+            .unwrap_or(0)
+    } else {
+        0
     }
+}
+
+fn subdl_popularity_key(entry: &serde_json::Value) -> (i64, i64, i64, bool) {
+    let rating_x100 = json_number_as_i64_scaled(entry.get("rating").or_else(|| entry.get("score")), 100.0);
+    let votes = json_number_as_i64_scaled(
+        entry
+            .get("votes")
+            .or_else(|| entry.get("upvotes"))
+            .or_else(|| entry.get("positive_votes"))
+            .or_else(|| entry.get("likes")),
+        1.0,
+    );
+    let downloads = json_number_as_i64_scaled(
+        entry.get("downloads").or_else(|| entry.get("download_count")),
+        1.0,
+    );
+    let non_hi = !entry.get("hi").and_then(|v| v.as_bool()).unwrap_or(false);
+    (rating_x100, votes, downloads, non_hi)
+}
+
+fn subsource_popularity_key(entry: &serde_json::Value) -> (i64, i64, i64) {
+    let (rating_net, good_votes) = match entry.get("rating") {
+        Some(serde_json::Value::Object(map)) => {
+            let g = json_number_as_i64_scaled(map.get("good").or_else(|| map.get("up")), 1.0);
+            let b = json_number_as_i64_scaled(map.get("bad").or_else(|| map.get("down")), 1.0);
+            (g - b, g)
+        }
+        other => (json_number_as_i64_scaled(other, 100.0), 0),
+    };
+    let downloads = json_number_as_i64_scaled(
+        entry.get("downloads").or_else(|| entry.get("downloadCount")),
+        1.0,
+    );
+    (rating_net, good_votes, downloads)
 }
 
 fn query_subdl_ranked(
     title: &str,
+    title_aliases: &[String],
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     api_key: &str,
 ) -> Vec<(String, String)> {
-    let build_url = |with_season: bool, include_tv: bool, use_imdb: bool| -> String {
+    let mut all_aliases: Vec<String> = Vec::new();
+    let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
+        let (clean, _) = parse_title_season(&cand);
+        let t = clean.trim();
+        if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
+            all_aliases.push(t.to_string());
+        }
+    }
+    if all_aliases.is_empty() && !title.trim().is_empty() {
+        all_aliases.push(title.trim().to_string());
+    }
+
+    let build_url = |q_name: &str, with_season: bool, include_tv: bool, use_imdb: bool| -> String {
         let mut q = if use_imdb && imdb_id.is_some_and(|s| !s.is_empty()) {
             format!(
-                "https://api.subdl.com/api/v1/subtitles?api_key={}&imdb_id={}&languages=AR&subs_per_page=20",
+                "https://api.subdl.com/api/v1/subtitles?api_key={}&imdb_id={}&languages=AR&subs_per_page=30",
                 url_enc(api_key),
                 url_enc(imdb_id.unwrap_or_default())
             )
         } else {
             format!(
-                "https://api.subdl.com/api/v1/subtitles?api_key={}&film_name={}&languages=AR&subs_per_page=20",
+                "https://api.subdl.com/api/v1/subtitles?api_key={}&film_name={}&languages=AR&subs_per_page=30",
                 url_enc(api_key),
-                url_enc(title)
+                url_enc(q_name)
             )
         };
         if is_movie {
@@ -1734,42 +1931,98 @@ fn query_subdl_ranked(
         q
     };
 
-    let query_subs = |url: String| -> Vec<serde_json::Value> {
+    let query_subs_and_results = |url: String| -> (Vec<serde_json::Value>, HashMap<i64, (String, String)>) {
         let Ok(bytes) = http_get_bytes(&url, &[], 12) else {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         };
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("subtitles").and_then(|a| a.as_array()).cloned())
-            .unwrap_or_default()
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return (Vec::new(), HashMap::new());
+        };
+        let subs = v
+            .get("subtitles")
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut res_map = HashMap::new();
+        if let Some(res_arr) = v.get("results").and_then(|a| a.as_array()) {
+            for r in res_arr {
+                if let Some(sd_id) = r.get("sd_id").and_then(|x| x.as_i64()) {
+                    let name = r.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let r_imdb = r.get("imdb_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    res_map.insert(sd_id, (name, r_imdb));
+                }
+            }
+        }
+        (subs, res_map)
     };
 
     let use_imdb = imdb_id.is_some_and(|s| !s.is_empty());
-    let mut subs = query_subs(build_url(!is_movie, !is_movie, use_imdb));
+    let primary_q = all_aliases.first().map(String::as_str).unwrap_or(title);
+
+    let filter_and_rank = |subs: Vec<serde_json::Value>, res_map: &HashMap<i64, (String, String)>| -> Vec<serde_json::Value> {
+        let mut filtered: Vec<serde_json::Value> = subs
+            .into_iter()
+            .filter(|e| {
+                if !subdl_entry_matches_episode(e, ep_int).0 {
+                    return false;
+                }
+                if subdl_entry_season_rank_strict(e, season, ep_int, is_movie) < 0 {
+                    return false;
+                }
+                let sd_id = e.get("sd_id").and_then(|x| x.as_i64());
+                let (show_name, show_imdb) = sd_id
+                    .and_then(|id| res_map.get(&id))
+                    .map(|(n, im)| (n.as_str(), im.as_str()))
+                    .unwrap_or(("", ""));
+                let imdb_matched = imdb_id.is_some_and(|w| !w.is_empty() && show_imdb.eq_ignore_ascii_case(w));
+                imdb_matched || subdl_entry_title_score_with_aliases(e, show_name, &all_aliases) > 0
+            })
+            .collect();
+
+        filtered.sort_by_key(|e| {
+            let rel = subdl_entry_release_text(e);
+            let sd_id = e.get("sd_id").and_then(|x| x.as_i64());
+            let show_name = sd_id
+                .and_then(|id| res_map.get(&id))
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("");
+            let t_score = subdl_entry_title_score_with_aliases(e, show_name, &all_aliases);
+            let s_rank = subdl_entry_season_rank_strict(e, season, ep_int, is_movie);
+            let ep_exact = subdl_entry_matches_episode(e, ep_int).1;
+            let pop = subdl_popularity_key(e);
+            let rel_score = streaming_release_score(&rel);
+            std::cmp::Reverse((t_score, s_rank, ep_exact, pop, rel_score))
+        });
+        filtered
+    };
+
+    let (mut subs, mut res_map) = query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, use_imdb));
     if subs.is_empty() && use_imdb {
-        subs = query_subs(build_url(!is_movie, !is_movie, false));
+        let pair = query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, false));
+        subs = pair.0;
+        res_map = pair.1;
     }
     if subs.is_empty() && !is_movie && season.is_some() {
-        subs = query_subs(build_url(false, true, false));
+        let pair = query_subs_and_results(build_url(primary_q, false, true, false));
+        subs = pair.0;
+        res_map = pair.1;
     }
     if subs.is_empty() && !is_movie && season.is_none() {
-        subs = query_subs(build_url(false, false, false));
+        let pair = query_subs_and_results(build_url(primary_q, false, false, false));
+        subs = pair.0;
+        res_map = pair.1;
     }
 
-    subs.retain(|e| {
-        subdl_entry_matches_episode(e, ep_int).0 && subdl_entry_season_rank(e, season) >= 0
-    });
-    subs.sort_by_key(|e| {
-        let rel = subdl_entry_release_text(e);
-        std::cmp::Reverse((
-            subdl_entry_title_score(e, title),
-            subdl_entry_season_rank(e, season),
-            subdl_entry_matches_episode(e, ep_int).1,
-            streaming_release_score(&rel),
-        ))
-    });
+    let mut ranked = filter_and_rank(subs, &res_map);
+    if ranked.is_empty() {
+        if let Some(alt_q) = all_aliases.get(1) {
+            let (alt_subs, alt_map) = query_subs_and_results(build_url(alt_q, !is_movie, !is_movie, false));
+            ranked = filter_and_rank(alt_subs, &alt_map);
+        }
+    }
 
-    subs.into_iter()
+    ranked
+        .into_iter()
         .filter_map(|entry| {
             let rel = entry.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
             let dl_url = if rel.starts_with("http") {
@@ -1794,13 +2047,14 @@ fn query_subdl_ranked(
 
 fn fetch_subdl(
     title: &str,
+    title_aliases: &[String],
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     api_key: &str,
 ) -> Result<Option<(String, String)>> {
-    let entries = query_subdl_ranked(title, season, ep_int, is_movie, imdb_id, api_key);
+    let entries = query_subdl_ranked(title, title_aliases, season, ep_int, is_movie, imdb_id, api_key);
     for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &[], 12) {
             if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
@@ -1813,6 +2067,7 @@ fn fetch_subdl(
 
 fn query_subsource_ranked(
     title: &str,
+    title_aliases: &[String],
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
@@ -1820,86 +2075,114 @@ fn query_subsource_ranked(
     api_key: &str,
 ) -> Result<Vec<(String, String)>> {
     let hdrs = [("X-API-Key", api_key), ("Accept", "application/json")];
-    let search_url = format!(
-        "https://api.subsource.net/api/v1/movies/search?searchType=text&q={}",
-        url_enc(title)
-    );
-    let search_data: serde_json::Value =
-        serde_json::from_slice(&http_get_bytes(&search_url, &hdrs, 12)?)?;
-    let movies = search_data
-        .get("data")
-        .or_else(|| search_data.get("results"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if movies.is_empty() {
-        return Ok(Vec::new());
+    let mut all_aliases: Vec<String> = Vec::new();
+    let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
+        let (clean, _) = parse_title_season(&cand);
+        let t = clean.trim();
+        if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
+            all_aliases.push(t.to_string());
+        }
+    }
+    if all_aliases.is_empty() && !title.trim().is_empty() {
+        all_aliases.push(title.trim().to_string());
     }
 
-    let norm_target = title
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut ranked_movies: Vec<(i32, String)> = Vec::new();
-    for m in &movies {
-        let id = m
-            .get("movieId")
-            .or_else(|| m.get("id"))
-            .map(|v| v.to_string().trim_matches('"').to_string());
-        let Some(id_str) = id.filter(|s| !s.is_empty() && s != "null") else {
-            continue;
-        };
-        let m_title = m
-            .get("title")
-            .or_else(|| m.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let m_type = m
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let mut score = 0i32;
-        if let Some(want_imdb) = imdb_id.filter(|s| !s.is_empty()) {
-            let m_imdb = m
-                .get("imdbId")
-                .or_else(|| m.get("imdb_id"))
+    let query_movies = |q_name: &str| -> Result<Vec<serde_json::Value>> {
+        let search_url = format!(
+            "https://api.subsource.net/api/v1/movies/search?searchType=text&q={}",
+            url_enc(q_name)
+        );
+        let search_data: serde_json::Value =
+            serde_json::from_slice(&http_get_bytes(&search_url, &hdrs, 12)?)?;
+        Ok(search_data
+            .get("data")
+            .or_else(|| search_data.get("results"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    };
+
+    let rank_movies = |movies: &[serde_json::Value]| -> Vec<(i32, String)> {
+        let mut ranked_movies: Vec<(i32, String)> = Vec::new();
+        for m in movies {
+            let id = m
+                .get("movieId")
+                .or_else(|| m.get("id"))
+                .map(|v| v.to_string().trim_matches('"').to_string());
+            let Some(id_str) = id.filter(|s| !s.is_empty() && s != "null") else {
+                continue;
+            };
+            let m_title = m
+                .get("title")
+                .or_else(|| m.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if m_imdb.eq_ignore_ascii_case(want_imdb) {
-                score += 15;
+            let m_title_norm = m_title
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let m_type = m
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut score = 0i32;
+            let mut imdb_matched = false;
+            if let Some(want_imdb) = imdb_id.filter(|s| !s.is_empty()) {
+                let m_imdb = m
+                    .get("imdbId")
+                    .or_else(|| m.get("imdb_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if m_imdb.eq_ignore_ascii_case(want_imdb) {
+                    score += 15;
+                    imdb_matched = true;
+                }
             }
-        }
-        if m_title == norm_target {
-            score += 10;
-        } else if m_title.contains(&norm_target) || norm_target.contains(&m_title) {
-            score += 4;
-        }
-        if is_movie && m_type == "movie" {
-            score += 5;
-        } else if !is_movie && matches!(m_type.as_str(), "tvseries" | "tv" | "series" | "anime") {
-            score += 5;
-            if let Some(want_s) = season {
-                if let Some(ms) = m.get("season").and_then(|v| v.as_u64()).map(|n| n as u32) {
-                    if ms == want_s {
-                        score += 12;
-                    } else if ms > 0 {
-                        score -= 10;
+            let best_alias_score = all_aliases
+                .iter()
+                .map(|alias| {
+                    let norm_target = alias
+                        .to_ascii_lowercase()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if m_title_norm == norm_target {
+                        10
+                    } else if m_title_norm.contains(&norm_target) || norm_target.contains(&m_title_norm) {
+                        5
+                    } else {
+                        title_match_score_text(m_title, alias) * 2
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            if !imdb_matched && best_alias_score == 0 {
+                continue;
+            }
+            score += best_alias_score;
+
+            if is_movie && m_type == "movie" {
+                score += 5;
+            } else if !is_movie && matches!(m_type.as_str(), "tvseries" | "tv" | "series" | "anime") {
+                score += 5;
+                if let Some(want_s) = season {
+                    if let Some(ms) = m.get("season").and_then(|v| v.as_u64()).map(|n| n as u32) {
+                        if ms == want_s {
+                            score += 12;
+                        } else if ms > 0 {
+                            continue;
+                        }
                     }
                 }
             }
+            ranked_movies.push((score, id_str));
         }
-        ranked_movies.push((score, id_str));
-    }
-    ranked_movies.sort_by(|a, b| b.0.cmp(&a.0));
-    if ranked_movies.is_empty() {
-        return Ok(Vec::new());
-    }
+        ranked_movies.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked_movies
+    };
 
     let query_sub_list = |url: String| -> Vec<serde_json::Value> {
         let Ok(bytes) = http_get_bytes(&url, &hdrs, 12) else {
@@ -1931,74 +2214,106 @@ fn query_subsource_ranked(
             .to_string()
     };
 
-    for (_, mid) in ranked_movies.into_iter().take(3) {
-        let build_subs_url = |with_season: bool| -> String {
-            let mut u = format!(
-                "https://api.subsource.net/api/v1/subtitles?movieId={}&language=arabic",
-                url_enc(&mid)
-            );
-            if !is_movie && with_season {
-                if let Some(s) = season {
-                    u.push_str(&format!("&season={s}"));
+    let search_for_movies = |ranked_movies: Vec<(i32, String)>| -> Vec<(String, String)> {
+        for (_, mid) in ranked_movies.into_iter().take(3) {
+            let build_subs_url = |with_season: bool| -> String {
+                let mut u = format!(
+                    "https://api.subsource.net/api/v1/subtitles?movieId={}&language=arabic",
+                    url_enc(&mid)
+                );
+                if !is_movie && with_season {
+                    if let Some(s) = season {
+                        u.push_str(&format!("&season={s}"));
+                    }
                 }
+                u
+            };
+
+            let mut subs = query_sub_list(build_subs_url(true));
+            if subs.is_empty() && !is_movie && season.is_some() {
+                subs = query_sub_list(build_subs_url(false));
             }
-            u
-        };
 
-        let mut subs = query_sub_list(build_subs_url(true));
-        if subs.is_empty() && !is_movie && season.is_some() {
-            subs = query_sub_list(build_subs_url(false));
-        }
-
-        if ep_int.is_some() {
             subs.retain(|s| {
                 let rel = entry_rel(s);
+                if filename_explicitly_other_season(&rel, season) {
+                    return false;
+                }
+                if season.is_none() && !is_movie && ep_int.is_some_and(|e| e <= 26) {
+                    if extract_explicit_season_from_name(&rel).is_some_and(|es| es > 1) {
+                        return false;
+                    }
+                }
+                if ep_int.is_none() {
+                    return true;
+                }
                 let lower = rel.to_ascii_lowercase();
                 let looks_like_pack = lower.contains("complete")
                     || lower.contains("batch")
                     || lower.contains("season");
-                looks_like_pack
-                    || (!filename_explicitly_other_episode(&rel, ep_int)
-                        && !filename_explicitly_other_season(&rel, season))
+                looks_like_pack || !filename_explicitly_other_episode(&rel, ep_int)
             });
-            subs.sort_by_key(|s| {
-                let rel = entry_rel(s);
-                std::cmp::Reverse((
-                    filename_matches_season(&rel, season),
-                    filename_explicit_episode_match(&rel, ep_int),
-                    filename_matches_episode(&rel, ep_int),
-                    streaming_release_score(&rel),
-                ))
-            });
-        } else {
-            subs.sort_by_key(|s| {
-                let rel = entry_rel(s);
-                std::cmp::Reverse(streaming_release_score(&rel))
-            });
-        }
 
-        let mapped: Vec<(String, String)> = subs
-            .into_iter()
-            .filter_map(|entry| {
-                let sid = entry
-                    .get("subtitleId")
-                    .or_else(|| entry.get("id"))
-                    .map(|v| v.to_string().trim_matches('"').to_string())
-                    .filter(|s| !s.is_empty() && s != "null")?;
-                let label = entry_rel(&entry);
-                let clean_lbl = if label.trim().is_empty() {
-                    format!("SubSource #{sid}")
-                } else {
-                    label
-                };
-                Some((
-                    clean_lbl,
-                    format!("https://api.subsource.net/api/v1/subtitles/{sid}/download"),
-                ))
-            })
-            .collect();
-        if !mapped.is_empty() {
-            return Ok(mapped);
+            if ep_int.is_some() {
+                subs.sort_by_key(|s| {
+                    let rel = entry_rel(s);
+                    std::cmp::Reverse((
+                        filename_matches_season(&rel, season),
+                        filename_explicit_episode_match(&rel, ep_int),
+                        filename_matches_episode(&rel, ep_int),
+                        subsource_popularity_key(s),
+                        streaming_release_score(&rel),
+                    ))
+                });
+            } else {
+                subs.sort_by_key(|s| {
+                    let rel = entry_rel(s);
+                    std::cmp::Reverse((subsource_popularity_key(s), streaming_release_score(&rel)))
+                });
+            }
+
+            let mapped: Vec<(String, String)> = subs
+                .into_iter()
+                .filter_map(|entry| {
+                    let sid = entry
+                        .get("subtitleId")
+                        .or_else(|| entry.get("id"))
+                        .map(|v| v.to_string().trim_matches('"').to_string())
+                        .filter(|s| !s.is_empty() && s != "null")?;
+                    let label = entry_rel(&entry);
+                    let clean_lbl = if label.trim().is_empty() {
+                        format!("SubSource #{sid}")
+                    } else {
+                        label
+                    };
+                    Some((
+                        clean_lbl,
+                        format!("https://api.subsource.net/api/v1/subtitles/{sid}/download"),
+                    ))
+                })
+                .collect();
+            if !mapped.is_empty() {
+                return mapped;
+            }
+        }
+        Vec::new()
+    };
+
+    let primary_q = all_aliases.first().map(String::as_str).unwrap_or(title);
+    let movies = query_movies(primary_q)?;
+    let ranked = rank_movies(&movies);
+    let mapped = search_for_movies(ranked);
+    if !mapped.is_empty() {
+        return Ok(mapped);
+    }
+
+    if let Some(alt_q) = all_aliases.get(1) {
+        if let Ok(alt_movies) = query_movies(alt_q) {
+            let alt_ranked = rank_movies(&alt_movies);
+            let alt_mapped = search_for_movies(alt_ranked);
+            if !alt_mapped.is_empty() {
+                return Ok(alt_mapped);
+            }
         }
     }
     Ok(Vec::new())
@@ -2006,6 +2321,7 @@ fn query_subsource_ranked(
 
 fn fetch_subsource(
     title: &str,
+    title_aliases: &[String],
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
@@ -2013,7 +2329,8 @@ fn fetch_subsource(
     api_key: &str,
 ) -> Result<Option<(String, String)>> {
     let hdrs = [("X-API-Key", api_key), ("Accept", "application/json")];
-    let entries = query_subsource_ranked(title, season, ep_int, is_movie, imdb_id, api_key)?;
+    let entries =
+        query_subsource_ranked(title, title_aliases, season, ep_int, is_movie, imdb_id, api_key)?;
     for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
             if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
@@ -2026,12 +2343,26 @@ fn fetch_subsource(
 
 fn fetch_opensubtitles(
     title: &str,
+    title_aliases: &[String],
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     keys: &SubtitleProviderKeys,
 ) -> Result<Option<(String, String)>> {
+    let mut all_aliases: Vec<String> = Vec::new();
+    let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
+        let (clean, _) = parse_title_season(&cand);
+        let t = clean.trim();
+        if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
+            all_aliases.push(t.to_string());
+        }
+    }
+    if all_aliases.is_empty() && !title.trim().is_empty() {
+        all_aliases.push(title.trim().to_string());
+    }
+
     let hdrs = [
         ("Api-Key", keys.opensubtitles_api_key.as_str()),
         ("User-Agent", USER_AGENT_AR),
@@ -2040,7 +2371,7 @@ fn fetch_opensubtitles(
     let imdb_digits = imdb_id
         .map(|s| s.trim().trim_start_matches("tt"))
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
-    let build_url = |with_season: bool, use_imdb: bool| -> String {
+    let build_url = |q_name: &str, with_season: bool, use_imdb: bool| -> String {
         let mut u = if use_imdb && imdb_digits.is_some() {
             format!(
                 "https://api.opensubtitles.com/api/v1/subtitles?imdb_id={}&languages=ar",
@@ -2049,7 +2380,7 @@ fn fetch_opensubtitles(
         } else {
             format!(
                 "https://api.opensubtitles.com/api/v1/subtitles?query={}&languages=ar",
-                url_enc(title)
+                url_enc(q_name)
             )
         };
         if is_movie {
@@ -2077,46 +2408,126 @@ fn fetch_opensubtitles(
             .unwrap_or_default()
     };
 
-    let mut results = query_os(build_url(!is_movie, imdb_digits.is_some()));
+    let primary_q = all_aliases.first().map(String::as_str).unwrap_or(title);
+    let mut results = query_os(build_url(primary_q, !is_movie, imdb_digits.is_some()));
     if results.is_empty() && imdb_digits.is_some() {
-        results = query_os(build_url(!is_movie, false));
+        results = query_os(build_url(primary_q, !is_movie, false));
     }
     if results.is_empty() && !is_movie && season.is_some() {
-        results = query_os(build_url(false, false));
+        results = query_os(build_url(primary_q, false, false));
     }
 
-    if let Some(ep) = ep_int {
-        results.retain(|item| {
+    let filter_os = |items: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+        let mut out: Vec<serde_json::Value> = items
+            .into_iter()
+            .filter(|item| {
+                let attrs = item.get("attributes");
+                let rel = attrs
+                    .and_then(|a| a.get("release"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let feat = attrs.and_then(|a| a.get("feature_details"));
+                let feat_title = feat
+                    .and_then(|f| f.get("title").or_else(|| f.get("movie_name")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if imdb_digits.is_none() {
+                    let combined = format!("{rel} {feat_title}");
+                    let t_score = all_aliases
+                        .iter()
+                        .map(|a| title_match_score_text(&combined, a))
+                        .max()
+                        .unwrap_or(0);
+                    if t_score == 0 {
+                        return false;
+                    }
+                }
+                if let Some(want_s) = season {
+                    let feat_s = feat
+                        .and_then(|f| f.get("season_number"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
+                        .filter(|&n| n > 0);
+                    if let Some(fs) = feat_s {
+                        if fs != want_s {
+                            return false;
+                        }
+                    }
+                    if filename_explicitly_other_season(rel, Some(want_s)) {
+                        return false;
+                    }
+                }
+                if let Some(ep) = ep_int {
+                    let feat_ep = feat
+                        .and_then(|f| f.get("episode_number"))
+                        .and_then(|v| v.as_u64());
+                    if let Some(fe) = feat_ep {
+                        if fe != ep as u64 {
+                            return false;
+                        }
+                    } else if filename_explicitly_other_episode(rel, ep_int) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        out.sort_by_key(|item| {
             let attrs = item.get("attributes");
-            let feat_ep = attrs
-                .and_then(|a| a.get("feature_details"))
-                .and_then(|f| f.get("episode_number"))
-                .and_then(|v| v.as_u64());
-            if let Some(fe) = feat_ep {
-                return fe == ep as u64;
-            }
+            let feat = attrs.and_then(|a| a.get("feature_details"));
             let rel = attrs
                 .and_then(|a| a.get("release"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            !filename_explicitly_other_episode(rel, ep_int)
-        });
-        results.sort_by_key(|item| {
-            let attrs = item.get("attributes");
-            let ep_exact = attrs
-                .and_then(|a| a.get("feature_details"))
-                .and_then(|f| f.get("episode_number"))
-                .and_then(|v| v.as_u64())
-                == Some(ep as u64);
+            let feat_title = feat
+                .and_then(|f| f.get("title").or_else(|| f.get("movie_name")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let combined = format!("{rel} {feat_title}");
+            let t_score = all_aliases
+                .iter()
+                .map(|a| title_match_score_text(&combined, a))
+                .max()
+                .unwrap_or(0);
             let season_exact = season.is_some_and(|s| {
-                attrs
-                    .and_then(|a| a.get("feature_details"))
-                    .and_then(|f| f.get("season_number"))
+                feat.and_then(|f| f.get("season_number"))
                     .and_then(|v| v.as_u64())
                     == Some(s as u64)
+                    || filename_matches_season(rel, Some(s))
             });
-            std::cmp::Reverse((ep_exact, season_exact))
+            let ep_exact = ep_int.is_some_and(|ep| {
+                feat.and_then(|f| f.get("episode_number"))
+                    .and_then(|v| v.as_u64())
+                    == Some(ep as u64)
+                    || filename_explicit_episode_match(rel, Some(ep))
+            });
+            let from_trusted = attrs
+                .and_then(|a| a.get("from_trusted"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rating_x100 = json_number_as_i64_scaled(attrs.and_then(|a| a.get("ratings")), 100.0);
+            let votes = json_number_as_i64_scaled(attrs.and_then(|a| a.get("votes")), 1.0);
+            let downloads = json_number_as_i64_scaled(attrs.and_then(|a| a.get("download_count")), 1.0);
+            std::cmp::Reverse((
+                t_score,
+                season_exact,
+                ep_exact,
+                from_trusted,
+                rating_x100,
+                votes,
+                downloads,
+                streaming_release_score(rel),
+            ))
         });
+        out
+    };
+
+    results = filter_os(results);
+    if results.is_empty() {
+        if let Some(alt_q) = all_aliases.get(1) {
+            results = filter_os(query_os(build_url(alt_q, !is_movie, false)));
+        }
     }
 
     let file_ids: Vec<i64> = results
@@ -2237,12 +2648,14 @@ pub fn list_media_arabic_subtitles(
         (title_season, parse_episode_int(ep_no))
     };
     let keys = SubtitleProviderKeys::load_merged(settings);
+    let aliases = collect_title_aliases(anime);
 
     let (subdl_res, subsource_res) = std::thread::scope(|scope| {
         let h_dl = (!keys.subdl_api_key.is_empty()).then(|| {
             scope.spawn(|| {
                 query_subdl_ranked(
                     &clean_title,
+                    &aliases,
                     season,
                     ep_int,
                     is_movie,
@@ -2255,6 +2668,7 @@ pub fn list_media_arabic_subtitles(
             scope.spawn(|| {
                 query_subsource_ranked(
                     &clean_title,
+                    &aliases,
                     season,
                     ep_int,
                     is_movie,
@@ -4286,5 +4700,102 @@ mod tests {
             audio_sync_source_url(&split_hls),
             "https://vixsrc.to/playlist/123?type=audio"
         );
+    }
+
+    #[test]
+    fn enforces_strict_title_alias_season_episode_filtering_and_rating_priority() {
+        let anime = AnimeSearchResult {
+            anime_id: "16498:aot:16498".to_string(),
+            anilist_id: "16498".to_string(),
+            miruro_id: "aot".to_string(),
+            mal_id: "16498".to_string(),
+            title: "Attack on Titan Season 2".to_string(),
+            english_title: Some("Attack on Titan 2nd Season".to_string()),
+            romaji_title: Some("Shingeki no Kyojin Season 2".to_string()),
+            format: Some("TV".to_string()),
+            cover_url: None,
+            banner_url: None,
+            score: Some(85),
+            total_episodes: Some(12),
+            season_year: Some(2017),
+            genres: vec![],
+            description: None,
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
+        };
+        let aliases = collect_title_aliases(&anime);
+        assert_eq!(aliases, vec!["Attack on Titan".to_string(), "Shingeki no Kyojin".to_string()]);
+
+        // English/Romaji alias matching & rejection of unrelated shows
+        let romaji_entry = serde_json::json!({
+            "release_name": "Shingeki.no.Kyojin.S02E05.1080p.WEB-DL",
+            "season": 2,
+            "episode": 5
+        });
+        let unrelated_entry = serde_json::json!({
+            "release_name": "Totally.Different.Anime.S02E05.1080p",
+            "season": 2,
+            "episode": 5
+        });
+        assert!(subdl_entry_title_score_with_aliases(&romaji_entry, "", &aliases) > 0);
+        assert_eq!(subdl_entry_title_score_with_aliases(&unrelated_entry, "", &aliases), 0);
+
+        // Season extraction & strict season rejection (JSON field AND release filename)
+        assert_eq!(extract_explicit_season_from_name("Show.S02.1080p.WEB"), Some(2));
+        assert_eq!(extract_explicit_season_from_name("Show.3rd.Season.Complete"), Some(3));
+        assert_eq!(extract_explicit_season_from_name("Show.S03E01.srt"), Some(3));
+        assert_eq!(
+            subdl_entry_season_rank_strict(&romaji_entry, Some(2), Some(5), false),
+            2
+        );
+        let wrong_season_filename = serde_json::json!({
+            "release_name": "Shingeki.no.Kyojin.S03E05.1080p",
+            "season": 0,
+            "episode": 5
+        });
+        assert_eq!(
+            subdl_entry_season_rank_strict(&wrong_season_filename, Some(2), Some(5), false),
+            -1
+        );
+        // Unseasoned title with Ep 1..26 must reject Season 2+ entries
+        assert_eq!(
+            subdl_entry_season_rank_strict(&romaji_entry, None, Some(5), false),
+            -1
+        );
+
+        // Episode matching treats episode_from=0, episode_to=0 as unspecified and rejects other episodes
+        let zero_range_ep = serde_json::json!({
+            "release_name": "Attack.on.Titan.S02E05.WEB-DL",
+            "episode_from": 0,
+            "episode_to": 0
+        });
+        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(5)), (true, true));
+        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(6)), (false, false));
+
+        // Rating, positive votes & download count priority
+        let high_rated = serde_json::json!({
+            "rating": 9.4,
+            "votes": 25,
+            "downloads": 1200,
+            "hi": false
+        });
+        let low_rated = serde_json::json!({
+            "rating": 6.0,
+            "votes": 3,
+            "downloads": 5000,
+            "hi": false
+        });
+        assert!(subdl_popularity_key(&high_rated) > subdl_popularity_key(&low_rated));
+
+        let ss_high = serde_json::json!({
+            "rating": { "good": 18, "bad": 1 },
+            "downloads": 900
+        });
+        let ss_low = serde_json::json!({
+            "rating": { "good": 4, "bad": 3 },
+            "downloads": 2500
+        });
+        assert!(subsource_popularity_key(&ss_high) > subsource_popularity_key(&ss_low));
     }
 }

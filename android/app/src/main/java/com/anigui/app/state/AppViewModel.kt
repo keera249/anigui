@@ -2120,7 +2120,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 SubtitleEngine.buildTitleAliases(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
-            if (fullSub != ResolvedSubtitle.None) {
+            val autoSyncedNewSub = _ui.value.settings.autoSubSync && (
+                fullSub is ResolvedSubtitle.LocalAutoTranslatedArabic ||
+                    (fullSub is ResolvedSubtitle.LocalExternalArabic &&
+                        (fullSub.syncNote.startsWith("Auto-sync") || fullSub.syncNote.startsWith("Synced")))
+                )
+            if (autoSyncedNewSub) {
                 store.saveSubDelayMs(s.anime.anilistId, 0L)
             }
             _ui.update { cur ->
@@ -2130,7 +2135,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeSession = active.copy(
                         resolvedSubtitle = fullSub,
                         subtitleCues = cues,
-                        subDelayMs = if (fullSub != ResolvedSubtitle.None) 0L else active.subDelayMs,
+                        subDelayMs = if (autoSyncedNewSub) 0L else active.subDelayMs,
                         subtitleLoading = false
                     )
                 )
@@ -2235,7 +2240,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 SubtitleEngine.buildTitleAliases(s.anime)
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
-            if (fullSub != ResolvedSubtitle.None) {
+            val autoSyncedNewSub = _ui.value.settings.autoSubSync && (
+                fullSub is ResolvedSubtitle.LocalAutoTranslatedArabic ||
+                    (fullSub is ResolvedSubtitle.LocalExternalArabic &&
+                        (fullSub.syncNote.startsWith("Auto-sync") || fullSub.syncNote.startsWith("Synced")))
+                )
+            if (autoSyncedNewSub) {
                 store.saveSubDelayMs(s.anime.anilistId, 0L)
             }
             _ui.update { cur ->
@@ -2245,7 +2255,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeSession = active.copy(
                         resolvedSubtitle = fullSub,
                         subtitleCues = cues,
-                        subDelayMs = if (fullSub != ResolvedSubtitle.None) 0L else active.subDelayMs,
+                        subDelayMs = if (autoSyncedNewSub) 0L else active.subDelayMs,
                         subtitleLoading = false
                     )
                 )

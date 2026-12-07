@@ -36,7 +36,17 @@ object SubtitleEngine {
         get() = BuildConfig.SUBDL_API_KEY.trim()
     private val SUBSOURCE_API_KEY: String
         get() = BuildConfig.SUBSOURCE_API_KEY.trim()
+    private val OPENSUBTITLES_API_KEY: String
+        get() = BuildConfig.OPENSUBTITLES_API_KEY.trim()
+    private val OPENSUBTITLES_USERNAME: String
+        get() = BuildConfig.OPENSUBTITLES_USERNAME.trim()
+    private val OPENSUBTITLES_PASSWORD: String
+        get() = BuildConfig.OPENSUBTITLES_PASSWORD.trim()
+    private const val USER_AGENT_AR = "ani-cli-ar v1.0"
     private const val RLM = "\u200F"
+
+    private fun hasAnyExternalProvider(): Boolean =
+        SUBDL_API_KEY.isNotBlank() || SUBSOURCE_API_KEY.isNotBlank() || OPENSUBTITLES_API_KEY.isNotBlank()
 
     private fun JSONObject.optCleanString(key: String): String {
         if (isNull(key)) return ""
@@ -179,16 +189,18 @@ object SubtitleEngine {
                 return ResolvedSubtitle.LocalExternalArabic(f.absolutePath, "Cached") to false
             }
         }
+        val hasExtProviders = hasAnyExternalProvider()
         if (candidate.subtitle is RawSubtitleRef.AutoTranslateEnglish) {
             val enKey = sha256Hex(candidate.subtitle.url)
             for (ext in listOf("ass", "srt", "vtt")) {
                 val f = File(store.subsCacheDir, "$enKey.$ext")
                 if (f.exists() && f.length() > 20L) {
-                    return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath) to false
+                    return ResolvedSubtitle.LocalAutoTranslatedArabic(f.absolutePath) to hasExtProviders
                 }
             }
+            return ResolvedSubtitle.None to true
         }
-        return ResolvedSubtitle.None to true
+        return ResolvedSubtitle.None to hasExtProviders
     }
 
     private fun applyAndCacheSyncWithAssessment(
@@ -296,8 +308,16 @@ object SubtitleEngine {
                 val bytes = runCatching { HttpClient.getBytes(dlUrl, ssHeaders, timeoutSec = 15) }.getOrNull() ?: continue
                 val payload = extractSubPayload(bytes, epNum, season) ?: continue
                 if (consider(payload.first, payload.second, "SubSource")) {
+                    strongFound = true
                     break
                 }
+            }
+        }
+
+        if (!strongFound && OPENSUBTITLES_API_KEY.isNotBlank()) {
+            val osPayload = runCatching { fetchOpenSubtitles(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            if (osPayload != null) {
+                consider(osPayload.first, osPayload.second, "OpenSubtitles")
             }
         }
 
@@ -437,7 +457,7 @@ object SubtitleEngine {
             }
         }
 
-        // 2. External providers: SubDL (#1) -> SubSource (only if not already queried in this resolution pass)
+        // 2. External providers: SubDL (#1) -> SubSource -> OpenSubtitles (only if not already queried in this resolution pass)
         if (cachedExtFile == null && !externalApiQueried) {
             val subdl = runCatching { fetchSubdl(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
             if (subdl != null) {
@@ -454,6 +474,15 @@ object SubtitleEngine {
                 store.writeAtomic(f, subsource.second)
                 cachedExtFile = f
                 providerName = "SubSource"
+            }
+        }
+        if (cachedExtFile == null && !externalApiQueried) {
+            val os = runCatching { fetchOpenSubtitles(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            if (os != null) {
+                val f = File(store.subsCacheDir, "ext3_$extKey.${os.first}")
+                store.writeAtomic(f, os.second)
+                cachedExtFile = f
+                providerName = "OpenSubtitles"
             }
         }
 
@@ -518,22 +547,25 @@ object SubtitleEngine {
                 .filter { it.isNotBlank() && !it.startsWith("#") }
                 .map { MiruroClient.resolveM3u8Url(url, it) }
                 .toList()
-            val merged = StringBuilder("WEBVTT\n\n")
+            val merged = StringBuilder("WEBVTT")
+            var fetchedAny = false
             for (segUrl in segUrls) {
                 val segTxt = runCatching { decodeSubtitleBytes(HttpClient.getBytes(segUrl, headers, timeoutSec = 10)) }.getOrNull() ?: continue
-                val body = segTxt.replace(Regex("""^\uFEFF?WEBVTT[^\n]*\n?"""), "").trim()
+                val normalizedSeg = segTxt.replace("\r\n", "\n").replace("\r", "\n")
+                val body = normalizedSeg.replace(Regex("""^\uFEFF?WEBVTT[^\n]*\n?"""), "").trim()
                 if (body.isNotBlank()) {
-                    merged.append(body).append("\n\n")
+                    merged.append("\n\n").append(body)
+                    fetchedAny = true
                 }
             }
-            return merged.toString()
+            return if (fetchedAny) merged.append("\n").toString() else txt
         }
         return txt
     }
 
     // --- Title / Season parser ---
     fun parseTitleSeason(rawTitle: String): Pair<String, Int?> {
-        var t = rawTitle.replace(Regex("""\(\s*\d+\s+episodes?\s*\)""", RegexOption.IGNORE_CASE), "").trim()
+        var t = rawTitle.replace(Regex("""\s*\(\s*\d+\s*episodes?\s*\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
         var season: Int? = null
         val patterns = listOf(
             Regex("""(?i)\bSeason\s+(\d+)\b"""),
@@ -548,12 +580,13 @@ object SubtitleEngine {
                 break
             }
         }
-        t = t.trimEnd(':', '-', '–', '—', ' ').replace(Regex("""\s+"""), " ").trim()
+        t = t.trim(':', '-', '–', '—', ' ', '\t', '\r', '\n').replace(Regex("""\s+"""), " ").trim()
         return t to season
     }
 
-    private fun parseEpNum(epNo: String): Int? =
-        CinemaClient.parseSeasonEpisodeToken(epNo)?.second ?: epNo.substringBefore('.').toIntOrNull()
+    internal fun parseEpNum(epNo: String): Int? =
+        CinemaClient.parseSeasonEpisodeToken(epNo)?.second
+            ?: Regex("""^\s*(\d+)""").find(epNo)?.groupValues?.get(1)?.toIntOrNull()
 
     private fun streamingReleaseScore(rel: String): Int {
         val lower = rel.lowercase()
@@ -647,7 +680,7 @@ object SubtitleEngine {
         titleAliases: List<String> = emptyList()
     ): List<Pair<String, String>> {
         if (SUBDL_API_KEY.isBlank()) return emptyList()
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
+        val epNum = if (isMovie) null else parseEpNum(epNo)
         val allAliases = buildList {
             val seen = hashSetOf<String>()
             for (cand in listOf(title) + titleAliases) {
@@ -659,7 +692,8 @@ object SubtitleEngine {
 
         fun buildUrl(qName: String, withSeason: Boolean, typeTv: Boolean, useImdb: Boolean): String = buildString {
             val encTitle = URLEncoder.encode(qName, "UTF-8").replace("+", "%20")
-            append("https://api.subdl.com/api/v1/subtitles?api_key=$SUBDL_API_KEY")
+            val encKey = URLEncoder.encode(SUBDL_API_KEY, "UTF-8")
+            append("https://api.subdl.com/api/v1/subtitles?api_key=$encKey")
             if (useImdb && !imdbId.isNullOrBlank()) {
                 append("&imdb_id=${URLEncoder.encode(imdbId, "UTF-8")}")
             } else {
@@ -751,7 +785,7 @@ object SubtitleEngine {
         imdbId: String? = null,
         titleAliases: List<String> = emptyList()
     ): Pair<String, String>? {
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+        val epNum = if (isMovie) null else parseEpNum(epNo)
         for ((_, dlUrl) in querySubdlRanked(title, season, epNo, isMovie, imdbId, titleAliases).take(5)) {
             val bytes = runCatching { HttpClient.getBytes(dlUrl, timeoutSec = 15) }.getOrNull() ?: continue
             val payload = extractSubPayload(bytes, epNum, season)
@@ -785,16 +819,19 @@ object SubtitleEngine {
         val to = if (o.isNull("episode_to")) null else o.optInt("episode_to", -1).takeIf { it > 0 }
         val ep = if (o.isNull("episode")) null else o.optInt("episode", -1).takeIf { it > 0 }
         val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
-        if (ep != null) return ep == epNum
         if (from != null && to != null && to >= from) {
             return epNum in from..to && !filenameExplicitlyOtherEpisode(rel, epNum)
         }
+        if (ep != null) return ep == epNum
         if (from != null) return from == epNum
         return !filenameExplicitlyOtherEpisode(rel, epNum)
     }
 
     private fun subdlExactEp(o: JSONObject, epNum: Int?): Int {
         if (epNum == null) return 1
+        val from = if (o.isNull("episode_from")) null else o.optInt("episode_from", -1).takeIf { it > 0 }
+        val to = if (o.isNull("episode_to")) null else o.optInt("episode_to", -1).takeIf { it > 0 }
+        if (from == epNum && to == epNum) return 2
         val ep = if (o.isNull("episode")) null else o.optInt("episode", -1).takeIf { it > 0 }
         if (ep == epNum) return 2
         val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
@@ -811,7 +848,7 @@ object SubtitleEngine {
         titleAliases: List<String> = emptyList()
     ): List<Pair<String, String>> {
         if (SUBSOURCE_API_KEY.isBlank()) return emptyList()
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return emptyList())
+        val epNum = if (isMovie) null else parseEpNum(epNo)
         val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
         val allAliases = buildList {
             val seen = hashSetOf<String>()
@@ -855,8 +892,8 @@ object SubtitleEngine {
                 val bestAliasScore = allAliases.maxOfOrNull { alias ->
                     val normQ = alias.lowercase().replace(Regex("""[^a-z0-9]"""), "")
                     when {
-                        normM == normQ -> 10
-                        normM.isNotEmpty() && (normM.contains(normQ) || normQ.contains(normM)) -> 5
+                        normM.isNotEmpty() && normQ.isNotEmpty() && normM == normQ -> 10
+                        normM.isNotEmpty() && normQ.isNotEmpty() && (normM.contains(normQ) || normQ.contains(normM)) -> 5
                         else -> titleMatchScoreText(mTitle, alias) * 2
                     }
                 } ?: 0
@@ -958,12 +995,194 @@ object SubtitleEngine {
         titleAliases: List<String> = emptyList()
     ): Pair<String, String>? {
         if (SUBSOURCE_API_KEY.isBlank()) return null
-        val epNum = if (isMovie) null else (parseEpNum(epNo) ?: return null)
+        val epNum = if (isMovie) null else parseEpNum(epNo)
         val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
         for ((_, dlUrl) in querySubsourceRanked(title, season, epNo, isMovie, imdbId, titleAliases).take(5)) {
             val bytes = runCatching {
                 HttpClient.getBytes(dlUrl, headers, timeoutSec = 15)
             }.getOrNull() ?: continue
+            val payload = extractSubPayload(bytes, epNum, season)
+            if (payload != null) return payload
+        }
+        return null
+    }
+
+    // --- OpenSubtitles ---
+    private fun fetchOpenSubtitles(
+        title: String,
+        season: Int?,
+        epNo: String,
+        isMovie: Boolean = false,
+        imdbId: String? = null,
+        titleAliases: List<String> = emptyList()
+    ): Pair<String, String>? {
+        if (OPENSUBTITLES_API_KEY.isBlank()) return null
+        val epNum = if (isMovie) null else parseEpNum(epNo)
+        val allAliases = buildList {
+            val seen = hashSetOf<String>()
+            for (cand in listOf(title) + titleAliases) {
+                val clean = parseTitleSeason(cand).first.trim()
+                if (clean.isNotEmpty() && seen.add(clean.lowercase())) add(clean)
+            }
+            if (isEmpty() && title.isNotBlank()) add(title.trim())
+        }
+        val headers = mapOf(
+            "Api-Key" to OPENSUBTITLES_API_KEY,
+            "Accept" to "application/json"
+        )
+        val imdbDigits = imdbId?.trim()?.removePrefix("tt")?.takeIf { s ->
+            s.isNotEmpty() && s.all { it.isDigit() }
+        }
+
+        fun buildUrl(qName: String, withSeason: Boolean, useImdb: Boolean): String = buildString {
+            if (useImdb && imdbDigits != null) {
+                append("https://api.opensubtitles.com/api/v1/subtitles?imdb_id=$imdbDigits&languages=ar")
+            } else {
+                val enc = URLEncoder.encode(qName, "UTF-8").replace("+", "%20")
+                append("https://api.opensubtitles.com/api/v1/subtitles?query=$enc&languages=ar")
+            }
+            if (isMovie) {
+                append("&type=movie")
+            } else {
+                if (withSeason && season != null) append("&season_number=$season")
+                if (epNum != null) append("&episode_number=$epNum")
+            }
+        }
+
+        fun queryOs(url: String): List<JSONObject> {
+            val txt = runCatching {
+                HttpClient.getText(url, headers, timeoutSec = 12, userAgent = USER_AGENT_AR)
+            }.getOrNull() ?: return emptyList()
+            val arr = runCatching { JSONObject(txt).optJSONArray("data") }.getOrNull() ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        }
+
+        fun filterAndRank(items: List<JSONObject>): List<JSONObject> {
+            return items.filter { item ->
+                val attrs = item.optJSONObject("attributes")
+                val rel = attrs?.optCleanString("release").orEmpty()
+                val feat = attrs?.optJSONObject("feature_details")
+                val featTitle = feat?.optCleanString("title")?.ifBlank { feat.optCleanString("movie_name") }.orEmpty()
+                if (imdbDigits == null) {
+                    val combined = "$rel $featTitle"
+                    val tScore = allAliases.maxOfOrNull { titleMatchScoreText(combined, it) } ?: 0
+                    if (tScore == 0) return@filter false
+                }
+                if (season != null) {
+                    val featS = feat?.takeIf { !it.isNull("season_number") }?.optInt("season_number", -1)?.takeIf { it > 0 }
+                    if (featS != null && featS != season) return@filter false
+                    if (filenameExplicitlyOtherSeason(rel, season)) return@filter false
+                }
+                if (epNum != null) {
+                    val featEp = feat?.takeIf { !it.isNull("episode_number") }?.optInt("episode_number", -1)?.takeIf { it >= 0 }
+                    if (featEp != null && featEp != epNum) return@filter false
+                    if (featEp == null && filenameExplicitlyOtherEpisode(rel, epNum)) return@filter false
+                }
+                true
+            }.sortedWith(
+                compareByDescending<JSONObject> { item ->
+                    val attrs = item.optJSONObject("attributes")
+                    val feat = attrs?.optJSONObject("feature_details")
+                    val rel = attrs?.optCleanString("release").orEmpty()
+                    val featTitle = feat?.optCleanString("title")?.ifBlank { feat.optCleanString("movie_name") }.orEmpty()
+                    val combined = "$rel $featTitle"
+                    allAliases.maxOfOrNull { titleMatchScoreText(combined, it) } ?: 0
+                }
+                    .thenByDescending { item ->
+                        if (season == null) false else {
+                            val attrs = item.optJSONObject("attributes")
+                            val rel = attrs?.optCleanString("release").orEmpty()
+                            val featS = attrs?.optJSONObject("feature_details")?.optInt("season_number", -1)
+                            featS == season || filenameMatchesSeason(rel, season)
+                        }
+                    }
+                    .thenByDescending { item ->
+                        if (epNum == null) false else {
+                            val attrs = item.optJSONObject("attributes")
+                            val rel = attrs?.optCleanString("release").orEmpty()
+                            val featEp = attrs?.optJSONObject("feature_details")?.optInt("episode_number", -1)
+                            featEp == epNum || filenameExplicitEpisodeMatch(rel, epNum)
+                        }
+                    }
+                    .thenByDescending { item ->
+                        item.optJSONObject("attributes")?.optBoolean("from_trusted", false) ?: false
+                    }
+                    .thenByDescending { item ->
+                        item.optJSONObject("attributes")?.let { jsonDoubleScaled(it, "ratings", scale = 100.0) } ?: 0L
+                    }
+                    .thenByDescending { item ->
+                        item.optJSONObject("attributes")?.let { jsonDoubleScaled(it, "votes") } ?: 0L
+                    }
+                    .thenByDescending { item ->
+                        item.optJSONObject("attributes")?.let { jsonDoubleScaled(it, "download_count") } ?: 0L
+                    }
+                    .thenByDescending { item ->
+                        val rel = item.optJSONObject("attributes")?.optCleanString("release").orEmpty()
+                        streamingReleaseScore(rel)
+                    }
+            )
+        }
+
+        val primaryQ = allAliases.firstOrNull() ?: title
+        var rawItems = queryOs(buildUrl(primaryQ, !isMovie, imdbDigits != null))
+        if (rawItems.isEmpty() && imdbDigits != null) {
+            rawItems = queryOs(buildUrl(primaryQ, !isMovie, false))
+        }
+        if (rawItems.isEmpty() && !isMovie && season != null) {
+            rawItems = queryOs(buildUrl(primaryQ, false, false))
+        }
+        var ranked = filterAndRank(rawItems)
+        if (ranked.isEmpty() && allAliases.size > 1) {
+            ranked = filterAndRank(queryOs(buildUrl(allAliases[1], !isMovie, false)))
+        }
+
+        val fileIds = ranked.mapNotNull { item ->
+            val files = item.optJSONObject("attributes")?.optJSONArray("files") ?: return@mapNotNull null
+            val first = files.optJSONObject(0) ?: return@mapNotNull null
+            first.takeIf { !it.isNull("file_id") }?.optLong("file_id", -1L)?.takeIf { it > 0L }
+        }.take(5)
+        if (fileIds.isEmpty()) return null
+
+        var authBearer = ""
+        if (OPENSUBTITLES_USERNAME.isNotBlank() && OPENSUBTITLES_PASSWORD.isNotBlank()) {
+            val loginJson = JSONObject()
+                .put("username", OPENSUBTITLES_USERNAME)
+                .put("password", OPENSUBTITLES_PASSWORD)
+                .toString()
+            runCatching {
+                val (code, resp) = HttpClient.postJson(
+                    "https://api.opensubtitles.com/api/v1/login",
+                    loginJson,
+                    headers,
+                    timeoutSec = 12,
+                    userAgent = USER_AGENT_AR
+                )
+                if (code in 200..299) {
+                    val tok = JSONObject(resp).optCleanString("token")
+                    if (tok.isNotBlank()) authBearer = "Bearer $tok"
+                }
+            }
+        }
+
+        val dlHeaders = buildMap {
+            putAll(headers)
+            if (authBearer.isNotBlank()) put("Authorization", authBearer)
+        }
+        for (fid in fileIds) {
+            val dlPayload = JSONObject().put("file_id", fid).toString()
+            val dlResp = runCatching {
+                HttpClient.postJson(
+                    "https://api.opensubtitles.com/api/v1/download",
+                    dlPayload,
+                    dlHeaders,
+                    timeoutSec = 12,
+                    userAgent = USER_AGENT_AR
+                )
+            }.getOrNull() ?: continue
+            if (dlResp.first !in 200..299) continue
+            val link = runCatching { JSONObject(dlResp.second).optCleanString("link") }.getOrNull().orEmpty()
+            if (link.isBlank()) continue
+            val bytes = runCatching { HttpClient.getBytes(link, timeoutSec = 15) }.getOrNull() ?: continue
             val payload = extractSubPayload(bytes, epNum, season)
             if (payload != null) return payload
         }
@@ -1037,7 +1256,10 @@ object SubtitleEngine {
 
         return when (val origin = option.origin) {
             is ArabicSubOrigin.StreamNativeArabic -> {
-                val nativeFile = fetchAndCacheNativeSub(store, origin.url, candidate.referer, candidate.origin)
+                val owner = allCandidates.firstOrNull {
+                    (it.subtitle as? RawSubtitleRef.NativeArabic)?.url == origin.url
+                } ?: candidate
+                val nativeFile = fetchAndCacheNativeSub(store, origin.url, owner.referer, owner.origin)
                     ?: return ResolvedSubtitle.None
                 if (settings.autoSubSync && refSyncSource != null && refSyncSource.first != origin.url) {
                     val (finalPath, note) = maybeAutoSyncExternal(store, nativeFile, refSyncSource)
@@ -1101,7 +1323,7 @@ object SubtitleEngine {
     }
 
     // --- ZIP extraction & Windows-1256 / UTF decoding ---
-    private fun extractSubPayload(bytes: ByteArray, epNum: Int?, season: Int? = null): Pair<String, String>? {
+    internal fun extractSubPayload(bytes: ByteArray, epNum: Int?, season: Int? = null): Pair<String, String>? {
         if (bytes.size >= 2 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
             val files = mutableListOf<Triple<String, Int, ByteArray>>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
@@ -1125,7 +1347,12 @@ object SubtitleEngine {
             }
             if (files.isEmpty()) return null
             val chosen = if (epNum == null) {
-                files.maxByOrNull { it.second } ?: return null
+                files.filter { !filenameExplicitlyOtherSeason(it.first, season) }
+                    .maxWithOrNull(
+                        compareBy<Triple<String, Int, ByteArray>> { if (filenameMatchesSeason(it.first, season)) 1 else 0 }
+                            .thenBy { it.second }
+                    )
+                    ?: return null
             } else if (files.size == 1) {
                 val only = files[0]
                 if (filenameExplicitlyOtherEpisode(only.first, epNum) || filenameExplicitlyOtherSeason(only.first, season)) {
@@ -1145,9 +1372,11 @@ object SubtitleEngine {
             return ext to decodeSubtitleBytes(chosen.third)
         }
         val text = decodeSubtitleBytes(bytes)
-        val ext = detectSubFormat(text, "")
-        if (text.length < 20) return null
-        return ext to text
+        if (text.trim().isEmpty()) return null
+        if (text.contains("[Events]") && text.contains("Dialogue:")) return "ass" to text
+        if (text.trimStart().startsWith("WEBVTT")) return "vtt" to text
+        if (text.contains("-->")) return "srt" to text
+        return null
     }
 
     private fun stripNoiseTokens(name: String): String = name
@@ -1177,8 +1406,8 @@ object SubtitleEngine {
         val cleaned = stripNoiseTokens(base)
         val nums = hashSetOf<Int>()
         val patterns = listOf(
-            Regex("""(?i)S\d{1,2}\s*E(\d{1,4})\b"""),
-            Regex("""(?i)\b\d{1,2}x(\d{1,4})\b"""),
+            Regex("""(?i)S\d{1,2}\s*E(\d{1,4})(?:[^0-9]|$)"""),
+            Regex("""(?i)\b\d{1,2}x(\d{1,4})(?:[^0-9]|$)"""),
             Regex("""(?i)(?:^|[^a-zA-Z0-9])(?:EP?|Episode)[\s._-]*(\d{1,4})(?:[^0-9]|$)"""),
             Regex("""(?:^|[\s._\-\[\(])(\d{1,4})(?:v\d)?(?:[\s._\-\]\)]|$)""")
         )
@@ -1284,7 +1513,10 @@ object SubtitleEngine {
     }
 
     suspend fun translateSubtitleContent(content: String, ext: String, targetLang: String = "ar"): String {
-        val out = if (ext.equals("ass", ignoreCase = true)) {
+        val isAss = (content.contains("[Events]") && content.contains("Dialogue:")) ||
+            ext.equals("ass", ignoreCase = true) ||
+            ext.equals("ssa", ignoreCase = true)
+        val out = if (isAss) {
             translateAss(content, targetLang)
         } else {
             translateVttOrSrt(content, targetLang)
@@ -1307,20 +1539,28 @@ object SubtitleEngine {
             if (t.isEmpty() || t.startsWith(RLM)) line else "$RLM$line"
         }
 
-    private fun unwrapVtt(text: String): Triple<String, String, String> {
+    internal fun unwrapVtt(text: String): Triple<String, String, String> {
         var s = text.replace(Regex("""(?i)<br\s*/?>"""), " ").trim()
         var prefix = ""
         var suffix = ""
-        val assPrefix = Regex("""^(\{\\[^}]+\})""").find(s)
-        if (assPrefix != null) {
-            prefix += assPrefix.groupValues[1]
-            s = s.removePrefix(assPrefix.groupValues[1]).trim()
-        }
-        val tagWrap = Regex("""^(<(?:i|b|u)>)(.*)(</(?:i|b|u)>)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(s)
-        if (tagWrap != null) {
-            prefix += tagWrap.groupValues[1]
-            s = tagWrap.groupValues[2]
-            suffix = tagWrap.groupValues[3] + suffix
+        val assPrefixRe = Regex("""^(\{\\[^}]+\})""")
+        val tagWrapRe = Regex("""^(<(i|b|u)>)(.*)(</\2>)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        while (true) {
+            var changed = false
+            val assMatch = assPrefixRe.find(s)
+            if (assMatch != null) {
+                prefix += assMatch.groupValues[1]
+                s = s.removePrefix(assMatch.groupValues[1]).trim()
+                changed = true
+            }
+            val tagMatch = tagWrapRe.find(s)
+            if (tagMatch != null) {
+                prefix += tagMatch.groupValues[1]
+                s = tagMatch.groupValues[3]
+                suffix = tagMatch.groupValues[4] + suffix
+                changed = true
+            }
+            if (!changed) break
         }
         val clean = s
             .replace(Regex("""<\d{2}:\d{2}:\d{2}\.\d{3}>"""), "")
@@ -1582,14 +1822,15 @@ object SubtitleEngine {
     private fun parseSrtVttCues(norm: String, dialogueOnlyForSync: Boolean = false): List<TimedCue> {
         val all = mutableListOf<TimedCue>()
         val filtered = mutableListOf<TimedCue>()
-        val timeRe = Regex("""(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})""")
         for (block in norm.split(Regex("""\n(?:[ \t]*\n)+"""))) {
             val lines = block.lines()
-            val tIdx = lines.indexOfFirst { it.contains("-->") }
+            val tIdx = lines.indexOfFirst { isCueTimingLine(it) }
             if (tIdx < 0) continue
-            val m = timeRe.find(lines[tIdx]) ?: continue
-            val start = parseTimeMs(m.groupValues[1]) ?: continue
-            val end = parseTimeMs(m.groupValues[2]) ?: continue
+            val arrowIdx = lines[tIdx].indexOf("-->")
+            val lhs = lines[tIdx].substring(0, arrowIdx).trim().split(Regex("""\s+""")).firstOrNull() ?: continue
+            val rhs = lines[tIdx].substring(arrowIdx + 3).trim().split(Regex("""\s+""")).firstOrNull() ?: continue
+            val start = parseTimeMs(lhs) ?: continue
+            val end = parseTimeMs(rhs) ?: continue
             if (end <= start) continue
             val text = lines.drop(tIdx + 1)
                 .joinToString("\n") { line ->
@@ -1615,15 +1856,34 @@ object SubtitleEngine {
         return chosen.sortedBy { it.startMs }
     }
 
-    private val nonDialogueStyleWords = setOf(
-        "op", "ed", "os", "ts", "opening", "ending", "sign", "title", "credit",
+    private val nonDialogueStyleContains = listOf(
+        "opening", "ending", "sign", "title", "credit",
         "kara", "logo", "fx", "song", "lyric", "romaji", "kanji", "staff",
         "note", "eyecatch", "preview", "caption", "insert"
     )
 
+    private fun isNonDialogueAssStyle(style: String, effect: String, rawText: String): Boolean {
+        val st = style.trim().lowercase()
+        val eff = effect.trim().lowercase()
+        val nonDlgStyle = st == "op" ||
+            st == "ed" ||
+            st == "os" ||
+            st == "ts" ||
+            st.startsWith("op") ||
+            st.startsWith("ed") ||
+            nonDialogueStyleContains.any { st.contains(it) }
+        val nonDlgEff = eff == "fx" || eff == "karaoke"
+        return nonDlgStyle ||
+            nonDlgEff ||
+            rawText.contains("\\pos(") ||
+            rawText.contains("\\move(") ||
+            Regex("""\\p[1-9]""").containsMatchIn(rawText)
+    }
+
     private fun parseAssCues(norm: String, dialogueOnlyForSync: Boolean): List<TimedCue> {
         val all = mutableListOf<TimedCue>()
         val filtered = mutableListOf<TimedCue>()
+        val seenPlayback = hashSetOf<Triple<Long, Long, String>>()
         for (line in norm.lineSequence()) {
             if (!line.startsWith("Dialogue:")) continue
             val parts = line.split(',', limit = 10)
@@ -1635,22 +1895,32 @@ object SubtitleEngine {
             val effect = parts[8].trim().lowercase()
             val rawText = parts[9]
             if (Regex("""\\p[1-9]""").containsMatchIn(rawText)) continue
-            val isSignOrFx = effect.contains("fx") || effect.contains("karaoke") ||
-                rawText.contains("\\pos(") || rawText.contains("\\move(") ||
-                nonDialogueStyleWords.any { style.contains(it) } ||
-                (dialogueOnlyForSync && (end - start) < 180L)
-            val clean = rawText
-                .replace(Regex("""\{[^}]*\}"""), "")
-                .replace("\\N", "\n")
-                .replace("\\n", "\n")
-                .replace("\\h", " ")
-                .trim()
+            val clean = decodeHtmlEntities(
+                rawText
+                    .replace(Regex("""\{[^}]*\}"""), "")
+                    .replace("\\N", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\h", " ")
+            ).trim()
             if (clean.isBlank()) continue
             val cue = TimedCue(start, end, clean)
-            all.add(cue)
-            if (!isSignOrFx) filtered.add(cue)
+            if (dialogueOnlyForSync) {
+                all.add(cue)
+                if ((end - start) >= 180L && !isNonDialogueAssStyle(style, effect, rawText)) {
+                    filtered.add(cue)
+                }
+            } else {
+                val isKaraokeOrFxSpam = effect == "fx" ||
+                    effect == "karaoke" ||
+                    style.contains("kara") ||
+                    style.contains("romaji") ||
+                    style.contains("kanji")
+                if (!isKaraokeOrFxSpam && seenPlayback.add(Triple(start, end, clean))) {
+                    all.add(cue)
+                }
+            }
         }
-        val chosen = if (dialogueOnlyForSync && filtered.size >= 6) filtered else if (!dialogueOnlyForSync && filtered.isNotEmpty()) filtered else all
+        val chosen = if (dialogueOnlyForSync && filtered.size >= 6) filtered else all
         return chosen.sortedBy { it.startMs }
     }
 
@@ -1658,7 +1928,7 @@ object SubtitleEngine {
     private const val BIN_MS = 50L
     private const val SEARCH_RANGE_MS = 180_000L
 
-    private sealed class SyncPlan {
+    internal sealed class SyncPlan {
         data class Affine(val scale: Double, val offsetMs: Double) : SyncPlan()
         data class Split(val splitMs: Long, val earlyOffsetMs: Double, val lateOffsetMs: Double) : SyncPlan()
         data class Piecewise(val segments: List<Pair<Long, Long>>) : SyncPlan()
@@ -1699,12 +1969,18 @@ object SubtitleEngine {
         return extFile.absolutePath to ""
     }
 
-    private fun extractSyncCues(text: String): List<Pair<Long, Long>> {
+    internal fun extractSyncCues(text: String): List<Pair<Long, Long>> {
         val raw = parseTimedCues(text, dialogueOnlyForSync = true)
             .filter { (it.endMs - it.startMs) in 1L..20_000L }
+            .sortedWith(compareBy<TimedCue> { it.startMs }.thenBy { it.endMs })
         val dedup = mutableListOf<Pair<Long, Long>>()
         for (c in raw) {
-            if (dedup.isEmpty() || abs(c.startMs - dedup.last().first) > 120L) {
+            val prev = dedup.lastOrNull()
+            if (prev != null && abs(c.startMs - prev.first) <= 120L) {
+                if (c.endMs > prev.second) {
+                    dedup[dedup.lastIndex] = prev.first to c.endMs
+                }
+            } else {
                 dedup.add(c.startMs to c.endMs)
             }
         }
@@ -1785,8 +2061,9 @@ object SubtitleEngine {
             var bestSc = -1.0
             var bestHits = 0
             for ((pOff, _) in peaks) {
-                var fine = pOff - 250L
-                while (fine <= pOff + 250L) {
+                var fine = max(minOff, pOff - 250L)
+                val fineEnd = min(maxOff, pOff + 250L)
+                while (fine <= fineEnd) {
                     val (sc, hits) = scoreOffset(cues, fine)
                     if (sc > bestSc) {
                         bestSc = sc
@@ -1864,7 +2141,8 @@ object SubtitleEngine {
                     bestScore = splitScore
                     bestHits = rE.hits + rL.hits
                     bestSnr = max(splitScore / constBg, 1.45)
-                    bestPlan = SyncPlan.Split(ext[bestGapIdx].first, rE.offsetMs.toDouble(), rL.offsetMs.toDouble())
+                    val splitPoint = ext[bestGapIdx - 1].second + (bestGapMs / 2L)
+                    bestPlan = SyncPlan.Split(splitPoint, rE.offsetMs.toDouble(), rL.offsetMs.toDouble())
                     maxOffsetAbs = max(maxOffsetAbs, max(abs(rE.offsetMs), abs(rL.offsetMs)))
                     significant = abs(rE.offsetMs) >= 250L || abs(rL.offsetMs) >= 250L
                     note = "Auto-sync split (%+.2fs / %+.2fs)".format(java.util.Locale.US, rE.offsetMs / 1000.0, rL.offsetMs / 1000.0)
@@ -2018,16 +2296,27 @@ object SubtitleEngine {
         return p to a.note
     }
 
-    private fun mapMs(ms: Long, plan: SyncPlan): Long = when (plan) {
-        is SyncPlan.Affine -> (ms * plan.scale + plan.offsetMs).roundToLong().coerceAtLeast(0L)
-        is SyncPlan.Split -> (ms + if (ms < plan.splitMs) plan.earlyOffsetMs else plan.lateOffsetMs).roundToLong().coerceAtLeast(0L)
+    private fun planScaleAndOffset(startMs: Long, plan: SyncPlan): Pair<Double, Long> = when (plan) {
+        is SyncPlan.Affine -> plan.scale to plan.offsetMs.roundToLong()
+        is SyncPlan.Split -> 1.0 to (if (startMs < plan.splitMs) plan.earlyOffsetMs else plan.lateOffsetMs).roundToLong()
         is SyncPlan.Piecewise -> {
             var picked = plan.segments.firstOrNull()?.second ?: 0L
             for ((bMs, off) in plan.segments) {
-                if (ms >= bMs) picked = off else break
+                if (startMs >= bMs) picked = off else break
             }
-            (ms + picked).coerceAtLeast(0L)
+            1.0 to picked
         }
+    }
+
+    private fun transformCueRange(s: Long, e: Long, scale: Double, offsetMs: Long): Pair<Long, Long> {
+        val rawNs = (s * scale).roundToLong() + offsetMs
+        val rawNe = (e * scale).roundToLong() + offsetMs
+        val ns = rawNs.coerceAtLeast(0L)
+        var ne = rawNe.coerceAtLeast(0L)
+        if (e > s && ne <= ns) {
+            ne = if (rawNe <= 0L) ns else ns + (e - s).coerceAtLeast(100L)
+        }
+        return ns to ne
     }
 
     private fun formatSrtVttMs(ms: Long, comma: Boolean): String {
@@ -2040,18 +2329,21 @@ object SubtitleEngine {
         return "%02d:%02d:%02d%c%03d".format(java.util.Locale.US, h, m, s, sep, rem)
     }
 
-    private fun formatAssMs(ms: Long): String {
+    internal fun formatAssMs(ms: Long): String {
         val c = ms.coerceAtLeast(0L)
-        val h = c / 3_600_000
-        val m = (c % 3_600_000) / 60_000
-        val s = (c % 60_000) / 1000
-        val cs = (c % 1000) / 10
+        val totalCs = (c + 5L) / 10L
+        val cs = totalCs % 100L
+        val totalSecs = totalCs / 100L
+        val h = totalSecs / 3600L
+        val m = (totalSecs % 3600L) / 60L
+        val s = totalSecs % 60L
         return "%d:%02d:%02d.%02d".format(java.util.Locale.US, h, m, s, cs)
     }
 
-    private fun applySyncPlanToSubtitle(text: String, ext: String, plan: SyncPlan): String {
-        if (ext.equals("ass", ignoreCase = true)) {
-            return text.lines().joinToString("\n") { line ->
+    internal fun applySyncPlanToSubtitle(text: String, ext: String, plan: SyncPlan): String {
+        val norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        if (ext.equals("ass", ignoreCase = true) || (norm.contains("[Events]") && norm.contains("Dialogue:"))) {
+            return norm.lines().joinToString("\n") { line ->
                 if (!line.startsWith("Dialogue:")) line
                 else {
                     val parts = line.split(',', limit = 10).toMutableList()
@@ -2059,8 +2351,8 @@ object SubtitleEngine {
                         val s = parseTimeMs(parts[1])
                         val e = parseTimeMs(parts[2])
                         if (s != null && e != null) {
-                            val ns = mapMs(s, plan)
-                            val ne = max(ns + 100L, mapMs(e, plan))
+                            val (scale, off) = planScaleAndOffset(s, plan)
+                            val (ns, ne) = transformCueRange(s, e, scale, off)
                             parts[1] = formatAssMs(ns)
                             parts[2] = formatAssMs(ne)
                         }
@@ -2069,19 +2361,37 @@ object SubtitleEngine {
                 }
             }
         }
-        val comma = ext.equals("srt", ignoreCase = true)
-        val timeRe = Regex("""^(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})(.*)$""")
-        return text.lines().joinToString("\n") { line ->
-            val m = timeRe.find(line)
-            if (m != null) {
-                val s = parseTimeMs(m.groupValues[1])
-                val e = parseTimeMs(m.groupValues[2])
+        val comma = ext.equals("srt", ignoreCase = true) ||
+            (!norm.trimStart().startsWith("WEBVTT") && norm.contains(','))
+        return norm.lines().joinToString("\n") { line ->
+            val arrowIdx = line.indexOf("-->")
+            if (arrowIdx >= 0) {
+                val lhs = line.substring(0, arrowIdx).trim().split(Regex("""\s+""")).firstOrNull()
+                val rhsTokens = line.substring(arrowIdx + 3).trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+                val rhs = rhsTokens.firstOrNull()
+                val s = lhs?.let { parseTimeMs(it) }
+                val e = rhs?.let { parseTimeMs(it) }
                 if (s != null && e != null) {
-                    val ns = mapMs(s, plan)
-                    val ne = max(ns + 100L, mapMs(e, plan))
-                    "${formatSrtVttMs(ns, comma)} --> ${formatSrtVttMs(ne, comma)}${m.groupValues[3]}"
+                    val (scale, off) = planScaleAndOffset(s, plan)
+                    val (ns, ne) = transformCueRange(s, e, scale, off)
+                    val trailing = if (rhsTokens.size > 1) " " + rhsTokens.drop(1).joinToString(" ") else ""
+                    "${formatSrtVttMs(ns, comma)} --> ${formatSrtVttMs(ne, comma)}$trailing"
                 } else line
             } else line
+        }
+    }
+
+    internal fun autoSyncSubtitleContent(extText: String, refText: String, ext: String): Pair<String, String>? {
+        val extCues = extractSyncCues(extText)
+        val refCues = extractSyncCues(refText)
+        val assessment = assessSync(extCues, refCues) ?: return null
+        val plan = assessment.plan
+        return if (plan != null) {
+            applySyncPlanToSubtitle(extText, ext, plan) to assessment.note
+        } else if (assessment.verifiedMatch) {
+            extText to "Synced (0.00s)"
+        } else {
+            null
         }
     }
 }

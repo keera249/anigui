@@ -4,6 +4,9 @@
 # External Arabic subtitle provider API keys (optional; omit to skip external subtitle lookup)
 SUBDL_API_KEY=
 SUBSOURCE_API_KEY=
+OPENSUBTITLES_API_KEY=
+OPENSUBTITLES_USERNAME=
+OPENSUBTITLES_PASSWORD=
 
 # Release APK signing credentials (required for assembleRelease)
 ANIGUI_KEYSTORE_PATH=

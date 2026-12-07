@@ -126,6 +126,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -253,6 +254,7 @@ fun NowPlayingScreen(
     var showSourceDrawer by remember { mutableStateOf(false) }
     var showDebug by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
+    var embeddedCueText by remember(exoPlayer) { mutableStateOf("") }
 
     // MX Player gesture HUD states
     var brightnessHud by remember { mutableStateOf<Float?>(null) }
@@ -375,6 +377,18 @@ fun NowPlayingScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
     }
 
+    // Enable embedded container text tracks only as fallback when no external cues are active
+    LaunchedEffect(exoPlayer, session.subtitleCues.isEmpty(), session.subtitleLoading, session.captionsVisible) {
+        val enableEmbedded = session.subtitleCues.isEmpty() && !session.subtitleLoading && session.captionsVisible
+        if (!enableEmbedded) embeddedCueText = ""
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enableEmbedded)
+        if (enableEmbedded) {
+            builder.setPreferredTextLanguages("ar", "ara")
+        }
+        exoPlayer.trackSelectionParameters = builder.build()
+    }
+
     // Listener + debounced seek + pause/exit/completion resume sync
     var completionSynced by remember(session.anime.anilistId, session.episode) { mutableStateOf(false) }
     var seekSyncJob by remember(exoPlayer) { mutableStateOf<Job?>(null) }
@@ -442,6 +456,15 @@ fun NowPlayingScreen(
                     }
                     Player.STATE_IDLE -> onPlaybackStateActive(false)
                 }
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                val txt = cueGroup.cues
+                    .mapNotNull { it.text?.toString()?.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .joinToString("\n")
+                embeddedCueText = txt
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -608,11 +631,18 @@ fun NowPlayingScreen(
 
     // Active Arabic subtitle cue with live delay applied instantly
     val effectiveSubTimeMs = positionMs - session.subDelayMs
-    val activeCueText = remember(effectiveSubTimeMs, session.subtitleCues, session.captionsVisible) {
-        if (!session.captionsVisible || session.subtitleCues.isEmpty()) ""
-        else session.subtitleCues
-            .filter { effectiveSubTimeMs >= it.startMs && effectiveSubTimeMs < it.endMs }
-            .joinToString("\n") { it.text }
+    val activeCueText = remember(effectiveSubTimeMs, session.subtitleCues, session.captionsVisible, embeddedCueText) {
+        if (!session.captionsVisible) ""
+        else if (session.subtitleCues.isNotEmpty()) {
+            session.subtitleCues
+                .filter { effectiveSubTimeMs >= it.startMs && effectiveSubTimeMs < it.endMs }
+                .map { it.text.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString("\n")
+        } else {
+            embeddedCueText
+        }
     }
 
     // MX Player-Inspired Video Viewport

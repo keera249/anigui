@@ -578,20 +578,31 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             finalVideo = File(targetDir, "$stem.mp4")
                             if (finalVideo.exists()) finalVideo.delete()
                             moveFile(mergedStageMp4, finalVideo)
-                            // Remove any stale unmerged video, audio, or external subtitle files for this episode
+                            // Remove any stale unmerged video or audio files for this episode
                             listOf("ts", "mkv", "webm", "m4v").forEach { oldExt ->
                                 File(targetDir, "$stem.$oldExt").takeIf { it.exists() }?.delete()
                             }
                             listOf("ts", "m4a", "mp4").forEach { oldAExt ->
                                 File(targetDir, "$stem.audio.$oldAExt").takeIf { it.exists() }?.delete()
                             }
-                            listOf("ass", "srt", "vtt").forEach { oldSExt ->
-                                File(targetDir, "$stem.$oldSExt").takeIf { it.exists() }?.delete()
-                            }
                             runCatching { videoStageFile.delete() }
                             runCatching { audioStageFile?.delete() }
-                            runCatching { stagedSub?.delete() }
                             hasEmbeddedSub = hasSubtitleInput && MediaMuxerHelper.extractEmbeddedSubtitles(finalVideo).isNotEmpty()
+                            if (hasEmbeddedSub) {
+                                listOf("ass", "srt", "vtt").forEach { oldSExt ->
+                                    File(targetDir, "$stem.$oldSExt").takeIf { it.exists() }?.delete()
+                                }
+                                runCatching { stagedSub?.delete() }
+                            } else if (stagedSub != null && stagedSub.exists() && stagedSub.length() > 0L) {
+                                val subExt = stagedSub.extension.ifBlank { "srt" }
+                                listOf("ass", "srt", "vtt").filter { it != subExt }.forEach { oldSExt ->
+                                    File(targetDir, "$stem.$oldSExt").takeIf { it.exists() }?.delete()
+                                }
+                                val destS = File(targetDir, "$stem.$subExt")
+                                if (destS.exists()) destS.delete()
+                                moveFile(stagedSub, destS)
+                                finalSub = destS
+                            }
                         } else {
                             // Fallback if stream uses an unsupported container/codec for MediaMuxer
                             val finalVideoExt = when {

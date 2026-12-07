@@ -724,7 +724,7 @@ fun SettingsScreen(
                         sliderVal = it
                         draft = draft.copy(defaultSubDelaySecs = it.toDouble())
                     },
-                    valueRange = -15f..15f,
+                    valueRange = -30f..30f,
                     colors = SliderDefaults.colors(thumbColor = AniColors.Accent, activeTrackColor = AniColors.Accent)
                 )
             }

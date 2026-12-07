@@ -811,41 +811,44 @@ object MediaMuxerHelper {
         val isUnboundedSize: Boolean = false
     )
 
-    private data class Tx3gSample(val durationMs: Long, val textBytes: ByteArray?)
+    internal data class Tx3gSample(val durationMs: Long, val textBytes: ByteArray?)
 
-    private fun buildNormalizedTx3gSamples(cues: List<TimedCue>): List<Tx3gSample> {
-        if (cues.isEmpty()) return emptyList()
-        val merged = mutableListOf<TimedCue>()
-        for (cue in cues.sortedWith(compareBy<TimedCue> { it.startMs }.thenBy { it.endMs })) {
+    internal fun buildNormalizedTx3gSamples(cues: List<TimedCue>): List<Tx3gSample> {
+        val validCues = cues.mapNotNull { cue ->
             val clean = cue.text.replace("\r\n", "\n").replace('\r', '\n').trim()
-            if (clean.isEmpty() || cue.endMs <= cue.startMs) continue
-            val prev = merged.lastOrNull()
-            if (prev != null && kotlin.math.abs(prev.startMs - cue.startMs) <= 20L) {
-                merged[merged.lastIndex] = prev.copy(
-                    endMs = maxOf(prev.endMs, cue.endMs),
-                    text = "${prev.text}\n$clean"
-                )
-            } else {
-                merged.add(cue.copy(text = clean))
-            }
+            if (clean.isEmpty() || cue.endMs <= cue.startMs) null else cue.copy(text = clean)
         }
-        if (merged.isEmpty()) return emptyList()
+        if (validCues.isEmpty()) return emptyList()
+
+        val boundaries = sortedSetOf<Long>()
+        for (c in validCues) {
+            boundaries.add(c.startMs.coerceAtLeast(0L))
+            boundaries.add(c.endMs.coerceAtLeast(1L))
+        }
+        val pts = boundaries.toList()
+        if (pts.size < 2) return emptyList()
 
         val samples = mutableListOf<Tx3gSample>()
         var cursorMs = 0L
-        for (i in merged.indices) {
-            val c = merged[i]
-            val start = maxOf(cursorMs, c.startMs)
-            val nextStart = merged.getOrNull(i + 1)?.startMs ?: Long.MAX_VALUE
-            val end = minOf(c.endMs, nextStart).coerceAtLeast(start + 1L)
-            if (start > cursorMs) {
-                samples.add(Tx3gSample(start - cursorMs, null))
+        for (i in 0 until pts.size - 1) {
+            val segStart = pts[i]
+            val segEnd = pts[i + 1]
+            if (segEnd <= segStart) continue
+            val activeLines = validCues
+                .filter { it.startMs <= segStart && it.endMs >= segEnd }
+                .sortedBy { it.startMs }
+                .map { it.text }
+                .distinct()
+            if (activeLines.isEmpty()) continue
+            if (segStart > cursorMs) {
+                samples.add(Tx3gSample(segStart - cursorMs, null))
             }
-            val utf8 = c.text.toByteArray(Charsets.UTF_8)
+            val utf8 = activeLines.joinToString("\n").toByteArray(Charsets.UTF_8)
             val trimmed = if (utf8.size > 65535) utf8.copyOfRange(0, 65535) else utf8
-            samples.add(Tx3gSample(end - start, trimmed))
-            cursorMs = end
+            samples.add(Tx3gSample(segEnd - segStart, trimmed))
+            cursorMs = segEnd
         }
+        if (samples.isEmpty()) return emptyList()
         samples.add(Tx3gSample(1L, null))
         return samples
     }

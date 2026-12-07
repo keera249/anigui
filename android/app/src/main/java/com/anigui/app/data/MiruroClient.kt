@@ -332,7 +332,7 @@ object MiruroClient {
         return null
     }
 
-    private fun extractProviderSubtitle(providerSection: String, hoistedPrefix: String): RawSubtitleRef {
+    internal fun extractProviderSubtitle(providerSection: String, hoistedPrefix: String): RawSubtitleRef {
         val inlineBlocks = mutableListOf<String>()
         var pos = 0
         while (true) {
@@ -346,47 +346,56 @@ object MiruroClient {
                 break
             }
         }
+        if (inlineBlocks.isEmpty()) {
+            inlineBlocks.add(providerSection)
+        }
 
         val hoistedBlocks = mutableListOf<String>()
-        val varRefRe = Regex("""subtitles:([A-Za-z_$][A-Za-z0-9_$]*)""")
+        val varRefRe = Regex("""subtitles:([A-Za-z_$][A-Za-z0-9_$]*)[,}]""")
         for (m in varRefRe.findAll(providerSection)) {
             val varName = m.groupValues[1]
             if (varName == "null" || varName == "void" || varName == "undefined") continue
             val escaped = Regex.escape(varName)
             // Indexed assignments: varName[0]={...}
-            val idxAssignRe = Regex("""$escaped\[\d+\]=\{[^}]+\}""")
-            val indexedMatches = idxAssignRe.findAll(hoistedPrefix).map { it.value }.toList()
+            val idxAssignRe = Regex("""(?:^|[^A-Za-z0-9_$])$escaped\[\d+\]=(\{[^}]*\})""")
+            val indexedMatches = idxAssignRe.findAll(hoistedPrefix).map { it.groupValues[1] }.toList()
             if (indexedMatches.isNotEmpty()) {
                 hoistedBlocks.add(indexedMatches.joinToString(","))
             }
             // Array literal: varName=[...]
-            val arrIdx = hoistedPrefix.indexOf("$varName=[")
-            if (arrIdx >= 0) {
-                extractBracketContent(hoistedPrefix, arrIdx + varName.length + 1)?.let { hoistedBlocks.add(it) }
+            val arrAssignRe = Regex("""(?:^|[^A-Za-z0-9_$])$escaped=\[""")
+            val arrMatch = arrAssignRe.find(hoistedPrefix)
+            if (arrMatch != null) {
+                val bracketPos = hoistedPrefix.indexOf('[', arrMatch.range.first)
+                if (bracketPos >= 0) {
+                    extractBracketContent(hoistedPrefix, bracketPos)?.let { hoistedBlocks.add(it) }
+                }
             }
         }
 
-        val objRe = Regex("""\{[^{}]+\}""")
-        val urlRe = Regex("""url:"([^"]+)"""")
+        val splitObjRe = Regex("""\}\s*,\s*\{""")
+        val urlRe = Regex("""(?:file|url):"([^"]+)"""")
         val forcedRe = Regex("""label:"[^"]*(?:forced|signs)""", RegexOption.IGNORE_CASE)
         val arRe = Regex("""language:"[Aa][Rr](?:-[^"]+|a|abic)?"|label:"[Aa]rabic|label:"[^"]*العربية""")
-        val enRe = Regex("""language:"en(?:-[^"]+|g)?"|language:"[Ee]nglish"|label:"[Ee]nglish"""")
-        val defRe = Regex("""default:true""")
+        val enRe = Regex("""language:"en(?:-[^"]+|g)?"|language:"[Ee]nglish"|label:"[Ee]nglish""")
+        val defRe = Regex("""[,{]default:true[,}]""")
 
         fun pickMatch(blocks: List<String>, langRe: Regex): String? {
-            var fallback: String? = null
+            var chosen: String? = null
             for (b in blocks) {
-                for (m in objRe.findAll(b)) {
-                    val obj = m.value
-                    if (forcedRe.containsMatchIn(obj)) continue
-                    if (!langRe.containsMatchIn(obj)) continue
-                    val u = urlRe.find(obj)?.groupValues?.get(1)?.let { unescapeJs(it) } ?: continue
+                val objs = splitObjRe.split(b).map { part ->
+                    "{" + part.trim('{', '}') + "}"
+                }
+                for (obj in objs) {
+                    if (!langRe.containsMatchIn(obj) || forcedRe.containsMatchIn(obj)) continue
+                    val u = urlRe.find(obj)?.groupValues?.get(1)?.let { unescapeJs(it) }?.trim() ?: continue
                     if (!u.startsWith("http")) continue
-                    if (defRe.containsMatchIn(obj)) return u
-                    if (fallback == null) fallback = u
+                    if (chosen == null || defRe.containsMatchIn(obj)) {
+                        chosen = u
+                    }
                 }
             }
-            return fallback
+            return chosen
         }
 
         pickMatch(inlineBlocks, arRe)?.let { return RawSubtitleRef.NativeArabic(it) }

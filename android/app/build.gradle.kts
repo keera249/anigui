@@ -15,9 +15,35 @@ val localProps = Properties().apply {
     }
 }
 
+val parentLocalProps = Properties().apply {
+    val f = rootProject.file("../local.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+val parentDotEnv = mutableMapOf<String, String>().apply {
+    val f = rootProject.file("../.env")
+    if (f.exists()) {
+        f.readLines().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val k = trimmed.substring(0, eq).trim()
+                    val v = trimmed.substring(eq + 1).trim().trim('"', '\'')
+                    if (k.isNotEmpty() && v.isNotEmpty()) put(k, v)
+                }
+            }
+        }
+    }
+}
+
 fun secretProp(key: String): String =
     System.getenv(key)?.trim()?.takeIf { it.isNotEmpty() }
         ?: localProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: parentLocalProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: parentDotEnv[key]?.trim()?.takeIf { it.isNotEmpty() }
         ?: ""
 
 fun quoteForBuildConfig(v: String): String =
@@ -36,6 +62,9 @@ android {
 
         buildConfigField("String", "SUBDL_API_KEY", quoteForBuildConfig(secretProp("SUBDL_API_KEY")))
         buildConfigField("String", "SUBSOURCE_API_KEY", quoteForBuildConfig(secretProp("SUBSOURCE_API_KEY")))
+        buildConfigField("String", "OPENSUBTITLES_API_KEY", quoteForBuildConfig(secretProp("OPENSUBTITLES_API_KEY")))
+        buildConfigField("String", "OPENSUBTITLES_USERNAME", quoteForBuildConfig(secretProp("OPENSUBTITLES_USERNAME")))
+        buildConfigField("String", "OPENSUBTITLES_PASSWORD", quoteForBuildConfig(secretProp("OPENSUBTITLES_PASSWORD")))
 
         vectorDrawables {
             useSupportLibrary = true
@@ -112,6 +141,10 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -144,4 +177,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -81,10 +81,21 @@ fun SubtitleOverlayText(
         modifier.padding(horizontal = 6.dp, vertical = 2.dp)
     }
 
+    val displayText = remember(text) {
+        text.lines().joinToString("\n") { line ->
+            val trimmed = line.trimStart()
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("\u200F") && trimmed.any { it in '\u0600'..'\u06FF' }) {
+                "\u200F$line"
+            } else {
+                line
+            }
+        }
+    }
+
     Box(modifier = containerModifier, contentAlignment = Alignment.Center) {
         if (settings.subOutlineEnabled) {
             Text(
-                text = text,
+                text = displayText,
                 color = Color.Black,
                 fontSize = fontSize,
                 fontFamily = fontFamily,
@@ -100,7 +111,7 @@ fun SubtitleOverlayText(
             )
         }
         Text(
-            text = text,
+            text = displayText,
             color = fillColor,
             fontSize = fontSize,
             fontFamily = fontFamily,

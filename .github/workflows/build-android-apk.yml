@@ -38,7 +38,10 @@ jobs:
           ANIGUI_KEY_PASS: ${{ secrets.ANIGUI_KEY_PASS }}
           SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
           SUBSOURCE_API_KEY: ${{ secrets.SUBSOURCE_API_KEY }}
-        run: gradle assembleRelease
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
+          OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
+        run: gradle testDebugUnitTest assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: Ani-GUI-Android-APK

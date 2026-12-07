@@ -1857,7 +1857,7 @@ object SubtitleEngine {
     }
 
     private val nonDialogueStyleContains = listOf(
-        "opening", "ending", "sign", "title", "credit",
+        "opening", "ending", "sign", "credit",
         "kara", "logo", "fx", "song", "lyric", "romaji", "kanji", "staff",
         "note", "eyecatch", "preview", "caption", "insert"
     )
@@ -1871,6 +1871,7 @@ object SubtitleEngine {
             st == "ts" ||
             st.startsWith("op") ||
             st.startsWith("ed") ||
+            (st.contains("title") && !st.contains("subtitle")) ||
             nonDialogueStyleContains.any { st.contains(it) }
         val nonDlgEff = eff == "fx" || eff == "karaoke"
         return nonDlgStyle ||

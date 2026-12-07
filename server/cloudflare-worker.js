@@ -13,6 +13,10 @@ const NORMAL_WRITE_THROTTLE_SECS = 60;
 const THIRTY_DAYS_SECS = 30 * 24 * 60 * 60;
 const MAX_RECS_PER_RECEIVER = 50;
 const MAX_REC_NOTE_CHARS = 80;
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_SECS = 5 * 60;
+const RAW_PIN_HASH_RE = /^[a-f0-9]{64}$/;
+const SALTED_PIN_HASH_RE = /^s2\$([a-f0-9]{32})\$([a-f0-9]{64})$/;
 const VALID_MEDIA_TYPES = new Set(["anime", "series", "movie"]);
 const initializedDbs = new WeakSet();
 
@@ -84,15 +88,13 @@ function getEnvAdminUsernames(env) {
 
 function isAdminUser(user, env) {
   if (!user) return false;
-  if (Boolean(user.is_admin)) return true;
   const uid = normalizeUsername(user.id);
-  const uname = normalizeUsername(user.name);
-  const envAdmins = getEnvAdminUsernames(env);
-  if (envAdmins) {
-    return envAdmins.has(uid) || envAdmins.has(uname);
-  }
+  if (!uid) return false;
   const defaultAdminId = normalizeUsername(env?.ADMIN_USER_ID || "keera") || "keera";
-  return uid === defaultAdminId || uid === "keera";
+  if (uid === "keera" || uid === defaultAdminId) return true;
+  const envAdmins = getEnvAdminUsernames(env);
+  if (envAdmins && envAdmins.has(uid)) return true;
+  return false;
 }
 
 async function sha256Hex(text) {
@@ -105,21 +107,87 @@ async function sha256Hex(text) {
     .join("");
 }
 
-async function verifyPinAgainstUser(user, pin) {
-  const storedHash = normalizeHash(user.pin_hash);
-  if (!storedHash) return false;
-  const candidates = [
-    await sha256Hex(`ani-gui-pin-v1:${user.id}:${pin}`),
-  ];
-  const normId = normalizeUsername(user.id);
-  if (normId && normId !== user.id) {
-    candidates.push(await sha256Hex(`ani-gui-pin-v1:${normId}:${pin}`));
+function isRawClientPinHash(raw) {
+  return RAW_PIN_HASH_RE.test(normalizeHash(raw));
+}
+
+function isSaltedPinHash(raw) {
+  return SALTED_PIN_HASH_RE.test(normalizeHash(raw));
+}
+
+function randomHex(byteCount = 16) {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function hashClientPinForStorage(clientHash) {
+  const norm = normalizeHash(clientHash);
+  if (!RAW_PIN_HASH_RE.test(norm)) {
+    throw new Error("Invalid client PIN hash format");
   }
-  const trimmedId = String(user.id || "").trim();
-  if (trimmedId && trimmedId !== user.id && trimmedId !== normId) {
-    candidates.push(await sha256Hex(`ani-gui-pin-v1:${trimmedId}:${pin}`));
+  const salt = randomHex(16);
+  const digest = await sha256Hex(`ani-gui-s2:${salt}:${norm}`);
+  return `s2$${salt}$${digest}`;
+}
+
+async function verifyClientHashAgainstStored(storedRaw, candidateHashRaw) {
+  const stored = normalizeHash(storedRaw);
+  const candidate = normalizeHash(candidateHashRaw);
+  if (!stored || !candidate) {
+    return { valid: false, needsUpgrade: false, matchedClientHash: null };
   }
-  return candidates.some((c) => constantTimeEqual(normalizeHash(c), storedHash));
+  const saltedMatch = stored.match(SALTED_PIN_HASH_RE);
+  if (saltedMatch) {
+    if (!RAW_PIN_HASH_RE.test(candidate)) {
+      return { valid: false, needsUpgrade: false, matchedClientHash: null };
+    }
+    const [, salt, digest] = saltedMatch;
+    const expected = await sha256Hex(`ani-gui-s2:${salt}:${candidate}`);
+    const valid = constantTimeEqual(expected, digest);
+    return {
+      valid,
+      needsUpgrade: false,
+      matchedClientHash: valid ? candidate : null,
+    };
+  }
+  if (RAW_PIN_HASH_RE.test(stored) && RAW_PIN_HASH_RE.test(candidate)) {
+    const valid = constantTimeEqual(stored, candidate);
+    return {
+      valid,
+      needsUpgrade: valid,
+      matchedClientHash: valid ? candidate : null,
+    };
+  }
+  return { valid: false, needsUpgrade: false, matchedClientHash: null };
+}
+
+async function verifyPinAgainstUser(user, rawPin) {
+  const storedHash = normalizeHash(user?.pin_hash);
+  if (!storedHash) {
+    return { valid: false, needsUpgrade: false, matchedClientHash: null };
+  }
+  const pin = normalizeDigits(rawPin);
+  if (!/^[0-9]{4}$/.test(pin)) {
+    return { valid: false, needsUpgrade: false, matchedClientHash: null };
+  }
+  const uidVariants = Array.from(
+    new Set([
+      String(user.id ?? ""),
+      normalizeUsername(user.id),
+      String(user.id ?? "").trim(),
+    ].filter(Boolean)),
+  );
+  for (const uid of uidVariants) {
+    const clientHash = await sha256Hex(`ani-gui-pin-v1:${uid}:${pin}`);
+    const check = await verifyClientHashAgainstStored(storedHash, clientHash);
+    if (check.valid) {
+      return check;
+    }
+  }
+  return { valid: false, needsUpgrade: false, matchedClientHash: null };
 }
 
 async function ensureD1Tables(db) {
@@ -133,6 +201,15 @@ async function ensureD1Tables(db) {
         pin_hash TEXT NOT NULL,
         using_default_pin INTEGER NOT NULL DEFAULT 0,
         avatar TEXT,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        token_version INTEGER NOT NULL DEFAULT 1
+      )`,
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS login_attempts (
+        account_key TEXT PRIMARY KEY,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        locked_until INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL DEFAULT 0
       )`,
     ),
@@ -199,7 +276,110 @@ async function ensureD1Tables(db) {
        ON broadcasts (is_active, created_at DESC)`,
     ),
   ]);
+  try {
+    await db
+      .prepare("ALTER TABLE accounts ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+      .run();
+  } catch {
+    // Column already exists on upgraded databases.
+  }
   initializedDbs.add(db);
+}
+
+function tooManyAttemptsResponse(retryAfterSec) {
+  return jsonResponse(
+    {
+      error: "Too many failed attempts. Please try again in 5 minutes.",
+      code: "TOO_MANY_ATTEMPTS",
+      retry_after_sec: Math.max(1, Number(retryAfterSec || LOGIN_LOCKOUT_SECS)),
+    },
+    429,
+  );
+}
+
+async function getLoginAttemptRecord(env, accountKey) {
+  const key = normalizeUsername(accountKey);
+  if (!key) return null;
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    const row = await env.DB.prepare(
+      `SELECT account_key, failed_count, locked_until, updated_at
+       FROM login_attempts
+       WHERE account_key = ?
+       LIMIT 1`,
+    )
+      .bind(key)
+      .first();
+    if (!row) return null;
+    return {
+      account_key: String(row.account_key),
+      failed_count: Number(row.failed_count || 0),
+      locked_until: Number(row.locked_until || 0),
+      updated_at: Number(row.updated_at || 0),
+    };
+  }
+  const stored = await env.ANI_SYNC.get(`login_attempts:${key}`, "json");
+  if (!stored || typeof stored !== "object") return null;
+  return {
+    account_key: key,
+    failed_count: Number(stored.failed_count || 0),
+    locked_until: Number(stored.locked_until || 0),
+    updated_at: Number(stored.updated_at || 0),
+  };
+}
+
+async function recordFailedLoginAttempt(env, accountKey, existingRecord, nowSec) {
+  const key = normalizeUsername(accountKey);
+  if (!key) {
+    return { failedCount: 0, lockedUntil: 0, locked: false };
+  }
+  const prevExpired =
+    existingRecord && existingRecord.locked_until > 0 && existingRecord.locked_until <= nowSec;
+  const prevCount = existingRecord && !prevExpired ? Number(existingRecord.failed_count || 0) : 0;
+  const nextCount = prevCount + 1;
+  const lockedUntil = nextCount >= MAX_FAILED_LOGIN_ATTEMPTS ? nowSec + LOGIN_LOCKOUT_SECS : 0;
+
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    await env.DB.prepare(
+      `INSERT INTO login_attempts (account_key, failed_count, locked_until, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(account_key) DO UPDATE SET
+         failed_count = excluded.failed_count,
+         locked_until = excluded.locked_until,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(key, nextCount, lockedUntil, nowSec)
+      .run();
+  } else {
+    await env.ANI_SYNC.put(
+      `login_attempts:${key}`,
+      JSON.stringify({
+        account_key: key,
+        failed_count: nextCount,
+        locked_until: lockedUntil,
+        updated_at: nowSec,
+      }),
+    );
+  }
+  return {
+    failedCount: nextCount,
+    lockedUntil,
+    locked: lockedUntil > nowSec,
+  };
+}
+
+async function clearLoginAttempts(env, accountKey) {
+  const key = normalizeUsername(accountKey);
+  if (!key) return;
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    await env.DB.prepare("DELETE FROM login_attempts WHERE account_key = ?")
+      .bind(key)
+      .run();
+  } else {
+    await env.ANI_SYNC.delete(`login_attempts:${key}`);
+  }
 }
 
 async function defaultSeedAccounts(env) {
@@ -209,10 +389,13 @@ async function defaultSeedAccounts(env) {
   const secretPin = normalizeDigits(env.ADMIN_BOOTSTRAP_PIN || "");
 
   let pinHash = "";
-  if (/^[a-f0-9]{64}$/.test(secretHash)) {
+  if (isSaltedPinHash(secretHash)) {
     pinHash = secretHash;
+  } else if (isRawClientPinHash(secretHash)) {
+    pinHash = await hashClientPinForStorage(secretHash);
   } else if (secretPin.length >= 4) {
-    pinHash = await sha256Hex(`ani-gui-pin-v1:${adminId}:${secretPin}`);
+    const clientHash = await sha256Hex(`ani-gui-pin-v1:${adminId}:${secretPin}`);
+    pinHash = await hashClientPinForStorage(clientHash);
   } else {
     throw new BootstrapSecretError(
       "Server not bootstrapped: set ADMIN_BOOTSTRAP_PIN (or ADMIN_BOOTSTRAP_PIN_HASH) as a Cloudflare Worker Secret.",
@@ -228,6 +411,7 @@ async function defaultSeedAccounts(env) {
       using_default_pin: false,
       avatar: null,
       updated_at: Math.floor(Date.now() / 1000),
+      token_version: 1,
     },
   ];
 }
@@ -241,6 +425,7 @@ function mapAccountRow(r) {
     using_default_pin: Boolean(r.using_default_pin),
     avatar: typeof r.avatar === "string" && r.avatar ? r.avatar : null,
     updated_at: Number(r.updated_at || 0),
+    token_version: Number(r.token_version || 1),
   };
 }
 
@@ -259,7 +444,7 @@ async function loadAccounts(env) {
   if (env.DB) {
     await ensureD1Tables(env.DB);
     const res = await env.DB.prepare(
-      "SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at FROM accounts",
+      "SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version FROM accounts",
     ).all();
     const rows = Array.isArray(res?.results) ? res.results : [];
     if (rows.length > 0) {
@@ -287,7 +472,7 @@ async function findAccountByUsername(env, rawUsername) {
   if (env.DB) {
     await ensureD1Tables(env.DB);
     const row = await env.DB.prepare(
-      `SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at
+      `SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version
        FROM accounts
        WHERE LOWER(TRIM(id)) = ? OR LOWER(TRIM(name)) = ?
        LIMIT 1`,
@@ -325,7 +510,7 @@ async function findAccountById(env, rawId) {
   if (env.DB) {
     await ensureD1Tables(env.DB);
     const row = await env.DB.prepare(
-      `SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at
+      `SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version
        FROM accounts
        WHERE LOWER(TRIM(id)) = ?
        LIMIT 1`,
@@ -349,6 +534,8 @@ async function authenticateUser(env, rawId, rawPinHash) {
   if (!idNorm || !hashNorm) {
     return {
       user: null,
+      needsUpgrade: false,
+      matchedClientHash: null,
       errorStatus: 401,
       errorCode: "INVALID_CREDENTIALS",
       errorMessage: "Unauthorized",
@@ -358,46 +545,76 @@ async function authenticateUser(env, rawId, rawPinHash) {
   if (!user) {
     return {
       user: null,
+      needsUpgrade: false,
+      matchedClientHash: null,
       errorStatus: 404,
       errorCode: "USER_NOT_FOUND",
       errorMessage: "User not found",
     };
   }
-  if (!constantTimeEqual(normalizeHash(user.pin_hash), hashNorm)) {
+  const check = await verifyClientHashAgainstStored(user.pin_hash, hashNorm);
+  if (!check.valid) {
     return {
       user: null,
+      needsUpgrade: false,
+      matchedClientHash: null,
       errorStatus: 401,
       errorCode: "INVALID_CREDENTIALS",
       errorMessage: "Unauthorized",
     };
   }
-  return { user, errorStatus: 200, errorCode: null, errorMessage: null };
+  return {
+    user,
+    needsUpgrade: check.needsUpgrade,
+    matchedClientHash: check.matchedClientHash,
+    errorStatus: 200,
+    errorCode: null,
+    errorMessage: null,
+  };
 }
 
-async function upsertAccountsD1(db, accounts) {
-  for (const u of accounts) {
-    await db
-      .prepare(
-        `INSERT INTO accounts (id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           is_admin = excluded.is_admin,
-           pin_hash = excluded.pin_hash,
-           using_default_pin = excluded.using_default_pin,
-           avatar = excluded.avatar,
-           updated_at = excluded.updated_at`,
-      )
-      .bind(
-        String(u.id),
-        String(u.name || u.id),
-        u.is_admin ? 1 : 0,
-        normalizeHash(u.pin_hash || ""),
-        u.using_default_pin ? 1 : 0,
-        typeof u.avatar === "string" && u.avatar ? u.avatar : null,
-        Number(u.updated_at || 0),
-      )
+async function upgradeLegacyPinHash(env, user, clientHash) {
+  if (!user || !isRawClientPinHash(clientHash)) return;
+  const salted = await hashClientPinForStorage(clientHash);
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    const res = await env.DB.prepare("UPDATE accounts SET pin_hash = ? WHERE id = ?")
+      .bind(salted, user.id)
       .run();
+    if (Number(res?.meta?.changes || 0) !== 1) {
+      throw new Error(`Expected single-row PIN upgrade for '${user.id}'`);
+    }
+  } else {
+    const { accounts } = await loadAccounts(env);
+    const needle = normalizeUsername(user.id);
+    const target = accounts.find((u) => normalizeUsername(u.id) === needle);
+    if (target) {
+      target.pin_hash = salted;
+      await env.ANI_SYNC.put("accounts", JSON.stringify(accounts));
+    }
+  }
+  user.pin_hash = salted;
+}
+
+async function insertAccountRowD1(db, u) {
+  const res = await db
+    .prepare(
+      `INSERT INTO accounts (id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      String(u.id),
+      String(u.name || u.id),
+      u.is_admin ? 1 : 0,
+      normalizeHash(u.pin_hash || ""),
+      u.using_default_pin ? 1 : 0,
+      typeof u.avatar === "string" && u.avatar ? u.avatar : null,
+      Number(u.updated_at || 0),
+      Number(u.token_version || 1),
+    )
+    .run();
+  if (Number(res?.meta?.changes || 0) !== 1) {
+    throw new Error(`Expected single-row insert for account '${u.id}'`);
   }
 }
 
@@ -405,73 +622,165 @@ async function updateAccountAvatar(env, accounts, seeded, id, avatar, nowSec) {
   const needle = normalizeUsername(id);
   const user = accounts.find((u) => normalizeUsername(u.id) === needle);
   if (!user) return null;
-  user.avatar = avatar && avatar.trim() ? avatar : null;
-  user.updated_at = nowSec;
+  const nextAvatar = avatar && avatar.trim() ? avatar : null;
 
   if (env.DB) {
     await ensureD1Tables(env.DB);
     if (seeded) {
-      await upsertAccountsD1(env.DB, accounts);
-    } else {
-      await env.DB.prepare("UPDATE accounts SET avatar = ?, updated_at = ? WHERE id = ?")
-        .bind(user.avatar, nowSec, user.id)
-        .run();
+      for (const acc of accounts) {
+        await insertAccountRowD1(env.DB, acc);
+      }
     }
+    const res = await env.DB.prepare("UPDATE accounts SET avatar = ?, updated_at = ? WHERE id = ?")
+      .bind(nextAvatar, nowSec, user.id)
+      .run();
+    if (Number(res?.meta?.changes || 0) !== 1) {
+      throw new Error(`Expected single-row avatar update for '${user.id}'`);
+    }
+    user.avatar = nextAvatar;
+    user.updated_at = nowSec;
   } else {
+    user.avatar = nextAvatar;
+    user.updated_at = nowSec;
     await env.ANI_SYNC.put("accounts", JSON.stringify(accounts));
   }
   return user;
 }
 
-async function updateAccountPin(env, accounts, seeded, id, newPinHash, nowSec) {
+async function updateAccountPin(env, accounts, seeded, id, newClientPinHash, nowSec) {
   const needle = normalizeUsername(id);
   const user = accounts.find((u) => normalizeUsername(u.id) === needle);
   if (!user) return null;
-  user.pin_hash = normalizeHash(newPinHash);
-  user.using_default_pin = false;
-  user.updated_at = nowSec;
+  const saltedPinHash = await hashClientPinForStorage(newClientPinHash);
 
   if (env.DB) {
     await ensureD1Tables(env.DB);
     if (seeded) {
-      await upsertAccountsD1(env.DB, accounts);
-    } else {
-      await env.DB.prepare(
-        "UPDATE accounts SET pin_hash = ?, using_default_pin = 0, updated_at = ? WHERE id = ?",
-      )
-        .bind(user.pin_hash, nowSec, user.id)
-        .run();
+      for (const acc of accounts) {
+        await insertAccountRowD1(env.DB, acc);
+      }
     }
+    const res = await env.DB.prepare(
+      `UPDATE accounts
+       SET pin_hash = ?,
+           using_default_pin = 0,
+           updated_at = ?,
+           token_version = COALESCE(token_version, 1) + 1
+       WHERE id = ?`,
+    )
+      .bind(saltedPinHash, nowSec, user.id)
+      .run();
+    if (Number(res?.meta?.changes || 0) !== 1) {
+      throw new Error(`Expected single-row PIN update for '${user.id}'`);
+    }
+    user.pin_hash = saltedPinHash;
+    user.using_default_pin = false;
+    user.updated_at = nowSec;
+    user.token_version = Number(user.token_version || 1) + 1;
   } else {
+    user.pin_hash = saltedPinHash;
+    user.using_default_pin = false;
+    user.updated_at = nowSec;
+    user.token_version = Number(user.token_version || 1) + 1;
     await env.ANI_SYNC.put("accounts", JSON.stringify(accounts));
   }
   return user;
 }
 
-async function replaceAllAccounts(env, currentAccounts, sanitizedAccounts) {
-  const nextIds = new Set(sanitizedAccounts.map((u) => u.id));
+async function applyAdminAccountChanges(env, currentAccounts, seeded, plan) {
+  const nextIds = new Set(plan.map((item) => item.account.id));
   if (env.DB) {
     await ensureD1Tables(env.DB);
+    if (seeded) {
+      for (const item of plan) {
+        await insertAccountRowD1(env.DB, item.account);
+      }
+      return;
+    }
     for (const oldUser of currentAccounts) {
       if (!nextIds.has(oldUser.id)) {
         await env.DB.prepare("DELETE FROM states WHERE profile_id = ?")
           .bind(oldUser.id)
           .run();
-        await env.DB.prepare("DELETE FROM accounts WHERE id = ?")
+        await env.DB.prepare("DELETE FROM login_attempts WHERE account_key = ?")
+          .bind(normalizeUsername(oldUser.id))
+          .run();
+        const delRes = await env.DB.prepare("DELETE FROM accounts WHERE id = ?")
           .bind(oldUser.id)
           .run();
+        if (Number(delRes?.meta?.changes || 0) !== 1) {
+          throw new Error(`Expected single-row delete for account '${oldUser.id}'`);
+        }
       }
     }
-    await upsertAccountsD1(env.DB, sanitizedAccounts);
+    for (const item of plan) {
+      const u = item.account;
+      if (item.op === "noop") continue;
+      if (item.op === "insert") {
+        await insertAccountRowD1(env.DB, u);
+      } else if (item.op === "update_meta") {
+        const res = await env.DB.prepare(
+          `UPDATE accounts
+           SET name = ?, is_admin = ?, avatar = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+          .bind(
+            String(u.name || u.id),
+            u.is_admin ? 1 : 0,
+            typeof u.avatar === "string" && u.avatar ? u.avatar : null,
+            Number(u.updated_at || 0),
+            String(u.id),
+          )
+          .run();
+        if (Number(res?.meta?.changes || 0) !== 1) {
+          throw new Error(`Expected single-row metadata update for account '${u.id}'`);
+        }
+      } else if (item.op === "update_pin") {
+        const res = await env.DB.prepare(
+          `UPDATE accounts
+           SET name = ?,
+               is_admin = ?,
+               pin_hash = ?,
+               using_default_pin = ?,
+               avatar = ?,
+               updated_at = ?,
+               token_version = COALESCE(token_version, 1) + 1
+           WHERE id = ?`,
+        )
+          .bind(
+            String(u.name || u.id),
+            u.is_admin ? 1 : 0,
+            normalizeHash(u.pin_hash || ""),
+            u.using_default_pin ? 1 : 0,
+            typeof u.avatar === "string" && u.avatar ? u.avatar : null,
+            Number(u.updated_at || 0),
+            String(u.id),
+          )
+          .run();
+        if (Number(res?.meta?.changes || 0) !== 1) {
+          throw new Error(`Expected single-row PIN update for account '${u.id}'`);
+        }
+        await clearLoginAttempts(env, normalizeUsername(u.id));
+      }
+    }
     return;
   }
 
   for (const oldUser of currentAccounts) {
     if (!nextIds.has(oldUser.id)) {
       await env.ANI_SYNC.delete(`state:${oldUser.id}`);
+      await clearLoginAttempts(env, normalizeUsername(oldUser.id));
     }
   }
-  await env.ANI_SYNC.put("accounts", JSON.stringify(sanitizedAccounts));
+  for (const item of plan) {
+    if (item.op === "update_pin") {
+      await clearLoginAttempts(env, normalizeUsername(item.account.id));
+    }
+  }
+  await env.ANI_SYNC.put(
+    "accounts",
+    JSON.stringify(plan.map((item) => item.account)),
+  );
 }
 
 async function loadStateRow(env, profileId) {
@@ -637,32 +946,52 @@ export default {
         const pinHash = normalizeHash(body?.pin_hash);
         const username = normalizeUsername(body?.username);
         const pin = normalizeDigits(body?.pin);
+        const nowSec = Math.floor(Date.now() / 1000);
 
         let user = null;
-        let valid = false;
-
-        if (username && pin) {
-          if (!/^[0-9]{4}$/.test(pin)) {
-            return jsonResponse(
-              { error: "Invalid username or password.", code: "INVALID_CREDENTIALS" },
-              401,
-            );
-          }
+        if (username) {
           user = await findAccountByUsername(env, username);
-          if (user) {
-            valid = await verifyPinAgainstUser(user, pin);
-          }
-        } else if (id && pinHash) {
+        } else if (id) {
           user = await findAccountById(env, id);
-          valid = Boolean(user && constantTimeEqual(normalizeHash(user.pin_hash), pinHash));
         }
 
-        if (!user || !valid) {
+        const accountKey = user ? normalizeUsername(user.id) : (username || id);
+        const attemptRecord = accountKey ? await getLoginAttemptRecord(env, accountKey) : null;
+        if (attemptRecord && attemptRecord.locked_until > nowSec) {
+          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
+        }
+
+        let check = { valid: false, needsUpgrade: false, matchedClientHash: null };
+        if (username && pin) {
+          if (/^[0-9]{4}$/.test(pin) && user) {
+            check = await verifyPinAgainstUser(user, pin);
+          }
+        } else if (id && pinHash) {
+          if (user) {
+            check = await verifyClientHashAgainstStored(user.pin_hash, pinHash);
+          }
+        }
+
+        if (!user || !check.valid) {
+          if (accountKey) {
+            const failed = await recordFailedLoginAttempt(env, accountKey, attemptRecord, nowSec);
+            if (failed.locked) {
+              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
+            }
+          }
           return jsonResponse(
             { error: "Invalid username or password.", code: "INVALID_CREDENTIALS" },
             401,
           );
         }
+
+        if (attemptRecord !== null) {
+          await clearLoginAttempts(env, accountKey);
+        }
+        if (check.needsUpgrade && check.matchedClientHash) {
+          await upgradeLegacyPinHash(env, user, check.matchedClientHash);
+        }
+
         const row = await loadStateRow(env, user.id);
         const meta = await loadStartupMeta(env, user.id);
         return jsonResponse({
@@ -801,15 +1130,37 @@ export default {
         } catch {
           return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
         }
+        const idNorm = normalizeUsername(body?.id);
+        const currentPinHash = normalizeHash(body?.pin_hash);
         const newPinHash = normalizeHash(body?.new_pin_hash);
-        if (!/^[a-f0-9]{64}$/.test(newPinHash)) {
-          return jsonResponse({ error: "Invalid new PIN hash" }, 400);
+        if (!isRawClientPinHash(newPinHash)) {
+          return jsonResponse({ error: "Invalid new PIN hash", code: "BAD_REQUEST" }, 400);
         }
-        const auth = await authenticateUser(env, body?.id, body?.pin_hash);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const targetUser = idNorm ? await findAccountById(env, idNorm) : null;
+        const accountKey = targetUser ? normalizeUsername(targetUser.id) : idNorm;
+        const attemptRecord = accountKey ? await getLoginAttemptRecord(env, accountKey) : null;
+        if (attemptRecord && attemptRecord.locked_until > nowSec) {
+          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
+        }
+
+        const auth = await authenticateUser(env, body?.id, currentPinHash);
         if (!auth.user) {
+          if (auth.errorStatus === 401 && accountKey) {
+            const failed = await recordFailedLoginAttempt(env, accountKey, attemptRecord, nowSec);
+            if (failed.locked) {
+              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
+            }
+          }
           const msg = auth.errorStatus === 401 ? "Current PIN verification failed" : auth.errorMessage;
           return jsonResponse({ error: msg, code: auth.errorCode }, auth.errorStatus);
         }
+
+        if (attemptRecord !== null) {
+          await clearLoginAttempts(env, accountKey);
+        }
+
         const { accounts, seeded } = await loadAccounts(env);
         const updated = await updateAccountPin(
           env,
@@ -817,7 +1168,7 @@ export default {
           seeded,
           auth.user.id,
           newPinHash,
-          Math.floor(Date.now() / 1000),
+          nowSec,
         );
         return jsonResponse({ ok: true, profile: toPublicProfile(updated, env) });
       }
@@ -836,60 +1187,141 @@ export default {
           return jsonResponse({ error: "Accounts list cannot be empty" }, 400);
         }
 
-        const { accounts: current } = await loadAccounts(env);
         const adminId = normalizeUsername(env.ADMIN_USER_ID || "keera") || "keera";
+        const throttleKey = adminIdInput || adminId;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const attemptRecord = throttleKey ? await getLoginAttemptRecord(env, throttleKey) : null;
+        if (attemptRecord && attemptRecord.locked_until > nowSec) {
+          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
+        }
+
+        const { accounts: current, seeded } = await loadAccounts(env);
         let authorizedAdmin = null;
         if (adminIdInput && adminPinHash) {
           const candidate = current.find((u) => normalizeUsername(u.id) === adminIdInput);
-          if (
-            candidate &&
-            isAdminUser(candidate, env) &&
-            constantTimeEqual(normalizeHash(candidate.pin_hash), adminPinHash)
-          ) {
-            authorizedAdmin = candidate;
+          if (candidate && isAdminUser(candidate, env)) {
+            const check = await verifyClientHashAgainstStored(candidate.pin_hash, adminPinHash);
+            if (check.valid) authorizedAdmin = candidate;
           }
         } else if (adminPinHash) {
-          authorizedAdmin = current.find(
-            (u) =>
-              isAdminUser(u, env) &&
-              constantTimeEqual(normalizeHash(u.pin_hash), adminPinHash),
-          );
+          for (const candidate of current) {
+            if (!isAdminUser(candidate, env)) continue;
+            const check = await verifyClientHashAgainstStored(candidate.pin_hash, adminPinHash);
+            if (check.valid) {
+              authorizedAdmin = candidate;
+              break;
+            }
+          }
         }
         if (!authorizedAdmin) {
+          if (throttleKey) {
+            const failed = await recordFailedLoginAttempt(env, throttleKey, attemptRecord, nowSec);
+            if (failed.locked) {
+              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
+            }
+          }
           return jsonResponse({ error: "Admin PIN verification failed", code: "FORBIDDEN" }, 403);
         }
+        if (attemptRecord !== null) {
+          await clearLoginAttempts(env, throttleKey);
+        }
 
-        const existingIdMap = new Map(current.map((u) => [normalizeUsername(u.id), u.id]));
+        const existingMap = new Map(current.map((u) => [normalizeUsername(u.id), u]));
         const seenIds = new Set();
-        const sanitized = [];
+        const plan = [];
         for (const u of incoming) {
           if (!u || typeof u.id !== "string" || !u.id.trim()) continue;
           const normId = normalizeUsername(u.id);
           if (!normId || seenIds.has(normId)) continue;
           seenIds.add(normId);
-          const finalId = existingIdMap.get(normId) || normId;
+
+          const existing = existingMap.get(normId) || null;
+          const finalId = existing ? existing.id : normId;
           const displayName = String(u.name || u.id).trim() || finalId;
-          sanitized.push({
-            id: finalId,
-            name: displayName,
-            is_admin:
-              normId === adminId ||
-              normId === "keera" ||
-              Boolean(u.is_admin) ||
-              isAdminUser({ id: finalId, name: displayName, is_admin: u.is_admin }, env),
-            pin_hash: normalizeHash(u.pin_hash || ""),
-            using_default_pin: Boolean(u.using_default_pin),
-            avatar: typeof u.avatar === "string" && u.avatar ? u.avatar : null,
-            updated_at: Number(u.updated_at || Math.floor(Date.now() / 1000)),
-          });
+          const computedIsAdmin = isAdminUser({ id: finalId }, env);
+          const avatar = typeof u.avatar === "string" && u.avatar ? u.avatar : null;
+          const incomingPinHash = normalizeHash(u.pin_hash || "");
+
+          if (existing) {
+            let pinChanged = false;
+            let nextPinHash = existing.pin_hash;
+            let nextUsingDefaultPin = existing.using_default_pin;
+            let nextTokenVersion = Number(existing.token_version || 1);
+
+            if (!incomingPinHash) {
+              pinChanged = false;
+            } else if (isRawClientPinHash(incomingPinHash)) {
+              const check = await verifyClientHashAgainstStored(existing.pin_hash, incomingPinHash);
+              if (check.valid) {
+                pinChanged = false;
+              } else {
+                pinChanged = true;
+                nextPinHash = await hashClientPinForStorage(incomingPinHash);
+                nextUsingDefaultPin = Boolean(u.using_default_pin);
+                nextTokenVersion += 1;
+              }
+            } else if (constantTimeEqual(existing.pin_hash, incomingPinHash)) {
+              pinChanged = false;
+            } else {
+              return jsonResponse(
+                { error: `Invalid PIN hash format for account '${finalId}'`, code: "BAD_REQUEST" },
+                400,
+              );
+            }
+
+            const metadataChanged =
+              displayName !== existing.name ||
+              computedIsAdmin !== Boolean(existing.is_admin) ||
+              avatar !== existing.avatar;
+            const op = pinChanged ? "update_pin" : metadataChanged ? "update_meta" : "noop";
+            const nextUpdatedAt = op === "noop" ? existing.updated_at : Number(u.updated_at || nowSec);
+
+            plan.push({
+              op,
+              account: {
+                id: finalId,
+                name: displayName,
+                is_admin: computedIsAdmin,
+                pin_hash: nextPinHash,
+                using_default_pin: nextUsingDefaultPin,
+                avatar,
+                updated_at: nextUpdatedAt,
+                token_version: nextTokenVersion,
+              },
+            });
+          } else {
+            if (!isRawClientPinHash(incomingPinHash)) {
+              return jsonResponse(
+                { error: `New account '${finalId}' requires a valid PIN hash`, code: "BAD_REQUEST" },
+                400,
+              );
+            }
+            const saltedNewPin = await hashClientPinForStorage(incomingPinHash);
+            plan.push({
+              op: "insert",
+              account: {
+                id: finalId,
+                name: displayName,
+                is_admin: computedIsAdmin,
+                pin_hash: saltedNewPin,
+                using_default_pin: Boolean(u.using_default_pin),
+                avatar,
+                updated_at: Number(u.updated_at || nowSec),
+                token_version: 1,
+              },
+            });
+          }
         }
 
-        if (!sanitized.some((u) => normalizeUsername(u.id) === adminId || normalizeUsername(u.id) === "keera")) {
+        if (!plan.some((item) => {
+          const nid = normalizeUsername(item.account.id);
+          return nid === adminId || nid === "keera";
+        })) {
           return jsonResponse({ error: `Admin account '${adminId}' is required` }, 400);
         }
 
-        await replaceAllAccounts(env, current, sanitized);
-        return jsonResponse({ ok: true, count: sanitized.length });
+        await applyAdminAccountChanges(env, current, seeded, plan);
+        return jsonResponse({ ok: true, count: plan.length });
       }
 
       // --- Friends & Recommendations (Privacy-First, No Chat) ---

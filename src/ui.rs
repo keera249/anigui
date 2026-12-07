@@ -20,8 +20,9 @@ use crate::cinema::{
     cinemeta_search, extract_imdb_id_from_result, fetch_cinema_streams,
 };
 use crate::downloads::{
-    SavedDownload, active_staging_root, cleanup_empty_download_parents, cleanup_staging_dir,
-    find_saved_episode, format_file_size, load_and_scan_saved_downloads, remove_download_folder,
+    SavedDownload, cleanup_empty_download_parents, cleanup_orphaned_staging_dirs,
+    cleanup_staging_dir, current_session_staging_prefix, find_saved_episode, format_file_size,
+    load_and_scan_saved_downloads, new_job_staging_dir, remove_download_folder,
     remove_saved_download, sanitize_filename, upsert_saved_download,
 };
 use crate::history::{
@@ -182,6 +183,11 @@ enum WorkerEvent {
     DownloadStarted {
         id: u64,
         gen_id: u64,
+    },
+    DownloadCandidateSelected {
+        id: u64,
+        gen_id: u64,
+        candidate: StreamCandidate,
     },
     DownloadFinished {
         id: u64,
@@ -506,6 +512,13 @@ impl AniGuiApp {
         let last_history_sig = (None, None);
         let library = LibraryState::default();
         let _ = std::fs::create_dir_all(&settings.download_dir);
+        {
+            let dl_root = PathBuf::from(&settings.download_dir);
+            let keep_prefix = current_session_staging_prefix();
+            thread::spawn(move || {
+                cleanup_orphaned_staging_dirs(&dl_root, Some(&keep_prefix));
+            });
+        }
         let saved_downloads =
             load_and_scan_saved_downloads(Path::new(&settings.download_dir), &library.catalog);
         let default_list_id = library
@@ -3632,7 +3645,7 @@ impl AniGuiApp {
         let id = self.next_download_id;
         self.next_download_id += 1;
         let dl_dir = PathBuf::from(&self.settings.download_dir);
-        let part_dir = active_staging_root(&dl_dir).join(format!("job_{id}"));
+        let part_dir = new_job_staging_dir(&dl_dir, id);
         let control = DownloadControl::new(part_dir);
         let gen_id = control.begin_generation();
         if let Some(est) = pre_estimated_total {
@@ -3774,6 +3787,11 @@ impl AniGuiApp {
                             item.control.reset_progress();
                         }
                         let cand = &cands[idx];
+                        let _ = tx.send(WorkerEvent::DownloadCandidateSelected {
+                            id: item.id,
+                            gen_id,
+                            candidate: cand.clone(),
+                        });
                         let sub = resolve_media_subtitle_with_candidates(
                             &item.anime,
                             &item.episode,
@@ -3802,7 +3820,7 @@ impl AniGuiApp {
                     Err(last_err)
                 };
 
-                let mut failed_url: Option<String> = None;
+                let mut failed_candidate: Option<StreamCandidate> = None;
                 let mut first_err: Option<DownloadFailure> = None;
                 if let Some(ref pre) = item.chosen_candidate {
                     let single = std::slice::from_ref(pre);
@@ -3812,7 +3830,7 @@ impl AniGuiApp {
                             return Err(DownloadFailure::Stopped(reason));
                         }
                         Err(e @ DownloadFailure::Error(_)) => {
-                            failed_url = Some(pre.video_url.clone());
+                            failed_candidate = Some(pre.clone());
                             first_err = Some(e);
                         }
                     }
@@ -3835,10 +3853,21 @@ impl AniGuiApp {
                 };
 
                 let mut seen_urls: HashSet<String> = HashSet::new();
-                if let Some(ref bad) = failed_url {
-                    seen_urls.insert(bad.clone());
+                if let Some(ref bad) = failed_candidate {
+                    seen_urls.insert(bad.video_url.clone());
                 }
                 let mut ordered_indices: Vec<usize> = Vec::new();
+                let mut preserve_first_staging = false;
+                if let Some(ref prev) = failed_candidate {
+                    if let Some(refresh_i) = list.iter().position(|c| {
+                        c.server.eq_ignore_ascii_case(&prev.server)
+                            && c.quality.eq_ignore_ascii_case(&prev.quality)
+                            && seen_urls.insert(c.video_url.clone())
+                    }) {
+                        ordered_indices.push(refresh_i);
+                        preserve_first_staging = true;
+                    }
+                }
                 if let Some(pref_i) = select_closest_quality_index(&list, &quality_pref)
                     && seen_urls.insert(list[pref_i].video_url.clone())
                 {
@@ -3854,7 +3883,8 @@ impl AniGuiApp {
                         DownloadFailure::Error("No valid stream found".to_string())
                     }));
                 }
-                try_candidate_list(&list, &ordered_indices, failed_url.is_some())
+                let reset_before_first = failed_candidate.is_some() && !preserve_first_staging;
+                try_candidate_list(&list, &ordered_indices, reset_before_first)
             })();
 
             drop(_slot_guard);
@@ -3894,6 +3924,16 @@ impl AniGuiApp {
             download_slot_semaphore().1.notify_all();
             self.refresh_saved_downloads();
         }
+    }
+
+    pub fn dismiss_failed_downloads(&mut self) {
+        for d in &self.downloads {
+            if matches!(d.status, DownloadStatus::Failed(_)) {
+                cleanup_staging_dir(&d.control.part_dir);
+            }
+        }
+        self.downloads
+            .retain(|d| !matches!(d.status, DownloadStatus::Failed(_)));
     }
 
     pub fn switch_candidate(&mut self, new_idx: usize, relaunch: bool) {
@@ -4748,6 +4788,18 @@ impl AniGuiApp {
                             && !item.control.is_paused()
                         {
                             item.status = DownloadStatus::Downloading;
+                        }
+                    }
+                }
+                WorkerEvent::DownloadCandidateSelected {
+                    id,
+                    gen_id,
+                    candidate,
+                } => {
+                    if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        if item.control.current_generation() == gen_id {
+                            item.quality = candidate.quality.clone();
+                            item.chosen_candidate = Some(candidate);
                         }
                     }
                 }

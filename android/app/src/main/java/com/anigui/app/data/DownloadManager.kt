@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.Call
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
@@ -28,6 +29,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -37,6 +39,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val concurrency = Semaphore(3)
     private val nextJobId = AtomicLong(1L)
+    private val sessionNonce = System.currentTimeMillis()
 
     private val _activeJobs = MutableStateFlow<List<DownloadJob>>(emptyList())
     val activeJobs: StateFlow<List<DownloadJob>> = _activeJobs.asStateFlow()
@@ -50,6 +53,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val authoritativeTotal: AtomicBoolean = AtomicBoolean(false),
         val generation: AtomicLong = AtomicLong(0L),
         val workerMutex: Mutex = Mutex(),
+        val activeCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet(),
         var coroutineJob: Job? = null
     ) {
         fun beginGeneration(): Long {
@@ -60,6 +64,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
         fun shouldStop(genId: Long): Boolean =
             cancelRequested.get() || pauseRequested.get() || generation.get() != genId
+
+        fun cancelActiveCalls() {
+            activeCalls.forEach { runCatching { it.cancel() } }
+            activeCalls.clear()
+        }
     }
 
     private val controls = ConcurrentHashMap<Long, JobControl>()
@@ -67,7 +76,10 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
     init {
         _savedDownloads.value = store.loadSavedDownloadsManifest()
-        scope.launch { runCatching { refreshSavedDownloads() } }
+        scope.launch {
+            runCatching { cleanupOrphanedStagingDirs() }
+            runCatching { refreshSavedDownloads() }
+        }
     }
 
     // --- Organized folder & filename helpers ---
@@ -179,7 +191,21 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         }
     }
 
-    private fun stagingDir(jobId: Long): File = File(store.downloadsDir, ".ani-part/job_$jobId")
+    private fun stagingDir(jobId: Long): File = File(store.downloadsDir, ".ani-part/job_${sessionNonce}_$jobId")
+
+    private fun cleanupOrphanedStagingDirs() {
+        val root = File(store.downloadsDir, ".ani-part")
+        if (!root.exists() || !root.isDirectory) return
+        val keepPrefix = "job_${sessionNonce}_"
+        root.listFiles()?.forEach { child ->
+            if (child.isDirectory && child.name.startsWith("job_") && !child.name.startsWith(keepPrefix)) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+        if (root.listFiles().isNullOrEmpty()) {
+            runCatching { root.delete() }
+        }
+    }
 
     // --- Pre-Download Size Estimator ---
     suspend fun estimateCandidateTotalBytes(candidate: StreamCandidate): Long = coroutineScope {
@@ -191,11 +217,15 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             }
             return@coroutineScope vDef.await() + aDef.await()
         }
-        val vEst = async(Dispatchers.IO) { estimateHlsPlaylistBytes(candidate.videoUrl, headers) }
-        val aEst = async(Dispatchers.IO) {
-            if (candidate.audioUrl.isNotBlank()) estimateHlsPlaylistBytes(candidate.audioUrl, headers) else 0L
-        }
-        vEst.await() + aEst.await()
+        val videoPl = runCatching { resolveHlsPlaylistData(candidate.videoUrl, headers) }.getOrNull()
+        val vBytes = if (videoPl != null) {
+            async(Dispatchers.IO) { estimatePlaylistBytesFromData(videoPl, headers) }
+        } else null
+        val effAudioUrl = candidate.audioUrl.ifBlank { videoPl?.embeddedAudioPlaylistUrl.orEmpty() }
+        val aBytes = if (effAudioUrl.isNotBlank()) {
+            async(Dispatchers.IO) { estimateHlsPlaylistBytes(effAudioUrl, headers) }
+        } else null
+        (vBytes?.await() ?: 0L) + (aBytes?.await() ?: 0L)
     }
 
     private suspend fun estimateHlsPlaylistBytes(url: String, headers: Map<String, String>): Long {
@@ -261,26 +291,17 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         0L
     }
 
-    private fun pickHighestBandwidthVariant(m3u8: String, baseUrl: String): Pair<String, Long>? {
-        val lines = m3u8.lines().map { it.trim() }
-        val avgBwRe = Regex("""AVERAGE-BANDWIDTH=(\d+)""")
-        val bwRe = Regex("""BANDWIDTH=(\d+)""")
-        var bestBw = -1L
-        var bestEffectiveBw = 0L
-        var bestUrl: String? = null
-        for (i in lines.indices) {
-            if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
-                val bw = bwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val avgBw = avgBwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: bw
-                val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
-                if (bw > bestBw) {
-                    bestBw = bw
-                    bestEffectiveBw = if (avgBw > 0L) avgBw else bw
-                    bestUrl = MiruroClient.resolveM3u8Url(baseUrl, next)
-                }
-            }
-        }
-        return bestUrl?.let { it to bestEffectiveBw }
+    private fun pickHighestBandwidthVariant(m3u8: String, baseUrl: String): Triple<String, Long, String?>? =
+        parseHlsMasterVariant(m3u8, baseUrl)
+
+    private suspend fun fetchCandidatesFor(
+        anime: AnimeSearchResult,
+        epNo: String,
+        settings: AppSettings
+    ): List<StreamCandidate> = if (anime.isCinema()) {
+        CinemaClient.fetchStreams(anime, epNo)
+    } else {
+        MiruroClient.fetchStreams(settings.miruroBase, anime.miruroId, epNo, settings.mode).first
     }
 
     private fun buildHeaders(candidate: StreamCandidate): Map<String, String> = buildMap {
@@ -396,17 +417,14 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         val targetDir = File(dlRoot, flatFolder).apply { mkdirs() }
 
                         // Build ordered candidate list: explicit/saved first, plus Miruro/Cinema fallbacks on failure
+                        val originalExplicit = explicitCandidate
                         val orderedCandidates = mutableListOf<StreamCandidate>()
                         val allCandidates = mutableListOf<StreamCandidate>()
                         if (explicitCandidate != null) {
                             orderedCandidates.add(explicitCandidate)
                             allCandidates.add(explicitCandidate)
                         } else {
-                            val cands = if (resolvedAnime.isCinema()) {
-                                CinemaClient.fetchStreams(resolvedAnime, epNo)
-                            } else {
-                                MiruroClient.fetchStreams(settings.miruroBase, resolvedAnime.miruroId, epNo, settings.mode).first
-                            }
+                            val cands = fetchCandidatesFor(resolvedAnime, epNo, settings)
                             if (cands.isEmpty()) throw IOException(
                                 if (resolvedAnime.isMovieDisplay()) "No streams found for ${resolvedAnime.title}" else "No streams found for $epNo"
                             )
@@ -507,30 +525,47 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             }
                         }
 
-                        // If only explicitCandidate was given and it failed, resolve Miruro candidates for fallback
+                        // If only explicitCandidate was given and it failed, resolve Miruro/Cinema candidates for fallback
                         if (resultTriple == null && explicitCandidate != null && !ctrl.shouldStop(genId)) {
                             val fallbackList = runCatching {
-                                MiruroClient.fetchStreams(settings.miruroBase, resolvedAnime.miruroId, epNo, settings.mode).first
+                                fetchCandidatesFor(resolvedAnime, epNo, settings)
                             }.getOrDefault(emptyList())
+                            val sameServerRefresh = fallbackList.firstOrNull { cand ->
+                                cand.server.equals(explicitCandidate.server, ignoreCase = true) &&
+                                    cand.quality.equals(explicitCandidate.quality, ignoreCase = true) &&
+                                    cand.videoUrl !in triedUrls
+                            }
                             val orderedFallback = if (fallbackList.isNotEmpty()) {
                                 val primaryIdx = MiruroClient.selectQualityIndex(fallbackList, qualityPref)
-                                listOf(fallbackList[primaryIdx]) + fallbackList.filterIndexed { i, _ -> i != primaryIdx }
+                                buildList {
+                                    if (sameServerRefresh != null) add(sameServerRefresh)
+                                    val primaryCand = fallbackList[primaryIdx]
+                                    if (primaryCand != sameServerRefresh) add(primaryCand)
+                                    fallbackList.forEachIndexed { i, c ->
+                                        if (i != primaryIdx && c != sameServerRefresh) add(c)
+                                    }
+                                }
                             } else emptyList()
 
+                            var preserveFirstStaging = sameServerRefresh != null
                             for (cand in orderedFallback) {
                                 if (ctrl.shouldStop(genId)) break
                                 if (!triedUrls.add(cand.videoUrl)) continue
-                                cleanupStaging(jobId)
-                                stage.mkdirs()
-                                ctrl.authoritativeTotal.set(false)
-                                updateJob(jobId) {
-                                    it.copy(
-                                        downloadedBytes = 0L,
-                                        totalBytes = 0L,
-                                        speedBytesPerSec = 0.0,
-                                        completedSegments = 0,
-                                        totalSegments = 0
-                                    )
+                                if (preserveFirstStaging && cand == sameServerRefresh) {
+                                    preserveFirstStaging = false
+                                } else {
+                                    cleanupStaging(jobId)
+                                    stage.mkdirs()
+                                    ctrl.authoritativeTotal.set(false)
+                                    updateJob(jobId) {
+                                        it.copy(
+                                            downloadedBytes = 0L,
+                                            totalBytes = 0L,
+                                            speedBytesPerSec = 0.0,
+                                            completedSegments = 0,
+                                            totalSegments = 0
+                                        )
+                                    }
                                 }
                                 try {
                                     currentCandidate = cand
@@ -555,8 +590,16 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             return@withPermit
                         }
 
+                        if (resultTriple == null) {
+                            updateJob(jobId) {
+                                it.copy(
+                                    quality = originalExplicit?.quality ?: qualityPref,
+                                    candidate = originalExplicit
+                                )
+                            }
+                            throw (lastErr ?: IOException("No valid stream found"))
+                        }
                         val (videoStageFile, audioStageFile, stagedSub) = resultTriple
-                            ?: throw (lastErr ?: IOException("No valid stream found"))
 
                         // Merge video, separate audio (if any), and Arabic subtitles into a single clean MP4 container
                         updateJob(jobId) { it.copy(status = DownloadStatus.Muxing, speedBytesPerSec = 0.0) }
@@ -568,6 +611,17 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             subtitleFile = stagedSub,
                             outputFile = mergedStageMp4
                         )
+
+                        if (ctrl.cancelRequested.get()) {
+                            cleanupStaging(jobId)
+                            return@withPermit
+                        }
+                        if (ctrl.pauseRequested.get() || ctrl.generation.get() != genId) {
+                            if (ctrl.pauseRequested.get()) {
+                                updateJob(jobId) { it.copy(status = DownloadStatus.Paused, speedBytesPerSec = 0.0) }
+                            }
+                            return@withPermit
+                        }
 
                         val finalVideo: File
                         var finalAudio: File? = null
@@ -707,6 +761,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     fun pause(jobId: Long) {
         val ctrl = controls[jobId] ?: return
         ctrl.pauseRequested.set(true)
+        ctrl.cancelActiveCalls()
         ctrl.coroutineJob?.cancel()
         updateJob(jobId) { it.copy(status = DownloadStatus.Paused, speedBytesPerSec = 0.0) }
     }
@@ -765,6 +820,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val ctrl = controls.remove(jobId)
         jobAnimeMeta.remove(jobId)
         ctrl?.cancelRequested?.set(true)
+        ctrl?.cancelActiveCalls()
         val running = ctrl?.coroutineJob
         running?.cancel()
         _activeJobs.update { list -> list.filterNot { it.id == jobId } }
@@ -790,16 +846,42 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         genId: Long,
         progressBaseBytes: Long = 0L
     ) {
-        val client = HttpClient.clientWithTimeout(8, 10)
-        var attempts = 0
+        val client = HttpClient.clientWithTimeout(15, 30)
+        var consecutiveFailures = 0
+        var totalReconnects = 0
+        var consecutive416Unknown = 0
+        var lastMadeProgress = false
         var emaSpeed = 0.0
         var lastTick = System.currentTimeMillis()
         var tickBytes = 0L
         var knownPartTotal = 0L
 
-        while (attempts < 6) {
+        while (consecutiveFailures < 8 && totalReconnects < 64) {
             if (ctrl.shouldStop(genId)) return
+            if (totalReconnects > 0) {
+                val backoffMs = if (lastMadeProgress) {
+                    400L
+                } else {
+                    (800L shl minOf((consecutiveFailures - 1).coerceAtLeast(0), 4)).coerceAtMost(12_000L)
+                }
+                delay(backoffMs)
+                if (ctrl.shouldStop(genId)) return
+            }
+            lastMadeProgress = false
+
             val existing = if (outFile.exists()) outFile.length() else 0L
+            if (knownPartTotal > 0L && existing >= knownPartTotal) {
+                ctrl.authoritativeTotal.set(true)
+                updateJob(jobId) {
+                    it.copy(
+                        downloadedBytes = progressBaseBytes + existing,
+                        totalBytes = maxOf(it.totalBytes, progressBaseBytes + knownPartTotal),
+                        speedBytesPerSec = 0.0
+                    )
+                }
+                return
+            }
+
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", HttpClient.CHROME_UA)
@@ -810,11 +892,15 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                     if (existing > 0L) header("Range", "bytes=$existing-")
                 }.build()
 
+            var attemptBytesRead = 0L
+            var ignoredRange = false
+            val call = client.newCall(req)
+            ctrl.activeCalls.add(call)
             try {
-                client.newCall(req).execute().use { resp ->
+                call.execute().use { resp ->
                     if (resp.code == 416) {
                         val total = knownPartTotal.takeIf { it > 0L } ?: HttpClient.headContentLength(url, headers, 5)
-                        if (total > 0L && existing >= total) {
+                        if (total > 0L && existing == total) {
                             ctrl.authoritativeTotal.set(true)
                             updateJob(jobId) {
                                 it.copy(
@@ -825,13 +911,26 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             }
                             return
                         }
-                        outFile.delete()
-                        attempts++
+                        if (total > 0L) {
+                            consecutive416Unknown = 0
+                            if (existing > total) {
+                                outFile.delete()
+                            }
+                        } else {
+                            consecutive416Unknown++
+                            if (consecutive416Unknown >= 2) {
+                                outFile.delete()
+                                consecutive416Unknown = 0
+                            }
+                        }
+                        consecutiveFailures++
+                        totalReconnects++
                         return@use
                     }
+                    consecutive416Unknown = 0
                     if (resp.code in setOf(401, 403, 404, 410, 451)) {
                         // Permanent URL failure (expired token / missing); fail fast so next server candidate can run
-                        attempts = 999
+                        consecutiveFailures = 999
                         throw IOException("Server rejected stream (HTTP ${resp.code})")
                     }
                     if (!resp.isSuccessful) {
@@ -839,10 +938,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                     }
                     val ct = resp.header("Content-Type").orEmpty().lowercase()
                     if (ct.contains("text/html") || ct.contains("mpegurl")) {
-                        attempts = 999
+                        consecutiveFailures = 999
                         throw IOException("Unexpected content type: $ct")
                     }
                     val append = resp.code == 206 && existing > 0L
+                    ignoredRange = resp.code == 200 && existing > 0L
                     val contentRangeTotal = if (resp.code == 206) {
                         resp.header("Content-Range")?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: 0L
                     } else 0L
@@ -874,6 +974,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             if (read < 0) break
                             fos.write(buf, 0, read)
                             current += read
+                            attemptBytesRead += read
                             tickBytes += read
                             val now = System.currentTimeMillis()
                             val dt = now - lastTick
@@ -908,9 +1009,18 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                     return
                 }
             } catch (e: IOException) {
-                attempts++
-                if (attempts >= 6 || ctrl.shouldStop(genId)) throw e
-                delay((800L shl minOf(attempts - 1, 4)).coerceAtMost(12_000L))
+                if (ctrl.shouldStop(genId)) return
+                if (consecutiveFailures >= 999) throw e
+                if (attemptBytesRead > 0L && !ignoredRange) {
+                    consecutiveFailures = 0
+                    lastMadeProgress = true
+                } else {
+                    consecutiveFailures++
+                }
+                totalReconnects++
+                if (consecutiveFailures >= 8 || totalReconnects >= 64) throw e
+            } finally {
+                ctrl.activeCalls.remove(call)
             }
         }
         throw IOException("Direct download failed after retries")
@@ -934,7 +1044,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val initByteRangeLen: Long = 0L,
         val totalDurationSecs: Double = 0.0,
         val byterangeTotalBytes: Long = 0L,
-        val variantBandwidthBps: Long = 0L
+        val variantBandwidthBps: Long = 0L,
+        val embeddedAudioPlaylistUrl: String? = null
     )
 
     private suspend fun downloadHlsParallel(
@@ -951,10 +1062,19 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val videoPl = resolveHlsPlaylistData(candidate.videoUrl, headers)
         val videoSegs = videoPl.segments
         if (videoSegs.isEmpty()) throw IOException("No HLS segments found in playlist")
-        val audioPl = if (candidate.audioUrl.isNotBlank()) {
-            resolveHlsPlaylistData(candidate.audioUrl, headers)
+        val effAudioUrl = candidate.audioUrl.ifBlank { videoPl.embeddedAudioPlaylistUrl.orEmpty() }
+        val audioPl = if (effAudioUrl.isNotBlank()) {
+            resolveHlsPlaylistData(effAudioUrl, headers)
         } else HlsPlaylistData(emptyList())
         val audioSegs = audioPl.segments
+
+        validateOrInitHlsMeta(
+            segsDir = segsDir,
+            vCount = videoSegs.size,
+            aCount = audioSegs.size,
+            hasVInit = videoPl.initMapUrl != null,
+            hasAInit = audioPl.initMapUrl != null
+        )
 
         // Upfront stable total size calculation BEFORE starting segment downloads
         val totalSegmentsCount = videoSegs.size + audioSegs.size
@@ -976,10 +1096,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 val initBytes = HttpClient.getBytesStreaming(
                     mapUrl,
                     headers,
-                    connectTimeoutSec = 8,
-                    readTimeoutSec = 10,
+                    connectTimeoutSec = 15,
+                    readTimeoutSec = 30,
                     rangeHeader = videoPl.initByteRangeHeader,
-                    shouldCancel = { ctrl.shouldStop(genId) }
+                    shouldCancel = { ctrl.shouldStop(genId) },
+                    activeCalls = ctrl.activeCalls
                 )
                 f.writeBytes(initBytes)
             }
@@ -991,10 +1112,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 val initBytes = HttpClient.getBytesStreaming(
                     mapUrl,
                     headers,
-                    connectTimeoutSec = 8,
-                    readTimeoutSec = 10,
+                    connectTimeoutSec = 15,
+                    readTimeoutSec = 30,
                     rangeHeader = audioPl.initByteRangeHeader,
-                    shouldCancel = { ctrl.shouldStop(genId) }
+                    shouldCancel = { ctrl.shouldStop(genId) },
+                    activeCalls = ctrl.activeCalls
                 )
                 f.writeBytes(initBytes)
             }
@@ -1096,34 +1218,41 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         }
 
         try {
-            val workerSem = Semaphore(4)
-            val allTasks = videoSegs.map { Triple(true, it, File(segsDir, "v_%05d.seg".format(java.util.Locale.US, it.index))) } +
-                audioSegs.map { Triple(false, it, File(segsDir, "a_%05d.seg".format(java.util.Locale.US, it.index))) }
+            val allTasks = (
+                videoSegs.map { Triple(true, it, File(segsDir, "v_%05d.seg".format(java.util.Locale.US, it.index))) } +
+                    audioSegs.map { Triple(false, it, File(segsDir, "a_%05d.seg".format(java.util.Locale.US, it.index))) }
+                ).filter { (_, _, targetFile) -> !(targetFile.exists() && targetFile.length() > 0L) }
 
-            allTasks.map { (isVideo, seg, targetFile) ->
+            val nextTaskIdx = AtomicInteger(0)
+            val workerCount = minOf(4, allTasks.size)
+            (0 until workerCount).map {
                 async(Dispatchers.IO) {
-                    if (targetFile.exists() && targetFile.length() > 0L) return@async
-                    workerSem.withPermit {
-                        if (ctrl.shouldStop(genId)) return@withPermit
+                    while (true) {
+                        if (ctrl.shouldStop(genId)) return@async
+                        val taskIdx = nextTaskIdx.getAndIncrement()
+                        if (taskIdx >= allTasks.size) break
+                        val (isVideo, seg, targetFile) = allTasks[taskIdx]
                         var lastErr: Exception? = null
-                        for (attempt in 1..6) {
-                            if (ctrl.shouldStop(genId)) return@withPermit
+                        var succeeded = false
+                        for (attempt in 1..10) {
+                            if (ctrl.shouldStop(genId)) return@async
                             var attemptBytes = 0L
                             try {
                                 var bytes = HttpClient.getBytesStreaming(
                                     url = seg.url,
                                     headers = headers,
-                                    connectTimeoutSec = 8,
-                                    readTimeoutSec = 9,
+                                    connectTimeoutSec = 15,
+                                    readTimeoutSec = 30,
                                     rangeHeader = seg.byteRangeHeader,
-                                    shouldCancel = { ctrl.shouldStop(genId) }
+                                    shouldCancel = { ctrl.shouldStop(genId) },
+                                    activeCalls = ctrl.activeCalls
                                 ) { chunkLen ->
                                     attemptBytes += chunkLen
                                     downloadedBytes.addAndGet(chunkLen)
                                 }
                                 if (seg.keyUrl != null) {
                                     val key = keyCache.getOrPut(seg.keyUrl) {
-                                        HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 8)
+                                        HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 12)
                                     }
                                     bytes = decryptAes128(bytes, key, seg.ivHex, seg.index)
                                 }
@@ -1146,7 +1275,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                     completedAudioBytes.addAndGet(segLen)
                                     completedAudioCount.incrementAndGet()
                                 }
-                                return@withPermit
+                                succeeded = true
+                                break
                             } catch (e: CancellationException) {
                                 if (attemptBytes > 0L) {
                                     downloadedBytes.addAndGet(-attemptBytes)
@@ -1157,20 +1287,28 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                     downloadedBytes.addAndGet(-attemptBytes)
                                 }
                                 lastErr = e
-                                if (ctrl.shouldStop(genId)) return@withPermit
+                                if (ctrl.shouldStop(genId)) return@async
                                 val msg = e.message.orEmpty()
-                                if (msg.contains("HTTP 403") || msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
+                                if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
                                     throw e
                                 }
-                                val backoffMs = if (msg.contains("HTTP 429")) {
-                                    (1500L * attempt).coerceAtMost(5000L)
-                                } else {
-                                    (300L shl minOf(attempt - 1, 3)).coerceAtMost(4000L)
+                                val retryAfterSec = Regex("""Retry-After:\s*(\d+)""")
+                                    .find(msg)
+                                    ?.groupValues
+                                    ?.getOrNull(1)
+                                    ?.toLongOrNull()
+                                    ?.coerceIn(2L, 15L)
+                                val backoffMs = when {
+                                    retryAfterSec != null -> retryAfterSec * 1000L
+                                    msg.contains("HTTP 429") -> (2000L * attempt).coerceAtMost(10_000L)
+                                    else -> (300L shl minOf(attempt - 1, 5)).coerceAtMost(10_000L)
                                 }
                                 delay(backoffMs)
                             }
                         }
-                        throw lastErr ?: IOException("Failed HLS segment ${seg.index}")
+                        if (!succeeded) {
+                            throw lastErr ?: IOException("Failed HLS segment ${seg.index}")
+                        }
                     }
                 }
             }.awaitAll()
@@ -1258,15 +1396,16 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         inheritedBandwidthBps: Long = 0L
     ): HlsPlaylistData {
         if (depth > 2) return HlsPlaylistData(emptyList())
-        val m3u8 = HttpClient.getText(playlistUrl, headers, timeoutSec = 10)
+        val (finalUrl, m3u8) = HttpClient.getTextWithFinalUrl(playlistUrl, headers, timeoutSec = 15)
         if (!m3u8.contains("#EXTM3U")) return HlsPlaylistData(emptyList())
         if (m3u8.contains("#EXT-X-STREAM-INF")) {
-            val (bestUrl, bwBps) = pickHighestBandwidthVariant(m3u8, playlistUrl) ?: return HlsPlaylistData(emptyList())
-            return resolveHlsPlaylistData(bestUrl, headers, depth + 1, bwBps)
+            val (bestUrl, bwBps, audioUrl) = pickHighestBandwidthVariant(m3u8, finalUrl)
+                ?: return HlsPlaylistData(emptyList())
+            val resolved = resolveHlsPlaylistData(bestUrl, headers, depth + 1, bwBps)
+            return resolved.copy(embeddedAudioPlaylistUrl = resolved.embeddedAudioPlaylistUrl ?: audioUrl)
         }
         val uriRe = Regex("""URI="([^"]+)"""")
         val brAttrRe = Regex("""BYTERANGE="([^"]+)"""")
-        val ivRe = Regex("""IV=0x([0-9a-fA-F]+)""")
         var curKeyUrl: String? = null
         var curIvHex: String? = null
         var initMapUrl: String? = null
@@ -1299,7 +1438,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
                 seqStart = line.substringAfter(':').trim().toIntOrNull() ?: 0
             } else if (line.startsWith("#EXT-X-MAP:") && initMapUrl == null) {
-                initMapUrl = uriRe.find(line)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(playlistUrl, it) }
+                initMapUrl = uriRe.find(line)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(finalUrl, it) }
                 brAttrRe.find(line)?.groupValues?.get(1)?.let { spec ->
                     parseByteRangeSpec(spec)?.let { (start, end, len) ->
                         initByteRangeHeader = "bytes=$start-$end"
@@ -1311,13 +1450,9 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
                 pendingRange = parseByteRangeSpec(line.removePrefix("#EXT-X-BYTERANGE:"))
             } else if (line.startsWith("#EXT-X-KEY:")) {
-                if (line.contains("METHOD=NONE")) {
-                    curKeyUrl = null
-                    curIvHex = null
-                } else if (line.contains("METHOD=AES-128")) {
-                    curKeyUrl = uriRe.find(line)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(playlistUrl, it) }
-                    curIvHex = ivRe.find(line)?.groupValues?.get(1)
-                }
+                val (kUrl, ivHex) = parseHlsKeyTag(line, finalUrl)
+                curKeyUrl = kUrl
+                curIvHex = ivHex
             } else if (!line.startsWith("#")) {
                 val rangeTriple = pendingRange
                 pendingRange = null
@@ -1330,7 +1465,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 out.add(
                     HlsSegment(
                         index = seqStart + out.size,
-                        url = MiruroClient.resolveM3u8Url(playlistUrl, line),
+                        url = MiruroClient.resolveM3u8Url(finalUrl, line),
                         keyUrl = curKeyUrl,
                         ivHex = curIvHex,
                         byteRangeHeader = rangeHeader,
@@ -1625,5 +1760,131 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
     private fun updateJob(id: Long, transform: (DownloadJob) -> DownloadJob) {
         _activeJobs.update { list -> list.map { if (it.id == id) transform(it) else it } }
+    }
+
+    companion object {
+        private fun extractM3u8Attr(line: String, key: String): String? {
+            val target = "$key="
+            var i = 0
+            var inQuotes = false
+            while (i < line.length) {
+                if (line[i] == '"') {
+                    inQuotes = !inQuotes
+                    i++
+                    continue
+                }
+                if (!inQuotes && line.startsWith(target, startIndex = i)) {
+                    val prevOk = i == 0 || line[i - 1] in charArrayOf(':', ',', ' ', '\t')
+                    if (prevOk) {
+                        val rest = line.substring(i + target.length)
+                        return if (rest.startsWith('"')) {
+                            val end = rest.indexOf('"', startIndex = 1)
+                            if (end > 0) rest.substring(1, end) else null
+                        } else {
+                            val end = rest.indexOf(',')
+                            (if (end >= 0) rest.substring(0, end) else rest).trim()
+                        }
+                    }
+                }
+                i++
+            }
+            return null
+        }
+
+        internal fun parseHlsMasterVariant(m3u8: String, baseUrl: String): Triple<String, Long, String?>? {
+            val lines = m3u8.lines().map { it.trim() }
+            val avgBwRe = Regex("""AVERAGE-BANDWIDTH=(\d+)""")
+            val bwRe = Regex("""BANDWIDTH=(\d+)""")
+            val audioGroups = mutableMapOf<String, Pair<Int, String>>()
+            for (line in lines) {
+                if (line.startsWith("#EXT-X-MEDIA:")) {
+                    val type = extractM3u8Attr(line, "TYPE").orEmpty()
+                    if (type.equals("AUDIO", ignoreCase = true)) {
+                        val groupId = extractM3u8Attr(line, "GROUP-ID")?.takeIf { it.isNotEmpty() } ?: continue
+                        val uri = extractM3u8Attr(line, "URI")?.takeIf { it.isNotEmpty() } ?: continue
+                        val isDef = extractM3u8Attr(line, "DEFAULT")?.equals("YES", ignoreCase = true) == true
+                        val isAuto = extractM3u8Attr(line, "AUTOSELECT")?.equals("YES", ignoreCase = true) == true
+                        val prio = if (isDef) 2 else if (isAuto) 1 else 0
+                        val resolvedUri = MiruroClient.resolveM3u8Url(baseUrl, uri)
+                        val cur = audioGroups[groupId]
+                        if (cur == null || prio > cur.first) {
+                            audioGroups[groupId] = prio to resolvedUri
+                        }
+                    }
+                }
+            }
+
+            var bestBw = -1L
+            var bestEffectiveBw = 0L
+            var bestUrl: String? = null
+            var bestAudioGroup: String? = null
+            for (i in lines.indices) {
+                if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                    val bw = bwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    val avgBw = avgBwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: bw
+                    val audioGrp = extractM3u8Attr(lines[i], "AUDIO")?.takeIf { it.isNotEmpty() }
+                    val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
+                    if (bw > bestBw) {
+                        bestBw = bw
+                        bestEffectiveBw = if (avgBw > 0L) avgBw else bw
+                        bestUrl = MiruroClient.resolveM3u8Url(baseUrl, next)
+                        bestAudioGroup = audioGrp
+                    }
+                }
+            }
+            val url = bestUrl ?: return null
+            val audioUrl = bestAudioGroup?.let { audioGroups[it]?.second }
+                ?: audioGroups.values.maxByOrNull { it.first }?.second
+            return Triple(url, bestEffectiveBw, audioUrl)
+        }
+
+        internal fun parseHlsKeyTag(line: String, playlistUrl: String): Pair<String?, String?> {
+            val method = extractM3u8Attr(line, "METHOD")?.uppercase() ?: return null to null
+            return when (method) {
+                "NONE" -> null to null
+                "AES-128" -> {
+                    val uriRe = Regex("""URI="([^"]+)"""")
+                    val ivRe = Regex("""IV=0x([0-9a-fA-F]+)""")
+                    val keyUrl = uriRe.find(line)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(playlistUrl, it) }
+                    val ivHex = ivRe.find(line)?.groupValues?.get(1)
+                    keyUrl to ivHex
+                }
+                else -> throw IOException("Unsupported HLS encryption method: $method")
+            }
+        }
+
+        internal fun validateOrInitHlsMeta(
+            segsDir: File,
+            vCount: Int,
+            aCount: Int,
+            hasVInit: Boolean,
+            hasAInit: Boolean
+        ) {
+            val metaFile = File(segsDir, "hls_meta.json")
+            val matches = metaFile.takeIf { it.isFile }?.let { f ->
+                runCatching {
+                    val json = JSONObject(f.readText())
+                    json.optInt("vCount", -1) == vCount &&
+                        json.optInt("aCount", -1) == aCount &&
+                        json.optBoolean("hasVInit", false) == hasVInit &&
+                        json.optBoolean("hasAInit", false) == hasAInit
+                }.getOrDefault(false)
+            } ?: false
+
+            if (!matches) {
+                segsDir.listFiles()?.forEach { child ->
+                    if (child.isFile && (child.name.endsWith(".seg") || child.name.endsWith(".part") || child.name.endsWith("_init.mp4"))) {
+                        runCatching { child.delete() }
+                    }
+                }
+                val payload = JSONObject().apply {
+                    put("vCount", vCount)
+                    put("aCount", aCount)
+                    put("hasVInit", hasVInit)
+                    put("hasAInit", hasAInit)
+                }.toString()
+                metaFile.writeText(payload)
+            }
+        }
     }
 }

@@ -2492,9 +2492,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             downloadManager.enqueue(m.anime, m.episodes.first(), cand?.quality ?: m.selectedQualityPref, settings, cand, est)
         } else {
             val matchedIdx = MiruroClient.selectQualityIndex(m.candidates, m.selectedQualityPref)
-            val est = m.estimatedSizes[matchedIdx] ?: 0L
-            for (ep in m.episodes) {
-                downloadManager.enqueue(m.anime, ep, m.selectedQualityPref, settings, null, est)
+            val firstEpEst = m.estimatedSizes[matchedIdx] ?: 0L
+            m.episodes.forEachIndexed { idx, ep ->
+                downloadManager.enqueue(
+                    m.anime,
+                    ep,
+                    m.selectedQualityPref,
+                    settings,
+                    null,
+                    if (idx == 0) firstEpEst else 0L
+                )
             }
         }
         val queuedMsg = when {

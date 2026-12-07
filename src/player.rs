@@ -1233,55 +1233,148 @@ fn parse_stream_inf_bandwidth(line: &str) -> (u64, Option<u64>) {
     (bw, avg_bw.or_else(|| (bw > 0).then_some(bw)))
 }
 
-fn fetch_resolved_hls_playlist(
+fn extract_m3u8_attr(line: &str, key: &str) -> Option<String> {
+    let target = format!("{key}=");
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < line.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && line[i..].starts_with(&target) {
+            let prev_ok = i == 0 || matches!(bytes[i - 1], b':' | b',' | b' ' | b'\t');
+            if prev_ok {
+                let val_start = i + target.len();
+                let rest = &line[val_start..];
+                if let Some(after_q) = rest.strip_prefix('"') {
+                    let end = after_q.find('"')?;
+                    return Some(after_q[..end].to_string());
+                } else {
+                    let end = rest.find(',').unwrap_or(rest.len());
+                    return Some(rest[..end].trim().to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses an HLS master playlist and picks the highest-bandwidth variant plus any
+/// associated `#EXT-X-MEDIA:TYPE=AUDIO` rendition URI.
+fn parse_hls_master_variant(
+    m3u8: &str,
+    base_url: &str,
+) -> Option<(String, Option<u64>, Option<String>)> {
+    let mut audio_groups: std::collections::HashMap<String, (u8, String)> =
+        std::collections::HashMap::new();
+    let mut best_bw: u64 = 0;
+    let mut best_effective_bw: Option<u64> = None;
+    let mut best_variant: Option<String> = None;
+    let mut best_audio_group: Option<String> = None;
+    let mut expect_inf: Option<(u64, Option<u64>, Option<String>)> = None;
+
+    for raw_line in m3u8.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-MEDIA:") {
+            let media_type = extract_m3u8_attr(line, "TYPE").unwrap_or_default();
+            if media_type.eq_ignore_ascii_case("AUDIO") {
+                if let (Some(group_id), Some(uri)) = (
+                    extract_m3u8_attr(line, "GROUP-ID").filter(|s| !s.is_empty()),
+                    extract_m3u8_attr(line, "URI").filter(|s| !s.is_empty()),
+                ) {
+                    let is_def = extract_m3u8_attr(line, "DEFAULT")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+                    let is_auto = extract_m3u8_attr(line, "AUTOSELECT")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+                    let prio = if is_def { 2 } else if is_auto { 1 } else { 0 };
+                    let resolved_audio = resolve_m3u8_url(&uri, base_url);
+                    let replace = audio_groups
+                        .get(&group_id)
+                        .is_none_or(|(cur_p, _)| prio > *cur_p);
+                    if replace {
+                        audio_groups.insert(group_id, (prio, resolved_audio));
+                    }
+                }
+            }
+        } else if line.starts_with("#EXT-X-STREAM-INF") {
+            let (bw, eff_bw) = parse_stream_inf_bandwidth(line);
+            let audio_grp = extract_m3u8_attr(line, "AUDIO").filter(|s| !s.is_empty());
+            expect_inf = Some((bw, eff_bw, audio_grp));
+        } else if !line.starts_with('#') {
+            let (bw, eff_bw, audio_grp) = expect_inf.take().unwrap_or((0, None, None));
+            if best_variant.is_none() || bw > best_bw {
+                best_bw = bw;
+                best_effective_bw = eff_bw;
+                best_variant = Some(resolve_m3u8_url(line, base_url));
+                best_audio_group = audio_grp;
+            }
+        }
+    }
+
+    let variant_url = best_variant?;
+    let audio_url = best_audio_group
+        .and_then(|g| audio_groups.get(&g).map(|(_, u)| u.clone()))
+        .or_else(|| {
+            audio_groups
+                .values()
+                .max_by_key(|(p, _)| *p)
+                .map(|(_, u)| u.clone())
+        });
+    Some((variant_url, best_effective_bw, audio_url))
+}
+
+fn fetch_resolved_hls_playlist_with_audio(
     agent: &ureq::Agent,
     playlist_url: &str,
     candidate: &StreamCandidate,
     depth: u8,
-) -> Option<(String, String, Option<u64>)> {
+) -> Option<(String, String, Option<u64>, Option<String>)> {
     if depth > 2 {
         return None;
     }
-    let text = apply_stream_headers(agent.get(playlist_url), candidate)
+    let resp = apply_stream_headers(agent.get(playlist_url), candidate)
         .call()
-        .ok()?
-        .into_string()
         .ok()?;
+    let final_url = resp.get_url().to_string();
+    let text = resp.into_string().ok()?;
     if !text.contains("#EXTM3U") {
         return None;
     }
 
     // Master playlist (#EXT-X-STREAM-INF): follow highest-bandwidth variant sub-playlist
     if text.contains("#EXT-X-STREAM-INF") {
-        let mut best_bw: u64 = 0;
-        let mut best_effective_bw: Option<u64> = None;
-        let mut best_variant: Option<String> = None;
-        let mut expect_bw: Option<(u64, Option<u64>)> = None;
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with("#EXT-X-STREAM-INF") {
-                expect_bw = Some(parse_stream_inf_bandwidth(line));
-            } else if !line.starts_with('#') {
-                let (bw, eff_bw) = expect_bw.take().unwrap_or((0, None));
-                if best_variant.is_none() || bw > best_bw {
-                    best_bw = bw;
-                    best_effective_bw = eff_bw;
-                    best_variant = Some(resolve_m3u8_url(line, playlist_url));
-                }
-            }
-        }
-        if let Some(variant_url) = best_variant {
-            let (resolved, sub_text, sub_bw) =
-                fetch_resolved_hls_playlist(agent, &variant_url, candidate, depth + 1)?;
-            return Some((resolved, sub_text, sub_bw.or(best_effective_bw)));
-        }
-        return None;
+        let (variant_url, best_effective_bw, embedded_audio_url) =
+            parse_hls_master_variant(&text, &final_url)?;
+        let (resolved, sub_text, sub_bw, sub_audio) =
+            fetch_resolved_hls_playlist_with_audio(agent, &variant_url, candidate, depth + 1)?;
+        return Some((
+            resolved,
+            sub_text,
+            sub_bw.or(best_effective_bw),
+            sub_audio.or(embedded_audio_url),
+        ));
     }
 
-    Some((playlist_url.to_string(), text, None))
+    Some((final_url, text, None, None))
+}
+
+#[allow(dead_code)]
+fn fetch_resolved_hls_playlist(
+    agent: &ureq::Agent,
+    playlist_url: &str,
+    candidate: &StreamCandidate,
+    depth: u8,
+) -> Option<(String, String, Option<u64>)> {
+    let (resolved, text, bw, _) =
+        fetch_resolved_hls_playlist_with_audio(agent, playlist_url, candidate, depth)?;
+    Some((resolved, text, bw))
 }
 
 /// Selects representative evenly distributed interior segment indices (beginning, middle, end)
@@ -1441,17 +1534,26 @@ fn parse_hls_playlist_total_bytes(
     playlist_url: &str,
     candidate: &StreamCandidate,
 ) -> Option<u64> {
-    let (resolved_url, text, variant_bw) =
-        fetch_resolved_hls_playlist(agent, playlist_url, candidate, 0)?;
+    let (resolved_url, text, variant_bw, _) =
+        fetch_resolved_hls_playlist_with_audio(agent, playlist_url, candidate, 0)?;
     estimate_hls_playlist_bytes_from_text(agent, &resolved_url, &text, variant_bw, candidate)
 }
 
 fn estimate_hls_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
     let agent = crate::http::shared_probe_agent();
+    let (v_resolved, v_text, v_bw, embedded_audio) =
+        fetch_resolved_hls_playlist_with_audio(agent, &candidate.video_url, candidate, 0)?;
+    let eff_audio_url = if !candidate.audio_url.is_empty() {
+        Some(candidate.audio_url.as_str())
+    } else {
+        embedded_audio.as_deref()
+    };
     std::thread::scope(|s| {
-        let v_handle = s.spawn(|| parse_hls_playlist_total_bytes(agent, &candidate.video_url, candidate));
-        let a_handle = (!candidate.audio_url.is_empty())
-            .then(|| s.spawn(|| parse_hls_playlist_total_bytes(agent, &candidate.audio_url, candidate)));
+        let v_handle = s.spawn(|| {
+            estimate_hls_playlist_bytes_from_text(agent, &v_resolved, &v_text, v_bw, candidate)
+        });
+        let a_handle = eff_audio_url
+            .map(|a_url| s.spawn(move || parse_hls_playlist_total_bytes(agent, a_url, candidate)));
         let video_est = v_handle.join().ok().flatten()?;
         let audio_est = a_handle.and_then(|h| h.join().ok().flatten()).unwrap_or(0);
         Some(video_est + audio_est)
@@ -1500,15 +1602,22 @@ fn download_direct_mp4_resumable(
     control: &DownloadControl,
     gen_id: u64,
 ) -> std::result::Result<(), DownloadFailure> {
-    const MAX_RETRIES: u32 = 5;
-    const STALL_TIMEOUT_SECS: u64 = 10;
+    const MAX_CONSECUTIVE_NO_PROGRESS: u32 = 8;
+    const MAX_TOTAL_RECONNECTS: u32 = 64;
+    const STALL_TIMEOUT_SECS: u64 = 30;
 
     let agent = crate::http::shared_download_agent();
 
     let mut known_total: Option<u64> = None;
     let mut last_err = String::from("Direct HTTP failed");
+    let mut consecutive_no_progress = 0u32;
+    let mut total_reconnects = 0u32;
+    let mut consecutive_416_unknown = 0u32;
+    let mut last_attempt_made_progress = false;
 
-    for attempt in 0..=MAX_RETRIES {
+    while consecutive_no_progress < MAX_CONSECUTIVE_NO_PROGRESS
+        && total_reconnects < MAX_TOTAL_RECONNECTS
+    {
         if control.is_cancelled() {
             cleanup_staging_dir(&control.part_dir);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
@@ -1517,8 +1626,12 @@ fn download_direct_mp4_resumable(
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
 
-        if attempt > 0 {
-            let backoff = Duration::from_secs(1u64 << (attempt - 1).min(4));
+        if total_reconnects > 0 {
+            let backoff = if last_attempt_made_progress {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_secs(1u64 << consecutive_no_progress.saturating_sub(1).min(4))
+            };
             if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 if control.is_cancelled() {
                     cleanup_staging_dir(&control.part_dir);
@@ -1527,6 +1640,7 @@ fn download_direct_mp4_resumable(
                 return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
             }
         }
+        last_attempt_made_progress = false;
 
         let mut existing_bytes = std::fs::metadata(part_mp4).map(|m| m.len()).unwrap_or(0);
         if let Some(tot) = known_total
@@ -1544,37 +1658,52 @@ fn download_direct_mp4_resumable(
         }
 
         let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(416, _)) if existing_bytes > 0 => {
-                // Range unsatisfied (either already complete or file changed) -> verify via HEAD or restart
-                if let Some(tot) = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate))
-                    && existing_bytes == tot
-                {
-                    control.set_measured_total(tot);
-                    control.set_progress(existing_bytes, Some(tot), 0.0);
-                    return Ok(());
-                }
-                existing_bytes = 0;
-                let _ = std::fs::remove_file(part_mp4);
-                match apply_stream_headers(agent.get(&candidate.video_url), candidate).call() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = format!("Direct HTTP failed: {e}");
-                        continue;
-                    }
-                }
+            Ok(r) => {
+                consecutive_416_unknown = 0;
+                r
             }
-            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410 | 451) => {
+            Err(ureq::Error::Status(416, _)) if existing_bytes > 0 => {
+                let probed = known_total
+                    .or_else(|| probe_content_length_head(agent, &candidate.video_url, candidate));
+                if let Some(tot) = probed.filter(|&t| t > 0) {
+                    consecutive_416_unknown = 0;
+                    if existing_bytes == tot {
+                        control.set_measured_total(tot);
+                        control.set_progress(existing_bytes, Some(tot), 0.0);
+                        return Ok(());
+                    }
+                    if existing_bytes > tot {
+                        let _ = std::fs::remove_file(part_mp4);
+                    }
+                    consecutive_no_progress += 1;
+                    total_reconnects += 1;
+                    last_err = format!("HTTP 416 at {existing_bytes}/{tot} bytes");
+                    continue;
+                }
+                consecutive_416_unknown += 1;
+                consecutive_no_progress += 1;
+                total_reconnects += 1;
+                last_err = "HTTP 416 (unknown content length)".to_string();
+                if consecutive_416_unknown >= 2 {
+                    let _ = std::fs::remove_file(part_mp4);
+                    consecutive_416_unknown = 0;
+                }
+                continue;
+            }
+            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 403 | 404 | 410 | 451) => {
                 return Err(DownloadFailure::Error(format!("Direct HTTP status {code}")));
             }
             Err(e) => {
+                consecutive_no_progress += 1;
+                total_reconnects += 1;
                 last_err = format!("Direct HTTP failed: {e}");
                 continue;
             }
         };
 
         let status = resp.status();
-        if status == 200 && existing_bytes > 0 {
+        let ignored_range = status == 200 && existing_bytes > 0;
+        if ignored_range {
             existing_bytes = 0;
         }
 
@@ -1596,7 +1725,7 @@ fn download_direct_mp4_resumable(
                 .and_then(|s| s.trim().parse::<u64>().ok())
         };
         if total_bytes.is_none() {
-            total_bytes = known_total.or_else(|| probe_content_length_head(&agent, &candidate.video_url, candidate));
+            total_bytes = known_total.or_else(|| probe_content_length_head(agent, &candidate.video_url, candidate));
         }
         if let Some(tot) = total_bytes.filter(|&t| t > 0) {
             known_total = Some(known_total.map_or(tot, |k| k.max(tot)));
@@ -1624,6 +1753,7 @@ fn download_direct_mp4_resumable(
         };
 
         let mut downloaded = existing_bytes;
+        let mut attempt_bytes_read = 0u64;
         control.set_progress(downloaded, total_bytes, 0.0);
 
         let mut reader = resp.into_reader();
@@ -1660,6 +1790,7 @@ fn download_direct_mp4_resumable(
                     file.write_all(&buf[..n])
                         .map_err(|e| DownloadFailure::Error(format!("Disk write error: {e}")))?;
                     downloaded += n as u64;
+                    attempt_bytes_read += n as u64;
                     win_bytes += n as u64;
                     let dt = win_start.elapsed().as_secs_f64();
                     if dt >= 0.25 {
@@ -1676,7 +1807,7 @@ fn download_direct_mp4_resumable(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     if last_data_at.elapsed() >= Duration::from_secs(STALL_TIMEOUT_SECS) {
-                        last_err = "Stream stalled (20s watchdog)".to_string();
+                        last_err = "Stream stalled (30s watchdog)".to_string();
                         need_retry = true;
                         break;
                     }
@@ -1703,6 +1834,13 @@ fn download_direct_mp4_resumable(
         if !need_retry {
             control.set_progress(downloaded, total_bytes.or(Some(downloaded)), 0.0);
             return Ok(());
+        }
+        total_reconnects += 1;
+        if attempt_bytes_read > 0 && !ignored_range {
+            consecutive_no_progress = 0;
+            last_attempt_made_progress = true;
+        } else {
+            consecutive_no_progress += 1;
         }
     }
 
@@ -1813,7 +1951,6 @@ struct DownloadJobContext<'a> {
     safe_stem: &'a str,
     season_name: &'a str,
     mal_id: &'a str,
-    settings: &'a AppSettings,
     control: &'a Arc<DownloadControl>,
     gen_id: u64,
 }
@@ -1983,9 +2120,6 @@ fn download_via_ytdlp(
             .arg(format!("temp:{}", tmp_sub_dir.display()))
             .arg("-o")
             .arg(format!("{}.mp4", ctx.safe_stem));
-        for ef in ctx.settings.player_extra_flags.split_whitespace() {
-            cmd.arg(ef);
-        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2106,7 +2240,7 @@ fn download_via_ffmpeg(
         cmd.args(build_ffmpeg_download_args(
             ctx.candidate,
             &part_mp4,
-            &ctx.settings.player_extra_flags,
+            "",
             allow_extension_picky,
         ));
         cmd.stdin(Stdio::null())
@@ -2306,8 +2440,9 @@ where
 {
     let tmp_path = dest_path.with_extension("ts.part");
     let mut last_err = String::from("Segment HTTP failed");
+    let mut retry_after_secs: Option<u64> = None;
 
-    for attempt in 0..6u32 {
+    for attempt in 0..10u32 {
         if control.is_cancelled() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Cancelled));
@@ -2317,10 +2452,12 @@ where
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
-            let backoff = if last_err.contains("HTTP 429") {
-                Duration::from_millis(1500 * (attempt.min(3) as u64))
+            let backoff = if let Some(ra) = retry_after_secs.take() {
+                Duration::from_secs(ra)
+            } else if last_err.contains("HTTP 429") {
+                Duration::from_millis(2000 * (attempt.min(5) as u64)).min(Duration::from_secs(10))
             } else {
-                Duration::from_millis(300 * (1u64 << (attempt - 1).min(3))).min(Duration::from_secs(4))
+                Duration::from_millis(300 * (1u64 << (attempt - 1).min(5))).min(Duration::from_secs(10))
             };
             if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -2334,10 +2471,14 @@ where
 
         let resp = match apply_stream_headers(agent.get(url), candidate).call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410 | 451) => {
+            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 403 | 404 | 410 | 451) => {
                 return Err(SegmentDownloadError::Fatal(format!("Segment HTTP {code}")));
             }
-            Err(ureq::Error::Status(429, _)) => {
+            Err(ureq::Error::Status(429, resp)) => {
+                retry_after_secs = resp
+                    .header("Retry-After")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| s.clamp(2, 15));
                 last_err = "Segment HTTP 429".to_string();
                 continue;
             }
@@ -2426,10 +2567,36 @@ fn concat_segment_files_streaming(paths: &[PathBuf], out_path: &Path) -> Result<
             }
             out.write_all(&buf[..n])?;
         }
-        drop(f);
-        let _ = std::fs::remove_file(p);
     }
     out.flush()?;
+    Ok(())
+}
+
+/// Validates that any pre-existing HLS segments in `segs_dir` belong to a compatible
+/// `(v_count, a_count)` playlist layout before resuming; clears stale segments on mismatch.
+fn validate_or_init_hls_meta(segs_dir: &Path, v_count: usize, a_count: usize) -> Result<()> {
+    let meta_path = segs_dir.join("hls_meta.json");
+    let matches_existing = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|val| {
+            val.get("v").and_then(|x| x.as_u64()) == Some(v_count as u64)
+                && val.get("a").and_then(|x| x.as_u64()) == Some(a_count as u64)
+        });
+
+    if !matches_existing {
+        if let Ok(entries) = std::fs::read_dir(segs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".ts") || s.ends_with(".ts.part") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let payload = serde_json::json!({ "v": v_count, "a": a_count }).to_string();
+        std::fs::write(&meta_path, payload)?;
+    }
     Ok(())
 }
 
@@ -2453,7 +2620,8 @@ fn is_raw_streamable_segment(path: &Path) -> bool {
 enum ParallelHlsOutcome {
     Finished(DownloadArtifact),
     Stopped(DownloadStopReason),
-    Fallback(Option<String>),
+    Unsupported,
+    Failed(String),
 }
 
 fn download_via_hls_parallel(
@@ -2465,23 +2633,29 @@ fn download_via_hls_parallel(
     let probe_agent = crate::http::shared_probe_agent();
     let dl_agent = crate::http::shared_download_agent();
 
-    let Some((v_resolved_url, v_text, v_bw)) =
-        fetch_resolved_hls_playlist(probe_agent, &ctx.candidate.video_url, ctx.candidate, 0)
+    let Some((v_resolved_url, v_text, v_bw, embedded_audio_url)) =
+        fetch_resolved_hls_playlist_with_audio(probe_agent, &ctx.candidate.video_url, ctx.candidate, 0)
     else {
-        return ParallelHlsOutcome::Fallback(None);
+        return ParallelHlsOutcome::Unsupported;
     };
     let Some(v_urls) = parse_simple_hls_segments(&v_resolved_url, &v_text) else {
-        return ParallelHlsOutcome::Fallback(None);
+        return ParallelHlsOutcome::Unsupported;
     };
 
-    let (a_resolved_pair, a_urls) = if !ctx.candidate.audio_url.is_empty() {
-        let Some((a_resolved_url, a_text, a_bw)) =
-            fetch_resolved_hls_playlist(probe_agent, &ctx.candidate.audio_url, ctx.candidate, 0)
+    let eff_audio_url = if !ctx.candidate.audio_url.is_empty() {
+        Some(ctx.candidate.audio_url.as_str())
+    } else {
+        embedded_audio_url.as_deref()
+    };
+
+    let (a_resolved_pair, a_urls) = if let Some(audio_url) = eff_audio_url {
+        let Some((a_resolved_url, a_text, a_bw, _)) =
+            fetch_resolved_hls_playlist_with_audio(probe_agent, audio_url, ctx.candidate, 0)
         else {
-            return ParallelHlsOutcome::Fallback(None);
+            return ParallelHlsOutcome::Unsupported;
         };
         let Some(urls) = parse_simple_hls_segments(&a_resolved_url, &a_text) else {
-            return ParallelHlsOutcome::Fallback(None);
+            return ParallelHlsOutcome::Unsupported;
         };
         (Some((a_resolved_url, a_text, a_bw)), urls)
     } else {
@@ -2522,7 +2696,10 @@ fn download_via_hls_parallel(
 
     let segs_dir = ctx.control.part_dir.join("hls_segs");
     if let Err(e) = std::fs::create_dir_all(&segs_dir) {
-        return ParallelHlsOutcome::Fallback(Some(format!("Staging error: {e}")));
+        return ParallelHlsOutcome::Failed(format!("Staging error: {e}"));
+    }
+    if let Err(e) = validate_or_init_hls_meta(&segs_dir, v_urls.len(), a_urls.len()) {
+        return ParallelHlsOutcome::Failed(format!("Staging metadata error: {e}"));
     }
 
     let mut v_paths = Vec::with_capacity(v_urls.len());
@@ -2755,7 +2932,7 @@ fn download_via_hls_parallel(
                     ParallelHlsOutcome::Stopped(reason)
                 }
                 SegmentDownloadError::Fatal(msg) | SegmentDownloadError::Retryable(msg) => {
-                    ParallelHlsOutcome::Fallback(Some(msg))
+                    ParallelHlsOutcome::Failed(msg)
                 }
             };
         }
@@ -2777,25 +2954,22 @@ fn download_via_hls_parallel(
     if !v_paths.first().is_some_and(|p| is_raw_streamable_segment(p))
         || (!a_paths.is_empty() && !a_paths.first().is_some_and(|p| is_raw_streamable_segment(p)))
     {
-        return ParallelHlsOutcome::Fallback(Some(
-            "Unsupported segment container for fast mux".to_string(),
-        ));
+        return ParallelHlsOutcome::Unsupported;
     }
 
     let v_all = ctx.control.part_dir.join(format!("{}_v.ts", ctx.safe_stem));
     if let Err(e) = concat_segment_files_streaming(&v_paths, &v_all) {
-        return ParallelHlsOutcome::Fallback(Some(format!("Concat video error: {e}")));
+        return ParallelHlsOutcome::Failed(format!("Concat video error: {e}"));
     }
     let a_all_opt = if !a_paths.is_empty() {
         let a_all = ctx.control.part_dir.join(format!("{}_a.ts", ctx.safe_stem));
         if let Err(e) = concat_segment_files_streaming(&a_paths, &a_all) {
-            return ParallelHlsOutcome::Fallback(Some(format!("Concat audio error: {e}")));
+            return ParallelHlsOutcome::Failed(format!("Concat audio error: {e}"));
         }
         Some(a_all)
     } else {
         None
     };
-    let _ = std::fs::remove_dir_all(&segs_dir);
 
     let part_mp4 = ctx
         .control
@@ -2815,7 +2989,7 @@ fn download_via_hls_parallel(
 
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return ParallelHlsOutcome::Fallback(Some(format!("Failed running ffmpeg mux: {e}"))),
+        Err(e) => return ParallelHlsOutcome::Failed(format!("Failed running ffmpeg mux: {e}")),
     };
     ctx.control.set_child(Some(child));
     let out_status = {
@@ -2831,26 +3005,27 @@ fn download_via_hls_parallel(
         cleanup_staging_dir(&ctx.control.part_dir);
         return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
     }
-    if ctx.control.is_paused() {
+    if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
         let _ = std::fs::remove_file(&part_mp4);
         return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
     }
 
     if out_status.as_ref().is_some_and(|o| o.status.success()) && part_mp4.is_file() {
+        let _ = std::fs::remove_dir_all(&segs_dir);
         match finish_staged_download_job(ctx, &part_mp4, None) {
             Ok(art) => ParallelHlsOutcome::Finished(art),
             Err(DownloadFailure::Stopped(reason)) => ParallelHlsOutcome::Stopped(reason),
-            Err(DownloadFailure::Error(msg)) => ParallelHlsOutcome::Fallback(Some(msg)),
+            Err(DownloadFailure::Error(msg)) => ParallelHlsOutcome::Failed(msg),
         }
     } else {
         let err_s = out_status
             .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
             .unwrap_or_default();
-        ParallelHlsOutcome::Fallback(Some(if err_s.is_empty() {
+        ParallelHlsOutcome::Failed(if err_s.is_empty() {
             "Local ffmpeg mux failed".to_string()
         } else {
             err_s.lines().last().unwrap_or("Local ffmpeg mux failed").to_string()
-        }))
+        })
     }
 }
 
@@ -2893,7 +3068,6 @@ pub fn download_episode_with_progress(
         safe_stem: &safe_stem,
         season_name: &season_name,
         mal_id,
-        settings,
         control,
         gen_id,
     };
@@ -2918,7 +3092,7 @@ pub fn download_episode_with_progress(
 
     // 2. For HLS streams: try 5-connection pooled parallel Rust downloader + fast local ffmpeg mux first
     //    (avoids CDN 429 stalls and supports exact Pause/Resume per segment), falling back cleanly to
-    //    streaming ffmpeg / yt-dlp for encrypted (#EXT-X-KEY), fMP4 (#EXT-X-MAP), or edge streams.
+    //    resumable yt-dlp / streaming ffmpeg for encrypted (#EXT-X-KEY), fMP4 (#EXT-X-MAP), or edge streams.
     if candidate.is_hls || !candidate.audio_url.is_empty() {
         if candidate.is_hls
             && let Some(ref ff_path) = ffmpeg_bin
@@ -2928,15 +3102,19 @@ pub fn download_episode_with_progress(
                 ParallelHlsOutcome::Stopped(reason) => {
                     return Err(DownloadFailure::Stopped(reason));
                 }
-                ParallelHlsOutcome::Fallback(Some(msg)) => errors.push(msg),
-                ParallelHlsOutcome::Fallback(None) => {}
+                ParallelHlsOutcome::Failed(msg) => {
+                    return Err(DownloadFailure::Error(msg));
+                }
+                ParallelHlsOutcome::Unsupported => {}
             }
         }
         if candidate.is_hls && !control.has_authoritative_total() {
             spawn_hls_size_probe(candidate, control, gen_id);
         }
-        if let Some(ref ff_path) = ffmpeg_bin {
-            match download_via_ffmpeg(&job_ctx, ff_path) {
+        if candidate.audio_url.is_empty()
+            && let Some(ref yt_path) = ytdlp_bin
+        {
+            match download_via_ytdlp(&job_ctx, yt_path, ffmpeg_bin.as_deref()) {
                 Ok(art) => return Ok(art),
                 Err(DownloadFailure::Stopped(reason)) => {
                     return Err(DownloadFailure::Stopped(reason));
@@ -2944,10 +3122,8 @@ pub fn download_episode_with_progress(
                 Err(DownloadFailure::Error(e)) => errors.push(e),
             }
         }
-        if candidate.audio_url.is_empty()
-            && let Some(ref yt_path) = ytdlp_bin
-        {
-            match download_via_ytdlp(&job_ctx, yt_path, ffmpeg_bin.as_deref()) {
+        if let Some(ref ff_path) = ffmpeg_bin {
+            match download_via_ffmpeg(&job_ctx, ff_path) {
                 Ok(art) => return Ok(art),
                 Err(DownloadFailure::Stopped(reason)) => {
                     return Err(DownloadFailure::Stopped(reason));
@@ -3652,7 +3828,7 @@ mod tests {
         let merged = tmp.join("merged.ts");
         concat_segment_files_streaming(&[p0.clone(), p1.clone()], &merged).unwrap();
         assert_eq!(std::fs::metadata(&merged).unwrap().len(), (seg0.len() + seg1.len()) as u64);
-        assert!(!p0.exists() && !p1.exists(), "segments removed after concat");
+        assert!(p0.exists() && p1.exists(), "segments preserved until mux succeeds");
 
         drop(srv);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3765,5 +3941,50 @@ http://127.0.0.1:9/seg1.ts
         assert_eq!(gen2, 2);
         assert!(!ctl.should_stop_for_generation(gen2));
         assert!(ctl.should_stop_for_generation(gen1));
+    }
+
+    #[test]
+    fn master_playlist_extracts_highest_variant_and_matching_audio_rendition() {
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Japanese\",DEFAULT=NO,AUTOSELECT=YES,URI=\"audio_alt.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Main\",DEFAULT=YES,AUTOSELECT=YES,URI=\"/audio/main.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=800000,AUDIO=\"aac\"
+720p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,AVERAGE-BANDWIDTH=2000000,AUDIO=\"aac\"
+1080p/media.m3u8
+";
+        let (video_url, eff_bw, audio_url) =
+            parse_hls_master_variant(master, "https://cdn.example.com/hls/master.m3u8").unwrap();
+        assert_eq!(video_url, "https://cdn.example.com/hls/1080p/media.m3u8");
+        assert_eq!(eff_bw, Some(2_000_000));
+        assert_eq!(
+            audio_url.as_deref(),
+            Some("https://cdn.example.com/audio/main.m3u8")
+        );
+    }
+
+    #[test]
+    fn hls_meta_validation_keeps_matching_segments_and_clears_mismatched_ones() {
+        let tmp = std::env::temp_dir().join(format!("ani_gui_hls_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let seg = tmp.join("v_00000.ts");
+        std::fs::write(&seg, b"seg0").unwrap();
+        // Missing hls_meta.json -> clears stale segments before writing new metadata
+        validate_or_init_hls_meta(&tmp, 12, 0).unwrap();
+        assert!(!seg.exists(), "untracked stale segment must be cleared");
+
+        std::fs::write(&seg, b"seg0_new").unwrap();
+        // Matching (12, 0) -> preserves existing segment
+        validate_or_init_hls_meta(&tmp, 12, 0).unwrap();
+        assert!(seg.exists(), "matching segment must be preserved");
+
+        // Mismatched (15, 1) -> clears stale segments from old stream
+        validate_or_init_hls_meta(&tmp, 15, 1).unwrap();
+        assert!(!seg.exists(), "mismatched segment must be cleared");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

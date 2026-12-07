@@ -1,5 +1,6 @@
 package com.anigui.app.data
 
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -43,6 +44,7 @@ object HttpClient {
         userAgent: String = CHROME_UA,
         rangeHeader: String? = null,
         shouldCancel: () -> Boolean = { false },
+        activeCalls: MutableSet<Call>? = null,
         onBytesRead: (Long) -> Unit = {}
     ): ByteArray {
         val reqBuilder = Request.Builder()
@@ -55,44 +57,49 @@ object HttpClient {
         }
         headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
         val call = clientWithTimeout(connectTimeoutSec, readTimeoutSec).newCall(reqBuilder.build())
-        call.execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val retryAfter = resp.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
-                val suffix = if (resp.code == 429 && retryAfter != null) " (Retry-After: $retryAfter)" else ""
-                throw IOException("HTTP ${resp.code}$suffix for $url")
-            }
-            val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
-            val stream = resp.body?.byteStream() ?: return ByteArray(0)
-            val initCap = expectedLen?.coerceIn(4096L, 4L * 1024L * 1024L)?.toInt() ?: 32768
-            val out = ByteArrayOutputStream(initCap)
-            val buf = ByteArray(32 * 1024)
-            var totalRead = 0L
-            while (true) {
-                if (shouldCancel()) {
-                    call.cancel()
-                    throw IOException("Download cancelled")
+        activeCalls?.add(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val retryAfter = resp.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+                    val suffix = if (resp.code == 429 && retryAfter != null) " (Retry-After: $retryAfter)" else ""
+                    throw IOException("HTTP ${resp.code}$suffix for $url")
                 }
-                val n = stream.read(buf)
-                if (n < 0) break
-                if (n > 0) {
-                    totalRead += n.toLong()
-                    if (totalRead > 64L * 1024L * 1024L) {
+                val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                val stream = resp.body?.byteStream() ?: return ByteArray(0)
+                val initCap = expectedLen?.coerceIn(4096L, 4L * 1024L * 1024L)?.toInt() ?: 32768
+                val out = ByteArrayOutputStream(initCap)
+                val buf = ByteArray(32 * 1024)
+                var totalRead = 0L
+                while (true) {
+                    if (shouldCancel()) {
                         call.cancel()
-                        throw IOException("Response exceeds 64 MiB cap")
+                        throw IOException("Download cancelled")
                     }
-                    out.write(buf, 0, n)
-                    onBytesRead(n.toLong())
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        totalRead += n.toLong()
+                        if (totalRead > 64L * 1024L * 1024L) {
+                            call.cancel()
+                            throw IOException("Response exceeds 64 MiB cap")
+                        }
+                        out.write(buf, 0, n)
+                        onBytesRead(n.toLong())
+                    }
                 }
+                val bytes = out.toByteArray()
+                if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+                    throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
+                }
+                val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
+                if (preview.contains("<title>just a moment")) {
+                    throw IOException("Cloudflare challenge detected for $url")
+                }
+                return bytes
             }
-            val bytes = out.toByteArray()
-            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
-                throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
-            }
-            val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
-            if (preview.contains("<title>just a moment")) {
-                throw IOException("Cloudflare challenge detected for $url")
-            }
-            return bytes
+        } finally {
+            activeCalls?.remove(call)
         }
     }
 
@@ -136,6 +143,36 @@ object HttpClient {
         timeoutSec: Long = 12,
         userAgent: String = CHROME_UA
     ): String = String(getBytes(url, headers, timeoutSec, userAgent), Charsets.UTF_8)
+
+    fun getTextWithFinalUrl(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 15,
+        userAgent: String = CHROME_UA
+    ): Pair<String, String> {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        clientWithTimeout(minOf(timeoutSec, 12L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code} for $url")
+            }
+            val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (bytes.size > 64 * 1024 * 1024) {
+                throw IOException("Response exceeds 64 MiB cap")
+            }
+            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+                throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
+            }
+            val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
+            if (preview.contains("<title>just a moment")) {
+                throw IOException("Cloudflare challenge detected for $url")
+            }
+            return resp.request.url.toString() to String(bytes, Charsets.UTF_8)
+        }
+    }
 
     fun postJson(
         url: String,

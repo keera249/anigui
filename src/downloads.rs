@@ -404,6 +404,58 @@ pub fn active_staging_root(dl_dir: &Path) -> PathBuf {
     dl_dir.join(".ani-part")
 }
 
+static DOWNLOAD_SESSION_NONCE: OnceLock<u128> = OnceLock::new();
+
+fn session_nonce() -> u128 {
+    *DOWNLOAD_SESSION_NONCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    })
+}
+
+/// Returns the prefix used by all staging folders created in the current process session.
+pub fn current_session_staging_prefix() -> String {
+    format!("job_{}_", session_nonce())
+}
+
+/// Builds a session-scoped staging folder path so job IDs never collide across app restarts.
+pub fn new_job_staging_dir(dl_dir: &Path, id: u64) -> PathBuf {
+    active_staging_root(dl_dir).join(format!("job_{}_{id}", session_nonce()))
+}
+
+/// Removes leftover `job_*` staging folders from previous sessions while preserving active ones.
+pub fn cleanup_orphaned_staging_dirs(dl_dir: &Path, keep_prefix: Option<&str>) {
+    let root = active_staging_root(dl_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("job_") {
+            continue;
+        }
+        if let Some(prefix) = keep_prefix
+            && name_str.starts_with(prefix)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    let is_empty = std::fs::read_dir(&root)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        let _ = std::fs::remove_dir(&root);
+    }
+}
+
 pub fn cleanup_staging_dir(part_dir: &Path) {
     if part_dir.exists() {
         let _ = std::fs::remove_dir_all(part_dir);
@@ -1275,6 +1327,35 @@ mod tests {
         assert!(streams.contains("video"));
         assert!(streams.contains("audio"));
         assert!(streams.contains("subtitle"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleans_orphaned_staging_dirs_while_keeping_current_session() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ani_gui_orphan_stage_{nanos}"));
+        let dl_dir = tmp.join("downloads");
+        let root = active_staging_root(&dl_dir);
+        let stale1 = root.join("job_1");
+        let stale2 = root.join("job_999_2");
+        let current = new_job_staging_dir(&dl_dir, 1);
+        std::fs::create_dir_all(&stale1).unwrap();
+        std::fs::create_dir_all(&stale2).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(stale1.join("old.part"), b"old").unwrap();
+        std::fs::write(current.join("live.part"), b"live").unwrap();
+
+        let prefix = current_session_staging_prefix();
+        cleanup_orphaned_staging_dirs(&dl_dir, Some(&prefix));
+
+        assert!(!stale1.exists());
+        assert!(!stale2.exists());
+        assert!(current.exists());
+        assert!(current.join("live.part").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

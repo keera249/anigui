@@ -1167,7 +1167,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
     let mut pause_id: Option<u64> = None;
     let mut resume_id: Option<u64> = None;
     let mut cancel_id: Option<u64> = None;
-    let mut retry_job: Option<(u64, crate::models::AnimeSearchResult, String, String)> = None;
+    let mut retry_id: Option<u64> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("downloads_scroll")
@@ -1185,7 +1185,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                     if rtl {
                         if !any_active && any_failed {
                             if ui.add(theme::secondary_button(t(lang, "dl.dismiss_failed"))).clicked() {
-                                app.downloads.retain(|d| !matches!(d.status, DownloadStatus::Failed(_)));
+                                app.dismiss_failed_downloads();
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1196,7 +1196,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                         if !any_active && any_failed {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(theme::secondary_button(t(lang, "dl.dismiss_failed"))).clicked() {
-                                    app.downloads.retain(|d| !matches!(d.status, DownloadStatus::Failed(_)));
+                                    app.dismiss_failed_downloads();
                                 }
                             });
                         }
@@ -1347,12 +1347,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                                 )))
                                                 .clicked()
                                             {
-                                                retry_job = Some((
-                                                    item.id,
-                                                    item.anime.clone(),
-                                                    item.episode.clone(),
-                                                    item.quality.clone(),
-                                                ));
+                                                retry_id = Some(item.id);
                                             }
                                         }
                                     }
@@ -2377,9 +2372,8 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
     if let Some(id) = cancel_id {
         app.cancel_download(id);
     }
-    if let Some((old_id, anime, ep, quality)) = retry_job {
-        app.cancel_download(old_id);
-        app.enqueue_download_with_choice(anime, ep, quality, None, ctx.clone());
+    if let Some(old_id) = retry_id {
+        app.resume_download(old_id, ctx.clone());
     }
 }
 

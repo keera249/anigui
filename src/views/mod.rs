@@ -1,6 +1,8 @@
 pub mod accounts;
 pub mod collections;
+pub mod deck;
 pub mod details;
+pub mod friends;
 pub mod home;
 pub mod lists;
 pub mod search;

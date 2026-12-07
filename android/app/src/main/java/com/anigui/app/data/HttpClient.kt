@@ -1,9 +1,12 @@
 package com.anigui.app.data
 
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -13,13 +16,14 @@ object HttpClient {
     const val SYNC_UA = "ani-gui-sync/1.0"
 
     val client: OkHttpClient = OkHttpClient.Builder()
-        .dispatcher(okhttp3.Dispatcher().apply {
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .dispatcher(Dispatcher().apply {
             maxRequests = 64
-            maxRequestsPerHost = 16
+            maxRequestsPerHost = 12
         })
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -30,6 +34,67 @@ object HttpClient {
             .connectTimeout(connectSec, TimeUnit.SECONDS)
             .readTimeout(readSec, TimeUnit.SECONDS)
             .build()
+
+    fun getBytesStreaming(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutSec: Long = 8,
+        readTimeoutSec: Long = 9,
+        userAgent: String = CHROME_UA,
+        rangeHeader: String? = null,
+        shouldCancel: () -> Boolean = { false },
+        onBytesRead: (Long) -> Unit = {}
+    ): ByteArray {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Connection", "keep-alive")
+            .header("Accept-Encoding", "identity")
+        if (!rangeHeader.isNullOrBlank()) {
+            reqBuilder.header("Range", rangeHeader)
+        }
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        val call = clientWithTimeout(connectTimeoutSec, readTimeoutSec).newCall(reqBuilder.build())
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val retryAfter = resp.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
+                val suffix = if (resp.code == 429 && retryAfter != null) " (Retry-After: $retryAfter)" else ""
+                throw IOException("HTTP ${resp.code}$suffix for $url")
+            }
+            val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+            val stream = resp.body?.byteStream() ?: return ByteArray(0)
+            val initCap = expectedLen?.coerceIn(4096L, 4L * 1024L * 1024L)?.toInt() ?: 32768
+            val out = ByteArrayOutputStream(initCap)
+            val buf = ByteArray(32 * 1024)
+            var totalRead = 0L
+            while (true) {
+                if (shouldCancel()) {
+                    call.cancel()
+                    throw IOException("Download cancelled")
+                }
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    totalRead += n.toLong()
+                    if (totalRead > 64L * 1024L * 1024L) {
+                        call.cancel()
+                        throw IOException("Response exceeds 64 MiB cap")
+                    }
+                    out.write(buf, 0, n)
+                    onBytesRead(n.toLong())
+                }
+            }
+            val bytes = out.toByteArray()
+            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+                throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
+            }
+            val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
+            if (preview.contains("<title>just a moment")) {
+                throw IOException("Cloudflare challenge detected for $url")
+            }
+            return bytes
+        }
+    }
 
     fun getBytes(
         url: String,

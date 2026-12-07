@@ -33,6 +33,9 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,7 +77,11 @@ import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
 import com.anigui.app.data.DEFAULT_SYNC_SERVER_URL
 import com.anigui.app.data.WatchMode
+import com.anigui.app.data.normalizePinDigits
 import com.anigui.app.state.UiState
+
+private fun filterPinInput(raw: String): String =
+    normalizePinDigits(raw).filter { it in '0'..'9' }.take(4)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -101,8 +108,12 @@ fun MyProfileCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -111,10 +122,10 @@ fun MyProfileCard(
             AvatarCircle(avatar = prof.avatar, name = prof.name, isAdmin = prof.isAdmin, size = 76.dp)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(prof.name, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text(prof.name, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     if (prof.isAdmin) StatusPill(s.admin, AniColors.Accent)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
                         onClick = { onPickPhoto(prof.id) },
                         colors = ButtonDefaults.buttonColors(
@@ -125,14 +136,14 @@ fun MyProfileCard(
                         modifier = Modifier.height(34.dp)
                     ) {
                         Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(15.dp))
-                        Text(" ${s.uploadPhoto}", fontSize = 11.5.sp)
+                        Text(" ${s.uploadPhoto}", fontSize = 11.5.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = { onSetAvatar(prof.id, null) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Text(s.resetInitials, color = AniColors.TextPrimary, fontSize = 11.5.sp)
+                        Text(s.resetInitials, color = AniColors.TextPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -179,7 +190,7 @@ fun MyProfileCard(
         }
         OutlinedTextField(
             value = currentPin,
-            onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { currentPin = it; pinLocalError = null } },
+            onValueChange = { val v = filterPinInput(it); currentPin = v; pinLocalError = null },
             placeholder = { Text(s.currentPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
@@ -190,7 +201,7 @@ fun MyProfileCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = newPin,
-                onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { newPin = it; pinLocalError = null } },
+                onValueChange = { val v = filterPinInput(it); newPin = v; pinLocalError = null },
                 placeholder = { Text(s.newPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -200,7 +211,7 @@ fun MyProfileCard(
             )
             OutlinedTextField(
                 value = confirmPin,
-                onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) { confirmPin = it; pinLocalError = null } },
+                onValueChange = { val v = filterPinInput(it); confirmPin = v; pinLocalError = null },
                 placeholder = { Text(s.confirmPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -250,7 +261,8 @@ fun MyProfileCard(
                     if (ui.updateChecking) s.checkingUpdates else "${s.checkForUpdates} (v${BuildConfig.VERSION_NAME})",
                     color = AniColors.TextPrimary,
                     fontSize = 11.5.sp,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
             }
         }
@@ -302,7 +314,7 @@ fun UsersAdminScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -321,14 +333,21 @@ fun UsersAdminScreen(
             onLogout = onLogout
         )
 
-        if (!isAdmin) return
+        if (!isAdmin) {
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+            return
+        }
 
         // Add New User Card
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -353,7 +372,7 @@ fun UsersAdminScreen(
                     )
                     OutlinedTextField(
                         value = newPin,
-                        onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) newPin = it },
+                        onValueChange = { newPin = filterPinInput(it) },
                         placeholder = { Text(s.pin4Digit, color = AniColors.TextMuted) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -382,8 +401,12 @@ fun UsersAdminScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -411,8 +434,12 @@ fun UsersAdminScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(AniColors.BgElevated, RoundedCornerShape(10.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Elevated,
+                            shape = RoundedCornerShape(AniRadii.Tile),
+                            solidFill = AniColors.BgElevated,
+                            solidBorder = AniColors.BorderSubtle
+                        )
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -438,7 +465,10 @@ fun UsersAdminScreen(
                             if (confirmDel) {
                                 Button(
                                     onClick = { confirmDel = false; onDeleteUser(u.id) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AniColors.DestructiveFill),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AniColors.DestructiveFill,
+                                        contentColor = Color.White
+                                    ),
                                     contentPadding = PaddingValues(horizontal = 8.dp)
                                 ) { Text(s.confirmDelete, fontSize = 11.sp) }
                             } else {
@@ -494,7 +524,7 @@ fun UsersAdminScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = editPin,
-                            onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) editPin = it },
+                            onValueChange = { editPin = filterPinInput(it) },
                             placeholder = { Text(s.newPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
@@ -531,6 +561,7 @@ fun SettingsScreen(
     onSaveSettings: (AppSettings) -> Unit,
     onSelectTheme: (AppTheme) -> Unit,
     onToggleSyncAppIcon: (Boolean) -> Unit,
+    onToggleLiquidGlass: (Boolean) -> Unit,
     onSaveDownloadDir: (String) -> Unit,
     onBrowseDownloadFolder: () -> Unit,
     onResetDownloadFolder: () -> Unit,
@@ -538,7 +569,9 @@ fun SettingsScreen(
     onConnectSync: (String) -> Unit,
     onSyncNow: () -> Unit,
     onPushUsers: () -> Unit,
-    onPickSubtitleToTranslate: () -> Unit
+    onPickSubtitleToTranslate: () -> Unit,
+    onPublishBroadcast: (String, String, String, String, () -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onClearBroadcast: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     val isAdmin = ui.activeProfile?.isAdmin == true
@@ -548,11 +581,19 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(Icons.Rounded.Settings, null, tint = AniColors.AccentHover, modifier = Modifier.size(22.dp))
+            Text(s.settings, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+        }
+
         if (!isAdmin) {
             MyProfileCard(
                 ui = ui,
@@ -570,8 +611,10 @@ fun SettingsScreen(
             AppearanceThemeCard(
                 activeTheme = ui.activeTheme,
                 syncAppIcon = ui.syncAppIcon,
+                liquidGlassEnabled = ui.liquidGlassEnabled,
                 onSelectTheme = onSelectTheme,
-                onToggleSyncAppIcon = onToggleSyncAppIcon
+                onToggleSyncAppIcon = onToggleSyncAppIcon,
+                onToggleLiquidGlass = onToggleLiquidGlass
             )
             SubtitleSettingsCard(
                 settings = ui.settings,
@@ -584,16 +627,22 @@ fun SettingsScreen(
         AppearanceThemeCard(
             activeTheme = ui.activeTheme,
             syncAppIcon = ui.syncAppIcon,
+            liquidGlassEnabled = ui.liquidGlassEnabled,
             onSelectTheme = onSelectTheme,
-            onToggleSyncAppIcon = onToggleSyncAppIcon
+            onToggleSyncAppIcon = onToggleSyncAppIcon,
+            onToggleLiquidGlass = onToggleLiquidGlass
         )
 
         // Playback & Scraper Settings
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -662,7 +711,7 @@ fun SettingsScreen(
 
             // Caption Timing
             Text(s.captionTiming, color = AniColors.TextSecondary, fontSize = 13.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LangChip(s.automaticRecommended, draft.autoSubSync) { draft = draft.copy(autoSubSync = true) }
                 LangChip(s.manualDefaultOffset, !draft.autoSubSync) { draft = draft.copy(autoSubSync = false) }
             }
@@ -703,8 +752,12 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -743,12 +796,123 @@ fun SettingsScreen(
             }
         }
 
+        // Admin Broadcasts Card (Server-verified Admin only)
+        if (isAdmin) {
+            var bTitle by remember { mutableStateOf("") }
+            var bBody by remember { mutableStateOf("") }
+            var bLabel by remember { mutableStateOf("") }
+            var bUrl by remember { mutableStateOf("") }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        accentBorder = AniColors.Accent.copy(alpha = 0.42f),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Campaign, null, tint = AniColors.AccentHover, modifier = Modifier.size(20.dp))
+                    Text(s.adminBroadcastsTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                }
+                Text(s.adminBroadcastsDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                ui.activeBroadcast?.let { activeB ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassSurface(
+                                tier = GlassTier.Elevated,
+                                shape = RoundedCornerShape(AniRadii.Tile),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderStrong
+                            )
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        StatusPill("${s.activeBroadcastLabel} #${activeB.id}", AniColors.BadgeArabic)
+                        Text(activeB.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                        Text(activeB.body, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 3)
+                    }
+                } ?: Text(s.noActiveBroadcast, color = AniColors.TextMuted, fontSize = 12.sp)
+
+                OutlinedTextField(
+                    value = bTitle,
+                    onValueChange = { bTitle = it.take(120) },
+                    placeholder = { Text(s.broadcastTitleHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                    singleLine = true,
+                    colors = aniTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = bBody,
+                    onValueChange = { bBody = it.take(2000) },
+                    placeholder = { Text(s.broadcastBodyHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                    minLines = 3,
+                    maxLines = 6,
+                    colors = aniTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = bLabel,
+                        onValueChange = { bLabel = it.take(40) },
+                        placeholder = { Text(s.broadcastActionLabelHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = bUrl,
+                        onValueChange = { bUrl = it.take(512) },
+                        placeholder = { Text(s.broadcastActionUrlHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onPublishBroadcast(bTitle, bBody, bLabel, bUrl) {
+                                bTitle = ""
+                                bBody = ""
+                                bLabel = ""
+                                bUrl = ""
+                            }
+                        },
+                        enabled = !ui.broadcastBusy && bTitle.trim().isNotEmpty() && bBody.trim().isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) { Text(s.publishBroadcast, fontSize = 12.sp) }
+                    if (ui.activeBroadcast != null) {
+                        OutlinedButton(
+                            onClick = onClearBroadcast,
+                            enabled = !ui.broadcastBusy,
+                            modifier = Modifier.weight(1f)
+                        ) { Text(s.deactivateBroadcast, color = AniColors.ErrorText, fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+
         // Built-in Arabic Subtitle Engine Card
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BadgeArabic.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    accentBorder = AniColors.BadgeArabic.copy(alpha = 0.45f),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BadgeArabic.copy(alpha = 0.4f)
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -760,8 +924,12 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -803,7 +971,7 @@ fun ScheduleScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -838,8 +1006,12 @@ fun ScheduleScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -873,15 +1045,21 @@ private fun themeDisplayLabel(theme: AppTheme, s: AppStrings): String = when (th
 fun AppearanceThemeCard(
     activeTheme: AppTheme,
     syncAppIcon: Boolean,
+    liquidGlassEnabled: Boolean,
     onSelectTheme: (AppTheme) -> Unit,
-    onToggleSyncAppIcon: (Boolean) -> Unit
+    onToggleSyncAppIcon: (Boolean) -> Unit,
+    onToggleLiquidGlass: (Boolean) -> Unit
 ) {
     val s = LocalStrings.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -918,9 +1096,18 @@ fun AppearanceThemeCard(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(rowBg, RoundedCornerShape(10.dp))
-                        .border(if (selected) 1.5.dp else 1.dp, rowBorder, RoundedCornerShape(10.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Elevated,
+                            shape = RoundedCornerShape(AniRadii.Tile),
+                            accentBorder = if (selected) theme.primaryAccent else null,
+                            solidFill = rowBg,
+                            solidBorder = rowBorder
+                        )
+                        .then(
+                            if (selected && LocalLiquidGlassEnabled.current) {
+                                Modifier.background(theme.primaryAccent.copy(alpha = 0.14f))
+                            } else Modifier
+                        )
                         .clickable { onSelectTheme(theme) }
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
@@ -954,18 +1141,61 @@ fun AppearanceThemeCard(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(theme.primaryAccent)
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "●",
-                                color = theme.onAccent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = theme.onAccent,
+                                modifier = Modifier.size(12.dp)
                             )
                         }
                     }
                 }
             }
+        }
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onToggleLiquidGlass(!liquidGlassEnabled) }
+                .padding(vertical = 4.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    s.liquidGlassTitle,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp
+                )
+                Text(
+                    s.liquidGlassHint,
+                    color = AniColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp
+                )
+            }
+            Switch(
+                checked = liquidGlassEnabled,
+                onCheckedChange = onToggleLiquidGlass,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AniColors.OnAccent,
+                    checkedTrackColor = AniColors.Accent,
+                    uncheckedThumbColor = AniColors.TextMuted,
+                    uncheckedTrackColor = AniColors.BgElevated
+                )
+            )
         }
 
         HorizontalDivider(color = AniColors.BorderSubtle)
@@ -1016,14 +1246,17 @@ fun AppearanceThemeCard(
 fun AppearanceThemeDialog(
     activeTheme: AppTheme,
     syncAppIcon: Boolean,
+    liquidGlassEnabled: Boolean,
     onSelectTheme: (AppTheme) -> Unit,
     onToggleSyncAppIcon: (Boolean) -> Unit,
+    onToggleLiquidGlass: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val s = LocalStrings.current
+    val glassOn = LocalLiquidGlassEnabled.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = AniColors.BgSurface,
+        containerColor = if (glassOn) Color(0xF0111624) else AniColors.BgSurface,
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1045,9 +1278,18 @@ fun AppearanceThemeDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) theme.softTint else AniColors.BgElevated)
-                            .border(if (selected) 1.5.dp else 1.dp, if (selected) theme.primaryAccent else AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .liquidGlassSurface(
+                                tier = GlassTier.Elevated,
+                                shape = RoundedCornerShape(AniRadii.Tile),
+                                accentBorder = if (selected) theme.primaryAccent else null,
+                                solidFill = if (selected) theme.softTint else AniColors.BgElevated,
+                                solidBorder = if (selected) theme.primaryAccent else AniColors.BorderSubtle
+                            )
+                            .then(
+                                if (selected && glassOn) {
+                                    Modifier.background(theme.primaryAccent.copy(alpha = 0.14f))
+                                } else Modifier
+                            )
                             .clickable { onSelectTheme(theme) }
                             .padding(horizontal = 10.dp, vertical = 9.dp)
                     ) {
@@ -1078,6 +1320,32 @@ fun AppearanceThemeDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onToggleLiquidGlass(!liquidGlassEnabled) }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(s.liquidGlassTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(s.liquidGlassHint, color = AniColors.TextSecondary, fontSize = 11.sp, lineHeight = 14.sp)
+                    }
+                    Switch(
+                        checked = liquidGlassEnabled,
+                        onCheckedChange = onToggleLiquidGlass,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AniColors.OnAccent,
+                            checkedTrackColor = AniColors.Accent,
+                            uncheckedThumbColor = AniColors.TextMuted,
+                            uncheckedTrackColor = AniColors.BgElevated
+                        )
+                    )
+                }
+                HorizontalDivider(color = AniColors.BorderSubtle)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable { onToggleSyncAppIcon(!syncAppIcon) }
                         .padding(vertical = 4.dp)
                 ) {
@@ -1108,14 +1376,34 @@ fun AppearanceThemeDialog(
 
 @Composable
 private fun LangChip(label: String, active: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(AniRadii.Pill)
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (active) AniColors.Accent else AniColors.BgElevated)
-            .border(1.dp, if (active) AniColors.AccentHover else AniColors.BorderStrong, RoundedCornerShape(8.dp))
+            .then(
+                if (active) {
+                    Modifier
+                        .clip(shape)
+                        .background(AniColors.Accent)
+                        .border(1.dp, AniColors.AccentHover, shape)
+                } else {
+                    Modifier.liquidGlassSurface(
+                        tier = GlassTier.Chip,
+                        shape = shape,
+                        solidFill = AniColors.BgElevated,
+                        solidBorder = AniColors.BorderStrong
+                    )
+                }
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Text(label, color = if (active) AniColors.OnAccent else AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        Text(
+            label,
+            color = if (active) AniColors.OnAccent else AniColors.TextSecondary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+        )
     }
 }

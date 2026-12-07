@@ -20,6 +20,7 @@ pub struct UpdateInfo {
     pub download_url: String,
     pub asset_size: u64,
     pub is_installer: bool,
+    pub is_mandatory: bool,
 }
 
 #[derive(Debug, Default)]
@@ -50,9 +51,35 @@ impl UpdateProgress {
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     body: String,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+pub fn parse_changelog_lines(body: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = rest.trim_start_matches(['#', ' ']).trim();
+            if !heading.is_empty() {
+                out.push((true, heading.to_string()));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let item = rest.trim();
+            if !item.is_empty() {
+                out.push((false, format!("• {item}")));
+            }
+        } else {
+            out.push((false, trimmed.to_string()));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,23 +203,23 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>> {
     .ok_or_else(|| anyhow!("Release {} has no matching asset for this platform", rel.tag_name))?;
 
     let clean_ver = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
-    let short_notes = rel
-        .body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let full_notes = rel.body.trim().to_string();
+    let lower_tag = rel.tag_name.to_ascii_lowercase();
+    let lower_name = rel.name.to_ascii_lowercase();
+    let lower_body = full_notes.to_ascii_lowercase();
+    let is_mandatory = [&lower_tag, &lower_name, &lower_body].iter().any(|s| {
+        s.contains("[mandatory]") || s.contains("[required]")
+    });
 
     Ok(Some(UpdateInfo {
         version: clean_ver,
         tag_name: rel.tag_name,
-        notes: short_notes,
+        notes: full_notes,
         asset_name: asset.name,
         download_url: asset.browser_download_url,
         asset_size: asset.size,
         is_installer,
+        is_mandatory,
     }))
 }
 

@@ -189,4 +189,48 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ani_controls_does_not_show_bar_on_pause() {
+        let lua_src = EMBEDDED_FILES
+            .iter()
+            .find(|(rel, _)| *rel == "scripts/ani_controls.lua")
+            .map(|(_, bytes)| std::str::from_utf8(bytes).expect("ani_controls.lua utf8"))
+            .expect("embedded ani_controls.lua");
+
+        let pause_obs_start = lua_src
+            .find("mp.observe_property(\"pause\", \"bool\"")
+            .expect("pause property observer");
+        let pause_obs_end = lua_src[pause_obs_start..]
+            .find("end)")
+            .map(|offset| pause_obs_start + offset)
+            .expect("end of pause property observer");
+        let pause_obs_block = &lua_src[pause_obs_start..pause_obs_end];
+        assert!(
+            !pause_obs_block.contains("show_bar_temporarily"),
+            "pause observer must not show the control bar: {pause_obs_block}"
+        );
+
+        let show_vlc_bar_line = lua_src
+            .lines()
+            .find(|line| line.trim_start().starts_with("local show_vlc_bar ="))
+            .expect("show_vlc_bar definition");
+        assert!(
+            !show_vlc_bar_line.contains("is_paused"),
+            "show_vlc_bar must not pin the bar on is_paused: {show_vlc_bar_line}"
+        );
+
+        let bar_timer_start = lua_src
+            .find("local bar_timer = mp.add_timeout")
+            .expect("bar_timer definition");
+        let bar_timer_end = lua_src[bar_timer_start..]
+            .find("end, true)")
+            .map(|offset| bar_timer_start + offset)
+            .expect("end of bar_timer callback");
+        let bar_timer_block = &lua_src[bar_timer_start..bar_timer_end];
+        assert!(
+            !bar_timer_block.contains("is_paused"),
+            "bar_timer must not keep the bar open while paused: {bar_timer_block}"
+        );
+    }
 }

@@ -128,8 +128,12 @@ fun SubtitleSettingsCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -291,42 +295,70 @@ fun SubtitleSettingsBody(
                 fontSize = 12.5.sp
             )
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                "-1.0s" to -1000L,
-                "-0.25s" to -250L,
-                "-0.1s" to -100L,
-                "+0.1s" to 100L,
-                "+0.25s" to 250L,
-                "+1.0s" to 1000L
-            ).forEach { (label, delta) ->
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "-1.0s" to -1000L,
+                    "-0.25s" to -250L,
+                    "-0.1s" to -100L
+                ).forEach { (label, delta) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(8.dp),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .clickable { onAdjustSubDelay(delta) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "+0.1s" to 100L,
+                    "+0.25s" to 250L,
+                    "+1.0s" to 1000L
+                ).forEach { (label, delta) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(8.dp),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .clickable { onAdjustSubDelay(delta) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                }
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(AniColors.BgElevated)
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(6.dp))
-                        .clickable { onAdjustSubDelay(delta) }
+                        .weight(0.9f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AniColors.AccentSubtle)
+                        .border(1.dp, AniColors.Accent, RoundedCornerShape(8.dp))
+                        .clickable { onResetSubDelay() }
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(label, color = AniColors.TextPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Text("0s", color = AniColors.AccentHover, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
-            }
-            Box(
-                modifier = Modifier
-                    .weight(0.9f)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(AniColors.AccentSubtle)
-                    .border(1.dp, AniColors.Accent, RoundedCornerShape(6.dp))
-                    .clickable { onResetSubDelay() }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("0s", color = AniColors.AccentHover, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

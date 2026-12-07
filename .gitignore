@@ -12,6 +12,8 @@ Thumbs.db
 android/.gradle/
 android/build/
 android/app/build/
+.env
+local.properties
 android/local.properties
 android/*.jks
 android/*.keystore

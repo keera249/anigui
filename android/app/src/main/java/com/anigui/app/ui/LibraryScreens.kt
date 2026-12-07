@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -72,8 +73,8 @@ fun ListsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
-            .padding(14.dp),
+            .screenCanvasBackground()
+            .padding(start = 14.dp, top = 14.dp, end = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
@@ -123,9 +124,21 @@ fun ListsScreen(
                 val active = sl.id == activeList?.id
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) AniColors.Accent else AniColors.BgElevated)
-                        .border(1.dp, if (active) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                        .then(
+                            if (active) {
+                                Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Pill))
+                                    .background(AniColors.Accent)
+                                    .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Pill))
+                            } else {
+                                Modifier.liquidGlassSurface(
+                                    tier = GlassTier.Chip,
+                                    shape = RoundedCornerShape(AniRadii.Pill),
+                                    solidFill = AniColors.BgElevated,
+                                    solidBorder = AniColors.BorderSubtle
+                                )
+                            }
+                        )
                         .clickable { selectedId = sl.id }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
@@ -139,8 +152,12 @@ fun ListsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(8.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -161,7 +178,10 @@ fun ListsScreen(
                             onDeleteList(activeList.id)
                             confirmDelete = false
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.DestructiveFill)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.DestructiveFill,
+                            contentColor = Color.White
+                        )
                     ) { Text(s.confirmDelete, fontSize = 11.sp) }
                 } else {
                     IconButton(onClick = { confirmDelete = true }) {
@@ -173,13 +193,18 @@ fun ListsScreen(
 
         val itemsList = activeList?.items.orEmpty()
         if (itemsList.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
                 Text(s.emptyList, color = AniColors.TextSecondary, fontSize = 14.sp)
             }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(bottom = LocalFloatingNavBottomPadding.current),
+                contentPadding = PaddingValues(top = 2.dp, bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -189,16 +214,20 @@ fun ListsScreen(
                     var moveMenu by remember(alId) { mutableStateOf(false) }
                     Column(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(AniColors.BgSurface)
-                            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .liquidGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(AniRadii.Card),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = AniColors.BorderSubtle
+                            )
                             .padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         PosterCard(
                             coverUrl = anime.thumbnailUrl(),
                             title = anime.title,
-                            topBadge = anime.averageScore?.let { "★ $it%" },
+                            topBadge = anime.averageScore?.let { "$it%" },
+                            topBadgeIcon = if (anime.averageScore != null) Icons.Rounded.Star else null,
                             onClick = { onOpenDetails(anime) }
                         )
                         Text(
@@ -206,6 +235,7 @@ fun ListsScreen(
                             color = AniColors.TextPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
+                            minLines = 2,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -273,8 +303,8 @@ fun CollectionsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
-            .padding(14.dp),
+            .screenCanvasBackground()
+            .padding(start = 14.dp, top = 14.dp, end = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
@@ -323,9 +353,21 @@ fun CollectionsScreen(
                 val active = col.id == activeCol?.id
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) AniColors.BadgeArabic.copy(alpha = 0.25f) else AniColors.BgElevated)
-                        .border(1.dp, if (active) AniColors.BadgeArabic else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                        .then(
+                            if (active) {
+                                Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Pill))
+                                    .background(AniColors.BadgeArabic.copy(alpha = 0.25f))
+                                    .border(1.dp, AniColors.BadgeArabic, RoundedCornerShape(AniRadii.Pill))
+                            } else {
+                                Modifier.liquidGlassSurface(
+                                    tier = GlassTier.Chip,
+                                    shape = RoundedCornerShape(AniRadii.Pill),
+                                    solidFill = AniColors.BgElevated,
+                                    solidBorder = AniColors.BorderSubtle
+                                )
+                            }
+                        )
                         .clickable { selectedId = col.id }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
@@ -343,8 +385,12 @@ fun CollectionsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(8.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -365,7 +411,10 @@ fun CollectionsScreen(
                             onDeleteCollection(activeCol.id)
                             confirmDelete = false
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = AniColors.DestructiveFill)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.DestructiveFill,
+                            contentColor = Color.White
+                        )
                     ) { Text(s.confirmDelete, fontSize = 11.sp) }
                 } else {
                     IconButton(onClick = { confirmDelete = true }) {
@@ -377,13 +426,18 @@ fun CollectionsScreen(
 
         val itemsList = activeCol?.items.orEmpty()
         if (itemsList.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
                 Text(s.emptyList, color = AniColors.TextSecondary, fontSize = 14.sp)
             }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(bottom = LocalFloatingNavBottomPadding.current),
+                contentPadding = PaddingValues(top = 2.dp, bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
@@ -393,9 +447,12 @@ fun CollectionsScreen(
                     val statusBadge = ui.library.statusListFor(alId)?.name
                     Column(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(AniColors.BgSurface)
-                            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .liquidGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(AniRadii.Card),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = AniColors.BorderSubtle
+                            )
                             .padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -410,6 +467,7 @@ fun CollectionsScreen(
                             color = AniColors.TextPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
+                            minLines = 2,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )

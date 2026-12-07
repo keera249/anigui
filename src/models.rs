@@ -215,6 +215,8 @@ pub struct LatestEpisodeAlert {
     pub episodes: Vec<String>,
     #[serde(default)]
     pub aired_at: Option<u64>,
+    #[serde(default)]
+    pub source_anilist_id: Option<String>,
     pub anime: AnimeSearchResult,
 }
 
@@ -447,6 +449,15 @@ impl DiscoveryFeed {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadsViewMode {
+    #[default]
+    Grid,
+    Deck,
+    List,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -475,6 +486,10 @@ pub struct AppSettings {
     pub language: AppLanguage,
     #[serde(default)]
     pub theme: AppTheme,
+    #[serde(default = "default_true")]
+    pub liquid_glass: bool,
+    #[serde(default)]
+    pub downloads_view_mode: DownloadsViewMode,
 }
 
 pub fn legacy_plain_download_dir() -> Option<String> {
@@ -548,6 +563,8 @@ impl Default for AppSettings {
             default_sub_delay_secs: 0.0,
             language: AppLanguage::English,
             theme: AppTheme::default(),
+            liquid_glass: true,
+            downloads_view_mode: DownloadsViewMode::Grid,
         }
     }
 }

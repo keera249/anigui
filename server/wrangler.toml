@@ -12,6 +12,13 @@ binding = "DB"
 database_name = "ani-gui-sync"
 database_id = "<YOUR_D1_DATABASE_ID>"
 
+# Worker variables (comma-separated, case-insensitive admin usernames):
+[vars]
+ADMIN_USERNAMES = "keera"
+
+# Run D1 migration before deploying:
+#   wrangler d1 execute ani-gui-sync --remote --file=migrations/001_friends_recs_broadcasts.sql
+
 # Optional legacy KV fallback binding (uncomment if using KV instead of D1):
 # [[kv_namespaces]]
 # binding = "ANI_SYNC"

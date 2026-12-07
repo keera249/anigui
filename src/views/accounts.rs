@@ -1,12 +1,15 @@
 use crate::accounts::{
     ADMIN_USER_ID, AccountProfile, BUILTIN_AVATARS, decode_avatar_image_bytes, is_valid_pin,
-    preset_avatar_value,
+    normalize_pin_digits, preset_avatar_value,
 };
 use crate::arabic_text::shape_for_egui;
 use crate::i18n::{AppLanguage, icon_label, t, t_raw, ui_text, ui_wrapped};
 use crate::theme;
 use crate::ui::AniGuiApp;
-use egui::{Color32, ColorImage, CornerRadius, Margin, RichText, Sense, Stroke, TextureHandle, Vec2};
+use egui::{
+    Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    TextureHandle, Vec2,
+};
 use egui_phosphor::regular as icons;
 use std::collections::HashMap;
 
@@ -44,7 +47,11 @@ fn initials_for(name: &str) -> String {
 }
 
 fn filter_pin_digits(input: &mut String) {
-    let filtered: String = input.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+    let filtered: String = normalize_pin_digits(input)
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(4)
+        .collect();
     if *input != filtered {
         *input = filtered;
     }
@@ -156,7 +163,7 @@ pub fn draw_avatar_from_value(
         egui::Align2::CENTER_CENTER,
         initials_for(name),
         egui::FontId::proportional(size * 0.36),
-        Color32::WHITE,
+        if is_admin { theme::on_accent() } else { Color32::WHITE },
     );
 }
 
@@ -235,30 +242,57 @@ pub fn render_login_loading_screen(
         .login_loading_ready_at
         .map(|t| t.elapsed().as_secs_f32())
         .unwrap_or(0.0);
+    let glass_on = theme::is_liquid_glass();
+    let enter_p = theme::ease_out_cubic((elapsed / 0.35).clamp(0.0, 1.0));
+    let exit_p = if is_ready {
+        theme::ease_in_out_cubic(((ready_elapsed - 0.17) / 0.28).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let overall_alpha = ((1.0 - exit_p) * enter_p).clamp(0.0, 1.0);
 
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(theme::BG_CANVAS)
+                .fill(if glass_on { Color32::TRANSPARENT } else { theme::BG_CANVAS })
                 .inner_margin(Margin::symmetric(24, 24)),
         )
         .show(root_ui, |ui| {
+            let max_r = ui.max_rect();
+            if glass_on {
+                theme::draw_ambient_backdrop(ui.painter(), max_r);
+            }
+            let min_dim = max_r.width().min(max_r.height()).max(200.0);
+            let glow_col = if is_ready {
+                theme::BADGE_ARABIC
+            } else {
+                theme::accent_hover()
+            };
+            theme::draw_radial_glow(
+                ui.painter(),
+                Pos2::new(max_r.center().x, max_r.top() + max_r.height() * 0.44),
+                min_dim * (0.28 + 0.18 * enter_p),
+                glow_col,
+                (if glass_on { 52.0 } else { 32.0 } * overall_alpha).round() as u8,
+            );
+            ui.multiply_opacity(overall_alpha);
+
             let avail_h = ui.available_height();
-            let top_pad = ((avail_h - 280.0) * 0.42).max(24.0);
+            let top_pad = ((avail_h - 300.0) * 0.40).max(24.0);
             ui.add_space(top_pad);
 
             ui.vertical_centered(|ui| {
                 // Animated circular avatar centerpiece with ripple waves + rotating arc
-                let box_size = 148.0;
+                let box_size = 152.0;
                 let (outer_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
                 let center = outer_rect.center();
 
-                // Expanding pulse ripples
+                // Expanding pulse ripples matching Launch Intro
                 for phase_offset in [0.0_f32, 0.5] {
                     let t = (elapsed * 0.85 + phase_offset).fract();
-                    let ripple_r = 54.0 + t * 30.0;
-                    let alpha = ((1.0 - t) * 110.0).round() as u8;
+                    let ripple_r = 54.0 + t * 32.0;
+                    let alpha = ((1.0 - t) * 120.0 * overall_alpha).round() as u8;
                     let ripple_color = if is_ready {
                         Color32::from_rgba_unmultiplied(
                             theme::BADGE_ARABIC.r(),
@@ -275,7 +309,7 @@ pub fn render_login_loading_screen(
                 }
 
                 // Draw circular avatar centered inside outer_rect
-                let avatar_size = 104.0;
+                let avatar_size = 104.0 * (0.86 + 0.14 * theme::ease_out_back((elapsed / 0.38).clamp(0.0, 1.0)));
                 let avatar_rect = egui::Rect::from_center_size(center, Vec2::splat(avatar_size));
                 let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
                 draw_profile_avatar(&mut child_ui, &mut app.avatar_textures, profile, avatar_size);
@@ -307,7 +341,7 @@ pub fn render_login_loading_screen(
                         .add(egui::Shape::line(pts, Stroke::new(3.5, theme::accent_hover())));
                 }
 
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 let title_text = if is_ready {
                     format!("Welcome back, {}!", shape_for_egui(&profile.name))
                 } else {
@@ -320,7 +354,19 @@ pub fn render_login_loading_screen(
                         .color(theme::TEXT_PRIMARY),
                 );
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                let (bar_slot, _) = ui.allocate_exact_size(Vec2::new(140.0, 4.0), Sense::hover());
+                let bar_p = theme::ease_out_cubic((elapsed / 0.45).clamp(0.0, 1.0));
+                theme::draw_expanding_accent_bar(
+                    ui.painter(),
+                    bar_slot.center().x,
+                    bar_slot.center().y,
+                    112.0 * bar_p,
+                    if is_ready { theme::BADGE_ARABIC } else { theme::accent_hover() },
+                    bar_p * overall_alpha,
+                );
+
+                ui.add_space(8.0);
                 let subtitle = if is_ready {
                     "Profile ready — opening E-MA..."
                 } else if elapsed < 0.35 {
@@ -338,7 +384,7 @@ pub fn render_login_loading_screen(
                         }),
                 );
 
-                ui.add_space(20.0);
+                ui.add_space(18.0);
                 // Animated sleek progress bar
                 let bar_w = 260.0;
                 let bar_h = 6.0;
@@ -383,13 +429,11 @@ pub fn render_login_screen(
     let active_theme = app.settings.theme;
     let sync_url = app.sync_config.normalized_url();
     // Top bar on login screen
+    if theme::is_liquid_glass() {
+        theme::draw_ambient_backdrop(root_ui.painter(), root_ui.max_rect());
+    }
     egui::Panel::top("login_top_header")
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::BG_SURFACE)
-                .inner_margin(Margin::symmetric(18, 12))
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
-        )
+        .frame(theme::chrome_bar_frame())
         .show(root_ui, |ui| {
             theme::header_row_dir(
                 ui,
@@ -445,10 +489,13 @@ pub fn render_login_screen(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(theme::BG_CANVAS)
+                .fill(if theme::is_liquid_glass() { Color32::TRANSPARENT } else { theme::BG_CANVAS })
                 .inner_margin(Margin::symmetric(24, 24)),
         )
         .show(root_ui, |ui| {
+            if theme::is_liquid_glass() {
+                theme::draw_ambient_backdrop(ui.painter(), ui.max_rect());
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let avail_h = ui.available_height();
                 let top_pad = ((avail_h - 420.0) * 0.35).max(20.0);
@@ -463,44 +510,98 @@ pub fn render_login_screen(
 fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
+    let active_theme = app.settings.theme;
+    let glass_on = theme::is_liquid_glass();
     let field_align = if rtl {
         egui::Align::Max
     } else {
         egui::Align::Min
     };
 
-    theme::surface_card()
-        .inner_margin(Margin::symmetric(30, 28))
+    let elapsed = app
+        .login_entered_at
+        .map(|t| t.elapsed().as_secs_f32())
+        .unwrap_or(1.5);
+    if elapsed < 1.15 {
+        ctx.request_repaint();
+    }
+    let card_p = theme::ease_out_cubic((elapsed / 0.48).clamp(0.0, 1.0));
+    let emblem_p = (elapsed / 0.45).clamp(0.0, 1.0);
+    let emblem_scale = 0.72 + 0.28 * theme::ease_out_back(emblem_p);
+    let emblem_alpha = theme::ease_out_cubic((elapsed / 0.24).clamp(0.0, 1.0));
+    let bar_p = theme::ease_out_cubic(((elapsed - 0.16) / 0.34).clamp(0.0, 1.0));
+    let sweep_p = ((elapsed - 0.24) / 0.42).clamp(0.0, 1.0);
+    let ring_p = ((elapsed - 0.05) / 0.65).clamp(0.0, 1.0);
+
+    let max_r = ui.max_rect();
+    let min_dim = max_r.width().min(max_r.height()).max(220.0);
+    let glow_center = Pos2::new(max_r.center().x, max_r.top() + 190.0);
+    theme::draw_radial_glow(
+        ui.painter(),
+        glow_center,
+        min_dim * (0.28 + 0.14 * card_p),
+        active_theme.accent_hover(),
+        (if glass_on { 50.0 } else { 30.0 } * card_p).round() as u8,
+    );
+    if ring_p > 0.0 && ring_p < 1.0 {
+        let r = 46.0 + min_dim * 0.22 * theme::ease_out_cubic(ring_p);
+        let a = (95.0 * (1.0 - ring_p).powf(1.4)).round() as u8;
+        let hc = active_theme.accent_hover();
+        ui.painter().circle_stroke(
+            glow_center,
+            r,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(hc.r(), hc.g(), hc.b(), a)),
+        );
+    }
+
+    ui.add_space(16.0 * (1.0 - card_p));
+    ui.multiply_opacity(card_p.clamp(0.02, 1.0));
+
+    let card_frame = if glass_on {
+        theme::modal_frame()
+    } else {
+        theme::surface_card().stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+    };
+
+    let card_resp = card_frame
+        .inner_margin(Margin::symmetric(32, 28))
         .show(ui, |ui| {
-            let card_w = ui.available_width().clamp(260.0, 380.0);
+            let card_w = ui.available_width().clamp(260.0, 390.0);
             ui.set_width(card_w);
 
-            // Header emblem + title
+            // E-MA Hero Medallion matching Launch Intro + title + shimmer bar
             ui.vertical_centered(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(icon_rect.center(), 32.0, theme::accent_subtle());
-                ui.painter().circle_stroke(
-                    icon_rect.center(),
-                    32.0,
-                    Stroke::new(1.5, theme::accent()),
-                );
-                ui.painter().text(
-                    icon_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icons::LOCK_KEY,
-                    egui::FontId::proportional(28.0),
-                    theme::accent_hover(),
+                let (med_slot, _) = ui.allocate_exact_size(Vec2::splat(82.0), Sense::hover());
+                let med_sz = 76.0 * emblem_scale;
+                let med_rect = Rect::from_center_size(med_slot.center(), Vec2::splat(med_sz));
+                theme::draw_ema_medallion(
+                    ui.painter(),
+                    ctx,
+                    med_rect,
+                    active_theme,
+                    glass_on,
+                    emblem_alpha,
+                    sweep_p,
                 );
 
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new(t(lang, "accounts.login_title"))
-                        .size(22.0)
+                        .size(22.5)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
+                let (bar_slot, _) = ui.allocate_exact_size(Vec2::new(130.0, 4.0), Sense::hover());
+                theme::draw_expanding_accent_bar(
+                    ui.painter(),
+                    bar_slot.center().x,
+                    bar_slot.center().y,
+                    108.0 * bar_p,
+                    active_theme.accent_hover(),
+                    bar_p,
+                );
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(ui_wrapped(lang, t_raw(lang, "accounts.login_subtitle"), 46))
                         .size(12.5)
@@ -513,19 +614,36 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             // Username field
             ui.with_layout(egui::Layout::top_down(field_align), |ui| {
                 ui.label(
-                    RichText::new(t(lang, "accounts.username_label"))
-                        .size(12.5)
-                        .strong()
-                        .color(theme::TEXT_SECONDARY),
+                    RichText::new(icon_label(
+                        lang,
+                        icons::USER,
+                        t_raw(lang, "accounts.username_label"),
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_SECONDARY),
                 );
             });
-            ui.add_space(4.0);
-            let user_resp = ui.add_sized(
-                [card_w, 36.0],
-                egui::TextEdit::singleline(&mut app.login_username_input)
-                    .margin(Margin::symmetric(10, 8))
-                    .hint_text(t(lang, "accounts.username_hint")),
-            );
+            ui.add_space(5.0);
+            let field_bg = if glass_on {
+                Color32::from_rgba_unmultiplied(10, 14, 24, 185)
+            } else {
+                theme::BG_CANVAS
+            };
+            let user_resp = egui::Frame::NONE
+                .fill(field_bg)
+                .stroke(Stroke::new(1.0, theme::glass_border_strong()))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.add_sized(
+                        [(card_w - 24.0).max(120.0), 22.0],
+                        egui::TextEdit::singleline(&mut app.login_username_input)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(t(lang, "accounts.username_hint")),
+                    )
+                })
+                .inner;
             if app.login_focus_username {
                 user_resp.request_focus();
                 app.login_focus_username = false;
@@ -534,31 +652,48 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                 app.login_error = None;
             }
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
 
             // Password field + Show/Hide toggle
             ui.with_layout(egui::Layout::top_down(field_align), |ui| {
                 ui.label(
-                    RichText::new(t(lang, "accounts.password_label"))
-                        .size(12.5)
-                        .strong()
-                        .color(theme::TEXT_SECONDARY),
+                    RichText::new(icon_label(
+                        lang,
+                        icons::LOCK_KEY,
+                        t_raw(lang, "accounts.password_label"),
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_SECONDARY),
                 );
             });
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             let toggle_w = 40.0;
-            let gap = 6.0;
-            let pass_w = (card_w - toggle_w - gap).max(120.0);
+            let gap = 8.0;
+            let pass_inner_w = (card_w - toggle_w - gap - 24.0).max(100.0);
             let mut pass_changed = false;
             ui.horizontal(|ui| {
-                let pass_resp = ui.add_sized(
-                    [pass_w, 36.0],
-                    egui::TextEdit::singleline(&mut app.login_password_input)
-                        .password(!app.login_show_password)
-                        .margin(Margin::symmetric(10, 8))
-                        .hint_text(t(lang, "accounts.password_hint")),
-                );
+                ui.spacing_mut().item_spacing.x = gap;
+                let pass_resp = egui::Frame::NONE
+                    .fill(field_bg)
+                    .stroke(Stroke::new(1.0, theme::glass_border_strong()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [pass_inner_w, 22.0],
+                            egui::TextEdit::singleline(&mut app.login_password_input)
+                                .frame(egui::Frame::NONE)
+                                .password(!app.login_show_password)
+                                .hint_text(t(lang, "accounts.password_hint")),
+                        )
+                    })
+                    .inner;
                 if pass_resp.changed() {
+                    let norm = normalize_pin_digits(&app.login_password_input);
+                    if norm != app.login_password_input {
+                        app.login_password_input = norm;
+                    }
                     pass_changed = true;
                 }
                 let eye_icon = if app.login_show_password {
@@ -572,7 +707,10 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                     t(lang, "accounts.show_password")
                 };
                 if ui
-                    .add_sized([toggle_w, 36.0], theme::secondary_button(eye_icon))
+                    .add_sized(
+                        [toggle_w, 38.0],
+                        theme::secondary_button(eye_icon).corner_radius(CornerRadius::same(10)),
+                    )
                     .on_hover_text(eye_tip)
                     .clicked()
                 {
@@ -595,12 +733,12 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(56, 20, 26))
                     .stroke(Stroke::new(1.0, Color32::from_rgb(153, 27, 27)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 8))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 9))
                     .show(ui, |ui| {
-                        ui.set_width((card_w - 22.0).max(120.0));
+                        ui.set_width((card_w - 24.0).max(120.0));
                         ui.label(
-                            RichText::new(ui_text(lang, err))
+                            RichText::new(format!("{}  {}", icons::WARNING_CIRCLE, ui_text(lang, err)))
                                 .size(12.5)
                                 .color(Color32::from_rgb(252, 165, 165)),
                         );
@@ -621,7 +759,9 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             };
             let sign_in_btn = ui.add_enabled(
                 can_submit,
-                theme::primary_button(sign_in_label).min_size(Vec2::new(card_w, 40.0)),
+                theme::primary_button(sign_in_label)
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(Vec2::new(card_w, 42.0)),
             );
             if app.sync_in_flight {
                 ui.add_space(8.0);
@@ -633,6 +773,9 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                 app.attempt_login_credentials(ctx.clone());
             }
         });
+    if glass_on {
+        theme::paint_glass_sheen(ui.painter(), card_resp.response.rect, 14.0, false);
+    }
 }
 
 pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -844,14 +987,11 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add(
-                    theme::secondary_button(icon_label(
-                        lang,
-                        icons::SIGN_OUT,
-                        t_raw(lang, "accounts.log_out"),
-                    ))
-                    .fill(Color32::from_rgb(76, 24, 30)),
-                )
+                .add(theme::destructive_button(icon_label(
+                    lang,
+                    icons::SIGN_OUT,
+                    t_raw(lang, "accounts.log_out"),
+                )))
                 .clicked()
             {
                 app.switch_user_logout(ctx.clone());
@@ -882,7 +1022,10 @@ pub fn render_admin_users_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let rtl = app.is_rtl();
+    egui::ScrollArea::vertical()
+        .id_salt("admin_users_scroll")
+        .show(ui, |ui| {
         render_my_profile_card(app, ui, ctx);
         ui.add_space(18.0);
 
@@ -892,8 +1035,9 @@ pub fn render_admin_users_view(
 
         // 2. Keera Admin Panel: Add User & Users Directory
         if app.is_admin_logged_in() {
-            theme::section_title(
+            theme::section_title_dir(
                 ui,
+                rtl,
                 "KEERA ADMIN PANEL",
                 &format!("Users Directory ({})", app.accounts.profiles.len()),
             );
@@ -976,9 +1120,9 @@ pub fn render_admin_users_view(
             ui.add_space(12.0);
 
             // Search / filter bar above Users Directory
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
-                    [260.0, 28.0],
+                    [260.0_f32.min(ui.available_width().max(140.0)), 28.0],
                     egui::TextEdit::singleline(&mut app.admin_search_filter)
                         .hint_text(format!("{} Filter users...", icons::MAGNIFYING_GLASS)),
                 );
@@ -1151,7 +1295,7 @@ pub fn render_admin_users_view(
                             ui.add_space(4.0);
                             if confirming_delete {
                                 if ui
-                                    .add(theme::primary_button(format!(
+                                    .add(theme::destructive_button(format!(
                                         "{} Confirm Delete",
                                         icons::TRASH
                                     )))

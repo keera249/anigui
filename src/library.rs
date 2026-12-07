@@ -381,6 +381,69 @@ impl LibraryState {
         Ok(())
     }
 
+    pub fn is_dropped_status_list(list: &StatusList) -> bool {
+        let id_l = list.id.trim().to_ascii_lowercase();
+        let name_l = list.name.trim().to_lowercase();
+        id_l == "dropped"
+            || id_l.contains("dropped")
+            || name_l.contains("dropped")
+            || name_l.contains("متروك")
+            || name_l.contains("محذوف")
+    }
+
+    pub fn dropped_anime_ids(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for list in &self.status_lists {
+            if Self::is_dropped_status_list(list) {
+                for id in &list.items {
+                    let al = extract_anilist_id(id).to_string();
+                    if !al.is_empty() {
+                        out.insert(al);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects all non-dropped status list anime IDs plus all collection anime IDs
+    /// (excluding Movies/Series `mv_`/`tv_` IDs and explicitly dropped titles).
+    pub fn tracked_latest_anime_ids(&self) -> Vec<String> {
+        let dropped = self.dropped_anime_ids();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for list in &self.status_lists {
+            if Self::is_dropped_status_list(list) {
+                continue;
+            }
+            for id in &list.items {
+                let al = extract_anilist_id(id).to_string();
+                if !al.is_empty()
+                    && !al.starts_with("mv_")
+                    && !al.starts_with("tv_")
+                    && !dropped.contains(&al)
+                    && seen.insert(al.clone())
+                {
+                    out.push(al);
+                }
+            }
+        }
+        for col in &self.collections {
+            for id in &col.items {
+                let al = extract_anilist_id(id).to_string();
+                if !al.is_empty()
+                    && !al.starts_with("mv_")
+                    && !al.starts_with("tv_")
+                    && !dropped.contains(&al)
+                    && seen.insert(al.clone())
+                {
+                    out.push(al);
+                }
+            }
+        }
+        out
+    }
+
     pub fn watching_anime_ids(&self) -> Vec<String> {
         self.status_lists
             .iter()

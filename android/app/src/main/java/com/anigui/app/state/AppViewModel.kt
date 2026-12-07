@@ -86,6 +86,9 @@ data class UiState(
     val autocompleteResults: List<AnimeSearchResult> = emptyList(),
     val showAutocomplete: Boolean = false,
     val searchResults: List<AnimeSearchResult> = emptyList(),
+    val isSearching: Boolean = false,
+    val completedSearchQuery: String = "",
+    val completedSearchFilter: MediaFilter = MediaFilter.All,
     val discoveryFeed: DiscoveryFeed = DiscoveryFeed(),
     val discoveryFeeds: Map<MediaKind, DiscoveryFeed> = emptyMap(),
     val expandedDiscovery: DiscoveryCategory? = null,
@@ -106,8 +109,9 @@ data class UiState(
     val activeSession: PlaybackSession? = null,
     val miniPlayerActive: Boolean = false,
 
-    // Downloads modal
+    // Downloads modal & folder drill-down
     val downloadModal: DownloadQualityModalState? = null,
+    val selectedDownloadFolderKey: String? = null,
 
     // Schedule
     val scheduleQuery: String = "",
@@ -136,7 +140,27 @@ data class UiState(
 
     // Theme & Dynamic App Icon
     val activeTheme: AppTheme = AppTheme.Crimson,
-    val syncAppIcon: Boolean = true
+    val syncAppIcon: Boolean = true,
+    val liquidGlassEnabled: Boolean = true,
+    val showLaunchIntro: Boolean = true,
+
+    // Friends & Recommendations (No Chat)
+    val unreadRecommendationsCount: Int = 0,
+    val pendingFriendRequestsCount: Int = 0,
+    val socialLoading: Boolean = false,
+    val socialActionBusy: Boolean = false,
+    val socialLoadedOnce: Boolean = false,
+    val recommendations: List<RecommendationItem> = emptyList(),
+    val friends: List<FriendUser> = emptyList(),
+    val incomingFriendRequests: List<FriendRequestItem> = emptyList(),
+    val outgoingFriendRequests: List<FriendRequestItem> = emptyList(),
+    val shareTargetAnime: AnimeSearchResult? = null,
+    val shareSending: Boolean = false,
+
+    // Admin Broadcasts
+    val activeBroadcast: BroadcastMessage? = null,
+    val dismissedBroadcastId: Long = 0L,
+    val broadcastBusy: Boolean = false
 ) {
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
@@ -163,6 +187,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     private var autocompleteJob: Job? = null
+    private var searchJob: Job? = null
     private var debouncedSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var subtitleBgJob: Job? = null
@@ -175,20 +200,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val syncUrl = store.loadSyncServerUrl()
         val localAccounts = store.loadAccounts()
         val savedSession = store.loadSession()
+        val dismissedBroadcastId = store.loadDismissedBroadcastId()
         val initialTheme = themeManager.activeTheme.value
         val initialSyncIcon = themeManager.syncAppIcon.value
+        val initialLiquidGlass = themeManager.liquidGlassEnabled.value
         themeManager.applyLauncherIcon(if (initialSyncIcon) initialTheme else AppTheme.Crimson)
         if (savedSession != null) {
             // Auto-login immediately from encrypted local session (works 100% offline with zero login screen flash)
             val lib = store.loadLibrary(savedSession.profileId)
             val hist = store.loadHistory(savedSession.profileId)
             val hidden = store.loadCwHidden(savedSession.profileId)
-            downloadManager.refreshSavedDownloads(lib.catalog)
             _ui.update {
                 it.copy(
                     settings = settings,
                     activeTheme = initialTheme,
                     syncAppIcon = initialSyncIcon,
+                    liquidGlassEnabled = initialLiquidGlass,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
@@ -200,11 +227,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     navBackStack = emptyList(),
                     library = lib,
                     history = hist,
-                    cwHidden = hidden
+                    cwHidden = hidden,
+                    dismissedBroadcastId = dismissedBroadcastId
                 )
             }
             viewModelScope.launch(Dispatchers.IO) {
                 store.pruneOldState(savedSession.profileId)
+                runCatching { downloadManager.refreshSavedDownloads(lib.catalog) }
                 if (syncUrl.isNotBlank()) {
                     syncNow(silent = true)
                     if (savedSession.profile.isAdmin) {
@@ -222,10 +251,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     settings = settings,
                     activeTheme = initialTheme,
                     syncAppIcon = initialSyncIcon,
+                    liquidGlassEnabled = initialLiquidGlass,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
-                    profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) }
+                    profiles = localAccounts.map { a -> PublicProfile.fromAccount(a) },
+                    dismissedBroadcastId = dismissedBroadcastId
                 )
             }
         }
@@ -364,6 +395,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(syncAppIcon = enabled) }
     }
 
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        themeManager.setLiquidGlassEnabled(enabled)
+        _ui.update { it.copy(liquidGlassEnabled = enabled) }
+    }
+
+    fun setDownloadsViewMode(mode: DownloadsViewMode) {
+        val cur = _ui.value.settings
+        if (cur.downloadsViewMode != mode) {
+            saveSettings(cur.copy(downloadsViewMode = mode))
+        }
+    }
+
+    fun dismissLaunchIntro() {
+        _ui.update { it.copy(showLaunchIntro = false) }
+    }
+
     // --- Language & Settings ---
     fun toggleLanguage() {
         val next = if (_ui.value.settings.language == AppLanguage.English) AppLanguage.Arabic else AppLanguage.English
@@ -470,14 +517,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val remote = SyncBackend.fetchProfiles(url)
                 if (remote.isNotEmpty()) {
                     // Merge remote public profiles with local accounts preserving local hashes
-                    val localMap = store.loadAccounts().associateBy { it.id }
+                    val localMap = store.loadAccounts().associateBy { normalizeUsername(it.id) }
                     val mergedAccounts = remote.map { pub ->
-                        val prev = localMap[pub.id]
+                        val prev = localMap[normalizeUsername(pub.id)]
                         AccountProfile(
                             id = pub.id,
                             name = pub.name,
                             isAdmin = pub.isAdmin,
-                            pinHash = prev?.pinHash ?: if (pub.id == ADMIN_USER_ID && pub.usingDefaultPin) hashPin(ADMIN_USER_ID, DEFAULT_ADMIN_PIN) else "",
+                            pinHash = prev?.pinHash?.takeIf { it.isNotBlank() }
+                                ?: if (pub.id == ADMIN_USER_ID && pub.usingDefaultPin) hashPin(ADMIN_USER_ID, DEFAULT_ADMIN_PIN) else "",
                             usingDefaultPin = pub.usingDefaultPin,
                             avatar = pub.avatar,
                             updatedAt = pub.updatedAt
@@ -511,9 +559,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun submitLoginCredentials(username: String, pin: String, rememberMe: Boolean) {
-        val trimmedUser = username.trim()
-        val trimmedPin = pin.trim()
-        if (trimmedUser.isBlank() || !isValidPin(trimmedPin)) {
+        val normUser = normalizeUsername(username)
+        val normPin = normalizePinDigits(pin)
+        if (normUser.isBlank() || !isValidPin(normPin)) {
             showError(SyncBackend.GENERIC_LOGIN_ERROR)
             return
         }
@@ -525,9 +573,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val result = withContext(Dispatchers.IO) {
                 try {
                     if (syncUrl.isNotBlank()) {
-                        val remote = SyncBackend.loginWithCredentials(syncUrl, trimmedUser, trimmedPin)
+                        val remote = SyncBackend.loginWithCredentials(syncUrl, normUser, normPin)
                         val accounts = store.loadAccounts().toMutableList()
-                        val idx = accounts.indexOfFirst { it.id == remote.profile.id }
+                        val idx = accounts.indexOfFirst { normalizeUsername(it.id) == normalizeUsername(remote.profile.id) }
                         val updatedAcc = AccountProfile(
                             id = remote.profile.id,
                             name = remote.profile.name,
@@ -543,44 +591,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         _ui.update {
                             it.copy(
                                 loginBusy = false,
-                                loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history...")
+                                loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history..."),
+                                unreadRecommendationsCount = remote.meta.unreadRecommendationsCount,
+                                pendingFriendRequestsCount = remote.meta.pendingFriendRequestsCount,
+                                activeBroadcast = remote.meta.activeBroadcast
                             )
                         }
                         SyncBackend.syncProfileBidirectional(store, syncUrl, remote.profile.id, remote.pinHash, remote.state)
-                        Result.success(remote.profile to remote.pinHash)
+                        Result.success(Triple(remote.profile, remote.pinHash, remote.meta))
                     } else {
                         val local = store.loadAccounts().firstOrNull {
-                            it.id.equals(trimmedUser, ignoreCase = true) ||
-                                it.name.trim().equals(trimmedUser, ignoreCase = true)
+                            normalizeUsername(it.id) == normUser || normalizeUsername(it.name) == normUser
                         } ?: throw SyncBackend.AuthFailedException(SyncBackend.GENERIC_LOGIN_ERROR)
-                        val pinHash = hashPin(local.id, trimmedPin)
-                        if (local.pinHash != pinHash) {
+                        val pinHash = hashPin(local.id, normPin)
+                        if (!local.pinHash.equals(pinHash, ignoreCase = true)) {
                             throw SyncBackend.AuthFailedException(SyncBackend.GENERIC_LOGIN_ERROR)
                         }
-                        Result.success(PublicProfile.fromAccount(local) to pinHash)
+                        Result.success(Triple(PublicProfile.fromAccount(local), pinHash, StartupSocialMeta()))
                     }
                 } catch (e: SyncBackend.AuthFailedException) {
                     Result.failure(e)
                 } catch (e: Exception) {
-                    // Offline fallback against cached local account when server is unreachable
+                    // Offline fallback against cached local account ONLY when server is unreachable/errors
                     val local = store.loadAccounts().firstOrNull {
-                        it.id.equals(trimmedUser, ignoreCase = true) ||
-                            it.name.trim().equals(trimmedUser, ignoreCase = true)
+                        normalizeUsername(it.id) == normUser || normalizeUsername(it.name) == normUser
                     }
-                    val pinHash = local?.let { hashPin(it.id, trimmedPin) }
-                    if (local != null && pinHash != null && local.pinHash.isNotBlank() && local.pinHash == pinHash) {
-                        Result.success(PublicProfile.fromAccount(local) to pinHash)
+                    val pinHash = local?.let { hashPin(it.id, normPin) }
+                    if (local != null && pinHash != null && local.pinHash.isNotBlank() && local.pinHash.equals(pinHash, ignoreCase = true)) {
+                        Result.success(Triple(PublicProfile.fromAccount(local), pinHash, StartupSocialMeta()))
                     } else {
-                        Result.failure(e)
+                        Result.failure(
+                            if (e is SyncBackend.NetworkOrServerException) e
+                            else SyncBackend.NetworkOrServerException(
+                                e.message?.ifBlank { null }
+                                    ?: "Could not reach sync server. Check your connection and try again.",
+                                e
+                            )
+                        )
                     }
                 }
             }
 
             result.onFailure { err ->
-                val msg = if (err is SyncBackend.AuthFailedException) {
-                    SyncBackend.GENERIC_LOGIN_ERROR
-                } else {
-                    err.message?.ifBlank { null } ?: SyncBackend.GENERIC_LOGIN_ERROR
+                val msg = when (err) {
+                    is SyncBackend.AuthFailedException -> SyncBackend.GENERIC_LOGIN_ERROR
+                    else -> err.message?.ifBlank { null }
+                        ?: "Could not reach sync server. Check your connection and try again."
                 }
                 _ui.update {
                     it.copy(
@@ -589,11 +645,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         errorToast = msg
                     )
                 }
-            }.onSuccess { (loggedIn, verifiedPinHash) ->
+            }.onSuccess { (loggedIn, verifiedPinHash, meta) ->
                 _ui.update {
                     it.copy(
                         loginBusy = false,
-                        loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true)
+                        loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true),
+                        unreadRecommendationsCount = meta.unreadRecommendationsCount,
+                        pendingFriendRequestsCount = meta.pendingFriendRequestsCount,
+                        activeBroadcast = meta.activeBroadcast ?: it.activeBroadcast
                     )
                 }
                 val elapsed = System.currentTimeMillis() - startedAt
@@ -666,6 +725,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 currentTab = NavTab.Home,
                 navBackStack = emptyList(),
                 latestEpisodes = emptyList(),
+                unreadRecommendationsCount = 0,
+                pendingFriendRequestsCount = 0,
+                recommendations = emptyList(),
+                friends = emptyList(),
+                incomingFriendRequests = emptyList(),
+                outgoingFriendRequests = emptyList(),
+                socialLoadedOnce = false,
+                shareTargetAnime = null,
+                activeBroadcast = null,
                 errorToast = expiredMessage
             )
         }
@@ -711,6 +779,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         library = lib,
                         history = hist,
                         cwHidden = hidden,
+                        unreadRecommendationsCount = res.meta?.unreadRecommendationsCount ?: it.unreadRecommendationsCount,
+                        pendingFriendRequestsCount = res.meta?.pendingFriendRequestsCount ?: it.pendingFriendRequestsCount,
+                        activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
                         lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
                     )
                 }
@@ -788,6 +859,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             library = lib,
                             history = hist,
                             cwHidden = hidden,
+                            unreadRecommendationsCount = res.meta?.unreadRecommendationsCount ?: it.unreadRecommendationsCount,
+                            pendingFriendRequestsCount = res.meta?.pendingFriendRequestsCount ?: it.pendingFriendRequestsCount,
+                            activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
                             lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
                         )
                     }
@@ -845,7 +919,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 currentTab = tab,
                 showAutocomplete = false,
                 autocompleteResults = if (leavingSearchArea) emptyList() else cur.autocompleteResults,
-                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen
+                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen,
+                selectedDownloadFolderKey = if (tab != NavTab.Downloads) null else cur.selectedDownloadFolderKey
             )
         }
         if (tab == NavTab.Search && _ui.value.discoveryFeed.trending.isEmpty() && _ui.value.searchResults.isEmpty()) {
@@ -863,6 +938,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (cur.activeProfile == null) {
             return false
         }
+        if (cur.shareTargetAnime != null) {
+            closeShareSheet()
+            return true
+        }
         if (cur.downloadModal != null) {
             closeDownloadModal()
             return true
@@ -879,12 +958,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             setPlayerFullscreen(false)
             return true
         }
+        if (cur.currentTab == NavTab.Downloads && cur.selectedDownloadFolderKey != null) {
+            closeDownloadFolder()
+            return true
+        }
         if (cur.currentTab == NavTab.Search && cur.expandedDiscovery != null) {
             closeExpandedDiscovery()
             return true
         }
-        if (cur.currentTab == NavTab.Search && cur.searchResults.isNotEmpty()) {
-            _ui.update { it.copy(searchResults = emptyList(), searchQuery = "") }
+        if (cur.currentTab == NavTab.Search && (cur.searchResults.isNotEmpty() || cur.searchQuery.isNotBlank())) {
+            searchJob?.cancel()
+            _ui.update {
+                it.copy(
+                    searchResults = emptyList(),
+                    searchQuery = "",
+                    isSearching = false,
+                    completedSearchQuery = ""
+                )
+            }
             return true
         }
         if (cur.navBackStack.isNotEmpty()) {
@@ -917,6 +1008,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return true
         }
         return false
+    }
+
+    fun openDownloadFolder(key: String) {
+        _ui.update { it.copy(selectedDownloadFolderKey = key) }
+    }
+
+    fun closeDownloadFolder() {
+        _ui.update { it.copy(selectedDownloadFolderKey = null) }
     }
 
     fun setPlayerFullscreen(fs: Boolean) {
@@ -963,7 +1062,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val lib = _ui.value.library
             val neededIds = (_ui.value.history.map { it.anilistId } +
                 lib.statusLists.flatMap { it.items } +
-                lib.collections.flatMap { it.items })
+                lib.collections.flatMap { it.items } +
+                downloadManager.savedDownloads.value.mapNotNull {
+                    it.anilistId.takeIf { id -> id.isNotBlank() && !id.startsWith("mv_") && !id.startsWith("tv_") }
+                })
                 .distinct()
                 .filter { id -> lib.catalog[id]?.coverUrl.isNullOrBlank() }
             if (neededIds.isEmpty()) return@launch
@@ -1019,56 +1121,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- 7-Day Latest Episodes Tracker ---
+    // --- 7-Day Latest Episodes Tracker (Strict User Library + Automatic Sequels) ---
     fun refreshLatestEpisodes() {
         val prof = _ui.value.activeProfile ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val lib = _ui.value.library
-            val histMap = _ui.value.history.associateBy { it.anilistId }
-            val trackedIds = linkedSetOf<String>()
-            _ui.value.history.forEach { trackedIds.add(it.anilistId) }
-            lib.statusLists.firstOrNull { it.id == "watching" }?.items?.forEach { trackedIds.add(it) }
-            lib.collections.forEach { col -> col.items.forEach { trackedIds.add(it) } }
-            val animeTrackedIds = trackedIds
-                .filter { !it.startsWith("mv_") && !it.startsWith("tv_") }
-                .map { it.removePrefix("al:").trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
+            val histMap = _ui.value.history.associateBy { it.anilistId.removePrefix("al:").trim() }
+            val seedIds = lib.trackedLatestSeedIds()
+            val droppedIds = lib.droppedAnimeIds()
+            if (seedIds.isEmpty()) {
+                _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
+                return@launch
+            }
             _ui.update { it.copy(checkingLatest = true) }
             try {
                 val now = nowUnix()
-                val airing = if (animeTrackedIds.isNotEmpty()) {
-                    ExternalApis.fetchLatestAiringTimes(animeTrackedIds)
-                } else emptyMap()
-                // 1) Tracked anime aired in the last 7 days
-                var recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= ONE_WEEK_SECS }.keys.toList()
-                // 2) Fallback: expand window to 30 days for tracked anime
-                if (recentIds.isEmpty() && airing.isNotEmpty()) {
-                    recentIds = airing.filter { (_, ts) -> ts <= now && (now - ts) <= 30L * 86_400L }.keys.toList()
-                }
-                // 3) Fallback: recently aired episodes on AniList if tracked list has nothing recent
-                val fallbackAiring: Map<String, Long> = if (recentIds.isEmpty()) {
-                    ExternalApis.fetchRecentAiringAnime(now, limit = 12)
-                } else emptyMap()
-                if (recentIds.isEmpty()) {
-                    recentIds = fallbackAiring.keys.toList()
-                }
-                val effectiveAiring = if (fallbackAiring.isNotEmpty()) fallbackAiring else airing
+                val airing = ExternalApis.fetchLatestAiringWithSequels(seedIds, droppedIds, now)
+                val recentIds = airing
+                    .filter { (id, ts) -> id !in droppedIds && ts <= now && (now - ts) <= ONE_WEEK_SECS }
+                    .keys
+                    .toList()
                 if (recentIds.isEmpty()) {
                     _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
                     return@launch
                 }
                 val metaMap = ExternalApis.fetchAnilistMetadataBatch(recentIds.filter {
-                    (lib.catalog[it]?.coverUrl ?: lib.catalog["al:$it"]?.coverUrl).isNullOrBlank()
+                    val existing = lib.catalog[it] ?: lib.catalog["al:$it"]
+                    existing == null || existing.coverUrl.isNullOrBlank()
                 })
                 val miruroBase = _ui.value.settings.miruroBase
                 val alerts = coroutineScope {
                     recentIds.chunked(4).flatMap { wave ->
                         wave.map { alId ->
                             async(Dispatchers.IO) {
-                                var anime = lib.catalog[alId] ?: lib.catalog["al:$alId"] ?: metaMap[alId] ?: (histMap[alId] ?: histMap["al:$alId"])?.let {
-                                    AnimeSearchResult("$alId::", alId, title = it.title)
-                                } ?: return@async null
+                                var anime = lib.catalog[alId] ?: lib.catalog["al:$alId"] ?: metaMap[alId]
+                                    ?: histMap[alId]?.let { AnimeSearchResult("$alId::", alId, title = it.title) }
+                                    ?: return@async null
                                 metaMap[alId]?.let { anime = anime.mergeWith(it) }
                                 if (anime.miruroId.isBlank()) {
                                     val found = runCatching { MiruroClient.search(miruroBase, anime.title, false) }.getOrNull()
@@ -1079,7 +1167,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     runCatching { MiruroClient.fetchEpisodes(miruroBase, anime.miruroId) }.getOrDefault(emptyList())
                                 } else emptyList()
                                 val latestEp = eps.lastOrNull() ?: return@async null
-                                val watchedEp = (histMap[alId] ?: histMap["al:$alId"])?.epNo
+                                val watchedEp = histMap[alId]?.epNo
                                 val watchedNum = watchedEp?.toDoubleOrNull() ?: 0.0
                                 val latestNum = latestEp.toDoubleOrNull() ?: 0.0
                                 val hasNew = watchedEp == null || latestNum > watchedNum
@@ -1090,7 +1178,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     totalEpisodes = eps.size,
                                     watchedEp = watchedEp,
                                     hasNew = hasNew,
-                                    airedAtUnix = effectiveAiring[alId] ?: now
+                                    airedAtUnix = airing[alId] ?: now
                                 )
                             }
                         }.awaitAll().filterNotNull()
@@ -1208,25 +1296,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Search, Autocomplete & Discovery ---
     fun onSearchQueryChanged(q: String) {
-        _ui.update { it.copy(searchQuery = q) }
+        val trimmed = q.trim()
         autocompleteJob?.cancel()
-        if (q.trim().length < 2) {
-            _ui.update { it.copy(autocompleteResults = emptyList(), showAutocomplete = false) }
-            if (q.isBlank()) {
-                _ui.update { it.copy(searchResults = emptyList()) }
-                if (_ui.value.discoveryFeed.trending.isEmpty()) refreshDiscoveryFeed()
+        searchJob?.cancel()
+        if (trimmed.isEmpty()) {
+            _ui.update {
+                it.copy(
+                    searchQuery = q,
+                    autocompleteResults = emptyList(),
+                    showAutocomplete = false,
+                    searchResults = emptyList(),
+                    isSearching = false,
+                    completedSearchQuery = ""
+                )
             }
+            if (_ui.value.discoveryFeed.trending.isEmpty()) refreshDiscoveryFeed()
+            return
+        }
+        val onSearchTab = _ui.value.currentTab == NavTab.Search
+        _ui.update { it.copy(searchQuery = q, isSearching = onSearchTab) }
+        if (onSearchTab) {
+            val activeFilter = _ui.value.mediaFilter
+            val exact = _ui.value.settings.exactMatch
+            searchJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(360L)
+                try {
+                    val res = unifiedSearch(trimmed, exact, activeFilter)
+                    prefetchPosters(res, maxItems = 30)
+                    _ui.update { cur ->
+                        if (cur.searchQuery.trim() == trimmed) {
+                            cur.copy(
+                                searchResults = res,
+                                isSearching = false,
+                                completedSearchQuery = trimmed,
+                                completedSearchFilter = activeFilter,
+                                showAutocomplete = false
+                            )
+                        } else {
+                            cur
+                        }
+                    }
+                } catch (_: Exception) {
+                    _ui.update { cur ->
+                        if (cur.searchQuery.trim() == trimmed) {
+                            cur.copy(
+                                searchResults = emptyList(),
+                                isSearching = false,
+                                completedSearchQuery = trimmed,
+                                completedSearchFilter = activeFilter
+                            )
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (trimmed.length < 2) {
+            _ui.update { it.copy(autocompleteResults = emptyList(), showAutocomplete = false, isSearching = false) }
             return
         }
         autocompleteJob = viewModelScope.launch(Dispatchers.IO) {
             delay(320L)
             val res = runCatching {
-                unifiedSearch(q.trim(), exactMatch = false, filter = _ui.value.mediaFilter, limitPerSource = 5).take(8)
+                unifiedSearch(trimmed, exactMatch = false, filter = _ui.value.mediaFilter, limitPerSource = 5).take(8)
             }.getOrDefault(emptyList())
             prefetchPosters(res, maxItems = 8)
             _ui.update { cur ->
                 val allowShow = res.isNotEmpty() && (cur.currentTab == NavTab.Home || cur.currentTab == NavTab.Search)
-                cur.copy(autocompleteResults = if (allowShow) res else emptyList(), showAutocomplete = allowShow)
+                cur.copy(
+                    autocompleteResults = if (allowShow) res else emptyList(),
+                    showAutocomplete = allowShow,
+                    isSearching = false
+                )
             }
         }
     }
@@ -1235,20 +1378,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun executeSearch(queryOverride: String? = null) {
         val q = (queryOverride ?: _ui.value.searchQuery).trim()
+        autocompleteJob?.cancel()
+        searchJob?.cancel()
         _ui.update { it.copy(showAutocomplete = false, expandedDiscovery = null) }
         if (q.isBlank()) {
-            _ui.update { it.copy(searchResults = emptyList(), navBackStack = pushTabOntoBackStack(it, NavTab.Search), currentTab = NavTab.Search) }
+            _ui.update {
+                it.copy(
+                    searchResults = emptyList(),
+                    isSearching = false,
+                    completedSearchQuery = "",
+                    navBackStack = pushTabOntoBackStack(it, NavTab.Search),
+                    currentTab = NavTab.Search
+                )
+            }
             refreshDiscoveryFeed()
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(busyMessage = "Searching \"$q\"...", navBackStack = pushTabOntoBackStack(it, NavTab.Search), currentTab = NavTab.Search) }
+        val activeFilter = _ui.value.mediaFilter
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            _ui.update {
+                it.copy(
+                    isSearching = true,
+                    busyMessage = "Searching \"$q\"...",
+                    navBackStack = pushTabOntoBackStack(it, NavTab.Search),
+                    currentTab = NavTab.Search
+                )
+            }
             try {
-                val enriched = unifiedSearch(q, _ui.value.settings.exactMatch, _ui.value.mediaFilter)
+                val enriched = unifiedSearch(q, _ui.value.settings.exactMatch, activeFilter)
                 prefetchPosters(enriched, maxItems = 30)
-                _ui.update { it.copy(searchResults = enriched, busyMessage = null) }
+                _ui.update { cur ->
+                    if (cur.searchQuery.trim() == q) {
+                        cur.copy(
+                            searchResults = enriched,
+                            isSearching = false,
+                            completedSearchQuery = q,
+                            completedSearchFilter = activeFilter,
+                            busyMessage = null
+                        )
+                    } else {
+                        cur.copy(busyMessage = null)
+                    }
+                }
             } catch (e: Exception) {
-                _ui.update { it.copy(busyMessage = null, searchResults = emptyList()) }
+                _ui.update { cur ->
+                    if (cur.searchQuery.trim() == q) {
+                        cur.copy(
+                            busyMessage = null,
+                            isSearching = false,
+                            completedSearchQuery = q,
+                            completedSearchFilter = activeFilter,
+                            searchResults = emptyList()
+                        )
+                    } else {
+                        cur.copy(busyMessage = null)
+                    }
+                }
                 showError(e.message ?: "Search failed")
             }
         }
@@ -1472,7 +1657,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.saveLibrary(prof.id, next)
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
-        if (listId == "watching") refreshLatestEpisodes()
+        refreshLatestEpisodes()
     }
 
     fun createStatusList(name: String) {
@@ -1516,6 +1701,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.saveLibrary(prof.id, next)
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
+        refreshLatestEpisodes()
     }
 
     fun toggleCollection(anime: AnimeSearchResult, collectionId: String) {
@@ -1549,7 +1735,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.saveLibrary(prof.id, next)
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
-        if (added) refreshLatestEpisodes()
+        refreshLatestEpisodes()
     }
 
     fun createCollection(name: String) {
@@ -1588,6 +1774,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.saveLibrary(prof.id, next)
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
+        refreshLatestEpisodes()
     }
 
     // --- Episode Range Parser (matches history.rs::resolve_episode_selection) ---
@@ -1680,47 +1867,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun playOfflineDownload(saved: SavedDownload) {
-        val anime = _ui.value.library.catalog[saved.anilistId]
-            ?: placeholderFromId(saved.anilistId, saved.title).copy(
-                animeId = saved.animeId.ifBlank { saved.anilistId },
-                malId = saved.malId,
-                coverUrl = saved.coverUrl
-            )
         val prof = _ui.value.activeProfile
-        val resume = prof?.let { store.loadResumeFor(it.id, anime.anilistId, saved.episode) }
-        val cand = StreamCandidate(
-            quality = "Offline",
-            server = "Saved on Device",
-            videoUrl = saved.videoPath,
-            audioUrl = saved.audioPath.orEmpty(),
-            isHls = false,
-            skipTimes = saved.skipTimes
-        )
-        val resolvedSub = if (!saved.subtitlePath.isNullOrBlank() && File(saved.subtitlePath).exists()) {
-            ResolvedSubtitle.LocalExternalArabic(saved.subtitlePath, "Offline AR")
-        } else ResolvedSubtitle.None
 
         viewModelScope.launch(Dispatchers.IO) {
+            var resolvedSaved = saved
+            val initialFile = File(resolvedSaved.videoPath)
+            if (!initialFile.isFile || !initialFile.canRead()) {
+                downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
+                val refreshed = downloadManager.findSavedEpisode(saved.anilistId, saved.title, saved.episode)
+                if (refreshed == null || !File(refreshed.videoPath).let { it.isFile && it.canRead() }) {
+                    showError("Offline file not found on device")
+                    return@launch
+                }
+                resolvedSaved = refreshed
+            }
+
+            val anime = _ui.value.library.catalog[resolvedSaved.anilistId]
+                ?: placeholderFromId(resolvedSaved.anilistId, resolvedSaved.title).copy(
+                    animeId = resolvedSaved.animeId.ifBlank { resolvedSaved.anilistId },
+                    malId = resolvedSaved.malId,
+                    coverUrl = resolvedSaved.coverUrl
+                )
+            val resume = prof?.let { store.loadResumeFor(it.id, anime.anilistId, resolvedSaved.episode) }
+            val validAudioPath = resolvedSaved.audioPath
+                ?.takeIf { it.isNotBlank() && File(it).let { f -> f.isFile && f.length() > 0L } }
+                .orEmpty()
+            val cand = StreamCandidate(
+                quality = "Offline",
+                server = "Saved on Device",
+                videoUrl = resolvedSaved.videoPath,
+                audioUrl = validAudioPath,
+                isHls = false,
+                skipTimes = resolvedSaved.skipTimes
+            )
+            val resolvedSub = if (!resolvedSaved.subtitlePath.isNullOrBlank() && File(resolvedSaved.subtitlePath).exists()) {
+                ResolvedSubtitle.LocalExternalArabic(resolvedSaved.subtitlePath, "Offline AR")
+            } else ResolvedSubtitle.None
+
             val (effectiveSub, cues) = if (resolvedSub != ResolvedSubtitle.None) {
                 resolvedSub to SubtitleEngine.loadCuesForResolved(resolvedSub)
             } else {
-                val embeddedCues = MediaMuxerHelper.extractEmbeddedSubtitles(File(saved.videoPath))
+                val embeddedCues = MediaMuxerHelper.extractEmbeddedSubtitles(File(resolvedSaved.videoPath))
                 if (embeddedCues.isNotEmpty()) {
-                    ResolvedSubtitle.LocalExternalArabic(saved.videoPath, "Embedded AR") to embeddedCues
+                    ResolvedSubtitle.LocalExternalArabic(resolvedSaved.videoPath, "Embedded AR") to embeddedCues
                 } else {
                     ResolvedSubtitle.None to emptyList()
                 }
             }
-            val skipSegs = MiruroClient.parseSkipSegments(saved.skipTimes)
+            val skipSegs = MiruroClient.parseSkipSegments(resolvedSaved.skipTimes)
             if (prof != null && anime.anilistId.isNotBlank()) {
-                store.updateHistory(prof.id, anime.anilistId, saved.episode, anime.title)
+                store.updateHistory(prof.id, anime.anilistId, resolvedSaved.episode, anime.title)
                 _ui.update { it.copy(history = store.loadHistory(prof.id)) }
                 scheduleDebouncedSync()
             }
             val session = PlaybackSession(
                 anime = anime,
-                episode = saved.episode,
-                allEpisodes = listOf(saved.episode),
+                episode = resolvedSaved.episode,
+                allEpisodes = listOf(resolvedSaved.episode),
                 mode = _ui.value.settings.mode,
                 candidates = listOf(cand),
                 selectedIndex = 0,
@@ -2348,7 +2551,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (targetProfileId == active.id) {
                         SyncBackend.updateAvatarRemote(syncUrl, active.id, pinHash, avatarValue)
                     } else if (active.isAdmin) {
-                        SyncBackend.pushAdminAccounts(syncUrl, pinHash, accounts)
+                        SyncBackend.pushAdminAccounts(syncUrl, pinHash, accounts, active.id)
                     }
                 }
                 val updatedPubs = accounts.map { PublicProfile.fromAccount(it) }
@@ -2378,11 +2581,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val active = _ui.value.activeProfile ?: return
         if (!active.isAdmin) return
         val trimmed = name.trim()
+        val normPin = normalizePinDigits(pin)
         if (trimmed.isBlank()) {
             showError("Name cannot be empty")
             return
         }
-        if (!isValidPin(pin)) {
+        if (!isValidPin(normPin)) {
             showError("PIN must be 4 digits")
             return
         }
@@ -2394,7 +2598,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     id = id,
                     name = trimmed,
                     isAdmin = false,
-                    pinHash = hashPin(id, pin),
+                    pinHash = hashPin(id, normPin),
                     usingDefaultPin = false,
                     avatar = avatar,
                     updatedAt = nowUnix()
@@ -2417,23 +2621,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeOwnPin(currentPin: String, newPin: String, confirmPin: String, onSuccess: () -> Unit = {}) {
         val active = _ui.value.activeProfile ?: return
-        if (!isValidPin(currentPin) || !isValidPin(newPin) || !isValidPin(confirmPin)) {
+        val normCur = normalizePinDigits(currentPin)
+        val normNew = normalizePinDigits(newPin)
+        val normConf = normalizePinDigits(confirmPin)
+        if (!isValidPin(normCur) || !isValidPin(normNew) || !isValidPin(normConf)) {
             showError("Password must be exactly 4 digits")
             return
         }
-        if (newPin != confirmPin) {
+        if (normNew != normConf) {
             showError("New PIN and confirmation do not match")
             return
         }
-        val currentHash = hashPin(active.id, currentPin)
+        val currentHash = hashPin(active.id, normCur)
         val expectedHash = _ui.value.activePinHash.ifBlank {
             store.loadAccounts().firstOrNull { it.id == active.id }?.pinHash.orEmpty()
         }
-        if (expectedHash.isBlank() || currentHash != expectedHash) {
+        if (expectedHash.isBlank() || !currentHash.equals(expectedHash, ignoreCase = true)) {
             showError("Current 4-digit PIN is incorrect")
             return
         }
-        val newHash = hashPin(active.id, newPin)
+        val newHash = hashPin(active.id, normNew)
         val url = _ui.value.syncServerUrl
         viewModelScope.launch(Dispatchers.IO) {
             val updatedAccounts = store.loadAccounts().map { acc ->
@@ -2445,7 +2652,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         SyncBackend.updatePinRemote(url, active.id, currentHash, newHash)
                     } catch (e: SyncBackend.EndpointNotFoundException) {
                         if (active.isAdmin) {
-                            SyncBackend.pushAdminAccounts(url, currentHash, updatedAccounts)
+                            SyncBackend.pushAdminAccounts(url, currentHash, updatedAccounts, active.id)
                         } else {
                             throw e
                         }
@@ -2476,12 +2683,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun adminSetUserPin(userId: String, newPin: String) {
         val active = _ui.value.activeProfile ?: return
         if (!active.isAdmin) return
-        if (!isValidPin(newPin)) {
+        val normNew = normalizePinDigits(newPin)
+        if (!isValidPin(normNew)) {
             showError("PIN must be 4 digits")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val newHash = hashPin(userId, newPin)
+            val newHash = hashPin(userId, normNew)
             val current = store.loadAccounts().map {
                 if (it.id == userId) it.copy(pinHash = newHash, usingDefaultPin = false, updatedAt = nowUnix()) else it
             }
@@ -2491,7 +2699,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val url = _ui.value.syncServerUrl
             if (url.isNotBlank()) {
                 try {
-                    SyncBackend.pushAdminAccounts(url, oldAdminPinHash, current)
+                    SyncBackend.pushAdminAccounts(url, oldAdminPinHash, current, active.id)
                 } catch (e: Exception) {
                     showError("Saved locally, server sync failed: ${e.message}")
                     return@launch
@@ -2534,9 +2742,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun persistAndPushAdminAccounts(accounts: List<AccountProfile>, successMsg: String) {
         store.saveAccounts(accounts)
         val url = _ui.value.syncServerUrl
+        val activeIdForAuth = _ui.value.activeProfile?.id ?: ADMIN_USER_ID
         if (url.isNotBlank()) {
             try {
-                SyncBackend.pushAdminAccounts(url, _ui.value.activePinHash, accounts)
+                SyncBackend.pushAdminAccounts(url, _ui.value.activePinHash, accounts, activeIdForAuth)
             } catch (e: Exception) {
                 showError("Saved locally, cloud push failed: ${e.message}")
                 _ui.update { it.copy(localAccounts = accounts, profiles = accounts.map { a -> PublicProfile.fromAccount(a) }) }
@@ -2575,6 +2784,265 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _ui.update { it.copy(translatorBusy = false) }
                 showError("Translation failed: ${e.message}")
+            }
+        }
+    }
+
+    // --- Friends & Recommendations (No Chat) ---
+    fun openFriendsScreen() {
+        navigate(NavTab.Friends)
+        refreshSocialInbox()
+    }
+
+    fun refreshSocialInbox(silent: Boolean = false) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(socialLoading = true) }
+            try {
+                val inbox = SyncBackend.fetchSocialInbox(url, prof.id, pinHash)
+                _ui.update {
+                    it.copy(
+                        socialLoading = false,
+                        socialLoadedOnce = true,
+                        recommendations = inbox.recommendations,
+                        friends = inbox.friends,
+                        incomingFriendRequests = inbox.incomingRequests,
+                        outgoingFriendRequests = inbox.outgoingRequests,
+                        unreadRecommendationsCount = inbox.unreadRecommendationsCount,
+                        pendingFriendRequestsCount = inbox.pendingFriendRequestsCount
+                    )
+                }
+            } catch (e: Exception) {
+                _ui.update { it.copy(socialLoading = false) }
+                if (!silent) showError(e.message ?: "Failed loading friends & inbox")
+            }
+        }
+    }
+
+    fun sendFriendRequest(username: String, onSuccess: () -> Unit = {}) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        val target = username.trim()
+        if (target.isBlank() || url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(socialActionBusy = true) }
+            try {
+                val status = SyncBackend.sendFriendRequest(url, prof.id, pinHash, target)
+                val msg = when (status) {
+                    "already_friends" -> "You are already friends."
+                    "already_pending" -> "Friend request is already pending."
+                    "accepted" -> "Friend request accepted."
+                    else -> "Friend request sent."
+                }
+                showInfo(msg)
+                refreshSocialInbox(silent = true)
+                _ui.update { it.copy(socialActionBusy = false) }
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Exception) {
+                _ui.update { it.copy(socialActionBusy = false) }
+                showError(e.message ?: "Could not send friend request")
+            }
+        }
+    }
+
+    fun respondFriendRequest(friendshipId: Long, accept: Boolean) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(socialActionBusy = true) }
+            try {
+                SyncBackend.respondFriendRequest(url, prof.id, pinHash, friendshipId, accept)
+                showInfo(if (accept) "Friend request accepted." else "Friend request declined.")
+                refreshSocialInbox(silent = true)
+                _ui.update { it.copy(socialActionBusy = false) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(socialActionBusy = false) }
+                showError(e.message ?: "Failed updating friend request")
+            }
+        }
+    }
+
+    fun removeFriend(friendId: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(socialActionBusy = true) }
+            try {
+                SyncBackend.removeFriend(url, prof.id, pinHash, friendId)
+                showInfo("Friend removed.")
+                refreshSocialInbox(silent = true)
+                _ui.update { it.copy(socialActionBusy = false) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(socialActionBusy = false) }
+                showError(e.message ?: "Failed removing friend")
+            }
+        }
+    }
+
+    fun openShareSheet(anime: AnimeSearchResult) {
+        _ui.update { it.copy(shareTargetAnime = anime) }
+        if (!_ui.value.socialLoadedOnce) {
+            refreshSocialInbox(silent = true)
+        }
+    }
+
+    fun closeShareSheet() {
+        _ui.update { it.copy(shareTargetAnime = null, shareSending = false) }
+    }
+
+    fun sendMediaRecommendation(anime: AnimeSearchResult, receiverIds: List<String>, note: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank() || receiverIds.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(shareSending = true) }
+            try {
+                val (sent, skipped) = SyncBackend.sendRecommendations(url, prof.id, pinHash, receiverIds, anime, note)
+                _ui.update { it.copy(shareSending = false, shareTargetAnime = null) }
+                val msg = when {
+                    sent > 0 && skipped > 0 -> "Sent to $sent friend(s) ($skipped already recommended)."
+                    sent > 0 -> "Recommendation sent to $sent friend(s)."
+                    else -> "Already recommended to selected friend(s)."
+                }
+                showInfo(msg)
+            } catch (e: Exception) {
+                _ui.update { it.copy(shareSending = false) }
+                showError(e.message ?: "Failed sending recommendation")
+            }
+        }
+    }
+
+    fun markRecommendationRead(recId: Long) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        val target = _ui.value.recommendations.firstOrNull { it.id == recId } ?: return
+        if (target.isRead) return
+        _ui.update { cur ->
+            val updated = cur.recommendations.map { if (it.id == recId) it.copy(isRead = true) else it }
+            cur.copy(recommendations = updated, unreadRecommendationsCount = updated.count { !it.isRead })
+        }
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val unread = SyncBackend.markRecommendationsRead(url, prof.id, pinHash, listOf(recId))
+                _ui.update { it.copy(unreadRecommendationsCount = unread) }
+            }
+        }
+    }
+
+    fun markAllRecommendationsRead() {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        _ui.update { cur ->
+            cur.copy(
+                recommendations = cur.recommendations.map { it.copy(isRead = true) },
+                unreadRecommendationsCount = 0
+            )
+        }
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { SyncBackend.markRecommendationsRead(url, prof.id, pinHash, emptyList(), markAll = true) }
+        }
+    }
+
+    fun deleteRecommendation(recId: Long) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        _ui.update { cur ->
+            val updated = cur.recommendations.filterNot { it.id == recId }
+            cur.copy(recommendations = updated, unreadRecommendationsCount = updated.count { !it.isRead })
+        }
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val unread = SyncBackend.deleteRecommendation(url, prof.id, pinHash, recId)
+                _ui.update { it.copy(unreadRecommendationsCount = unread) }
+            }
+        }
+    }
+
+    fun openRecommendationDetails(rec: RecommendationItem) {
+        markRecommendationRead(rec.id)
+        openAnimeDetails(rec.toAnimeSearchResult(), NavTab.Friends)
+    }
+
+    fun addRecommendationToList(rec: RecommendationItem, listId: String) {
+        markRecommendationRead(rec.id)
+        setStatusList(rec.toAnimeSearchResult(), listId)
+        val listName = _ui.value.library.statusLists.firstOrNull { it.id == listId }?.name ?: listId
+        showInfo("Added ${rec.title} to $listName")
+    }
+
+    // --- Admin Broadcasts ---
+    fun dismissActiveBroadcast() {
+        val active = _ui.value.activeBroadcast ?: return
+        store.saveDismissedBroadcastId(active.id)
+        _ui.update { it.copy(dismissedBroadcastId = active.id) }
+    }
+
+    fun adminPublishBroadcast(
+        title: String,
+        body: String,
+        actionLabel: String,
+        actionUrl: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        val prof = _ui.value.activeProfile ?: return
+        if (!prof.isAdmin) return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) {
+            showError("Sync server URL is required.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(broadcastBusy = true) }
+            try {
+                val published = SyncBackend.publishBroadcast(url, prof.id, pinHash, title, body, actionLabel, actionUrl)
+                store.saveDismissedBroadcastId(published.id)
+                _ui.update {
+                    it.copy(
+                        broadcastBusy = false,
+                        activeBroadcast = published,
+                        dismissedBroadcastId = published.id
+                    )
+                }
+                showInfo("Broadcast published to all users.")
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Exception) {
+                _ui.update { it.copy(broadcastBusy = false) }
+                showError(e.message ?: "Failed publishing broadcast")
+            }
+        }
+    }
+
+    fun adminClearBroadcast() {
+        val prof = _ui.value.activeProfile ?: return
+        if (!prof.isAdmin) return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(broadcastBusy = true) }
+            try {
+                SyncBackend.clearBroadcast(url, prof.id, pinHash)
+                _ui.update { it.copy(broadcastBusy = false, activeBroadcast = null) }
+                showInfo("Active broadcast cleared.")
+            } catch (e: Exception) {
+                _ui.update { it.copy(broadcastBusy = false) }
+                showError(e.message ?: "Failed clearing broadcast")
             }
         }
     }

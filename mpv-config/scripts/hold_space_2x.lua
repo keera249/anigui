@@ -17,14 +17,14 @@ local hold_timer = mp.add_timeout(HOLD_DELAY, function()
         mp.set_property_bool("pause", false)
     end
     mp.set_property_number("speed", FAST_SPEED)
-    mp.osd_message("▶▶ 2x", 3600)
+    mp.osd_message("2.0x Speed", 3600)
 end, true)
 
 local function stop_fast()
     if is_fast then
         is_fast = false
         mp.set_property_number("speed", prev_speed)
-        mp.osd_message(string.format("▶ %.2gx", prev_speed), 1.0)
+        mp.osd_message(string.format("%.2gx Speed", prev_speed), 1.0)
     end
 end
 

@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -86,10 +85,11 @@ fun HomeScreen(
         ui.mediaFilter.matches(kind)
     }
 
+    val glassOn = LocalLiquidGlassEnabled.current
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -109,15 +109,28 @@ fun HomeScreen(
                     MediaFilter.Movie -> s.mediaMovies
                     MediaFilter.Series -> s.mediaSeries
                 }
+                val chipShape = RoundedCornerShape(AniRadii.Pill)
                 Text(
                     lbl,
                     color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 12.5.sp,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (selected) AniColors.NetflixRed else AniColors.BgSurface)
-                        .border(1.dp, if (selected) AniColors.NetflixRedHover else AniColors.BorderSubtle, RoundedCornerShape(16.dp))
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .clip(chipShape)
+                                    .background(AniColors.NetflixRed)
+                                    .border(1.dp, AniColors.NetflixRedHover, chipShape)
+                            } else {
+                                Modifier.liquidGlassSurface(
+                                    tier = GlassTier.Chip,
+                                    shape = chipShape,
+                                    solidFill = AniColors.BgSurface,
+                                    solidBorder = AniColors.BorderSubtle
+                                )
+                            }
+                        )
                         .clickable { onSelectMediaFilter(f) }
                         .padding(horizontal = 14.dp, vertical = 6.dp)
                 )
@@ -132,8 +145,20 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(s.continueWatching, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        s.continueWatching,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 20.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     StatusPill("${cwItems.size}", AniColors.Accent)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -153,8 +178,12 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
-                        .background(AniColors.HeroBg, RoundedCornerShape(12.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.HeroBg,
+                            solidBorder = AniColors.BorderSubtle
+                        )
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -173,40 +202,28 @@ fun HomeScreen(
                     }
                 }
             } else {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(cwItems, key = { "${it.anilistId}_${it.epNo}" }) { entry ->
-                        val cat = ui.library.catalog[entry.anilistId] ?: run {
-                            val k = when {
-                                entry.anilistId.startsWith("mv_") -> MediaKind.Movie
-                                entry.anilistId.startsWith("tv_") -> MediaKind.Series
-                                else -> MediaKind.Anime
-                            }
-                            val imdb = entry.anilistId.removePrefix("mv_").removePrefix("tv_")
-                                .takeIf { it != entry.anilistId && it.startsWith("tt") }
-                            AnimeSearchResult(
-                                animeId = if (k.isCinema()) entry.anilistId else "${entry.anilistId}::",
-                                anilistId = entry.anilistId,
-                                title = entry.title,
-                                format = when (k) {
-                                    MediaKind.Movie -> "MOVIE"
-                                    MediaKind.Series -> "SERIES"
-                                    else -> ""
-                                },
-                                mediaKind = k,
-                                imdbId = imdb
-                            )
-                        }
-                        ContinueWatchingCard(
-                            entry = entry,
-                            anime = cat,
-                            onPlay = { onPlayContinue(entry) },
-                            onInfo = { onOpenDetails(cat) },
-                            onRemove = { onRequestRemoveCw(entry) }
-                        )
+                StackedDeckCarousel(
+                    items = cwItems,
+                    key = { _, entry -> "${entry.anilistId}_${entry.epNo}" },
+                    cardWidth = 172.dp,
+                    smallRowCardWidth = 158.dp,
+                    onFocusedItemClick = onPlayContinue
+                ) { entry, width, deckModifier, overlayModifier, isFocused, onCardClick ->
+                    val cat = remember(entry.anilistId, entry.title, ui.library.catalog) {
+                        resolveContinueWatchingAnime(entry, ui)
                     }
+                    ContinueWatchingCard(
+                        entry = entry,
+                        anime = cat,
+                        cardWidth = width,
+                        modifier = deckModifier,
+                        overlayModifier = overlayModifier,
+                        actionsEnabled = isFocused,
+                        onCardClick = onCardClick,
+                        onPlay = { onPlayContinue(entry) },
+                        onInfo = { onOpenDetails(cat) },
+                        onRemove = { onRequestRemoveCw(entry) }
+                    )
                 }
             }
         }
@@ -237,8 +254,12 @@ fun HomeScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
+                        )
                         .padding(16.dp)
                 ) {
                     Text(s.latestEpisodesEmpty, color = AniColors.TextSecondary, fontSize = 13.sp)
@@ -273,7 +294,7 @@ fun HomeScreen(
     if (ui.removeCwTarget != null) {
         AlertDialog(
             onDismissRequest = onDismissRemoveCw,
-            containerColor = AniColors.BgSurface,
+            containerColor = if (glassOn) Color(0xF0111624) else AniColors.BgSurface,
             title = { Text(s.removeFromCwTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -297,22 +318,56 @@ fun HomeScreen(
     }
 }
 
+private fun resolveContinueWatchingAnime(
+    entry: WatchHistoryEntry,
+    ui: UiState
+): AnimeSearchResult = ui.library.catalog[entry.anilistId] ?: run {
+    val k = when {
+        entry.anilistId.startsWith("mv_") -> MediaKind.Movie
+        entry.anilistId.startsWith("tv_") -> MediaKind.Series
+        else -> MediaKind.Anime
+    }
+    val imdb = entry.anilistId.removePrefix("mv_").removePrefix("tv_")
+        .takeIf { it != entry.anilistId && it.startsWith("tt") }
+    AnimeSearchResult(
+        animeId = if (k.isCinema()) entry.anilistId else "${entry.anilistId}::",
+        anilistId = entry.anilistId,
+        title = entry.title,
+        format = when (k) {
+            MediaKind.Movie -> "MOVIE"
+            MediaKind.Series -> "SERIES"
+            else -> ""
+        },
+        mediaKind = k,
+        imdbId = imdb
+    )
+}
+
 @Composable
 private fun ContinueWatchingCard(
     entry: WatchHistoryEntry,
     anime: AnimeSearchResult,
+    cardWidth: Dp = 158.dp,
+    modifier: Modifier = Modifier,
+    overlayModifier: Modifier = Modifier,
+    actionsEnabled: Boolean = true,
+    onCardClick: (() -> Unit)? = null,
     onPlay: () -> Unit,
     onInfo: () -> Unit,
     onRemove: () -> Unit
 ) {
     val s = LocalStrings.current
     Column(
-        modifier = Modifier
-            .width(158.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(AniColors.NetflixCardBg)
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
-            .clickable(onClick = onPlay)
+        modifier = modifier
+            .width(cardWidth)
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.NetflixCardBg,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .then(overlayModifier)
+            .clickable(onClick = onCardClick ?: onPlay)
     ) {
         Box(
             modifier = Modifier
@@ -357,7 +412,7 @@ private fun ContinueWatchingCard(
                         .size(26.dp)
                         .clip(CircleShape)
                         .background(Color(0xBB0B0D12))
-                        .clickable(onClick = onInfo),
+                        .then(if (actionsEnabled) Modifier.clickable(onClick = onInfo) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(Icons.Default.Info, null, tint = Color.White, modifier = Modifier.size(14.dp))
@@ -367,7 +422,7 @@ private fun ContinueWatchingCard(
                         .size(26.dp)
                         .clip(CircleShape)
                         .background(Color(0xBB0B0D12))
-                        .clickable(onClick = onRemove),
+                        .then(if (actionsEnabled) Modifier.clickable(onClick = onRemove) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(Icons.Default.Close, null, tint = Color.White, modifier = Modifier.size(14.dp))
@@ -448,9 +503,13 @@ private fun LatestEpisodeCard(
 
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(AniColors.BgSurface)
-            .border(1.dp, if (alert.hasNew) AniColors.Accent.copy(alpha = 0.5f) else AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                accentBorder = if (alert.hasNew) AniColors.Accent.copy(alpha = 0.55f) else null,
+                solidFill = AniColors.BgSurface,
+                solidBorder = if (alert.hasNew) AniColors.Accent.copy(alpha = 0.5f) else AniColors.BorderSubtle
+            )
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -467,7 +526,8 @@ private fun LatestEpisodeCard(
             color = AniColors.TextPrimary,
             fontWeight = FontWeight.Bold,
             fontSize = 13.sp,
-            maxLines = 1,
+            minLines = 2,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         val statusText = when {
@@ -475,7 +535,13 @@ private fun LatestEpisodeCard(
             alert.watchedEp != null -> s.caughtUp
             else -> "${s.latest}: ${s.episodeShort} ${alert.latestEp} (${alert.totalEpisodes})"
         }
-        Text(statusText, color = if (alert.hasNew) AniColors.BadgeArabic else AniColors.TextSecondary, fontSize = 11.sp, maxLines = 1)
+        Text(
+            statusText,
+            color = if (alert.hasNew) AniColors.BadgeArabic else AniColors.TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(
                 onClick = onPlay,
@@ -488,14 +554,14 @@ private fun LatestEpisodeCard(
                     .weight(1f)
                     .height(34.dp)
             ) {
-                Text("${s.playEp} ${alert.latestEp}", fontSize = 11.5.sp, maxLines = 1)
+                Text("${s.playEp} ${alert.latestEp}", fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
                 onClick = onInfo,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 modifier = Modifier.height(34.dp)
             ) {
-                Text(s.info, color = AniColors.TextPrimary, fontSize = 11.5.sp)
+                Text(s.info, color = AniColors.TextPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

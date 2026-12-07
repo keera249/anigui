@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.transformable
@@ -25,12 +26,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,7 +79,8 @@ fun DetailsScreen(
     onDownloadEpisodes: (AnimeSearchResult, List<String>) -> Unit,
     onSetStatusList: (AnimeSearchResult, String?) -> Unit,
     onToggleCollection: (AnimeSearchResult, String) -> Unit,
-    onResolveRange: (String, List<String>) -> List<String>
+    onResolveRange: (String, List<String>) -> List<String>,
+    onShareMedia: (AnimeSearchResult) -> Unit = {}
 ) {
     val s = LocalStrings.current
     val anime = ui.detailsAnime
@@ -84,7 +88,7 @@ fun DetailsScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(AniColors.BgCanvas),
+                .screenCanvasBackground(),
             contentAlignment = Alignment.Center
         ) {
             Text(s.noResults, color = AniColors.TextSecondary)
@@ -156,7 +160,7 @@ fun DetailsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -187,8 +191,12 @@ fun DetailsScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.HeroBg, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.HeroBg,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -244,9 +252,12 @@ fun DetailsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AniColors.BgElevated)
-                        .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(10.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Elevated,
+                            shape = RoundedCornerShape(AniRadii.Tile),
+                            solidFill = AniColors.BgElevated,
+                            solidBorder = AniColors.BorderStrong
+                        )
                 ) {
                     Row(
                         modifier = Modifier
@@ -363,6 +374,13 @@ fun DetailsScreen(
                 ) {
                     Icon(Icons.Default.Download, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp))
                 }
+                if (ui.syncServerUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { onShareMedia(anime) }
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Send, s.shareWithFriends, tint = AniColors.AccentHover, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
             if (latestEp != null && latestEp != primaryEp) {
                 OutlinedButton(
@@ -458,8 +476,12 @@ fun DetailsScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(AniColors.SectionBg, RoundedCornerShape(12.dp))
-                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.SectionBg,
+                    solidBorder = AniColors.BorderSubtle
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -585,7 +607,10 @@ fun DetailsScreen(
                             color = AniColors.TextPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
-                            modifier = Modifier.clickable { selectedEps = episodes.toSet() }
+                            modifier = Modifier.clickable {
+                                val scopeEps = activeSeasonEps.ifEmpty { episodes }
+                                selectedEps = scopeEps.toSet()
+                            }
                         )
                         Text(
                             s.clear,
@@ -596,7 +621,8 @@ fun DetailsScreen(
                     }
                     Button(
                         onClick = {
-                            val list = episodes.filter { it in selectedEps }
+                            val scopeEps = activeSeasonEps.ifEmpty { episodes }
+                            val list = scopeEps.filter { it in selectedEps }
                             if (list.isNotEmpty()) {
                                 onDownloadEpisodes(anime, list)
                                 selectMode = false
@@ -679,16 +705,20 @@ fun DetailsScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(64.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) AniColors.AccentSubtle else AniColors.TileBg)
-                                    .border(
-                                        1.dp,
-                                        when {
+                                    .liquidGlassSurface(
+                                        tier = GlassTier.Elevated,
+                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                        accentBorder = when {
+                                            isSelected -> AniColors.Accent
+                                            isSaved -> AniColors.BadgeArabic.copy(alpha = 0.65f)
+                                            else -> null
+                                        },
+                                        solidFill = if (isSelected) AniColors.AccentSubtle else AniColors.TileBg,
+                                        solidBorder = when {
                                             isSelected -> AniColors.Accent
                                             isSaved -> AniColors.BadgeArabic.copy(alpha = 0.55f)
                                             else -> AniColors.BorderSubtle
-                                        },
-                                        RoundedCornerShape(8.dp)
+                                        }
                                     )
                                     .clickable {
                                         if (selectMode) {
@@ -706,41 +736,76 @@ fun DetailsScreen(
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         val epTitleText = if (anime.isSeries()) ep else "${s.episodeShort} $ep"
-                                        Text(epTitleText, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            epTitleText,
+                                            color = AniColors.TextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                         if (!selectMode) {
-                                            Icon(
-                                                if (isSaved) Icons.Default.CheckCircle else Icons.Default.Download,
-                                                contentDescription = null,
-                                                tint = if (isSaved) AniColors.BadgeArabic else AniColors.TextMuted,
+                                            Box(
                                                 modifier = Modifier
-                                                    .size(16.dp)
-                                                    .clickable { if (!isSaved) onDownloadEpisodes(anime, listOf(ep)) }
-                                            )
+                                                    .size(26.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable { if (!isSaved) onDownloadEpisodes(anime, listOf(ep)) },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    if (isSaved) Icons.Default.CheckCircle else Icons.Default.Download,
+                                                    contentDescription = null,
+                                                    tint = if (isSaved) AniColors.BadgeArabic else AniColors.TextMuted,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
                                         }
                                     }
-                                    val sub = when {
-                                        isSelected -> "✓"
-                                        isDownloading -> s.downloading
-                                        isSaved -> s.offlineReady
-                                        isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
-                                        else -> epTitleMap[ep]?.takeIf { it.isNotBlank() } ?: s.play
+                                    if (isSelected) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = AniColors.AccentHover,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                s.selected,
+                                                color = AniColors.AccentHover,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    } else {
+                                        val sub = when {
+                                            isDownloading -> s.downloading
+                                            isSaved -> s.offlineReady
+                                            isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
+                                            else -> epTitleMap[ep]?.takeIf { it.isNotBlank() } ?: s.play
+                                        }
+                                        Text(
+                                            sub,
+                                            color = when {
+                                                isSaved -> AniColors.BadgeArabic
+                                                isDownloading -> AniColors.AccentHover
+                                                isResumed -> AniColors.BadgeWarn
+                                                else -> AniColors.TextSecondary
+                                            },
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                    Text(
-                                        sub,
-                                        color = when {
-                                            isSaved -> AniColors.BadgeArabic
-                                            isDownloading -> AniColors.AccentHover
-                                            isResumed -> AniColors.BadgeWarn
-                                            else -> AniColors.TextSecondary
-                                        },
-                                        fontSize = 10.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
                                 if (isResumed) {
                                     Box(
@@ -849,6 +914,7 @@ private fun FullScreenPosterDialog(
                 onClick = onDismiss,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .statusBarsPadding()
                     .padding(16.dp)
                     .background(Color.Black.copy(alpha = 0.6f), CircleShape)
             ) {

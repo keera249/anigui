@@ -66,7 +66,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     private val jobAnimeMeta = ConcurrentHashMap<Long, AnimeSearchResult>()
 
     init {
-        refreshSavedDownloads()
+        _savedDownloads.value = store.loadSavedDownloadsManifest()
+        scope.launch { runCatching { refreshSavedDownloads() } }
     }
 
     // --- Organized folder & filename helpers ---
@@ -80,37 +81,87 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         return if (cleaned.uppercase() in reserved) "${cleaned}_" else cleaned
     }
 
-    fun resolveAnimeFolderAndSeason(title: String, format: String, epNo: String = ""): Pair<String, String> {
-        if (format.equals("MOVIE", ignoreCase = true)) {
-            return sanitizePathComponent(title) to "Movies"
-        }
-        CinemaClient.parseSeasonEpisodeToken(epNo)?.first?.let { s ->
-            return sanitizePathComponent(title) to "Season $s"
-        }
+    private fun stripSeasonSuffix(rawTitle: String): String {
         val patterns = listOf(
-            Regex("""(?i)\b(Season\s+\d+(?:\s+Part\s+\d+)?)\b"""),
-            Regex("""(?i)\b(\d+(?:st|nd|rd|th)\s+Season(?:\s+Part\s+\d+)?)\b"""),
-            Regex("""(?i)\b(The\s+Final\s+Season(?:\s+Part\s+\d+)?)\b""")
+            Regex("""(?i)(?:[:\s-]+)Season\s+\d+(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$"""),
+            Regex("""(?i)\s+\d+(?:st|nd|rd|th)\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$"""),
+            Regex("""(?i)\s+s\d+(?:\s+Part\s+\d+)?$"""),
+            Regex("""(?i)(?:[:\s-]+)The\s+Final\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$""")
         )
+        var s = rawTitle.trim()
         for (p in patterns) {
-            val m = p.find(title)
-            if (m != null) {
-                val seasonLabel = m.groupValues[1].trim()
-                val baseTitle = (title.substring(0, m.range.first) + " " + title.substring(m.range.last + 1))
-                    .trimEnd(':', '-', '–', '—', ' ')
-                    .replace(Regex("""\s+"""), " ")
-                    .trim()
-                    .ifBlank { title }
-                return sanitizePathComponent(baseTitle) to sanitizePathComponent(seasonLabel)
+            val replaced = p.replace(s, "").trimEnd(':', '-', '–', '—', ' ').trim()
+            if (replaced.isNotBlank() && replaced != s) {
+                s = replaced
+                break
             }
         }
-        val defaultSeason = when (format.uppercase()) {
-            "MOVIE" -> "Movies"
-            "OVA" -> "OVAs"
-            "SPECIAL" -> "Specials"
-            else -> "Season 1"
+        return s.replace(Regex("""\s+"""), " ").trim().ifBlank { rawTitle.trim() }
+    }
+
+    /**
+     * Returns `(flatFolderName, seasonLabel)` for organized single-level folders under `dlRoot`:
+     * - Movies: `<SanitizedTitle>` (no `s1` suffix), seasonLabel = `"Movies"`
+     * - Series: `<SanitizedBaseTitle> s<N>`, seasonLabel = `"Season <N>"`
+     * - Anime: `<SanitizedBaseTitle> s<N>` (or `s<N> Part <P>` / `The Final Season`), seasonLabel = `"Season <N>"`
+     */
+    fun resolveDownloadFolderAndSeason(anime: AnimeSearchResult, epNo: String = ""): Pair<String, String> {
+        if (anime.isMovieDisplay()) {
+            return sanitizePathComponent(anime.title) to "Movies"
         }
-        return sanitizePathComponent(title) to defaultSeason
+        CinemaClient.parseSeasonEpisodeToken(epNo)?.first?.let { s ->
+            val base = sanitizePathComponent(stripSeasonSuffix(anime.title))
+            return "$base s$s" to "Season $s"
+        }
+        val title = anime.title.trim()
+        Regex("""(?i)^(.+?)(?:[:\s-]+)Season\s+(\d+)(?:\s+Part\s+(\d+))?(?:\s*[:\-].*)?$""").find(title)?.let { m ->
+            val base = sanitizePathComponent(m.groupValues[1].trim())
+            val num = m.groupValues[2].trim()
+            val part = m.groupValues[3].trim()
+            val folder = if (part.isNotEmpty()) "$base s$num Part $part" else "$base s$num"
+            val season = if (part.isNotEmpty()) "Season $num Part $part" else "Season $num"
+            return folder to season
+        }
+        Regex("""(?i)^(.+?)\s+(\d+)(?:st|nd|rd|th)\s+Season(?:\s+Part\s+(\d+))?(?:\s*[:\-].*)?$""").find(title)?.let { m ->
+            val base = sanitizePathComponent(m.groupValues[1].trim())
+            val num = m.groupValues[2].trim()
+            val part = m.groupValues[3].trim()
+            val folder = if (part.isNotEmpty()) "$base s$num Part $part" else "$base s$num"
+            val season = if (part.isNotEmpty()) "Season $num Part $part" else "Season $num"
+            return folder to season
+        }
+        Regex("""(?i)^(.+?)\s+s(\d+)(?:\s+Part\s+(\d+))?$""").find(title)?.let { m ->
+            val base = sanitizePathComponent(m.groupValues[1].trim())
+            val num = m.groupValues[2].trim()
+            val part = m.groupValues[3].trim()
+            val folder = if (part.isNotEmpty()) "$base s$num Part $part" else "$base s$num"
+            val season = if (part.isNotEmpty()) "Season $num Part $part" else "Season $num"
+            return folder to season
+        }
+        Regex("""(?i)^(.+?)(?:[:\s-]+)(The\s+Final\s+Season(?:\s+Part\s+\d+)?)(?:\s*[:\-].*)?$""").find(title)?.let { m ->
+            val base = sanitizePathComponent(m.groupValues[1].trim())
+            val label = sanitizePathComponent(m.groupValues[2].trim())
+            return "$base $label" to label
+        }
+        return "${sanitizePathComponent(title)} s1" to "Season 1"
+    }
+
+    private fun parseFlatFolderTitleAndSeason(folderName: String, isMovieStem: Boolean): Pair<String, String> {
+        val clean = folderName.trim()
+        Regex("""(?i)^(.+?)\s+s(\d+)(?:\s+(Part\s+\d+))?$""").find(clean)?.let { m ->
+            val base = m.groupValues[1].trim()
+            val num = m.groupValues[2].trim()
+            val part = m.groupValues[3].trim()
+            val season = if (part.isNotEmpty()) "Season $num $part" else "Season $num"
+            return base to season
+        }
+        Regex("""(?i)^(.+?)\s+(The\s+Final\s+Season(?:\s+Part\s+\d+)?)$""").find(clean)?.let { m ->
+            return m.groupValues[1].trim() to m.groupValues[2].trim()
+        }
+        if (isMovieStem) {
+            return clean to "Movies"
+        }
+        return clean to "Season 1"
     }
 
     fun formatMediaStem(anime: AnimeSearchResult, epNo: String): String =
@@ -134,78 +185,58 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     suspend fun estimateCandidateTotalBytes(candidate: StreamCandidate): Long = coroutineScope {
         val headers = buildHeaders(candidate)
         if (!candidate.isHls) {
-            val v = HttpClient.headContentLength(candidate.videoUrl, headers, 4)
-            val a = if (candidate.audioUrl.isNotBlank()) HttpClient.headContentLength(candidate.audioUrl, headers, 4) else 0L
-            return@coroutineScope v + a
+            val vDef = async(Dispatchers.IO) { HttpClient.headContentLength(candidate.videoUrl, headers, 4) }
+            val aDef = async(Dispatchers.IO) {
+                if (candidate.audioUrl.isNotBlank()) HttpClient.headContentLength(candidate.audioUrl, headers, 4) else 0L
+            }
+            return@coroutineScope vDef.await() + aDef.await()
         }
-        val vEst = async(Dispatchers.IO) { estimateHlsPlaylistBytes(candidate.videoUrl, headers, 0) }
+        val vEst = async(Dispatchers.IO) { estimateHlsPlaylistBytes(candidate.videoUrl, headers) }
         val aEst = async(Dispatchers.IO) {
-            if (candidate.audioUrl.isNotBlank()) estimateHlsPlaylistBytes(candidate.audioUrl, headers, 0) else 0L
+            if (candidate.audioUrl.isNotBlank()) estimateHlsPlaylistBytes(candidate.audioUrl, headers) else 0L
         }
         vEst.await() + aEst.await()
     }
 
-    private fun estimateHlsPlaylistBytes(url: String, headers: Map<String, String>, depth: Int): Long {
-        if (depth > 2) return 0L
-        val m3u8 = runCatching { HttpClient.getText(url, headers, timeoutSec = 6) }.getOrNull() ?: return 0L
-        if (!m3u8.contains("#EXTM3U")) return 0L
-        // Follow master playlist highest bandwidth variant
-        if (m3u8.contains("#EXT-X-STREAM-INF")) {
-            val best = pickHighestBandwidthVariant(m3u8, url) ?: return 0L
-            return estimateHlsPlaylistBytes(best, headers, depth + 1)
-        }
-        val lines = m3u8.lines().map { it.trim() }
-        var initBytes = 0L
-        val mapUriRe = Regex("""URI="([^"]+)"""")
-        val brRe = Regex("""#EXT-X-BYTERANGE:(\d+)""")
-        var brSum = 0L
-        var brCount = 0
-        val segEntries = mutableListOf<Pair<String, Double>>()
-        var pendingDur = 0.0
-        var totalDur = 0.0
+    private suspend fun estimateHlsPlaylistBytes(url: String, headers: Map<String, String>): Long {
+        val pl = runCatching { resolveHlsPlaylistData(url, headers) }.getOrNull() ?: return 0L
+        return estimatePlaylistBytesFromData(pl, headers)
+    }
 
-        for (l in lines) {
-            if (l.isEmpty()) continue
-            when {
-                l.startsWith("#EXT-X-MAP:") -> {
-                    val mapUrl = mapUriRe.find(l)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(url, it) }
-                    if (mapUrl != null && initBytes == 0L) {
-                        initBytes = HttpClient.headContentLength(mapUrl, headers, 5)
-                    }
-                }
-                l.startsWith("#EXTINF:") -> {
-                    pendingDur = l.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.0
-                }
-                l.startsWith("#EXT-X-BYTERANGE:") -> {
-                    brRe.find(l)?.groupValues?.get(1)?.toLongOrNull()?.let {
-                        brSum += it
-                        brCount++
-                    }
-                }
-                !l.startsWith("#") -> {
-                    val d = pendingDur
-                    pendingDur = 0.0
-                    totalDur += d
-                    segEntries.add(MiruroClient.resolveM3u8Url(url, l) to d)
-                }
-            }
+    private suspend fun estimatePlaylistBytesFromData(
+        pl: HlsPlaylistData,
+        headers: Map<String, String>
+    ): Long = coroutineScope {
+        val initBytes = when {
+            pl.initByteRangeLen > 0L -> pl.initByteRangeLen
+            pl.initMapUrl != null -> runCatching { HttpClient.headContentLength(pl.initMapUrl, headers, 4) }.getOrDefault(0L)
+            else -> 0L
         }
-        if (brCount > 0 && brSum > 0L) return initBytes + brSum
-        if (segEntries.isEmpty()) return 0L
+        if (pl.byterangeTotalBytes > 0L) {
+            return@coroutineScope initBytes + pl.byterangeTotalBytes
+        }
+        val segs = pl.segments
+        if (segs.isEmpty()) return@coroutineScope 0L
 
-        // Sample interior segments (avoiding seg 0 intro and lastIndex trailing partial)
-        val sampleIndices = if (segEntries.size <= 8) {
-            segEntries.indices.toList()
+        // Sample ~6-8 evenly distributed segments across beginning, middle, and end in parallel
+        val sampleIndices = if (segs.size <= 8) {
+            segs.indices.toList()
         } else {
-            (1..5).map { ((it * segEntries.size) / 6).coerceIn(1, segEntries.lastIndex - 1) }.distinct()
+            (1..7).map { ((it * segs.size) / 8).coerceIn(1, segs.lastIndex - 1) }.distinct()
         }
+        val sampleResults = sampleIndices.map { idx ->
+            async(Dispatchers.IO) {
+                val seg = segs[idx]
+                val len = HttpClient.headContentLength(seg.url, headers, 4)
+                len to seg.durationSecs
+            }
+        }.awaitAll()
+
         var sampleBytes = 0L
         var sampleDur = 0.0
         var valid = 0
         var allHaveDur = true
-        for (idx in sampleIndices) {
-            val (segUrl, segDur) = segEntries[idx]
-            val len = HttpClient.headContentLength(segUrl, headers, 5)
+        for ((len, segDur) in sampleResults) {
             if (len > 0L) {
                 sampleBytes += len
                 sampleDur += segDur
@@ -213,31 +244,43 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 valid++
             }
         }
-        if (valid == 0) return 0L
-        val bodyEst = if (totalDur > 0.0 && sampleDur > 0.0 && allHaveDur) {
-            kotlin.math.round((sampleBytes.toDouble() / sampleDur) * totalDur).toLong()
-        } else {
-            kotlin.math.round((sampleBytes.toDouble() / valid.toDouble()) * segEntries.size.toDouble()).toLong()
+        if (valid > 0) {
+            val bodyEst = if (pl.totalDurationSecs > 0.0 && sampleDur > 0.0 && allHaveDur) {
+                kotlin.math.round((sampleBytes.toDouble() / sampleDur) * pl.totalDurationSecs).toLong()
+            } else {
+                kotlin.math.round((sampleBytes.toDouble() / valid.toDouble()) * segs.size.toDouble()).toLong()
+            }
+            return@coroutineScope initBytes + bodyEst.coerceAtLeast(0L)
         }
-        return initBytes + bodyEst.coerceAtLeast(0L)
+
+        // Fallback to AVERAGE-BANDWIDTH / BANDWIDTH * total duration if HEAD omits Content-Length
+        if (pl.variantBandwidthBps > 0L && pl.totalDurationSecs > 0.0) {
+            val bwBytes = kotlin.math.round((pl.variantBandwidthBps.toDouble() / 8.0) * pl.totalDurationSecs).toLong()
+            return@coroutineScope initBytes + bwBytes.coerceAtLeast(0L)
+        }
+        0L
     }
 
-    private fun pickHighestBandwidthVariant(m3u8: String, baseUrl: String): String? {
+    private fun pickHighestBandwidthVariant(m3u8: String, baseUrl: String): Pair<String, Long>? {
         val lines = m3u8.lines().map { it.trim() }
+        val avgBwRe = Regex("""AVERAGE-BANDWIDTH=(\d+)""")
         val bwRe = Regex("""BANDWIDTH=(\d+)""")
         var bestBw = -1L
+        var bestEffectiveBw = 0L
         var bestUrl: String? = null
         for (i in lines.indices) {
             if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
                 val bw = bwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val avgBw = avgBwRe.find(lines[i])?.groupValues?.get(1)?.toLongOrNull() ?: bw
                 val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
                 if (bw > bestBw) {
                     bestBw = bw
+                    bestEffectiveBw = if (avgBw > 0L) avgBw else bw
                     bestUrl = MiruroClient.resolveM3u8Url(baseUrl, next)
                 }
             }
         }
-        return bestUrl
+        return bestUrl?.let { it to bestEffectiveBw }
     }
 
     private fun buildHeaders(candidate: StreamCandidate): Map<String, String> = buildMap {
@@ -349,8 +392,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         }
                         val stage = stagingDir(jobId).apply { mkdirs() }
                         val stem = formatMediaStem(resolvedAnime, epNo)
-                        val (animeFolder, seasonFolder) = resolveAnimeFolderAndSeason(resolvedAnime.title, resolvedAnime.format, epNo)
-                        val targetDir = File(File(dlRoot, animeFolder), seasonFolder).apply { mkdirs() }
+                        val (flatFolder, seasonFolder) = resolveDownloadFolderAndSeason(resolvedAnime, epNo)
+                        val targetDir = File(dlRoot, flatFolder).apply { mkdirs() }
 
                         // Build ordered candidate list: explicit/saved first, plus Miruro/Cinema fallbacks on failure
                         val orderedCandidates = mutableListOf<StreamCandidate>()
@@ -379,13 +422,15 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         ): Triple<File, File?, File?> = coroutineScope {
                             updateJob(jobId) { it.copy(quality = candidate.quality, candidate = candidate) }
 
-                            // Kick off async authoritative size probe (always overrides rough dynamic guess)
-                            launch {
-                                val est = runCatching { estimateCandidateTotalBytes(candidate) }.getOrDefault(0L)
-                                if (est > 0L && !ctrl.shouldStop(genId)) {
-                                    ctrl.authoritativeTotal.set(true)
-                                    updateJob(jobId) { cur ->
-                                        cur.copy(totalBytes = maxOf(cur.downloadedBytes, est))
+                            // For direct HTTP/MP4 downloads, probe Content-Length upfront if not yet known
+                            if (!candidate.isHls && !ctrl.authoritativeTotal.get()) {
+                                launch {
+                                    val est = runCatching { estimateCandidateTotalBytes(candidate) }.getOrDefault(0L)
+                                    if (est > 0L && !ctrl.shouldStop(genId) && !ctrl.authoritativeTotal.get()) {
+                                        ctrl.authoritativeTotal.set(true)
+                                        updateJob(jobId) { cur ->
+                                            cur.copy(totalBytes = maxOf(cur.downloadedBytes, est))
+                                        }
                                     }
                                 }
                             }
@@ -441,7 +486,15 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                 cleanupStaging(jobId)
                                 stage.mkdirs()
                                 ctrl.authoritativeTotal.set(false)
-                                updateJob(jobId) { it.copy(downloadedBytes = 0L, totalBytes = 0L, speedBytesPerSec = 0.0) }
+                                updateJob(jobId) {
+                                    it.copy(
+                                        downloadedBytes = 0L,
+                                        totalBytes = 0L,
+                                        speedBytesPerSec = 0.0,
+                                        completedSegments = 0,
+                                        totalSegments = 0
+                                    )
+                                }
                             }
                             try {
                                 currentCandidate = cand
@@ -470,7 +523,15 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                 cleanupStaging(jobId)
                                 stage.mkdirs()
                                 ctrl.authoritativeTotal.set(false)
-                                updateJob(jobId) { it.copy(downloadedBytes = 0L, totalBytes = 0L, speedBytesPerSec = 0.0) }
+                                updateJob(jobId) {
+                                    it.copy(
+                                        downloadedBytes = 0L,
+                                        totalBytes = 0L,
+                                        speedBytesPerSec = 0.0,
+                                        completedSegments = 0,
+                                        totalSegments = 0
+                                    )
+                                }
                                 try {
                                     currentCandidate = cand
                                     resultTriple = downloadWithCandidate(cand, fallbackList)
@@ -581,7 +642,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         cleanupStaging(jobId)
 
                         val saved = SavedDownload(
-                            id = "${resolvedAnime.anilistId.ifBlank { animeFolder }}:$epNo",
+                            id = "${resolvedAnime.anilistId.ifBlank { flatFolder }}:$epNo",
                             animeId = resolvedAnime.animeId,
                             anilistId = resolvedAnime.anilistId,
                             malId = resolvedAnime.malId,
@@ -718,7 +779,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         genId: Long,
         progressBaseBytes: Long = 0L
     ) {
-        val client = HttpClient.clientWithTimeout(12, 25)
+        val client = HttpClient.clientWithTimeout(8, 10)
         var attempts = 0
         var emaSpeed = 0.0
         var lastTick = System.currentTimeMillis()
@@ -844,19 +905,25 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         throw IOException("Direct download failed after retries")
     }
 
-    // --- 10-Worker Parallel HLS Segment Downloader (with AES-128, fMP4 INIT/BYTERANGE & Per-Segment Pause/Resume) ---
+    // --- Balanced Parallel HLS Segment Downloader (with AES-128, fMP4 INIT/BYTERANGE & Per-Segment Pause/Resume) ---
     private data class HlsSegment(
         val index: Int,
         val url: String,
         val keyUrl: String? = null,
         val ivHex: String? = null,
-        val byteRangeHeader: String? = null
+        val byteRangeHeader: String? = null,
+        val durationSecs: Double = 0.0,
+        val byteRangeLen: Long = 0L
     )
 
     private data class HlsPlaylistData(
         val segments: List<HlsSegment>,
         val initMapUrl: String? = null,
-        val initByteRangeHeader: String? = null
+        val initByteRangeHeader: String? = null,
+        val initByteRangeLen: Long = 0L,
+        val totalDurationSecs: Double = 0.0,
+        val byterangeTotalBytes: Long = 0L,
+        val variantBandwidthBps: Long = 0L
     )
 
     private suspend fun downloadHlsParallel(
@@ -878,11 +945,31 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         } else HlsPlaylistData(emptyList())
         val audioSegs = audioPl.segments
 
+        // Upfront stable total size calculation BEFORE starting segment downloads
+        val totalSegmentsCount = videoSegs.size + audioSegs.size
+        val upfrontEst = run {
+            val vDef = async(Dispatchers.IO) { estimatePlaylistBytesFromData(videoPl, headers) }
+            val aDef = async(Dispatchers.IO) {
+                if (audioSegs.isNotEmpty()) estimatePlaylistBytesFromData(audioPl, headers) else 0L
+            }
+            vDef.await() + aDef.await()
+        }
+        if (upfrontEst > 0L) {
+            ctrl.authoritativeTotal.set(true)
+        }
+
         // Fetch fMP4 init segments (#EXT-X-MAP) if present
         val vInitFile = videoPl.initMapUrl?.let { mapUrl ->
             val f = File(segsDir, "v_init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                val initBytes = HttpClient.getBytes(mapUrl, headers, timeoutSec = 15, rangeHeader = videoPl.initByteRangeHeader)
+                val initBytes = HttpClient.getBytesStreaming(
+                    mapUrl,
+                    headers,
+                    connectTimeoutSec = 8,
+                    readTimeoutSec = 10,
+                    rangeHeader = videoPl.initByteRangeHeader,
+                    shouldCancel = { ctrl.shouldStop(genId) }
+                )
                 f.writeBytes(initBytes)
             }
             f
@@ -890,7 +977,14 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val aInitFile = audioPl.initMapUrl?.let { mapUrl ->
             val f = File(segsDir, "a_init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                val initBytes = HttpClient.getBytes(mapUrl, headers, timeoutSec = 15, rangeHeader = audioPl.initByteRangeHeader)
+                val initBytes = HttpClient.getBytesStreaming(
+                    mapUrl,
+                    headers,
+                    connectTimeoutSec = 8,
+                    readTimeoutSec = 10,
+                    rangeHeader = audioPl.initByteRangeHeader,
+                    shouldCancel = { ctrl.shouldStop(genId) }
+                )
                 f.writeBytes(initBytes)
             }
             f
@@ -923,16 +1017,32 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             }
         }
 
-        // Progress reporter: only estimate dynamically when authoritativeTotal is not set,
-        // and calculate video & audio averages separately so audio never skews video or vice versa.
+        val initialBytes = downloadedBytes.get()
+        val initialSegs = (completedVideoCount.get() + completedAudioCount.get()).toInt()
+        updateJob(jobId) { cur ->
+            val lockedTotal = when {
+                upfrontEst > 0L -> maxOf(initialBytes, upfrontEst)
+                cur.totalBytes > 0L -> maxOf(initialBytes, cur.totalBytes)
+                else -> 0L
+            }
+            cur.copy(
+                downloadedBytes = initialBytes,
+                totalBytes = lockedTotal,
+                completedSegments = initialSegs,
+                totalSegments = totalSegmentsCount
+            )
+        }
+
+        // Progress reporter: keeps upfront total locked (only smoothly raising ceiling if downloadedBytes exceeds it),
+        // and updates incremental downloadedBytes + segment counts every ~220ms.
         val progressJob = launch {
             var ema = 0.0
             var lastTime = System.currentTimeMillis()
             var lastBytes = downloadedBytes.get()
             while (isActive && !ctrl.shouldStop(genId)) {
-                delay(250L)
+                delay(220L)
                 val now = System.currentTimeMillis()
-                val curBytes = downloadedBytes.get()
+                val curBytes = downloadedBytes.get().coerceAtLeast(0L)
                 val dt = (now - lastTime).coerceAtLeast(1L)
                 val delta = (curBytes - lastBytes).coerceAtLeast(0L)
                 val inst = delta * 1000.0 / dt
@@ -942,31 +1052,40 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
                 val vDone = completedVideoCount.get()
                 val aDone = completedAudioCount.get()
-                val dynEst = if (!ctrl.authoritativeTotal.get() && vDone >= minOf(6L, videoSegs.size.toLong()) && vDone > 0L) {
+                val doneSegs = (vDone + aDone).toInt()
+
+                // Only compute once as last resort if upfront estimation failed, then lock it.
+                var oneShotEst = 0L
+                if (!ctrl.authoritativeTotal.get() && vDone >= minOf(6L, videoSegs.size.toLong()) && vDone > 0L) {
                     val vEst = ((completedVideoBytes.get().toDouble() / vDone.toDouble()) * videoSegs.size.toDouble()).toLong()
                     val aEst = if (audioSegs.isEmpty()) 0L else if (aDone > 0L) {
                         ((completedAudioBytes.get().toDouble() / aDone.toDouble()) * audioSegs.size.toDouble()).toLong()
                     } else 0L
-                    maxOf(curBytes, (vInitFile?.length() ?: 0L) + (aInitFile?.length() ?: 0L) + vEst + aEst)
-                } else 0L
+                    oneShotEst = maxOf(curBytes, (vInitFile?.length() ?: 0L) + (aInitFile?.length() ?: 0L) + vEst + aEst)
+                    if (oneShotEst > 0L) {
+                        ctrl.authoritativeTotal.set(true)
+                    }
+                }
 
                 updateJob(jobId) { cur ->
                     val nextTotal = when {
-                        ctrl.authoritativeTotal.get() -> if (cur.totalBytes > 0L) maxOf(cur.totalBytes, curBytes) else 0L
-                        dynEst > 0L -> dynEst
-                        else -> if (cur.totalBytes > 0L) maxOf(cur.totalBytes, curBytes) else 0L
+                        oneShotEst > 0L -> maxOf(curBytes, oneShotEst)
+                        cur.totalBytes > 0L -> maxOf(cur.totalBytes, curBytes)
+                        else -> 0L
                     }
                     cur.copy(
                         downloadedBytes = curBytes,
                         totalBytes = nextTotal,
-                        speedBytesPerSec = ema
+                        speedBytesPerSec = ema,
+                        completedSegments = doneSegs,
+                        totalSegments = totalSegmentsCount
                     )
                 }
             }
         }
 
         try {
-            val workerSem = Semaphore(8)
+            val workerSem = Semaphore(4)
             val allTasks = videoSegs.map { Triple(true, it, File(segsDir, "v_%05d.seg".format(java.util.Locale.US, it.index))) } +
                 audioSegs.map { Triple(false, it, File(segsDir, "a_%05d.seg".format(java.util.Locale.US, it.index))) }
 
@@ -978,16 +1097,22 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         var lastErr: Exception? = null
                         for (attempt in 1..6) {
                             if (ctrl.shouldStop(genId)) return@withPermit
+                            var attemptBytes = 0L
                             try {
-                                var bytes = HttpClient.getBytes(
-                                    seg.url,
-                                    headers,
-                                    timeoutSec = 20,
-                                    rangeHeader = seg.byteRangeHeader
-                                )
+                                var bytes = HttpClient.getBytesStreaming(
+                                    url = seg.url,
+                                    headers = headers,
+                                    connectTimeoutSec = 8,
+                                    readTimeoutSec = 9,
+                                    rangeHeader = seg.byteRangeHeader,
+                                    shouldCancel = { ctrl.shouldStop(genId) }
+                                ) { chunkLen ->
+                                    attemptBytes += chunkLen
+                                    downloadedBytes.addAndGet(chunkLen)
+                                }
                                 if (seg.keyUrl != null) {
                                     val key = keyCache.getOrPut(seg.keyUrl) {
-                                        HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 10)
+                                        HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 8)
                                     }
                                     bytes = decryptAes128(bytes, key, seg.ivHex, seg.index)
                                 }
@@ -999,7 +1124,10 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                     part.delete()
                                 }
                                 val segLen = bytes.size.toLong()
-                                downloadedBytes.addAndGet(segLen)
+                                val diff = segLen - attemptBytes
+                                if (diff != 0L) {
+                                    downloadedBytes.addAndGet(diff)
+                                }
                                 if (isVideo) {
                                     completedVideoBytes.addAndGet(segLen)
                                     completedVideoCount.incrementAndGet()
@@ -1009,14 +1137,26 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                 }
                                 return@withPermit
                             } catch (e: CancellationException) {
+                                if (attemptBytes > 0L) {
+                                    downloadedBytes.addAndGet(-attemptBytes)
+                                }
                                 throw e
                             } catch (e: Exception) {
+                                if (attemptBytes > 0L) {
+                                    downloadedBytes.addAndGet(-attemptBytes)
+                                }
                                 lastErr = e
+                                if (ctrl.shouldStop(genId)) return@withPermit
                                 val msg = e.message.orEmpty()
                                 if (msg.contains("HTTP 403") || msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
                                     throw e
                                 }
-                                delay((500L shl minOf(attempt - 1, 4)).coerceAtMost(8000L))
+                                val backoffMs = if (msg.contains("HTTP 429")) {
+                                    (1500L * attempt).coerceAtMost(5000L)
+                                } else {
+                                    (300L shl minOf(attempt - 1, 3)).coerceAtMost(4000L)
+                                }
+                                delay(backoffMs)
                             }
                         }
                         throw lastErr ?: IOException("Failed HLS segment ${seg.index}")
@@ -1088,17 +1228,30 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             aOut = af
         }
         val finalTotal = vOut.length() + (aOut?.length() ?: 0L)
-        updateJob(jobId) { it.copy(downloadedBytes = finalTotal, totalBytes = finalTotal, speedBytesPerSec = 0.0) }
+        updateJob(jobId) {
+            it.copy(
+                downloadedBytes = finalTotal,
+                totalBytes = finalTotal,
+                speedBytesPerSec = 0.0,
+                completedSegments = totalSegmentsCount,
+                totalSegments = totalSegmentsCount
+            )
+        }
         vOut to aOut
     }
 
-    private fun resolveHlsPlaylistData(playlistUrl: String, headers: Map<String, String>, depth: Int = 0): HlsPlaylistData {
+    private fun resolveHlsPlaylistData(
+        playlistUrl: String,
+        headers: Map<String, String>,
+        depth: Int = 0,
+        inheritedBandwidthBps: Long = 0L
+    ): HlsPlaylistData {
         if (depth > 2) return HlsPlaylistData(emptyList())
-        val m3u8 = HttpClient.getText(playlistUrl, headers, timeoutSec = 12)
+        val m3u8 = HttpClient.getText(playlistUrl, headers, timeoutSec = 10)
         if (!m3u8.contains("#EXTM3U")) return HlsPlaylistData(emptyList())
         if (m3u8.contains("#EXT-X-STREAM-INF")) {
-            val best = pickHighestBandwidthVariant(m3u8, playlistUrl) ?: return HlsPlaylistData(emptyList())
-            return resolveHlsPlaylistData(best, headers, depth + 1)
+            val (bestUrl, bwBps) = pickHighestBandwidthVariant(m3u8, playlistUrl) ?: return HlsPlaylistData(emptyList())
+            return resolveHlsPlaylistData(bestUrl, headers, depth + 1, bwBps)
         }
         val uriRe = Regex("""URI="([^"]+)"""")
         val brAttrRe = Regex("""BYTERANGE="([^"]+)"""")
@@ -1107,12 +1260,16 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         var curIvHex: String? = null
         var initMapUrl: String? = null
         var initByteRangeHeader: String? = null
+        var initByteRangeLen = 0L
         var seqStart = 0
-        var pendingRange: Pair<Long, Long>? = null
+        var pendingRange: Triple<Long, Long, Long>? = null
         var nextImplicitOffset = 0L
+        var pendingDur = 0.0
+        var totalDur = 0.0
+        var byterangeTotal = 0L
         val out = mutableListOf<HlsSegment>()
 
-        fun parseByteRangeSpec(spec: String): Pair<Long, Long>? {
+        fun parseByteRangeSpec(spec: String): Triple<Long, Long, Long>? {
             val clean = spec.trim()
             val lenStr = clean.substringBefore('@')
             val len = lenStr.toLongOrNull()?.takeIf { it > 0L } ?: return null
@@ -1122,7 +1279,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 nextImplicitOffset
             }
             nextImplicitOffset = offset + len
-            return offset to (offset + len - 1L)
+            return Triple(offset, offset + len - 1L, len)
         }
 
         for (rawLine in m3u8.lineSequence()) {
@@ -1132,9 +1289,14 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 seqStart = line.substringAfter(':').trim().toIntOrNull() ?: 0
             } else if (line.startsWith("#EXT-X-MAP:") && initMapUrl == null) {
                 initMapUrl = uriRe.find(line)?.groupValues?.get(1)?.let { MiruroClient.resolveM3u8Url(playlistUrl, it) }
-                initByteRangeHeader = brAttrRe.find(line)?.groupValues?.get(1)?.let { spec ->
-                    parseByteRangeSpec(spec)?.let { (start, end) -> "bytes=$start-$end" }
+                brAttrRe.find(line)?.groupValues?.get(1)?.let { spec ->
+                    parseByteRangeSpec(spec)?.let { (start, end, len) ->
+                        initByteRangeHeader = "bytes=$start-$end"
+                        initByteRangeLen = len
+                    }
                 }
+            } else if (line.startsWith("#EXTINF:")) {
+                pendingDur = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.0
             } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
                 pendingRange = parseByteRangeSpec(line.removePrefix("#EXT-X-BYTERANGE:"))
             } else if (line.startsWith("#EXT-X-KEY:")) {
@@ -1146,12 +1308,36 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                     curIvHex = ivRe.find(line)?.groupValues?.get(1)
                 }
             } else if (!line.startsWith("#")) {
-                val rangeHeader = pendingRange?.let { (start, end) -> "bytes=$start-$end" }
+                val rangeTriple = pendingRange
                 pendingRange = null
-                out.add(HlsSegment(seqStart + out.size, MiruroClient.resolveM3u8Url(playlistUrl, line), curKeyUrl, curIvHex, rangeHeader))
+                val rangeHeader = rangeTriple?.let { (start, end, _) -> "bytes=$start-$end" }
+                val brLen = rangeTriple?.third ?: 0L
+                if (brLen > 0L) byterangeTotal += brLen
+                val dur = pendingDur
+                pendingDur = 0.0
+                totalDur += dur
+                out.add(
+                    HlsSegment(
+                        index = seqStart + out.size,
+                        url = MiruroClient.resolveM3u8Url(playlistUrl, line),
+                        keyUrl = curKeyUrl,
+                        ivHex = curIvHex,
+                        byteRangeHeader = rangeHeader,
+                        durationSecs = dur,
+                        byteRangeLen = brLen
+                    )
+                )
             }
         }
-        return HlsPlaylistData(out, initMapUrl, initByteRangeHeader)
+        return HlsPlaylistData(
+            segments = out,
+            initMapUrl = initMapUrl,
+            initByteRangeHeader = initByteRangeHeader,
+            initByteRangeLen = initByteRangeLen,
+            totalDurationSecs = totalDur,
+            byterangeTotalBytes = byterangeTotal,
+            variantBandwidthBps = inheritedBandwidthBps
+        )
     }
 
     private fun decryptAes128(data: ByteArray, key: ByteArray, ivHex: String?, seqIndex: Int): ByteArray {
@@ -1235,18 +1421,29 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
     // --- Saved Downloads Scanner & Delete ---
     fun refreshSavedDownloads(catalog: Map<String, AnimeSearchResult> = emptyMap()) {
-        val existing = store.loadSavedDownloadsManifest().filter { File(it.videoPath).exists() }
+        val existing = store.loadSavedDownloadsManifest()
+            .filter { File(it.videoPath).exists() }
+            .map { item ->
+                val f = File(item.videoPath)
+                val catEntry = catalog[item.anilistId]
+                val audioLen = item.audioPath?.let { File(it).takeIf { af -> af.exists() }?.length() } ?: 0L
+                item.copy(
+                    fileSizeBytes = f.length() + audioLen,
+                    coverUrl = item.coverUrl?.ifBlank { null } ?: catEntry?.coverUrl
+                )
+            }
         val byPath = existing.associateBy { it.videoPath }.toMutableMap()
 
         val videoExts = setOf("mp4", "ts", "mkv", "webm", "m4v")
-        val epRe = Regex("""(?i)Episode\s+(\d+(?:\.\d+)?)""")
+        val epRe = Regex("""(?i)Episode\s+(.+)$""")
+        val looseEpRe = Regex("""^(.+?)\s+Episode\s+(\d+(?:\.\d+)?)$""", RegexOption.IGNORE_CASE)
 
-        fun scan(dir: File, depth: Int) {
+        fun scan(scanRoot: File, dir: File, depth: Int) {
             if (depth > 3 || !dir.exists()) return
             dir.listFiles()?.forEach { f ->
                 if (f.name.startsWith(".")) return@forEach
                 if (f.isDirectory) {
-                    scan(f, depth + 1)
+                    scan(scanRoot, f, depth + 1)
                 } else if (f.isFile && f.extension.lowercase() in videoExts &&
                     !f.name.contains(".audio.") && !f.name.endsWith(".part")
                 ) {
@@ -1256,22 +1453,52 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                     val meta = sidecarFile.takeIf { it.exists() }?.let {
                         runCatching { EpisodeSidecarMeta.fromJson(JSONObject(it.readText())) }.getOrNull()
                     }
-                    val ep = meta?.episode ?: if (stem.equals("Movie", ignoreCase = true)) "1" else (epRe.find(stem)?.groupValues?.get(1) ?: "1")
-                    val seasonName = meta?.seasonName ?: f.parentFile?.name ?: "Season 1"
-                    val title = meta?.title ?: f.parentFile?.parentFile?.takeIf { it != store.downloadsDir }?.name ?: stem
+                    val isMovieStem = stem.equals("Movie", ignoreCase = true)
+                    val ep = meta?.episode?.ifBlank { null }
+                        ?: if (isMovieStem) "1" else (epRe.find(stem)?.groupValues?.get(1)?.trim() ?: "1")
+
+                    val relParts = runCatching {
+                        f.canonicalFile.relativeTo(scanRoot.canonicalFile).path
+                            .split(File.separatorChar)
+                            .filter { it.isNotBlank() }
+                    }.getOrDefault(emptyList())
+
+                    val (inferredTitle, inferredSeason) = when {
+                        relParts.size >= 3 -> {
+                            // Legacy nested layout: <Title>/<Season>/<File>
+                            relParts[0] to relParts[1]
+                        }
+                        relParts.size == 2 -> {
+                            // New flat layout: <Title sN>/<File> or <MovieTitle>/<File>
+                            parseFlatFolderTitleAndSeason(relParts[0], isMovieStem)
+                        }
+                        else -> {
+                            val m = looseEpRe.find(stem)
+                            (m?.groupValues?.get(1)?.trim() ?: stem) to if (isMovieStem) "Movies" else "Season 1"
+                        }
+                    }
+
+                    val title = meta?.title?.ifBlank { null } ?: inferredTitle
+                    val seasonName = meta?.seasonName?.ifBlank { null } ?: inferredSeason
                     val subFile = listOf("ass", "srt", "vtt")
                         .map { File(f.parentFile, "$stem.$it") }
                         .firstOrNull { it.exists() }
                     val audioFile = listOf("ts", "m4a", "mp4")
                         .map { File(f.parentFile, "$stem.audio.$it") }
                         .firstOrNull { it.exists() }
-                    val alId = meta?.anilistId.orEmpty()
-                    val catEntry = catalog[alId]
+                    val matchedCat = meta?.anilistId?.takeIf { it.isNotBlank() }?.let { catalog[it] }
+                        ?: catalog.values.firstOrNull { c ->
+                            sanitizePathComponent(c.title).equals(title, ignoreCase = true) ||
+                                sanitizePathComponent(stripSeasonSuffix(c.title)).equals(stripSeasonSuffix(title), ignoreCase = true) ||
+                                (c.englishTitle.isNotBlank() && sanitizePathComponent(c.englishTitle).equals(title, ignoreCase = true))
+                        }
+                    val alId = meta?.anilistId?.ifBlank { null } ?: matchedCat?.anilistId.orEmpty()
+                    val catEntry = catalog[alId] ?: matchedCat
                     byPath[f.absolutePath] = SavedDownload(
                         id = "${alId.ifBlank { title }}:$ep",
-                        animeId = meta?.animeId.orEmpty(),
+                        animeId = meta?.animeId?.ifBlank { null } ?: catEntry?.animeId.orEmpty(),
                         anilistId = alId,
-                        malId = meta?.malId.orEmpty(),
+                        malId = meta?.malId?.ifBlank { null } ?: catEntry?.malId.orEmpty(),
                         title = title,
                         seasonName = seasonName,
                         episode = ep,
@@ -1288,11 +1515,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 }
             }
         }
-        scan(store.downloadsDir, 0)
+        scan(store.downloadsDir, store.downloadsDir, 0)
         // Also pick up any previously saved episodes inside legacy Downloads/Ani-GUI when using the default folder.
         val legacyDir = store.defaultPublicDownloadsDir().parentFile?.let { File(it, "Ani-GUI") }
         if (legacyDir != null && legacyDir.absolutePath != store.downloadsDir.absolutePath && legacyDir.exists()) {
-            scan(legacyDir, 0)
+            scan(legacyDir, legacyDir, 0)
         }
         val sorted = byPath.values.sortedWith(compareBy<SavedDownload> { it.title }.thenBy { it.episode.toDoubleOrNull() ?: 0.0 })
         store.saveSavedDownloadsManifest(sorted)
@@ -1305,6 +1532,33 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 (anilistId.isNotBlank() && saved.anilistId == anilistId) ||
                     saved.title.equals(title, ignoreCase = true)
                 )
+        }
+    }
+
+    private fun isStrictDescendantOfDownloadRoot(dir: File): Boolean {
+        val dirPath = runCatching { dir.canonicalPath }.getOrNull() ?: return false
+        val roots = buildList {
+            add(store.downloadsDir)
+            store.defaultPublicDownloadsDir().parentFile?.let { add(File(it, "Ani-GUI")) }
+        }
+        return roots.any { root ->
+            val rootPath = runCatching { root.canonicalPath }.getOrNull() ?: return@any false
+            dirPath != rootPath && dirPath.startsWith(rootPath + File.separator)
+        }
+    }
+
+    private fun cleanupEmptyParentDirs(startDir: File?) {
+        var cur = startDir
+        repeat(2) {
+            val d = cur ?: return
+            if (!d.exists() || !d.isDirectory || !isStrictDescendantOfDownloadRoot(d)) return
+            val children = d.listFiles()
+            if (children == null || children.isEmpty()) {
+                runCatching { d.delete() }
+                cur = d.parentFile
+            } else {
+                return
+            }
         }
     }
 
@@ -1322,9 +1576,35 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     fun deleteSavedDownloads(items: List<SavedDownload>) {
         if (items.isEmpty()) return
         val targetPaths = items.mapTo(HashSet()) { it.videoPath }
+        val parents = items.mapNotNull { File(it.videoPath).parentFile }.distinct()
         items.forEach { removeSavedItemFiles(it) }
+        parents.forEach { cleanupEmptyParentDirs(it) }
         _savedDownloads.update { cur ->
             val next = cur.filterNot { it.videoPath in targetPaths }
+            store.saveSavedDownloadsManifest(next)
+            next
+        }
+    }
+
+    fun deleteDownloadFolder(folderPath: String?, items: List<SavedDownload>) {
+        val targetPaths = items.mapTo(HashSet()) { it.videoPath }.toMutableSet()
+        items.forEach { removeSavedItemFiles(it) }
+        var deletedPrefix: String? = null
+        if (!folderPath.isNullOrBlank()) {
+            val dir = File(folderPath)
+            if (dir.exists() && dir.isDirectory && isStrictDescendantOfDownloadRoot(dir)) {
+                deletedPrefix = runCatching { dir.canonicalPath + File.separator }.getOrNull()
+                val parent = dir.parentFile
+                runCatching { dir.deleteRecursively() }
+                cleanupEmptyParentDirs(parent)
+            }
+        }
+        _savedDownloads.update { cur ->
+            val next = cur.filterNot { saved ->
+                saved.videoPath in targetPaths || (deletedPrefix != null && runCatching {
+                    File(saved.videoPath).canonicalPath.startsWith(deletedPrefix)
+                }.getOrDefault(false))
+            }
             store.saveSavedDownloadsManifest(next)
             next
         }

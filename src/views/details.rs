@@ -187,13 +187,13 @@ fn render_franchise_selector(
                 .color(Color32::WHITE),
         )
         .truncate()
-        .fill(Color32::from_rgb(24, 26, 36))
+        .fill(theme::glass_elevated_fill())
         .stroke(Stroke::new(
             1.0,
             if is_open {
                 theme::accent()
             } else {
-                Color32::from_rgb(56, 58, 74)
+                theme::glass_border_strong()
             },
         ))
         .corner_radius(CornerRadius::same(7))
@@ -236,11 +236,8 @@ fn render_franchise_selector(
             .pivot(drop_pivot)
             .fixed_pos(drop_pos)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(17, 18, 25))
-                    .corner_radius(CornerRadius::same(10))
+                theme::modal_frame()
                     .inner_margin(Margin::same(10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(62, 65, 82)))
                     .show(ui, |ui| {
                         ui.set_width(drop_w);
                         ui.horizontal(|ui| {
@@ -477,13 +474,13 @@ fn draw_details_poster(
     let size = Vec2::new(width, height);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(10);
 
     if let Some(tex) = app.posters.textures.get(anilist_id) {
         let uv = cover_crop_uv(tex.size(), size);
-        painter.image(tex.id(), rect, uv, Color32::WHITE);
+        theme::draw_rounded_image(&painter, tex.id(), rect, uv, radius);
     } else {
-        painter.rect_filled(rect, radius, theme::BG_ELEVATED);
+        painter.rect_filled(rect, radius, theme::glass_elevated_fill());
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0)),
             CornerRadius::ZERO,
@@ -529,7 +526,7 @@ fn draw_details_poster(
     );
 }
 
-fn render_episode_tile(
+pub(crate) fn render_episode_tile(
     app: &mut AniGuiApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -542,7 +539,7 @@ fn render_episode_tile(
     tile_w: f32,
     select_mode: bool,
     selected_eps: &mut HashSet<String>,
-) {
+) -> Rect {
     let tile_h = 62.0_f32;
     let size = Vec2::new(tile_w, tile_h);
     let hover_id = ui.make_persistent_id(("det_ep_hover", &anime.anilist_id, ep));
@@ -568,9 +565,11 @@ fn render_episode_tile(
     let bg = if is_selected {
         theme::accent_subtle()
     } else if was_hovered {
-        TILE_HOVER_BG
+        if theme::is_liquid_glass() { theme::glass_elevated_fill() } else { TILE_HOVER_BG }
     } else if is_current {
         theme::accent_soft_tint()
+    } else if theme::is_liquid_glass() {
+        theme::glass_card_fill()
     } else {
         TILE_BG
     };
@@ -579,10 +578,11 @@ fn render_episode_tile(
     } else if was_hovered || is_current {
         Stroke::new(1.2, theme::accent())
     } else {
-        Stroke::new(1.0, Color32::from_rgb(40, 42, 54))
+        Stroke::new(1.0, theme::glass_border_subtle())
     };
 
-    painter.rect_filled(rect, CornerRadius::same(7), bg);
+    let tile_corner = if theme::is_liquid_glass() { 10 } else { 7 };
+    painter.rect_filled(rect, CornerRadius::same(tile_corner), bg);
 
     // Top-right button: selection checkbox in Select Mode, or clear visible Download button normally
     let dl_sz = Vec2::new(26.0, 24.0);
@@ -661,32 +661,34 @@ fn render_episode_tile(
                 &format!("{} {}", t_raw(lang, "np.download"), ltr_iso(&format!("Ep {ep}"))),
             )
         };
-        let r = ui
-            .scope_builder(UiBuilder::new().max_rect(dl_rect), |ui| {
-                ui.add(
-                    egui::Button::new(
-                        RichText::new(dl_icon.to_string())
-                            .size(13.5)
-                            .strong()
-                            .color(if dl_was_hovered {
-                                theme::on_accent()
-                            } else {
-                                Color32::WHITE
-                            }),
-                    )
-                    .fill(dl_fill)
-                    .stroke(dl_stroke)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(dl_sz),
+        let mut dl_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(dl_rect)
+                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        let r = dl_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(dl_icon.to_string())
+                        .size(13.5)
+                        .strong()
+                        .color(if dl_was_hovered {
+                            theme::on_accent()
+                        } else {
+                            Color32::WHITE
+                        }),
                 )
-            })
-            .inner
+                .fill(dl_fill)
+                .stroke(dl_stroke)
+                .corner_radius(CornerRadius::same(6))
+                .min_size(dl_sz),
+            )
             .on_hover_text(dl_tooltip);
         ui.ctx().data_mut(|d| d.insert_temp(dl_hover_id, r.hovered()));
         dl_resp = Some(r);
     }
 
-    // Episode number title
+    // Episode number title (bounded & truncated so it never collides with Download/Checkbox)
     let ep_color = if is_current || was_hovered || is_selected {
         Color32::WHITE
     } else if is_watched {
@@ -699,15 +701,26 @@ fn render_episode_tile(
     } else {
         format!("EP {ep}")
     };
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.top() + 18.0),
-        Align2::LEFT_CENTER,
-        ep_heading,
-        FontId::proportional(13.5),
-        ep_color,
+    let heading_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+        Vec2::new((tile_w - 44.0).max(40.0), 20.0),
+    );
+    let mut heading_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(heading_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    heading_ui.add(
+        egui::Label::new(
+            RichText::new(ep_heading)
+                .size(13.5)
+                .strong()
+                .color(ep_color),
+        )
+        .truncate(),
     );
 
-    // Status line inside tile
+    // Status line inside tile (bounded & truncated so it never overflows tile edges)
     let (sub_label, sub_color) = if is_selected {
         (t(lang, "details.download_selected"), Color32::WHITE)
     } else if is_active_dl {
@@ -736,12 +749,22 @@ fn render_episode_tile(
     } else {
         (format!("{} {}", icons::PLAY, t(lang, "common.play")), theme::TEXT_SECONDARY)
     };
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.top() + 40.0),
-        Align2::LEFT_CENTER,
-        sub_label,
-        FontId::proportional(11.0),
-        sub_color,
+    let sub_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.top() + 32.0),
+        Vec2::new((tile_w - 20.0).max(40.0), 18.0),
+    );
+    let mut sub_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(sub_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    sub_ui.add(
+        egui::Label::new(
+            RichText::new(sub_label)
+                .size(11.0)
+                .color(sub_color),
+        )
+        .truncate(),
     );
 
     // Bottom progress bar strip on resumed/watched tiles
@@ -770,7 +793,7 @@ fn render_episode_tile(
         );
     }
 
-    painter.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(tile_corner), border, StrokeKind::Inside);
 
     let dl_hovered = dl_resp.as_ref().is_some_and(|r| r.hovered());
     let hovered_now = resp.hovered() || dl_hovered;
@@ -782,7 +805,7 @@ fn render_episode_tile(
     if let Some(dlr) = dl_resp {
         if dlr.clicked() {
             app.open_download_quality_prompt(anime.clone(), vec![ep.to_string()], ctx.clone());
-            return;
+            return rect;
         }
     }
 
@@ -828,6 +851,8 @@ fn render_episode_tile(
             ui.close();
         }
     });
+
+    rect
 }
 
 pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -901,10 +926,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
             // Cinematic Hero Details Panel
             egui::Frame::NONE
-                .fill(HERO_BG)
-                .corner_radius(CornerRadius::same(12))
+                .fill(if theme::is_liquid_glass() { theme::glass_card_fill() } else { HERO_BG })
+                .corner_radius(CornerRadius::same(if theme::is_liquid_glass() { 14 } else { 12 }))
                 .inner_margin(Margin::same(18))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(40, 42, 54)))
+                .stroke(Stroke::new(1.0, theme::glass_border_subtle()))
                 .show(ui, |ui| {
                     let hero_avail_w = ui.available_width().max(200.0);
                     let stack_hero = hero_avail_w < 580.0;
@@ -1089,6 +1114,25 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             ctx.clone(),
                                         );
                                     }
+
+                                    if app.sync_config.normalized_url().is_some() {
+                                        let share_btn = egui::Button::new(
+                                            RichText::new(icons::PAPER_PLANE_TILT.to_string())
+                                                .size(14.0)
+                                                .color(theme::accent_hover()),
+                                        )
+                                        .fill(Color32::from_rgb(28, 30, 40))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(54, 56, 70)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(38.0, 36.0));
+                                        if ui
+                                            .add(share_btn)
+                                            .on_hover_text(t(lang, "share.title"))
+                                            .clicked()
+                                        {
+                                            app.open_share_modal(anime.clone(), ctx.clone());
+                                        }
+                                    }
                                 });
                             } else if !app.episodes.is_empty() {
                                 ui.add_space(12.0);
@@ -1251,6 +1295,25 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                 vec![pep.clone()],
                                                 ctx.clone(),
                                             );
+                                        }
+                                    }
+
+                                    if app.sync_config.normalized_url().is_some() {
+                                        let share_btn = egui::Button::new(
+                                            RichText::new(icons::PAPER_PLANE_TILT.to_string())
+                                                .size(14.0)
+                                                .color(theme::accent_hover()),
+                                        )
+                                        .fill(Color32::from_rgb(28, 30, 40))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(54, 56, 70)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(38.0, 36.0));
+                                        if ui
+                                            .add(share_btn)
+                                            .on_hover_text(t(lang, "share.title"))
+                                            .clicked()
+                                        {
+                                            app.open_share_modal(anime.clone(), ctx.clone());
                                         }
                                     }
                                 });
@@ -1461,10 +1524,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .unwrap_or_default();
 
             egui::Frame::NONE
-                .fill(SECTION_BG)
-                .corner_radius(CornerRadius::same(12))
+                .fill(if theme::is_liquid_glass() { theme::glass_card_fill() } else { SECTION_BG })
+                .corner_radius(CornerRadius::same(if theme::is_liquid_glass() { 14 } else { 12 }))
                 .inner_margin(Margin::same(16))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 40, 52)))
+                .stroke(Stroke::new(1.0, theme::glass_border_subtle()))
                 .show(ui, |ui| {
                     // Clean Episodes Header
                     let ep_avail_w = ui.available_width().max(200.0);
@@ -1857,6 +1920,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(select_set_id, selected_eps));
                 });
+            ui.add_space(18.0);
         });
 }
 

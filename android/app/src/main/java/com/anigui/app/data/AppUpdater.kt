@@ -22,9 +22,11 @@ data class AppUpdateInfo(
     val version: String,
     val tagName: String,
     val notes: String,
+    val fullNotes: String = notes,
     val assetName: String,
     val downloadUrl: String,
-    val assetSize: Long
+    val assetSize: Long,
+    val isMandatory: Boolean = false
 )
 
 object AppUpdater {
@@ -77,20 +79,27 @@ object AppUpdater {
         }
         if (chosenUrl.isBlank()) return null
 
-        val notes = json.optString("body", "")
+        val rawBody = json.optString("body", "").trim()
+        val releaseName = json.optString("name", "").trim()
+        val notes = rawBody
             .lineSequence()
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .take(3)
             .joinToString(" · ")
+        val isMandatory = listOf(tagName, releaseName, rawBody).any {
+            it.contains("[mandatory]", ignoreCase = true) || it.contains("[required]", ignoreCase = true)
+        }
 
         return AppUpdateInfo(
             version = tagName.trimStart('v', 'V'),
             tagName = tagName,
             notes = notes,
+            fullNotes = rawBody,
             assetName = chosenName,
             downloadUrl = chosenUrl,
-            assetSize = chosenSize
+            assetSize = chosenSize,
+            isMandatory = isMandatory
         )
     }
 

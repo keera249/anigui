@@ -203,10 +203,13 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                        let det_w = (card_w - 36.0).max(56.0);
                                         if ui
                                             .add(
                                                 theme::primary_button(t(lang, "common.details"))
-                                                    .min_size(Vec2::new(card_w - 38.0, 26.0)),
+                                                    .truncate()
+                                                    .min_size(Vec2::new(det_w, 26.0)),
                                             )
                                             .clicked()
                                         {
@@ -233,5 +236,6 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
                 ui.add_space(12.0);
             }
+            ui.add_space(18.0);
         });
 }

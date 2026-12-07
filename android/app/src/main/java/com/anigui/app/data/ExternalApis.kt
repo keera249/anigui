@@ -328,9 +328,21 @@ object ExternalApis {
         )
     }
 
-    fun fetchLatestAiringTimes(anilistIds: List<String>): Map<String, Long> {
-        val ids = anilistIds.mapNotNull { it.removePrefix("al:").trim().toIntOrNull() }.distinct()
-        if (ids.isEmpty()) return emptyMap()
+    /**
+     * Fetches the most recent aired episode timestamps for [seedAnilistIds] and automatically
+     * follows AniList `SEQUEL` relations (including chained sequels) via batched BFS.
+     * Explicitly skips any IDs present in [droppedIds].
+     */
+    fun fetchLatestAiringWithSequels(
+        seedAnilistIds: List<String>,
+        droppedIds: Set<String>,
+        nowUnix: Long
+    ): Map<String, Long> {
+        val seeds = seedAnilistIds
+            .mapNotNull { it.removePrefix("al:").trim().takeIf { s -> s !in droppedIds }?.toIntOrNull() }
+            .filter { it > 0 }
+            .distinct()
+        if (seeds.isEmpty()) return emptyMap()
 
         val query = """
             query (${'$'}ids: [Int]) {
@@ -338,10 +350,21 @@ object ExternalApis {
                 media(id_in: ${'$'}ids, type: ANIME) {
                   id
                   status
+                  isAdult
                   endDate { year month day }
                   airingSchedule(notYetAired: false, page: 1, perPage: 50) {
                     pageInfo { lastPage }
                     nodes { episode airingAt }
+                  }
+                  relations {
+                    edges {
+                      relationType
+                      node {
+                        id
+                        type
+                        isAdult
+                      }
+                    }
                   }
                 }
               }
@@ -357,81 +380,78 @@ object ExternalApis {
             }
         """.trimIndent()
 
-        val out = mutableMapOf<String, Long>()
-        for (chunk in ids.chunked(25)) {
-            val data = runCatching { postAnilist(query, JSONObject().put("ids", JSONArray(chunk)), 12) }.getOrNull() ?: continue
-            val arr = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
-            for (i in 0 until arr.length()) {
-                val m = arr.optJSONObject(i) ?: continue
-                val id = m.optInt("id", 0)
-                if (id <= 0) continue
-                val sched = m.optJSONObject("airingSchedule")
-                val lastPage = sched?.optJSONObject("pageInfo")?.optInt("lastPage", 1) ?: 1
-                var nodes = sched?.optJSONArray("nodes")
-                if (lastPage > 1) {
-                    val lp = runCatching {
-                        postAnilist(lastPageQuery, JSONObject().put("id", id).put("page", lastPage), 10)
-                    }.getOrNull()
-                    lp?.optJSONObject("Media")?.optJSONObject("airingSchedule")?.optJSONArray("nodes")?.let { nodes = it }
-                }
-                var latestAt = 0L
-                if (nodes != null) {
-                    for (j in 0 until nodes!!.length()) {
-                        val at = nodes!!.optJSONObject(j)?.optLong("airingAt", 0L) ?: 0L
-                        if (at > latestAt) latestAt = at
+        val out = linkedMapOf<String, Long>()
+        val visited = hashSetOf<Int>()
+        var frontier = seeds
+
+        for (hop in 0 until 6) {
+            val batchAll = frontier.filter { it.toString() !in droppedIds && visited.add(it) }
+            if (batchAll.isEmpty() || visited.size > 300) break
+            val nextFrontier = mutableListOf<Int>()
+
+            for (chunk in batchAll.chunked(25)) {
+                val data = runCatching { postAnilist(query, JSONObject().put("ids", JSONArray(chunk)), 12) }.getOrNull()
+                    ?: continue
+                val arr = data.optJSONObject("Page")?.optJSONArray("media") ?: continue
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val id = m.optInt("id", 0)
+                    val idStr = id.toString()
+                    if (id <= 0 || idStr in droppedIds) continue
+
+                    if (!m.optBoolean("isAdult", false)) {
+                        val sched = m.optJSONObject("airingSchedule")
+                        val lastPage = sched?.optJSONObject("pageInfo")?.optInt("lastPage", 1) ?: 1
+                        var nodes = sched?.optJSONArray("nodes")
+                        if (lastPage > 1) {
+                            val lp = runCatching {
+                                postAnilist(lastPageQuery, JSONObject().put("id", id).put("page", lastPage), 10)
+                            }.getOrNull()
+                            lp?.optJSONObject("Media")?.optJSONObject("airingSchedule")?.optJSONArray("nodes")?.let { nodes = it }
+                        }
+                        var latestAt = 0L
+                        if (nodes != null) {
+                            for (j in 0 until nodes!!.length()) {
+                                val at = nodes!!.optJSONObject(j)?.optLong("airingAt", 0L) ?: 0L
+                                if (at in 1..nowUnix && at > latestAt) latestAt = at
+                            }
+                        }
+                        if (latestAt == 0L) {
+                            val status = m.optString("status", "")
+                            if (status == "FINISHED" || status == "CANCELLED") {
+                                val ed = m.optJSONObject("endDate")
+                                val y = ed?.takeIf { !it.isNull("year") }?.optInt("year")
+                                if (y != null && y > 1970) {
+                                    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+                                    cal.set(
+                                        y,
+                                        ((ed.takeIf { !it.isNull("month") }?.optInt("month") ?: 12) - 1).coerceIn(0, 11),
+                                        (ed.takeIf { !it.isNull("day") }?.optInt("day") ?: 28).coerceIn(1, 31),
+                                        23, 59, 59
+                                    )
+                                    val fallbackTs = cal.timeInMillis / 1000L
+                                    if (fallbackTs in 1..nowUnix) latestAt = fallbackTs
+                                }
+                            }
+                        }
+                        if (latestAt > 0L) out[idStr] = latestAt
                     }
-                }
-                if (latestAt == 0L) {
-                    val status = m.optString("status", "")
-                    if (status == "FINISHED" || status == "CANCELLED") {
-                        val ed = m.optJSONObject("endDate")
-                        val y = ed?.takeIf { !it.isNull("year") }?.optInt("year")
-                        if (y != null && y > 1970) {
-                            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
-                            cal.set(
-                                y,
-                                ((ed.takeIf { !it.isNull("month") }?.optInt("month") ?: 12) - 1).coerceIn(0, 11),
-                                (ed.takeIf { !it.isNull("day") }?.optInt("day") ?: 28).coerceIn(1, 31),
-                                23, 59, 59
-                            )
-                            latestAt = cal.timeInMillis / 1000L
+
+                    val edges = m.optJSONObject("relations")?.optJSONArray("edges") ?: continue
+                    for (j in 0 until edges.length()) {
+                        val e = edges.optJSONObject(j) ?: continue
+                        if (e.optString("relationType", "") != "SEQUEL") continue
+                        val node = e.optJSONObject("node") ?: continue
+                        if (node.optString("type", "") != "ANIME" || node.optBoolean("isAdult", false)) continue
+                        val nid = node.optInt("id", 0)
+                        if (nid > 0 && nid.toString() !in droppedIds && nid !in visited) {
+                            nextFrontier.add(nid)
                         }
                     }
                 }
-                if (latestAt > 0L) out[id.toString()] = latestAt
             }
-        }
-        return out
-    }
-
-    /** Fallback feed: recently aired anime episodes on AniList within the last 7 days. */
-    fun fetchRecentAiringAnime(nowUnix: Long, limit: Int = 12): Map<String, Long> {
-        val weekAgo = nowUnix - 7L * 86_400L
-        val query = """
-            query (${'$'}gt: Int, ${'$'}lt: Int) {
-              Page(page: 1, perPage: 30) {
-                airingSchedules(airingAt_greater: ${'$'}gt, airingAt_lesser: ${'$'}lt, sort: TIME_DESC) {
-                  airingAt
-                  media { id type isAdult }
-                }
-              }
-            }
-        """.trimIndent()
-        val data = runCatching {
-            postAnilist(query, JSONObject().put("gt", weekAgo).put("lt", nowUnix), 12)
-        }.getOrNull() ?: return emptyMap()
-        val arr = data.optJSONObject("Page")?.optJSONArray("airingSchedules") ?: return emptyMap()
-        val out = linkedMapOf<String, Long>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val media = item.optJSONObject("media") ?: continue
-            if (media.optString("type") != "ANIME" || media.optBoolean("isAdult", false)) continue
-            val id = media.optInt("id", 0)
-            val at = item.optLong("airingAt", 0L)
-            if (id > 0 && at > 0L && !out.containsKey(id.toString())) {
-                out[id.toString()] = at
-                if (out.size >= limit) break
-            }
+            frontier = nextFrontier.distinct()
+            if (frontier.isEmpty()) break
         }
         return out
     }

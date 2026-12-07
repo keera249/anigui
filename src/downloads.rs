@@ -192,23 +192,164 @@ pub fn format_media_filename_stem(anime: &AnimeSearchResult, ep_no: &str) -> Str
     }
 }
 
+pub fn strip_season_suffix(raw_title: &str) -> String {
+    static RE_STRIP: OnceLock<[Regex; 4]> = OnceLock::new();
+    let patterns = RE_STRIP.get_or_init(|| {
+        [
+            Regex::new(r"(?i)(?:[:\s-]+)Season\s+\d+(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$").unwrap(),
+            Regex::new(r"(?i)\s+\d+(?:st|nd|rd|th)\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$").unwrap(),
+            Regex::new(r"(?i)\s+s\d+(?:\s+Part\s+\d+)?$").unwrap(),
+            Regex::new(r"(?i)(?:[:\s-]+)The\s+Final\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$").unwrap(),
+        ]
+    });
+    let mut s = raw_title.trim().to_string();
+    for p in patterns {
+        let replaced = p.replace(&s, "").trim_end_matches(|c: char| matches!(c, ':' | '-' | '–' | '—' | ' ')).trim().to_string();
+        if !replaced.is_empty() && replaced != s {
+            s = replaced;
+            break;
+        }
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        raw_title.trim().to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Resolves `(flat_folder_name, season_label)` directly under `dl_dir`:
+/// - Movies: `<SanitizedTitle>` (no `s1`), season = `"Movies"`
+/// - Series: `<SanitizedBaseTitle> s<N>`, season = `"Season <N>"`
+/// - Anime: `<SanitizedBaseTitle> s<N>` (or `s<N> Part <P>` / `The Final Season`), season = `"Season <N>"`
+pub fn resolve_flat_download_folder_and_season(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+) -> (String, String) {
+    if anime.is_movie_display() {
+        return (sanitize_path_component(&anime.title), "Movies".to_string());
+    }
+    if let Some((season, _)) = crate::cinema::parse_season_episode_token(ep_no) {
+        let base = sanitize_path_component(&strip_season_suffix(&anime.title));
+        return (format!("{base} s{season}"), format!("Season {season}"));
+    }
+
+    static RE_SEASON: OnceLock<Regex> = OnceLock::new();
+    static RE_ORDINAL: OnceLock<Regex> = OnceLock::new();
+    static RE_SHORT_S: OnceLock<Regex> = OnceLock::new();
+    static RE_FINAL: OnceLock<Regex> = OnceLock::new();
+
+    let re_season = RE_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)(?:[:\s-]+)Season\s+(\d+)(?:\s+Part\s+(\d+))?(?:\s*[:\-].*)?$")
+            .unwrap()
+    });
+    let re_ordinal = RE_ORDINAL.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(.+?)\s+(\d+)(?:st|nd|rd|th)\s+Season(?:\s+Part\s+(\d+))?(?:\s*[:\-].*)?$",
+        )
+        .unwrap()
+    });
+    let re_short_s = RE_SHORT_S.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)\s+s(\d+)(?:\s+Part\s+(\d+))?$").unwrap()
+    });
+    let re_final = RE_FINAL.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)(?:[:\s-]+)(The\s+Final\s+Season(?:\s+Part\s+\d+)?)(?:\s*[:\-].*)?$")
+            .unwrap()
+    });
+
+    let title = anime.title.trim();
+    if let Some(cap) = re_season.captures(title) {
+        let base = sanitize_path_component(cap[1].trim());
+        let num = cap[2].trim();
+        let part = cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty());
+        let folder = match part {
+            Some(p) => format!("{base} s{num} Part {p}"),
+            None => format!("{base} s{num}"),
+        };
+        let season = match part {
+            Some(p) => format!("Season {num} Part {p}"),
+            None => format!("Season {num}"),
+        };
+        return (folder, season);
+    }
+    if let Some(cap) = re_ordinal.captures(title) {
+        let base = sanitize_path_component(cap[1].trim());
+        let num = cap[2].trim();
+        let part = cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty());
+        let folder = match part {
+            Some(p) => format!("{base} s{num} Part {p}"),
+            None => format!("{base} s{num}"),
+        };
+        let season = match part {
+            Some(p) => format!("Season {num} Part {p}"),
+            None => format!("Season {num}"),
+        };
+        return (folder, season);
+    }
+    if let Some(cap) = re_short_s.captures(title) {
+        let base = sanitize_path_component(cap[1].trim());
+        let num = cap[2].trim();
+        let part = cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty());
+        let folder = match part {
+            Some(p) => format!("{base} s{num} Part {p}"),
+            None => format!("{base} s{num}"),
+        };
+        let season = match part {
+            Some(p) => format!("Season {num} Part {p}"),
+            None => format!("Season {num}"),
+        };
+        return (folder, season);
+    }
+    if let Some(cap) = re_final.captures(title) {
+        let base = sanitize_path_component(cap[1].trim());
+        let label = sanitize_path_component(cap[2].trim());
+        return (format!("{base} {label}"), label);
+    }
+
+    (
+        format!("{} s1", sanitize_path_component(title)),
+        "Season 1".to_string(),
+    )
+}
+
+pub fn parse_flat_folder_title_and_season(folder_name: &str, is_movie_file: bool) -> (String, String) {
+    static RE_FLAT_S: OnceLock<Regex> = OnceLock::new();
+    static RE_FLAT_FINAL: OnceLock<Regex> = OnceLock::new();
+
+    let clean = folder_name.trim();
+    let re_s = RE_FLAT_S
+        .get_or_init(|| Regex::new(r"(?i)^(.+?)\s+s(\d+)(?:\s+(Part\s+\d+))?$").unwrap());
+    if let Some(cap) = re_s.captures(clean) {
+        let base = cap[1].trim().to_string();
+        let num = cap[2].trim();
+        let season = match cap.get(3).map(|m| m.as_str().trim()).filter(|s| !s.is_empty()) {
+            Some(part) => format!("Season {num} {part}"),
+            None => format!("Season {num}"),
+        };
+        return (base, season);
+    }
+    let re_final = RE_FLAT_FINAL.get_or_init(|| {
+        Regex::new(r"(?i)^(.+?)\s+(The\s+Final\s+Season(?:\s+Part\s+\d+)?)$").unwrap()
+    });
+    if let Some(cap) = re_final.captures(clean) {
+        return (cap[1].trim().to_string(), cap[2].trim().to_string());
+    }
+    if is_movie_file {
+        return (clean.to_string(), "Movies".to_string());
+    }
+    (clean.to_string(), "Season 1".to_string())
+}
+
 pub fn episode_download_dir(dl_dir: &Path, anime: &AnimeSearchResult) -> PathBuf {
-    let (anime_folder, season_folder) = resolve_anime_folder_and_season(anime);
-    dl_dir.join(anime_folder).join(season_folder)
+    let (flat_folder, _) = resolve_flat_download_folder_and_season(anime, "");
+    dl_dir.join(flat_folder)
 }
 
 pub fn resolve_anime_folder_and_season_for_ep(
     anime: &AnimeSearchResult,
     ep_no: &str,
 ) -> (String, String) {
-    let (base, default_season) = resolve_anime_folder_and_season(anime);
-    if anime.is_movie() {
-        return (base, "Movies".to_string());
-    }
-    if let Some((season, _)) = crate::cinema::parse_season_episode_token(ep_no) {
-        return (base, format!("Season {season}"));
-    }
-    (base, default_season)
+    resolve_flat_download_folder_and_season(anime, ep_no)
 }
 
 pub fn episode_download_dir_for_ep(
@@ -216,8 +357,8 @@ pub fn episode_download_dir_for_ep(
     anime: &AnimeSearchResult,
     ep_no: &str,
 ) -> PathBuf {
-    let (anime_folder, season_folder) = resolve_anime_folder_and_season_for_ep(anime, ep_no);
-    dl_dir.join(anime_folder).join(season_folder)
+    let (flat_folder, _) = resolve_flat_download_folder_and_season(anime, ep_no);
+    dl_dir.join(flat_folder)
 }
 
 pub fn sidecar_meta_path(video_path: &Path) -> PathBuf {
@@ -480,9 +621,15 @@ pub fn load_and_scan_saved_downloads_at(
             && rel_components.len() >= 2
         {
             if rel_components.len() >= 3 {
+                // Legacy nested structure: <Title>/<Season>/<File>
                 (rel_components[0].clone(), rel_components[1].clone(), ep)
             } else {
-                (rel_components[0].clone(), String::new(), ep)
+                // New flat structure: <Title sN>/<File> or <MovieTitle>/<File>
+                let is_movie_file = Path::new(fname)
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("movie"));
+                let (t, s) = parse_flat_folder_title_and_season(&rel_components[0], is_movie_file);
+                (t, s, ep)
             }
         } else {
             continue;
@@ -496,12 +643,19 @@ pub fn load_and_scan_saved_downloads_at(
                     .flatten()
             })
             .or_else(|| {
+                let raw_base = strip_season_suffix(&raw_title);
                 catalog.values().find(|a| {
                     sanitize_filename(&a.title).eq_ignore_ascii_case(&raw_title)
+                        || sanitize_filename(&strip_season_suffix(&a.title))
+                            .eq_ignore_ascii_case(&raw_base)
                         || resolve_anime_folder_and_season(a).0.eq_ignore_ascii_case(&raw_title)
                         || a.english_title
                             .as_deref()
-                            .is_some_and(|e| sanitize_filename(e).eq_ignore_ascii_case(&raw_title))
+                            .is_some_and(|e| {
+                                sanitize_filename(e).eq_ignore_ascii_case(&raw_title)
+                                    || sanitize_filename(&strip_season_suffix(e))
+                                        .eq_ignore_ascii_case(&raw_base)
+                            })
                 })
             });
 
@@ -583,6 +737,85 @@ pub fn upsert_saved_download(items: &mut Vec<SavedDownload>, entry: SavedDownloa
     });
     items.insert(0, entry);
     let _ = save_saved_downloads_at(&downloads_manifest_path(), items);
+}
+
+pub fn cleanup_empty_download_parents(dl_dir: &Path, start_dir: Option<&Path>) {
+    let root = std::fs::canonicalize(dl_dir).unwrap_or_else(|_| dl_dir.to_path_buf());
+    let mut cur = start_dir.map(Path::to_path_buf);
+    for _ in 0..2 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let Ok(canon) = std::fs::canonicalize(&dir) else {
+            break;
+        };
+        if canon == root || !canon.starts_with(&root) {
+            break;
+        }
+        let is_empty = std::fs::read_dir(&canon)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            break;
+        }
+        let parent = canon.parent().map(Path::to_path_buf);
+        let _ = std::fs::remove_dir(&canon);
+        cur = parent;
+    }
+}
+
+pub fn remove_download_folder(
+    items: &mut Vec<SavedDownload>,
+    dl_dir: &Path,
+    folder_dir: Option<&Path>,
+    target_paths: &[PathBuf],
+) -> Result<()> {
+    for video_path in target_paths {
+        if let Some(sub) = find_companion_subtitle(video_path) {
+            if sub.is_file() {
+                let _ = std::fs::remove_file(sub);
+            }
+        }
+        let sidecar = sidecar_meta_path(video_path);
+        if sidecar.is_file() {
+            let _ = std::fs::remove_file(sidecar);
+        }
+        if video_path.is_file() {
+            let _ = std::fs::remove_file(video_path);
+        }
+    }
+
+    let root = std::fs::canonicalize(dl_dir).unwrap_or_else(|_| dl_dir.to_path_buf());
+    let mut removed_canon: Option<PathBuf> = None;
+    if let Some(fd) = folder_dir {
+        if let Ok(canon_fd) = std::fs::canonicalize(fd) {
+            if canon_fd != root && canon_fd.starts_with(&root) && canon_fd.is_dir() {
+                let parent = canon_fd.parent().map(Path::to_path_buf);
+                std::fs::remove_dir_all(&canon_fd)?;
+                removed_canon = Some(canon_fd);
+                cleanup_empty_download_parents(dl_dir, parent.as_deref());
+            }
+        }
+    }
+
+    let target_set: HashSet<&PathBuf> = target_paths.iter().collect();
+    items.retain(|item| {
+        if target_set.contains(&item.video_path) {
+            return false;
+        }
+        if let Some(ref removed) = removed_canon {
+            if let Ok(canon_item) = std::fs::canonicalize(&item.video_path) {
+                if canon_item.starts_with(removed) {
+                    return false;
+                }
+            } else if item.video_path.starts_with(removed) {
+                return false;
+            }
+        }
+        true
+    });
+    save_saved_downloads_at(&downloads_manifest_path(), items)?;
+    Ok(())
 }
 
 pub fn remove_saved_download(items: &mut Vec<SavedDownload>, video_path: &Path) -> Result<()> {
@@ -864,7 +1097,7 @@ mod tests {
             tmdb_id: None,
         };
         let ep_dir = episode_download_dir(&dl_dir, &aot_s2);
-        assert_eq!(ep_dir, dl_dir.join("Attack on Titan").join("Season 2"));
+        assert_eq!(ep_dir, dl_dir.join("Attack on Titan s2"));
         std::fs::create_dir_all(&ep_dir).unwrap();
 
         let video = ep_dir.join(format!("{}.mp4", format_episode_filename_stem("1")));
@@ -896,6 +1129,92 @@ mod tests {
         assert_eq!(items[0].duration_secs, Some(1440.0));
         assert_eq!(items[0].subtitle_path.as_ref(), Some(&sub));
         assert!(find_saved_episode(&items, "20958", "Attack on Titan Season 2", "01").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_flat_folders_scans_both_flat_and_legacy_nested_without_sidecar_and_deletes_folder_safely() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ani_gui_flat_legacy_test_{nanos}"));
+        let dl_dir = tmp.join("downloads");
+        let manifest = tmp.join("downloads.json");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let make_anime = |id: &str, title: &str, fmt: &str, kind: crate::models::MediaKind| AnimeSearchResult {
+            anime_id: format!("{id}::"),
+            anilist_id: id.to_string(),
+            miruro_id: String::new(),
+            mal_id: String::new(),
+            title: title.to_string(),
+            english_title: Some(title.to_string()),
+            romaji_title: None,
+            format: Some(fmt.to_string()),
+            cover_url: None,
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: vec![],
+            description: None,
+            media_kind: kind,
+            imdb_id: None,
+            tmdb_id: None,
+        };
+
+        let aot_s1 = make_anime("16498", "Attack on Titan", "TV", crate::models::MediaKind::Anime);
+        let movie = make_anime("mv_tt0245429", "Spirited Away", "MOVIE", crate::models::MediaKind::Movie);
+        let series = make_anime("tv_tt0903747", "Breaking Bad", "SERIES", crate::models::MediaKind::Series);
+
+        assert_eq!(episode_download_dir(&dl_dir, &aot_s1), dl_dir.join("Attack on Titan s1"));
+        assert_eq!(episode_download_dir(&dl_dir, &movie), dl_dir.join("Spirited Away"));
+        assert_eq!(episode_download_dir_for_ep(&dl_dir, &series, "S02E05"), dl_dir.join("Breaking Bad s2"));
+
+        // Create flat anime, flat movie, and legacy nested season without sidecar files
+        let flat_anime_dir = dl_dir.join("Attack on Titan s1");
+        let flat_movie_dir = dl_dir.join("Spirited Away");
+        let legacy_nested_dir = dl_dir.join("Death Note").join("Season 1");
+        std::fs::create_dir_all(&flat_anime_dir).unwrap();
+        std::fs::create_dir_all(&flat_movie_dir).unwrap();
+        std::fs::create_dir_all(&legacy_nested_dir).unwrap();
+
+        let ep1_flat = flat_anime_dir.join("Episode 01.mp4");
+        let mv_flat = flat_movie_dir.join("Movie.mp4");
+        let dn_legacy = legacy_nested_dir.join("Episode 02.mp4");
+        std::fs::write(&ep1_flat, b"v1").unwrap();
+        std::fs::write(&mv_flat, b"v2").unwrap();
+        std::fs::write(&dn_legacy, b"v3").unwrap();
+
+        let mut catalog = HashMap::new();
+        catalog.insert("16498".to_string(), aot_s1);
+
+        let mut scanned = load_and_scan_saved_downloads_at(&manifest, &dl_dir, &catalog);
+        assert_eq!(scanned.len(), 3);
+
+        let found_aot = scanned.iter().find(|s| s.video_path == ep1_flat).unwrap();
+        assert_eq!(found_aot.title, "Attack on Titan");
+        assert_eq!(found_aot.season_name, "Season 1");
+        assert_eq!(found_aot.episode, "1");
+        assert_eq!(found_aot.anilist_id, "16498");
+
+        let found_mv = scanned.iter().find(|s| s.video_path == mv_flat).unwrap();
+        assert_eq!(found_mv.title, "Spirited Away");
+        assert_eq!(found_mv.season_name, "Movies");
+
+        let found_dn = scanned.iter().find(|s| s.video_path == dn_legacy).unwrap();
+        assert_eq!(found_dn.title, "Death Note");
+        assert_eq!(found_dn.season_name, "Season 1");
+        assert_eq!(found_dn.episode, "2");
+
+        // Deleting flat_anime_dir removes it safely while keeping dl_dir & other folders intact
+        remove_download_folder(&mut scanned, &dl_dir, Some(&flat_anime_dir), &[ep1_flat.clone()]).unwrap();
+        assert!(!flat_anime_dir.exists());
+        assert!(dl_dir.exists());
+        assert!(mv_flat.is_file());
+        assert!(dn_legacy.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

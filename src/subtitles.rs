@@ -2117,9 +2117,17 @@ fn query_subsource_ranked(
         Ok(search_data
             .get("data")
             .or_else(|| search_data.get("results"))
+            .or_else(|| search_data.get("found"))
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default())
+    };
+
+    let fold_alnum = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
     };
 
     let rank_movies = |movies: &[serde_json::Value]| -> Vec<(i32, String)> {
@@ -2137,11 +2145,7 @@ fn query_subsource_ranked(
                 .or_else(|| m.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let m_title_norm = m_title
-                .to_ascii_lowercase()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let m_title_norm = fold_alnum(m_title);
             let m_type = m
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -2163,14 +2167,13 @@ fn query_subsource_ranked(
             let best_alias_score = all_aliases
                 .iter()
                 .map(|alias| {
-                    let norm_target = alias
-                        .to_ascii_lowercase()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if m_title_norm == norm_target {
+                    let norm_target = fold_alnum(alias);
+                    if !m_title_norm.is_empty() && !norm_target.is_empty() && m_title_norm == norm_target {
                         10
-                    } else if m_title_norm.contains(&norm_target) || norm_target.contains(&m_title_norm) {
+                    } else if !m_title_norm.is_empty()
+                        && !norm_target.is_empty()
+                        && (m_title_norm.contains(&norm_target) || norm_target.contains(&m_title_norm))
+                    {
                         5
                     } else {
                         title_match_score_text(m_title, alias) * 2
@@ -2212,6 +2215,7 @@ fn query_subsource_ranked(
             .and_then(|v| {
                 v.get("data")
                     .or_else(|| v.get("subtitles"))
+                    .or_else(|| v.get("subs"))
                     .and_then(|a| a.as_array())
                     .cloned()
             })
@@ -2319,7 +2323,7 @@ fn query_subsource_ranked(
     };
 
     let primary_q = all_aliases.first().map(String::as_str).unwrap_or(title);
-    let movies = query_movies(primary_q)?;
+    let movies = query_movies(primary_q).unwrap_or_default();
     let ranked = rank_movies(&movies);
     let mapped = search_for_movies(ranked);
     if !mapped.is_empty() {
@@ -2816,6 +2820,9 @@ pub fn apply_arabic_subtitle_option(
             })
         }
         ArabicSubOrigin::Subsource { dl_url } => {
+            if keys.subsource_api_key.is_empty() {
+                bail!("SubSource API key is not configured");
+            }
             let hdrs = [
                 ("X-API-Key", keys.subsource_api_key.as_str()),
                 ("Accept", "application/json"),
@@ -4217,6 +4224,21 @@ mod tests {
         assert!(loaded.has_any());
         assert_eq!(loaded.subdl_api_key, "test_env_subdl_key");
         assert_eq!(loaded.subsource_api_key, "test_env_subsource_key");
+    }
+
+    #[test]
+    fn builtin_keys_are_trimmed_and_consistent_with_has_any() {
+        let keys = SubtitleProviderKeys::builtin();
+        assert_eq!(keys.subdl_api_key, keys.subdl_api_key.trim());
+        assert_eq!(keys.subsource_api_key, keys.subsource_api_key.trim());
+        assert_eq!(
+            keys.opensubtitles_api_key,
+            keys.opensubtitles_api_key.trim()
+        );
+        let expected_any = !keys.subdl_api_key.is_empty()
+            || !keys.subsource_api_key.is_empty()
+            || !keys.opensubtitles_api_key.is_empty();
+        assert_eq!(keys.has_any(), expected_any);
     }
 
     #[test]

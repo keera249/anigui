@@ -3,10 +3,11 @@ use crate::i18n::{
     AppLanguage, icon_label, localize_list_name, ltr_iso, t, t_raw, ui_text,
 };
 use crate::models::{AnimeSearchResult, DiscoveryCategory, MediaFilter, MediaKind};
-use crate::posters::draw_poster_2_3;
+use crate::posters::{draw_poster_2_3, draw_poster_2_3_in_rect};
 use crate::theme;
 use crate::ui::AniGuiApp;
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
+use crate::views::deck::{self, DeckCardParams, lerp_color};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2};
 use egui_phosphor::regular as icons;
 
 fn media_kind_label(lang: AppLanguage, kind: MediaKind) -> String {
@@ -51,7 +52,7 @@ fn render_discovery_card(
     card_w: f32,
 ) {
     let lang = app.lang();
-    let score_badge = item.score.map(|s| format!("★ {s}%"));
+    let score_badge = item.score.map(|s| format!("{} {s}%", icons::STAR));
     let status_name = app
         .library
         .status_list_for(&item.anilist_id)
@@ -65,7 +66,7 @@ fn render_discovery_card(
 
     let frame = if was_hovered {
         theme::surface_card()
-            .fill(theme::BG_ELEVATED)
+            .fill(theme::glass_elevated_fill())
             .stroke(Stroke::new(1.0, theme::accent()))
     } else {
         theme::surface_card()
@@ -116,21 +117,30 @@ fn render_discovery_card(
                         meta_parts.push(format!("AL #{}", item.anilist_id));
                     }
                 }
-                ui.label(
-                    RichText::new(meta_parts.join(" · "))
-                        .size(11.5)
-                        .color(theme::TEXT_SECONDARY),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta_parts.join(" · "))
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .truncate(),
                 );
 
-                if let Some(ref st) = status_name {
-                    ui.add_space(4.0);
-                    theme::pill_badge(
-                        ui,
-                        st,
-                        theme::accent_hover(),
-                        theme::accent_subtle(),
-                    );
-                }
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if let Some(ref st) = status_name {
+                            theme::pill_badge(
+                                ui,
+                                st,
+                                theme::accent_hover(),
+                                theme::accent_subtle(),
+                            );
+                        }
+                    },
+                );
             });
         })
         .response
@@ -139,6 +149,149 @@ fn render_discovery_card(
     let hovered_now = card_resp.hovered();
     ui.ctx().data_mut(|d| d.insert_temp(hover_id, hovered_now));
     if hovered_now {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if card_resp
+        .on_hover_text(format!("Open {}", item.title))
+        .clicked()
+    {
+        app.open_anime_details(item.clone(), None, ctx.clone());
+    }
+}
+
+fn render_discovery_card_in_rect(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    item: &AnimeSearchResult,
+    card_rect: Rect,
+    params: DeckCardParams,
+) {
+    let lang = app.lang();
+    let glass = theme::is_liquid_glass();
+    let corner_val: u8 = if glass { 12 } else { 8 };
+    let card_radius = CornerRadius::same(corner_val);
+    let was_hovered = params.hovered_override.unwrap_or(false);
+    let focus = if was_hovered {
+        params.focus.max(1.0)
+    } else {
+        params.focus.clamp(0.0, 1.0)
+    };
+
+    if params.draw_shadow {
+        deck::paint_deck_card_elevation(ui.painter(), card_rect, corner_val, focus, glass);
+    }
+
+    let card_id = ui.make_persistent_id(("disc_deck_card", &item.anilist_id));
+    let card_resp = ui.interact(card_rect, card_id, Sense::click());
+
+    let painter = ui.painter_at(card_rect);
+    let card_bg = if glass {
+        lerp_color(theme::glass_card_fill(), theme::glass_elevated_fill(), focus)
+    } else {
+        lerp_color(theme::BG_SURFACE, theme::BG_ELEVATED, focus)
+    };
+    painter.rect_filled(card_rect, card_radius, card_bg);
+
+    let pad = (9.0 * (card_rect.width() / 160.0).clamp(0.84, 1.15)).round();
+    let inner_w = (card_rect.width() - pad * 2.0).max(50.0);
+    let poster_h = (inner_w * 1.5).round().min((card_rect.height() - 68.0).max(40.0));
+    let poster_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + pad, card_rect.top() + pad),
+        Vec2::new(inner_w, poster_h),
+    );
+
+    let score_badge = item.score.map(|s| format!("{} {s}%", icons::STAR));
+    draw_poster_2_3_in_rect(
+        &painter,
+        &app.posters.textures,
+        &item.anilist_id,
+        &item.title,
+        poster_rect,
+        score_badge.as_deref(),
+        was_hovered,
+        true,
+    );
+
+    let scale_ratio = (card_rect.width() / 160.0).clamp(0.84, 1.15);
+    let mut text_y = poster_rect.bottom() + 6.0;
+    let title_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + pad, text_y),
+        Vec2::new(inner_w, 18.0),
+    );
+    let mut title_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(title_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    title_ui.add(
+        egui::Label::new(
+            RichText::new(shape_for_egui(&item.title))
+                .size((13.0 * scale_ratio).clamp(11.5, 14.0))
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate(),
+    );
+    text_y += 19.0;
+
+    let mut meta_parts = Vec::new();
+    if let Some(ref fmt) = item.format {
+        meta_parts.push(fmt.clone());
+    }
+    if let Some(yr) = item.season_year {
+        meta_parts.push(yr.to_string());
+    }
+    if !item.is_movie_display() {
+        if let Some(eps) = item.total_episodes {
+            meta_parts.push(format!("{eps} ep{}", if eps == 1 { "" } else { "s" }));
+        }
+    }
+    if meta_parts.is_empty() {
+        if let Some(ref imdb) = item.imdb_id {
+            meta_parts.push(imdb.clone());
+        } else {
+            meta_parts.push(format!("AL #{}", item.anilist_id));
+        }
+    }
+    let meta_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + pad, text_y),
+        Vec2::new(inner_w, 16.0),
+    );
+    let mut meta_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(meta_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    meta_ui.add(
+        egui::Label::new(
+            RichText::new(meta_parts.join(" · "))
+                .size((11.2 * scale_ratio).clamp(10.0, 12.0))
+                .color(theme::TEXT_SECONDARY),
+        )
+        .truncate(),
+    );
+
+    if let Some(st) = app
+        .library
+        .status_list_for(&item.anilist_id)
+        .map(|l| localize_list_name(lang, &l.id, &l.name))
+    {
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(card_rect.left() + pad, text_y + 18.0),
+            Vec2::new(inner_w, 20.0),
+        );
+        let mut pill_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(pill_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        theme::pill_badge(&mut pill_ui, &st, theme::accent_hover(), theme::accent_subtle());
+    }
+
+    deck::paint_deck_card_overlay(&painter, card_rect, corner_val, focus, params.dim, glass);
+
+    if card_resp.hovered() || was_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if card_resp
@@ -249,12 +402,28 @@ fn render_discovery_row(
     }
     let card_w = (avail_w * 0.16).clamp(134.0, 174.0).floor();
     let out = scroll.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
-            for item in items {
-                render_discovery_card(app, ui, ctx, item, card_w);
-            }
-        });
+        if deck::uses_stacked_deck(items.len()) {
+            let deck_w = (card_w + 18.0).clamp(150.0, 184.0);
+            let deck_h = (deck_w * 1.5).round() + 72.0;
+            deck::render_stacked_deck(
+                ui,
+                ctx,
+                ("disc_deck", row_id, app.discover_kind),
+                items.len(),
+                deck_w,
+                deck_h,
+                |ui, i, card_rect, params| {
+                    render_discovery_card_in_rect(app, ui, ctx, &items[i], card_rect, params);
+                },
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+                for item in items {
+                    render_discovery_card(app, ui, ctx, item, card_w);
+                }
+            });
+        }
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(last_x_id, out.state.offset.x));
@@ -472,10 +641,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         .strong()
                         .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
                 )
-                .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
+                .fill(if selected { theme::accent() } else { theme::glass_card_fill() })
                 .stroke(Stroke::new(
                     1.0,
-                    if selected { theme::accent_hover() } else { theme::BORDER_SUBTLE },
+                    if selected { theme::accent_hover() } else { theme::glass_border_subtle() },
                 ))
                 .corner_radius(CornerRadius::same(16))
                 .min_size(Vec2::new(82.0, 30.0));
@@ -556,6 +725,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         "top_rated",
                         &feed.top_rated,
                     );
+                    ui.add_space(18.0);
                 });
         }
         return;
@@ -568,6 +738,24 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         .cloned()
         .collect();
 
+    let is_debouncing = app
+        .last_autocomplete_edit
+        .as_ref()
+        .is_some_and(|(q, _)| q.trim() == query_trimmed && query_trimmed != app.search_completed_query);
+    let is_searching = !query_trimmed.is_empty()
+        && (app.search_in_flight
+            || is_debouncing
+            || (app.search_completed_query != query_trimmed && app.search_results.is_empty()));
+
+    let header_title = if is_searching {
+        t(lang, "search.searching")
+    } else {
+        ui_text(
+            lang,
+            &format!("{} ({})", t_raw(lang, "search.results_matching"), filtered_results.len()),
+        )
+    };
+
     theme::header_row_dir(
         ui,
         rtl,
@@ -576,10 +764,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ui,
                 rtl,
                 &t(lang, "search.results_kicker"),
-                &ui_text(
-                    lang,
-                    &format!("{} ({})", t_raw(lang, "search.results_matching"), filtered_results.len()),
-                ),
+                &header_title,
             );
         },
         |ui| {
@@ -602,10 +787,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     .strong()
                     .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
             )
-            .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
+            .fill(if selected { theme::accent() } else { theme::glass_card_fill() })
             .stroke(Stroke::new(
                 1.0,
-                if selected { theme::accent_hover() } else { theme::BORDER_SUBTLE },
+                if selected { theme::accent_hover() } else { theme::glass_border_subtle() },
             ))
             .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(72.0, 28.0));
@@ -619,16 +804,92 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     });
     ui.add_space(10.0);
 
-    if app.search_results.is_empty() && app.busy_message.is_some() {
+    if is_searching {
+        ctx.request_repaint();
+        let time_s = ctx.input(|i| i.time) as f32;
         theme::surface_card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spinner();
                 ui.label(
-                    RichText::new(t(lang, "common.loading"))
-                        .color(theme::TEXT_SECONDARY),
+                    RichText::new(icons::MAGNIFYING_GLASS)
+                        .size(16.0)
+                        .color(theme::accent_hover()),
                 );
+                ui.label(
+                    RichText::new(t(lang, "search.searching"))
+                        .size(14.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                for dot_i in 0..3 {
+                    let phase = (time_s * 5.0 - dot_i as f32 * 0.65).sin() * 0.5 + 0.5;
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    let ac = theme::accent_hover();
+                    let alpha = (70.0 + 185.0 * phase).round() as u8;
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        2.5 + 1.5 * phase,
+                        Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), alpha),
+                    );
+                }
             });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(t(lang, "search.searching_hint"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
         });
+        ui.add_space(12.0);
+
+        let avail_w = ui.available_width().max(200.0);
+        let (cols, card_w) = theme::responsive_grid_metrics(avail_w, 136.0, 178.0, 22.0, 14.0);
+        let skeleton_count = (cols * 2).max(4).min(8);
+        let pulse = (time_s * 2.6).sin() * 0.5 + 0.5;
+        let sk_bg = lerp_color(
+            theme::glass_card_fill(),
+            theme::glass_elevated_fill(),
+            0.35 + 0.55 * pulse,
+        );
+        let sk_bar = lerp_color(theme::BG_ELEVATED, theme::accent_subtle(), 0.25 + 0.45 * pulse);
+
+        for row_idx in 0..skeleton_count.div_ceil(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+                let in_row = (skeleton_count - row_idx * cols).min(cols);
+                for _ in 0..in_row {
+                    theme::surface_card()
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                let poster_h = (card_w * 1.5).round();
+                                let (p_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, poster_h),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(p_rect, CornerRadius::same(8), sk_bg);
+                                ui.add_space(8.0);
+                                let (t_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(card_w * 0.85, 13.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(t_rect, CornerRadius::same(4), sk_bar);
+                                ui.add_space(5.0);
+                                let (m_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(card_w * 0.55, 10.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(m_rect, CornerRadius::same(4), sk_bg);
+                            });
+                        });
+                }
+            });
+            ui.add_space(12.0);
+        }
         return;
     }
 
@@ -658,7 +919,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         Box::new(row.iter())
                     };
                     for item in row_iter {
-                        let score_badge = item.score.map(|s| format!("★ {s}%"));
+                        let score_badge = item.score.map(|s| format!("{} {s}%", icons::STAR));
                         let status_name = app
                             .library
                             .status_list_for(&item.anilist_id)
@@ -703,34 +964,42 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     if meta_parts.is_empty() {
                                         meta_parts.push(format!("AL #{}", item.anilist_id));
                                     }
-                                    ui.label(
-                                        RichText::new(meta_parts.join(" · "))
-                                            .size(11.5)
-                                            .color(theme::TEXT_SECONDARY),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(meta_parts.join(" · "))
+                                                .size(11.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
                                     );
 
-                                    if let Some(ref st) = status_name {
-                                        ui.add_space(4.0);
-                                        theme::pill_badge(
-                                            ui,
-                                            st,
-                                            theme::accent_hover(),
-                                            theme::accent_subtle(),
-                                        );
-                                    } else if col_count > 0 {
-                                        ui.add_space(4.0);
-                                        let col_badge = if rtl {
-                                            ui_text(lang, &format!("{col_count} مجموعة"))
-                                        } else {
-                                            format!("{col_count} Collection(s)")
-                                        };
-                                        theme::pill_badge(
-                                            ui,
-                                            &col_badge,
-                                            theme::TEXT_PRIMARY,
-                                            theme::BG_ELEVATED,
-                                        );
-                                    }
+                                    ui.add_space(4.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(card_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if let Some(ref st) = status_name {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    st,
+                                                    theme::accent_hover(),
+                                                    theme::accent_subtle(),
+                                                );
+                                            } else if col_count > 0 {
+                                                let col_badge = if rtl {
+                                                    ui_text(lang, &format!("{col_count} مجموعة"))
+                                                } else {
+                                                    format!("{col_count} Collection(s)")
+                                                };
+                                                theme::pill_badge(
+                                                    ui,
+                                                    &col_badge,
+                                                    theme::TEXT_PRIMARY,
+                                                    theme::BG_ELEVATED,
+                                                );
+                                            }
+                                        },
+                                    );
 
                                     ui.add_space(6.0);
                                     if ui
@@ -740,6 +1009,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                 icons::PLAY,
                                                 t_raw(lang, "search.open_details"),
                                             ))
+                                            .truncate()
                                             .min_size(Vec2::new(card_w, 28.0)),
                                         )
                                         .clicked()
@@ -752,5 +1022,6 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
                 ui.add_space(12.0);
             }
+            ui.add_space(18.0);
         });
 }

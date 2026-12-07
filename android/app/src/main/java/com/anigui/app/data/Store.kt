@@ -108,6 +108,7 @@ class Store(private val context: Context) {
     private val settingsFile = File(rootDir, "gui-settings.json")
     private val downloadsManifestFile = File(rootDir, "downloads.json")
     private val sessionFile = File(rootDir, "session.dat")
+    private val broadcastStateFile = File(rootDir, "broadcast-state.json")
 
     fun profileDir(profileId: String): File = File(profilesRoot, sanitizeId(profileId)).apply { mkdirs() }
     fun resumeDir(profileId: String): File = File(profileDir(profileId), "mpv/resume").apply { mkdirs() }
@@ -551,7 +552,37 @@ class Store(private val context: Context) {
         }
         writeAtomic(downloadsManifestFile, obj.toString(2))
     }
+
+    // --- Broadcast Dismissal Persistence (update dismissal is session-only, never persisted) ---
+    fun loadDismissedBroadcastId(): Long {
+        if (!broadcastStateFile.exists()) return 0L
+        return runCatching {
+            JSONObject(broadcastStateFile.readText(Charsets.UTF_8)).optLong("dismissed_id", 0L)
+        }.getOrDefault(0L)
+    }
+
+    fun saveDismissedBroadcastId(id: Long) {
+        if (id <= 0L) return
+        runCatching {
+            writeAtomic(broadcastStateFile, JSONObject().put("dismissed_id", id).toString(2))
+        }
+    }
 }
+
+fun normalizePinDigits(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    for (ch in raw.trim()) {
+        when (ch) {
+            in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - 0x0660)).toChar())
+            in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - 0x06F0)).toChar())
+            in '\uFF10'..'\uFF19' -> sb.append(('0'.code + (ch.code - 0xFF10)).toChar())
+            else -> sb.append(ch)
+        }
+    }
+    return sb.toString()
+}
+
+fun normalizeUsername(raw: String): String = raw.trim().lowercase()
 
 fun sha256Hex(text: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
@@ -559,10 +590,12 @@ fun sha256Hex(text: String): String {
 }
 
 fun hashPin(profileId: String, pin: String): String =
-    sha256Hex("ani-gui-pin-v1:$profileId:$pin")
+    sha256Hex("ani-gui-pin-v1:$profileId:${normalizePinDigits(pin)}")
 
-fun isValidPin(pin: String): Boolean =
-    pin.length == 4 && pin.all { it in '0'..'9' }
+fun isValidPin(pin: String): Boolean {
+    val norm = normalizePinDigits(pin)
+    return norm.length == 4 && norm.all { it in '0'..'9' }
+}
 
 fun uniqueProfileId(name: String, existingIds: Set<String>): String {
     val base = name.lowercase()

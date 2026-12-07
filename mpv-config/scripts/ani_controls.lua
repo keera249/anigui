@@ -56,6 +56,8 @@ local is_seeking = false
 local pending_seek_target = nil
 local pending_seek_time = 0
 local pending_seek_delta = 0
+local seek_toast_visible = false
+local seek_toast_delta = 0
 local render_depth = 0
 local click_bound = false
 local rclick_bound = false
@@ -442,9 +444,20 @@ local function should_force_hls_demuxer(kv)
     return not (lower:find("%.m3u8", 1, true) or lower:find("vixsrc", 1, true) or lower:find("vidsrc", 1, true))
 end
 
+local function is_bar_hovered()
+    return hovered_id ~= nil and hovered_id ~= "skip_seg" and hovered_id ~= "next_ep_prompt"
+end
+
+local seek_toast_timer = mp.add_timeout(1.0, function()
+    safe_call("seek_toast_timer", function()
+        seek_toast_visible = false
+        render(true)
+    end)
+end, true)
+
 local bar_timer = mp.add_timeout(BAR_HIDE_DELAY, function()
     safe_call("bar_timer", function()
-        if dragging ~= nil or is_paused or is_loading or hovered_id ~= nil or cc_menu_open then
+        if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open then
             return
         end
         bar_visible = false
@@ -515,11 +528,11 @@ local function seek_relative(delta_sec)
         mp.commandv("no-osd", "seek", tostring(delta_sec), "relative+exact")
     end
 
-    if pending_seek_delta >= 0 then
-        mp.osd_message(string.format("▶▶ +%ds", math.floor(pending_seek_delta + 0.5)), 1.0)
-    else
-        mp.osd_message(string.format("◀◀ %ds", math.floor(pending_seek_delta - 0.5)), 1.0)
-    end
+    seek_toast_delta = pending_seek_delta
+    seek_toast_visible = true
+    seek_toast_timer.timeout = 1.0
+    seek_toast_timer:kill()
+    seek_toast_timer:resume()
     show_bar_temporarily(BAR_HIDE_DELAY)
     render(true)
 end
@@ -1134,7 +1147,7 @@ local function render_impl(force)
     local prev_ep = get_prev_ep()
     local next_ep = get_next_ep()
     local near_end = (next_ep ~= nil and cur_dur > 120 and cur_pos > 0 and (cur_dur - cur_pos) <= NEAR_END_SECONDS)
-    local show_vlc_bar = (bar_visible or is_paused or is_loading or dragging ~= nil or hovered_id ~= nil or cc_menu_open)
+    local show_vlc_bar = (bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open)
 
     local bar_h = math.floor(82 * s)
     local seek_hover_bucket = (hovered_id == "seekbar" or dragging == "seekbar") and math.floor(mouse_x / 4) or -1
@@ -1161,6 +1174,8 @@ local function render_impl(force)
         tostring(hovered_id or ""),
         tostring(dragging or ""),
         seek_hover_bucket,
+        tostring(seek_toast_visible),
+        seek_toast_visible and math.floor(seek_toast_delta + 0.5) or 0,
     }, "|")
 
     if not force and rkey == last_render_key then
@@ -1345,7 +1360,7 @@ local function render_impl(force)
             mp.command("cycle pause")
         end)
 
-        -- 2. Previous Episode (|◀)
+        -- 2. Previous Episode
         local has_prev = (prev_ep ~= nil)
         add_icon_btn("prev_ep", 34 * s, function(cx, cy, col)
             draw_prev_icon(lines, cx, cy, 9.0 * s, col)
@@ -1353,21 +1368,21 @@ local function render_impl(force)
             switch_episode(-1)
         end)
 
-        -- 3. Rewind -10s (◀◀)
+        -- 3. Rewind -10s
         add_icon_btn("seek_back", 34 * s, function(cx, cy, col)
             draw_seek_arrows(lines, cx, cy, 9.0 * s, false, col)
         end, true, function()
             seek_relative(-10)
         end)
 
-        -- 4. Forward +10s (▶▶)
+        -- 4. Forward +10s
         add_icon_btn("seek_fwd", 34 * s, function(cx, cy, col)
             draw_seek_arrows(lines, cx, cy, 9.0 * s, true, col)
         end, true, function()
             seek_relative(10)
         end)
 
-        -- 5. Next Episode (▶|)
+        -- 5. Next Episode
         local has_next = (next_ep ~= nil)
         add_icon_btn("next_ep", 34 * s, function(cx, cy, col)
             draw_next_icon(lines, cx, cy, 9.0 * s, col)
@@ -1752,7 +1767,7 @@ local function render_impl(force)
                 local y1 = math.min(math.floor(mid_y - p_h - p_gap / 2), safe_bottom - 2 * p_h - p_gap)
                 draw_prompt_btn(
                     "next_ep_prompt", y1, y1 + p_h,
-                    "Next Ep " .. next_ep .. "  ▶▶ (Tab)", true,
+                    "Next Ep " .. next_ep .. "  (Tab)", true,
                     function() switch_episode(1) end
                 )
                 local y2 = y1 + p_h + p_gap
@@ -1765,7 +1780,7 @@ local function render_impl(force)
                 local y1 = math.floor(mid_y - p_h / 2)
                 draw_prompt_btn(
                     "next_ep_prompt", y1, y1 + p_h,
-                    "Next Ep " .. next_ep .. "  ▶▶ (Tab)", true,
+                    "Next Ep " .. next_ep .. "  (Tab)", true,
                     function() switch_episode(1) end
                 )
             elseif show_outro_btn then
@@ -1776,6 +1791,29 @@ local function render_impl(force)
                     function() skip_active_segment() end
                 )
             end
+        end
+    end
+
+    -- -----------------------------------------------------------------------
+    -- 4. Top-Centered Vector Seek Pill (-10s / +10s)
+    -- -----------------------------------------------------------------------
+    if seek_toast_visible then
+        local d_sec = seek_toast_delta >= 0 and math.floor(seek_toast_delta + 0.5) or math.ceil(seek_toast_delta - 0.5)
+        local is_fwd = d_sec >= 0
+        local txt = is_fwd and string.format("+%ds", d_sec) or string.format("%ds", d_sec)
+        local pill_w = (96 + math.max(0, #txt - 3) * 10) * s
+        local pill_h = 34 * s
+        local pill_y1 = (show_vlc_bar and 58 or 20) * s
+        local pill_x1 = (w - pill_w) / 2
+        local pill_x2 = pill_x1 + pill_w
+        local pill_cy = pill_y1 + pill_h / 2
+        draw_rect(lines, pill_x1, pill_y1, pill_x2, pill_y1 + pill_h, 17 * s, C_BAR_BG, "1C", C_ORANGE, "35", 1.2 * s)
+        if is_fwd then
+            draw_label(lines, pill_x1 + pill_w * 0.36, pill_cy, txt, 15.5 * s, C_WHITE, true, 5)
+            draw_seek_arrows(lines, pill_x2 - 24 * s, pill_cy, 8.5 * s, true, C_ORANGE_HI)
+        else
+            draw_seek_arrows(lines, pill_x1 + 24 * s, pill_cy, 8.5 * s, false, C_ORANGE_HI)
+            draw_label(lines, pill_x1 + pill_w * 0.64, pill_cy, txt, 15.5 * s, C_WHITE, true, 5)
         end
     end
 
@@ -1909,7 +1947,7 @@ end)
 mp.observe_property("demuxer-cache-time", "number", function(_, val)
     if is_finite_number(val) and val >= 0 then
         cur_cache_time = val
-        if bar_visible or is_paused or dragging ~= nil or hovered_id ~= nil then
+        if bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open then
             render(false)
         end
     end
@@ -1927,7 +1965,6 @@ end)
 
 mp.observe_property("pause", "bool", function(_, val)
     is_paused = (val == true)
-    show_bar_temporarily(BAR_HIDE_DELAY)
     render(true)
 end)
 
@@ -2032,7 +2069,7 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
         local had_hov = (hovered_id ~= nil)
         hovered_id = nil
         sync_click_binding()
-        if bar_visible and not is_paused and not is_loading and not cc_menu_open then
+        if bar_visible and not is_loading and not cc_menu_open then
             bar_timer.timeout = BAR_HIDE_DELAY
             bar_timer:kill()
             bar_timer:resume()

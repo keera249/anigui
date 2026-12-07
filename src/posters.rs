@@ -186,7 +186,7 @@ fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetada
     })
 }
 
-fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
+pub fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
     let title = meta
         .english_title
         .clone()
@@ -781,6 +781,195 @@ pub fn fetch_anilist_latest_airing_times(
     out
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AiringWithSequelsResult {
+    pub airing_times: HashMap<String, u64>,
+    pub sequel_roots: HashMap<String, String>,
+}
+
+/// Fetches the most recent aired episode Unix timestamp for each seed AniList ID and
+/// automatically follows AniList `SEQUEL` relations (including chained sequels) via batched BFS.
+/// Explicitly skips any IDs present in `dropped_ids`.
+pub fn fetch_anilist_latest_airing_with_sequels(
+    seed_ids: &[String],
+    dropped_ids: &HashSet<String>,
+    now_unix: u64,
+) -> AiringWithSequelsResult {
+    let mut result = AiringWithSequelsResult::default();
+    let seeds: Vec<i64> = seed_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !dropped_ids.contains(*s))
+        .filter_map(|s| s.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect();
+    if seeds.is_empty() {
+        return result;
+    }
+
+    let mut visited: HashSet<i64> = HashSet::new();
+    // (anilist_id, root_seed_id)
+    let mut frontier: Vec<(i64, String)> = seeds
+        .into_iter()
+        .map(|id| (id, id.to_string()))
+        .collect();
+    let mut need_last_page: Vec<(i64, i64)> = Vec::new();
+
+    for _hop in 0..6 {
+        let mut batch: Vec<(i64, String)> = Vec::new();
+        for (id, root_id) in frontier {
+            let id_str = id.to_string();
+            if dropped_ids.contains(&id_str) || !visited.insert(id) {
+                continue;
+            }
+            batch.push((id, root_id));
+            if visited.len() >= 300 {
+                break;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+
+        let root_lookup: HashMap<i64, String> = batch.iter().cloned().collect();
+        let batch_ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
+        let mut next_frontier: Vec<(i64, String)> = Vec::new();
+
+        for chunk in batch_ids.chunks(25) {
+            let query = "query ($ids: [Int]) {
+              Page(page: 1, perPage: 25) {
+                media(id_in: $ids, type: ANIME) {
+                  id
+                  status
+                  isAdult
+                  endDate { year month day }
+                  airingSchedule(notYetAired: false, page: 1, perPage: 50) {
+                    pageInfo { lastPage }
+                    nodes { episode airingAt }
+                  }
+                  relations {
+                    edges {
+                      relationType
+                      node {
+                        id
+                        type
+                        isAdult
+                      }
+                    }
+                  }
+                }
+              }
+            }";
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": { "ids": chunk }
+            });
+            let Ok(resp) = http_post_json(ANILIST_GRAPHQL, &payload, &[], 12) else {
+                continue;
+            };
+            let Some(media) = resp
+                .pointer("/data/Page/media")
+                .and_then(|v| v.as_array())
+            else {
+                continue;
+            };
+            for item in media {
+                let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                let id_str = id.to_string();
+                if dropped_ids.contains(&id_str) {
+                    continue;
+                }
+                let root_id = root_lookup
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id_str.clone());
+                if id_str != root_id {
+                    result.sequel_roots.entry(id_str.clone()).or_insert_with(|| root_id.clone());
+                }
+
+                let is_adult = item.get("isAdult").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !is_adult {
+                    let (ts, last_page) = parse_latest_aired_from_media(item, now_unix);
+                    if let Some(lp) = last_page {
+                        need_last_page.push((id, lp));
+                    } else if let Some(t) = ts {
+                        result.airing_times.insert(id_str, t);
+                    }
+                }
+
+                if let Some(edges) = item
+                    .pointer("/relations/edges")
+                    .and_then(|v| v.as_array())
+                {
+                    for edge in edges {
+                        let rel = edge.get("relationType").and_then(|v| v.as_str()).unwrap_or("");
+                        if rel != "SEQUEL" {
+                            continue;
+                        }
+                        let Some(node) = edge.get("node") else {
+                            continue;
+                        };
+                        let n_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let n_adult = node.get("isAdult").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let Some(nid) = node.get("id").and_then(|v| v.as_i64()) else {
+                            continue;
+                        };
+                        if n_type == "ANIME"
+                            && !n_adult
+                            && nid > 0
+                            && !dropped_ids.contains(&nid.to_string())
+                            && !visited.contains(&nid)
+                        {
+                            next_frontier.push((nid, root_id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+        if frontier.is_empty() || visited.len() >= 300 {
+            break;
+        }
+    }
+
+    for (id, lp) in need_last_page {
+        let query = "query ($id: Int, $page: Int) {
+          Media(id: $id, type: ANIME) {
+            id
+            airingSchedule(notYetAired: false, page: $page, perPage: 50) {
+              nodes { episode airingAt }
+            }
+          }
+        }";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": { "id": id, "page": lp }
+        });
+        if let Ok(resp) = http_post_json(ANILIST_GRAPHQL, &payload, &[], 10) {
+            if let Some(nodes) = resp
+                .pointer("/data/Media/airingSchedule/nodes")
+                .and_then(|v| v.as_array())
+            {
+                let mut latest = None;
+                for n in nodes {
+                    if let Some(at) = n.get("airingAt").and_then(|v| v.as_u64()) {
+                        if at <= now_unix {
+                            latest = Some(latest.map_or(at, |prev: u64| prev.max(at)));
+                        }
+                    }
+                }
+                if let Some(t) = latest {
+                    result.airing_times.insert(id.to_string(), t);
+                }
+            }
+        }
+    }
+
+    result
+}
+
 pub fn load_or_fetch_poster_bytes(anilist_id: &str, url: Option<&str>) -> Option<Vec<u8>> {
     let clean_id: String = anilist_id
         .chars()
@@ -898,27 +1087,27 @@ impl PosterCache {
 
 /// Renders a crisp `2:3` poster card artwork (`object-cover` cropped) with fallback
 /// placeholder, subtle 1px border, and optional top-right badge. Returns the allocated `Response`.
-pub fn draw_poster_2_3(
-    ui: &mut egui::Ui,
+pub fn draw_poster_2_3_in_rect(
+    painter: &egui::Painter,
     textures: &HashMap<String, TextureHandle>,
     anilist_id: &str,
     title: &str,
-    width: f32,
+    rect: Rect,
     top_right_badge: Option<&str>,
-    sense: egui::Sense,
-) -> egui::Response {
-    let height = (width * 1.5).round();
-    let size = Vec2::new(width, height);
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let painter = ui.painter_at(rect);
-    let radius = CornerRadius::same(6);
+    hovered: bool,
+    interactive: bool,
+) {
+    let width = rect.width().max(1.0);
+    let height = rect.height().max(1.0);
+    let size = rect.size();
+    let radius = CornerRadius::same(8);
 
     if let Some(tex) = textures.get(anilist_id) {
         let uv = cover_crop_uv(tex.size(), size);
-        painter.image(tex.id(), rect, uv, Color32::WHITE);
+        theme::draw_rounded_image(painter, tex.id(), rect, uv, radius);
     } else {
         // Fallback placeholder with strict 2:3 framing
-        painter.rect_filled(rect, radius, theme::BG_ELEVATED);
+        painter.rect_filled(rect, radius, theme::glass_elevated_fill());
         // Subtle top accent bar on fallback
         let bar_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0));
         painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::accent());
@@ -978,12 +1167,37 @@ pub fn draw_poster_2_3(
         }
     }
 
-    let border_stroke = if response.hovered() && sense.interactive() {
+    let border_stroke = if hovered && interactive {
         Stroke::new(1.5, theme::accent())
     } else {
-        Stroke::new(1.0, theme::BORDER_SUBTLE)
+        Stroke::new(1.0, theme::glass_border_subtle())
     };
     painter.rect_stroke(rect, radius, border_stroke, egui::StrokeKind::Inside);
+}
+
+pub fn draw_poster_2_3(
+    ui: &mut egui::Ui,
+    textures: &HashMap<String, TextureHandle>,
+    anilist_id: &str,
+    title: &str,
+    width: f32,
+    top_right_badge: Option<&str>,
+    sense: egui::Sense,
+) -> egui::Response {
+    let height = (width * 1.5).round();
+    let size = Vec2::new(width, height);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let painter = ui.painter_at(rect);
+    draw_poster_2_3_in_rect(
+        &painter,
+        textures,
+        anilist_id,
+        title,
+        rect,
+        top_right_badge,
+        response.hovered(),
+        sense.interactive(),
+    );
 
     if response.hovered() && sense.interactive() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

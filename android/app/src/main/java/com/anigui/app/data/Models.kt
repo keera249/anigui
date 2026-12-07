@@ -38,11 +38,145 @@ enum class NavTab {
     Details,
     Lists,
     Collections,
+    Friends,
     Downloads,
     Schedule,
     Users,
     Settings,
     NowPlaying
+}
+
+data class FriendUser(
+    val id: String,
+    val name: String,
+    val avatar: String? = null
+) {
+    companion object {
+        fun fromJson(o: JSONObject): FriendUser = FriendUser(
+            id = o.optString("id", ""),
+            name = o.optString("name", o.optString("id", "")),
+            avatar = if (o.isNull("avatar")) null else o.optString("avatar").ifBlank { null }
+        )
+    }
+}
+
+data class FriendRequestItem(
+    val friendshipId: Long,
+    val userId: String,
+    val name: String,
+    val avatar: String? = null,
+    val createdAt: Long = 0L
+) {
+    companion object {
+        fun fromJson(o: JSONObject): FriendRequestItem = FriendRequestItem(
+            friendshipId = o.optLong("friendship_id", 0L),
+            userId = o.optString("user_id", ""),
+            name = o.optString("name", o.optString("user_id", "")),
+            avatar = if (o.isNull("avatar")) null else o.optString("avatar").ifBlank { null },
+            createdAt = o.optLong("created_at", 0L)
+        )
+    }
+}
+
+data class RecommendationItem(
+    val id: Long,
+    val senderId: String,
+    val senderName: String,
+    val senderAvatar: String? = null,
+    val mediaId: String,
+    val mediaType: String,
+    val title: String,
+    val posterUrl: String? = null,
+    val note: String = "",
+    val isRead: Boolean = false,
+    val createdAt: Long = 0L
+) {
+    fun toAnimeSearchResult(): AnimeSearchResult {
+        val kind = when {
+            mediaType.equals("movie", ignoreCase = true) || mediaId.startsWith("mv_") -> MediaKind.Movie
+            mediaType.equals("series", ignoreCase = true) || mediaId.startsWith("tv_") -> MediaKind.Series
+            else -> MediaKind.Anime
+        }
+        val cleanAl = mediaId.removePrefix("al:").trim()
+        val imdb = cleanAl.removePrefix("mv_").removePrefix("tv_")
+            .takeIf { it != cleanAl && it.startsWith("tt") }
+        return AnimeSearchResult(
+            animeId = if (kind.isCinema()) cleanAl else "$cleanAl::",
+            anilistId = cleanAl,
+            title = title,
+            format = when (kind) {
+                MediaKind.Movie -> "MOVIE"
+                MediaKind.Series -> "SERIES"
+                MediaKind.Anime -> ""
+            },
+            coverUrl = posterUrl,
+            mediaKind = kind,
+            imdbId = imdb
+        )
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): RecommendationItem = RecommendationItem(
+            id = o.optLong("id", 0L),
+            senderId = o.optString("sender_id", ""),
+            senderName = o.optString("sender_name", o.optString("sender_id", "")),
+            senderAvatar = if (o.isNull("sender_avatar")) null else o.optString("sender_avatar").ifBlank { null },
+            mediaId = o.optString("media_id", ""),
+            mediaType = o.optString("media_type", "anime"),
+            title = o.optString("title", ""),
+            posterUrl = if (o.isNull("poster_url")) null else o.optString("poster_url").ifBlank { null },
+            note = if (o.isNull("note")) "" else o.optString("note", ""),
+            isRead = o.optBoolean("is_read", false),
+            createdAt = o.optLong("created_at", 0L)
+        )
+    }
+}
+
+data class SocialInboxPayload(
+    val recommendations: List<RecommendationItem> = emptyList(),
+    val friends: List<FriendUser> = emptyList(),
+    val incomingRequests: List<FriendRequestItem> = emptyList(),
+    val outgoingRequests: List<FriendRequestItem> = emptyList(),
+    val unreadRecommendationsCount: Int = 0,
+    val pendingFriendRequestsCount: Int = 0
+)
+
+data class BroadcastMessage(
+    val id: Long,
+    val title: String,
+    val body: String,
+    val actionLabel: String? = null,
+    val actionUrl: String? = null,
+    val createdAt: Long = 0L
+) {
+    companion object {
+        fun fromJson(o: JSONObject): BroadcastMessage = BroadcastMessage(
+            id = o.optLong("id", 0L),
+            title = o.optString("title", ""),
+            body = o.optString("body", ""),
+            actionLabel = if (o.isNull("action_label")) null else o.optString("action_label").ifBlank { null },
+            actionUrl = if (o.isNull("action_url")) null else o.optString("action_url").ifBlank { null },
+            createdAt = o.optLong("created_at", 0L)
+        )
+    }
+}
+
+data class StartupSocialMeta(
+    val unreadRecommendationsCount: Int = 0,
+    val pendingFriendRequestsCount: Int = 0,
+    val activeBroadcast: BroadcastMessage? = null
+) {
+    companion object {
+        fun fromJson(o: JSONObject?): StartupSocialMeta {
+            if (o == null) return StartupSocialMeta()
+            val bObj = if (o.isNull("active_broadcast")) null else o.optJSONObject("active_broadcast")
+            return StartupSocialMeta(
+                unreadRecommendationsCount = o.optInt("unread_recommendations_count", 0).coerceAtLeast(0),
+                pendingFriendRequestsCount = o.optInt("pending_friend_requests_count", 0).coerceAtLeast(0),
+                activeBroadcast = bObj?.let { BroadcastMessage.fromJson(it) }?.takeIf { it.id > 0L && it.title.isNotBlank() }
+            )
+        }
+    }
 }
 
 enum class DiscoveryCategory(val key: String) {
@@ -106,6 +240,17 @@ val BUILTIN_AVATARS = listOf(
     BuiltinAvatar("starlight_rose", "Starlight", "avatars/starlight_rose.jpg"),
 )
 
+enum class DownloadsViewMode(val wire: String) {
+    Grid("grid"),
+    Deck("deck"),
+    List("list");
+
+    companion object {
+        fun fromWire(v: String?): DownloadsViewMode =
+            entries.firstOrNull { it.wire.equals(v, ignoreCase = true) } ?: Grid
+    }
+}
+
 data class AppSettings(
     val miruroBase: String = DEFAULT_MIRURO_BASE,
     val mode: WatchMode = WatchMode.Sub,
@@ -122,7 +267,8 @@ data class AppSettings(
     val subOutlineEnabled: Boolean = true,
     val subBold: Boolean = true,
     val subBottomMarginDp: Float = 20f,
-    val customDownloadDir: String = ""
+    val customDownloadDir: String = "",
+    val downloadsViewMode: DownloadsViewMode = DownloadsViewMode.Grid
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("miruro_base", miruroBase)
@@ -141,6 +287,7 @@ data class AppSettings(
         put("sub_bold", subBold)
         put("sub_bottom_margin_dp", subBottomMarginDp.toDouble())
         put("download_dir", customDownloadDir)
+        put("downloads_view_mode", downloadsViewMode.wire)
     }
 
     companion object {
@@ -160,7 +307,8 @@ data class AppSettings(
             subOutlineEnabled = o.optBoolean("sub_outline_enabled", true),
             subBold = o.optBoolean("sub_bold", true),
             subBottomMarginDp = o.optDouble("sub_bottom_margin_dp", 20.0).toFloat().coerceIn(8f, 96f),
-            customDownloadDir = o.optString("download_dir", "").trim()
+            customDownloadDir = o.optString("download_dir", "").trim(),
+            downloadsViewMode = DownloadsViewMode.fromWire(o.optString("downloads_view_mode", "grid"))
         )
     }
 }
@@ -559,6 +707,13 @@ data class StatusList(
     val updatedAt: Long = 0L,
     val itemUpdatedAt: Map<String, Long> = emptyMap()
 ) {
+    fun isDroppedList(): Boolean {
+        val idL = id.trim().lowercase()
+        val nameL = name.trim().lowercase()
+        return idL == "dropped" || idL.contains("dropped") ||
+            nameL.contains("dropped") || nameL.contains("متروك") || nameL.contains("محذوف")
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
@@ -665,6 +820,42 @@ data class LibraryState(
 
     fun collectionsFor(anilistId: String): List<AnimeCollection> =
         collections.filter { anilistId in it.items }
+
+    fun droppedAnimeIds(): Set<String> =
+        statusLists
+            .filter { it.isDroppedList() }
+            .flatMap { it.items }
+            .map { it.removePrefix("al:").trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    /**
+     * Strict library seed IDs for Latest Episodes:
+     * includes Watching, Completed, Plan to Watch, On Hold, and any other non-Dropped status list
+     * plus all Collections; explicitly excludes Dropped lists and Movies/Series (`mv_`/`tv_`).
+     */
+    fun trackedLatestSeedIds(): List<String> {
+        val dropped = droppedAnimeIds()
+        val seen = linkedSetOf<String>()
+        for (sl in statusLists) {
+            if (sl.isDroppedList()) continue
+            for (raw in sl.items) {
+                val clean = raw.removePrefix("al:").trim()
+                if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in dropped) {
+                    seen.add(clean)
+                }
+            }
+        }
+        for (col in collections) {
+            for (raw in col.items) {
+                val clean = raw.removePrefix("al:").trim()
+                if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in dropped) {
+                    seen.add(clean)
+                }
+            }
+        }
+        return seen.toList()
+    }
 
     fun toJsonString(): String {
         val o = JSONObject()
@@ -828,6 +1019,8 @@ data class DownloadJob(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Double = 0.0,
+    val completedSegments: Int = 0,
+    val totalSegments: Int = 0,
     val error: String? = null,
     val candidate: StreamCandidate? = null
 ) {

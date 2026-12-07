@@ -158,7 +158,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     };
                     for anilist_id in row_iter {
                         let anime = app.resolve_or_placeholder_anime(anilist_id);
-                        let badge = anime.score.map(|s| format!("★ {s}%"));
+                        let badge = anime.score.map(|s| format!("{} {s}%", icons::STAR));
 
                         theme::surface_card()
                             .inner_margin(egui::Margin::same(10))
@@ -226,5 +226,6 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
                 ui.add_space(12.0);
             }
+            ui.add_space(18.0);
         });
 }

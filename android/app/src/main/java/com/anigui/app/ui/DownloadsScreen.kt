@@ -1,5 +1,10 @@
 package com.anigui.app.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,14 +24,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,8 +66,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AnimeSearchResult
+import com.anigui.app.data.CinemaClient
 import com.anigui.app.data.DownloadJob
 import com.anigui.app.data.DownloadStatus
+import com.anigui.app.data.DownloadsViewMode
 import com.anigui.app.data.MiruroClient
 import com.anigui.app.data.RawSubtitleRef
 import com.anigui.app.data.SavedDownload
@@ -78,8 +93,13 @@ fun DownloadFolderCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-            .border(1.dp, if (hasStorageAccess) AniColors.BorderSubtle else AniColors.BadgeWarn, RoundedCornerShape(12.dp))
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                accentBorder = if (hasStorageAccess) null else AniColors.BadgeWarn,
+                solidFill = AniColors.BgSurface,
+                solidBorder = if (hasStorageAccess) AniColors.BorderSubtle else AniColors.BadgeWarn
+            )
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -124,11 +144,153 @@ fun DownloadFolderCard(
     }
 }
 
+data class DownloadFolderGroup(
+    val key: String,
+    val folderPath: String?,
+    val displayTitle: String,
+    val folderLabel: String,
+    val seasonBadge: String,
+    val seasonSortOrder: Int,
+    val isMovie: Boolean,
+    val coverUrl: String?,
+    val anilistId: String,
+    val totalBytes: Long,
+    val items: List<SavedDownload>
+)
+
+private fun stripSeasonTitleSuffix(raw: String): String {
+    val patterns = listOf(
+        Regex("""(?i)(?:[:\s-]+)Season\s+\d+(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$"""),
+        Regex("""(?i)\s+\d+(?:st|nd|rd|th)\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$"""),
+        Regex("""(?i)\s+s\d+(?:\s+Part\s+\d+)?$"""),
+        Regex("""(?i)(?:[:\s-]+)The\s+Final\s+Season(?:\s+Part\s+\d+)?(?:\s*[:\-].*)?$""")
+    )
+    var s = raw.trim()
+    for (p in patterns) {
+        val replaced = p.replace(s, "").trimEnd(':', '-', '–', '—', ' ').trim()
+        if (replaced.isNotBlank() && replaced != s) {
+            s = replaced
+            break
+        }
+    }
+    return s.replace(Regex("""\s+"""), " ").trim().ifBlank { raw.trim() }
+}
+
+private fun parseSeasonBadgeAndOrder(seasonName: String, isMovie: Boolean, movieLabel: String): Pair<String, Int> {
+    if (isMovie) return movieLabel to 0
+    val clean = seasonName.trim()
+    Regex("""(?i)Season\s+(\d+)(?:\s+(Part\s+\d+))?""").find(clean)?.let { m ->
+        val num = m.groupValues[1].toIntOrNull() ?: 1
+        val part = m.groupValues[2].trim()
+        val badge = if (part.isNotEmpty()) "s$num $part" else "s$num"
+        return badge to num
+    }
+    Regex("""(?i)^s(\d+)(?:\s+(Part\s+\d+))?$""").find(clean)?.let { m ->
+        val num = m.groupValues[1].toIntOrNull() ?: 1
+        val part = m.groupValues[2].trim()
+        val badge = if (part.isNotEmpty()) "s$num $part" else "s$num"
+        return badge to num
+    }
+    if (clean.contains("Final", ignoreCase = true)) {
+        return "Final" to 999
+    }
+    if (clean.isNotBlank()) return clean to 1
+    return "s1" to 1
+}
+
+private fun naturalEpisodeSortKey(ep: String): Pair<Double, String> {
+    CinemaClient.parseSeasonEpisodeToken(ep)?.let { (s, e) ->
+        return (s * 100_000.0 + e.toDouble()) to ep
+    }
+    val n = ep.toDoubleOrNull() ?: Double.MAX_VALUE
+    return n to ep
+}
+
+private fun groupSavedDownloads(
+    visibleSaved: List<SavedDownload>,
+    downloadsRootPath: String,
+    catalog: Map<String, AnimeSearchResult>,
+    movieLabel: String
+): List<DownloadFolderGroup> {
+    if (visibleSaved.isEmpty()) return emptyList()
+    val rootCanon = downloadsRootPath.takeIf { it.isNotBlank() }?.let {
+        runCatching { File(it).canonicalPath }.getOrNull()
+    }
+
+    val grouped = linkedMapOf<String, MutableList<SavedDownload>>()
+    val folderPathByKey = mutableMapOf<String, String?>()
+
+    for (item in visibleSaved) {
+        val file = File(item.videoPath)
+        val parent = file.parentFile
+        val parentCanon = parent?.let { runCatching { it.canonicalPath }.getOrNull() }
+        val inRootDir = parentCanon != null && rootCanon != null && parentCanon == rootCanon
+        val key: String
+        val folderPath: String?
+        if (parent != null && parentCanon != null && !inRootDir) {
+            key = "dir:$parentCanon"
+            folderPath = parent.absolutePath
+        } else {
+            val baseId = item.anilistId.ifBlank { stripSeasonTitleSuffix(item.title).lowercase() }
+            key = "loose:$baseId:${item.seasonName.lowercase()}"
+            folderPath = null
+        }
+        grouped.getOrPut(key) { mutableListOf() }.add(item)
+        if (!folderPathByKey.containsKey(key)) {
+            folderPathByKey[key] = folderPath
+        }
+    }
+
+    return grouped.entries.map { (key, list) ->
+        val sortedItems = list.sortedWith(
+            compareBy<SavedDownload> { naturalEpisodeSortKey(it.episode).first }
+                .thenBy { naturalEpisodeSortKey(it.episode).second }
+        )
+        val first = sortedItems.first()
+        val alId = sortedItems.firstNotNullOfOrNull { it.anilistId.ifBlank { null } }.orEmpty()
+        val catEntry = catalog[alId] ?: catalog["al:$alId"]
+        val isMovie = first.anilistId.startsWith("mv_") ||
+            first.seasonName.equals("Movies", ignoreCase = true) ||
+            File(first.videoPath).nameWithoutExtension.equals("Movie", ignoreCase = true) ||
+            (catEntry?.isMovieDisplay() == true)
+        val displayTitle = stripSeasonTitleSuffix(first.title.ifBlank { catEntry?.title ?: "Unknown" })
+        val (seasonBadge, seasonOrder) = parseSeasonBadgeAndOrder(first.seasonName, isMovie, movieLabel)
+        val folderLabel = if (isMovie) displayTitle else "$displayTitle $seasonBadge"
+        val cover = sortedItems.firstNotNullOfOrNull { it.coverUrl?.ifBlank { null } } ?: catEntry?.coverUrl
+        val totalBytes = sortedItems.sumOf { it.fileSizeBytes }
+
+        DownloadFolderGroup(
+            key = key,
+            folderPath = folderPathByKey[key],
+            displayTitle = displayTitle,
+            folderLabel = folderLabel,
+            seasonBadge = seasonBadge,
+            seasonSortOrder = seasonOrder,
+            isMovie = isMovie,
+            coverUrl = cover,
+            anilistId = alId,
+            totalBytes = totalBytes,
+            items = sortedItems
+        )
+    }.sortedWith(
+        compareBy<DownloadFolderGroup> { it.displayTitle.lowercase() }
+            .thenBy { it.seasonSortOrder }
+            .thenBy { it.folderLabel.lowercase() }
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadsScreen(
     activeJobs: List<DownloadJob>,
     savedDownloads: List<SavedDownload>,
+    downloadsRootPath: String,
+    catalog: Map<String, AnimeSearchResult>,
+    selectedFolderKey: String?,
+    viewMode: DownloadsViewMode,
+    onSelectViewMode: (DownloadsViewMode) -> Unit,
+    onOpenFolder: (String) -> Unit,
+    onCloseFolder: () -> Unit,
     onScanFolder: () -> Unit,
     onDismissFailed: () -> Unit,
     onPause: (Long) -> Unit,
@@ -137,12 +299,15 @@ fun DownloadsScreen(
     onPlayOffline: (SavedDownload) -> Unit,
     onOpenDetails: (SavedDownload) -> Unit,
     onDeleteSaved: (SavedDownload) -> Unit,
-    onDeleteSavedBatch: (List<SavedDownload>) -> Unit
+    onDeleteSavedBatch: (List<SavedDownload>) -> Unit,
+    onDeleteFolder: (folderPath: String?, items: List<SavedDownload>) -> Unit
 ) {
     val s = LocalStrings.current
-    var selectMode by remember { mutableStateOf(false) }
-    var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
-    var confirmBulkDelete by remember { mutableStateOf(false) }
+    var selectMode by remember(selectedFolderKey) { mutableStateOf(false) }
+    var selectedPaths by remember(selectedFolderKey) { mutableStateOf(emptySet<String>()) }
+    var confirmBulkDelete by remember(selectedFolderKey) { mutableStateOf(false) }
+    var pendingDeleteFolder by remember { mutableStateOf<DownloadFolderGroup?>(null) }
+
     val activeKeys = activeJobs
         .filter {
             it.status == DownloadStatus.Queued ||
@@ -153,19 +318,272 @@ fun DownloadsScreen(
         .map { "${it.anilistId}:${it.episode}" }
         .toSet()
     val visibleSaved = savedDownloads.filterNot { "${it.anilistId}:${it.episode}" in activeKeys }
-    val validSavedPaths = remember(visibleSaved) { visibleSaved.mapTo(HashSet()) { it.videoPath } }
-    val activeSelection = selectedPaths.filterTo(HashSet()) { it in validSavedPaths }
+    val groups = remember(visibleSaved, downloadsRootPath, catalog, s.movieSingular) {
+        groupSavedDownloads(visibleSaved, downloadsRootPath, catalog, s.movieSingular)
+    }
     val hasFailed = activeJobs.any { it.status == DownloadStatus.Failed }
 
+    val activeGroup = selectedFolderKey?.let { key -> groups.firstOrNull { it.key == key } }
+    LaunchedEffect(selectedFolderKey, activeGroup) {
+        if (selectedFolderKey != null && activeGroup == null) {
+            onCloseFolder()
+        }
+    }
+
+    if (pendingDeleteFolder != null) {
+        val targetGroup = pendingDeleteFolder!!
+        val countLbl = if (targetGroup.isMovie) {
+            "1 ${s.movieSingular}"
+        } else if (targetGroup.items.size == 1) {
+            "1 ${s.episodeSingular}"
+        } else {
+            "${targetGroup.items.size} ${s.episodes}"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteFolder = null },
+            containerColor = if (LocalLiquidGlassEnabled.current) Color(0xF0111624) else AniColors.BgSurface,
+            title = {
+                Text(s.deleteFolderConfirmTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(targetGroup.folderLabel, color = AniColors.AccentHover, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("$countLbl · ${formatBytes(targetGroup.totalBytes)}", color = AniColors.TextSecondary, fontSize = 12.sp)
+                    Text(s.deleteFolderConfirmBody, color = AniColors.TextSecondary, fontSize = 13.sp)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteFolder = null
+                        onDeleteFolder(targetGroup.folderPath, targetGroup.items)
+                        if (selectedFolderKey == targetGroup.key) {
+                            onCloseFolder()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.DestructiveFill,
+                        contentColor = Color.White
+                    )
+                ) { Text(s.confirmDelete) }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingDeleteFolder = null }) {
+                    Text(s.cancel, color = AniColors.TextPrimary)
+                }
+            }
+        )
+    }
+
+    // Dedicated Folder View when a season/movie folder card is tapped
+    if (selectedFolderKey != null && activeGroup != null) {
+        val folderItems = activeGroup.items
+        val validPaths = remember(folderItems) { folderItems.mapTo(HashSet()) { it.videoPath } }
+        val activeSelection = selectedPaths.filterTo(HashSet()) { it in validPaths }
+        val countLbl = if (activeGroup.isMovie) {
+            "1 ${s.movieSingular}"
+        } else if (folderItems.size == 1) {
+            "1 ${s.episodeSingular}"
+        } else {
+            "${folderItems.size} ${s.episodes}"
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .screenCanvasBackground()
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(onClick = onCloseFolder) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, s.back, tint = AniColors.TextPrimary)
+                    }
+                    Text(
+                        activeGroup.folderLabel,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = { onOpenDetails(folderItems.first()) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(s.details, color = AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    IconButton(
+                        onClick = { pendingDeleteFolder = activeGroup },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, s.deleteFolder, tint = AniColors.ErrorText)
+                    }
+                }
+            }
+
+            // Summary Header Card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PosterCard(
+                    coverUrl = activeGroup.coverUrl,
+                    title = activeGroup.displayTitle,
+                    topBadge = activeGroup.seasonBadge,
+                    topBadgeColor = AniColors.Accent,
+                    topBadgeTextColor = AniColors.OnAccent,
+                    modifier = Modifier.width(64.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(activeGroup.displayTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        StatusPill(activeGroup.seasonBadge, AniColors.Accent, AniColors.OnAccent, solid = true)
+                        StatusPill(countLbl, AniColors.BadgeArabic)
+                    }
+                    Text(formatBytes(activeGroup.totalBytes), color = AniColors.TextSecondary, fontSize = 12.sp)
+                }
+            }
+
+            // Select / Batch Delete bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (activeGroup.isMovie) s.movieSingular else s.episodes,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+                OutlinedButton(
+                    onClick = {
+                        selectMode = !selectMode
+                        confirmBulkDelete = false
+                        if (!selectMode) selectedPaths = emptySet()
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (selectMode) s.cancel else s.selectMode,
+                        color = if (selectMode) AniColors.ErrorText else AniColors.TextPrimary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            if (selectMode) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            selectedPaths = validPaths.toSet()
+                            confirmBulkDelete = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(s.selectAll, color = AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    if (activeSelection.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                selectedPaths = emptySet()
+                                confirmBulkDelete = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(s.clearSelection, color = AniColors.TextSecondary, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                if (!confirmBulkDelete) {
+                                    confirmBulkDelete = true
+                                } else {
+                                    val targets = folderItems.filter { it.videoPath in activeSelection }
+                                    onDeleteSavedBatch(targets)
+                                    selectedPaths = emptySet()
+                                    confirmBulkDelete = false
+                                    selectMode = false
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (confirmBulkDelete) Color(0xFFB91C1C) else AniColors.DestructiveFill,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp))
+                            Text(
+                                if (confirmBulkDelete) {
+                                    " ${s.confirmDelete} (${activeSelection.size})"
+                                } else {
+                                    " ${s.deleteSelectedCount} (${activeSelection.size})"
+                                },
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            for (item in folderItems) {
+                val isSelected = item.videoPath in activeSelection
+                FolderEpisodeRow(
+                    item = item,
+                    selectMode = selectMode,
+                    selected = isSelected,
+                    onToggleSelect = {
+                        confirmBulkDelete = false
+                        selectedPaths = if (isSelected) {
+                            activeSelection - item.videoPath
+                        } else {
+                            activeSelection + item.videoPath
+                        }
+                    },
+                    onPlay = { onPlayOffline(item) },
+                    onDelete = { onDeleteSaved(item) }
+                )
+            }
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+        }
+        return
+    }
+
+    // Main Downloads View (Active Queue + Grouped Season/Movie Folder Cards)
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AniColors.BgCanvas)
+            .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header (no download path or folder editor shown here)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -206,122 +624,480 @@ fun DownloadsScreen(
             }
         }
 
-        // Saved on Device Section
+        // Saved Folders Header + View Mode Switcher
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(s.savedOnDevice, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                StatusPill("${visibleSaved.size}", AniColors.BadgeArabic)
+                Text(s.savedFolders, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                StatusPill("${groups.size}", AniColors.BadgeArabic)
             }
-            if (visibleSaved.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        selectMode = !selectMode
-                        confirmBulkDelete = false
-                        if (!selectMode) selectedPaths = emptySet()
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        if (selectMode) s.cancel else s.selectMode,
-                        color = if (selectMode) AniColors.ErrorText else AniColors.TextPrimary,
-                        fontSize = 12.sp
-                    )
-                }
-            }
+            DownloadsViewModeSwitcher(
+                viewMode = viewMode,
+                onSelect = onSelectViewMode
+            )
         }
 
-        if (selectMode && visibleSaved.isNotEmpty()) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        selectedPaths = validSavedPaths.toSet()
-                        confirmBulkDelete = false
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(s.selectAll, color = AniColors.TextPrimary, fontSize = 12.sp)
-                }
-                if (activeSelection.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = {
-                            selectedPaths = emptySet()
-                            confirmBulkDelete = false
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text(s.clearSelection, color = AniColors.TextSecondary, fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = {
-                            if (!confirmBulkDelete) {
-                                confirmBulkDelete = true
-                            } else {
-                                val targets = visibleSaved.filter { it.videoPath in activeSelection }
-                                onDeleteSavedBatch(targets)
-                                selectedPaths = emptySet()
-                                confirmBulkDelete = false
-                                selectMode = false
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (confirmBulkDelete) AniColors.ErrorText else AniColors.DestructiveFill
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp))
-                        Text(
-                            if (confirmBulkDelete) {
-                                " ${s.confirmDelete} (${activeSelection.size})"
-                            } else {
-                                " ${s.deleteSelectedCount} (${activeSelection.size})"
-                            },
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        if (visibleSaved.isEmpty()) {
+        if (groups.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(18.dp)
             ) {
                 Text(s.noSavedDownloads, color = AniColors.TextSecondary, fontSize = 13.sp)
             }
         } else {
-            for (item in visibleSaved) {
-                val isSelected = item.videoPath in activeSelection
-                SavedDownloadCard(
-                    item = item,
-                    selectMode = selectMode,
-                    selected = isSelected,
-                    onToggleSelect = {
-                        confirmBulkDelete = false
-                        selectedPaths = if (isSelected) {
-                            activeSelection - item.videoPath
-                        } else {
-                            activeSelection + item.videoPath
+            AnimatedContent(
+                targetState = viewMode,
+                transitionSpec = {
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                },
+                label = "downloadsViewSwitch"
+            ) { mode ->
+                when (mode) {
+                    DownloadsViewMode.Grid -> {
+                        val rows = groups.chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            for (pair in rows) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    for (group in pair) {
+                                        DownloadFolderCardCell(
+                                            group = group,
+                                            modifier = Modifier.weight(1f),
+                                            onOpenFolder = { onOpenFolder(group.key) },
+                                            onRequestDeleteFolder = { pendingDeleteFolder = group }
+                                        )
+                                    }
+                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
-                    },
-                    onPlay = { onPlayOffline(item) },
-                    onDetails = { onOpenDetails(item) },
-                    onDelete = { onDeleteSaved(item) }
-                )
+                    }
+
+                    DownloadsViewMode.Deck -> {
+                        StackedDeckCarousel(
+                            items = groups,
+                            key = { _, g -> g.key },
+                            cardWidth = 176.dp,
+                            smallRowCardWidth = 160.dp,
+                            onFocusedItemClick = { onOpenFolder(it.key) }
+                        ) { group, width, deckModifier, overlayModifier, isFocused, onCardClick ->
+                            DownloadFolderDeckCard(
+                                group = group,
+                                cardWidth = width,
+                                modifier = deckModifier,
+                                overlayModifier = overlayModifier,
+                                actionsEnabled = isFocused,
+                                onCardClick = onCardClick,
+                                onRequestDeleteFolder = { pendingDeleteFolder = group }
+                            )
+                        }
+                    }
+
+                    DownloadsViewMode.List -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            for (group in groups) {
+                                DownloadFolderListRow(
+                                    group = group,
+                                    onOpenFolder = { onOpenFolder(group.key) },
+                                    onRequestDeleteFolder = { pendingDeleteFolder = group }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+    }
+}
+
+@Composable
+private fun DownloadsViewModeSwitcher(
+    viewMode: DownloadsViewMode,
+    onSelect: (DownloadsViewMode) -> Unit
+) {
+    val s = LocalStrings.current
+    val options = listOf(
+        Triple(DownloadsViewMode.Grid, Icons.Rounded.GridView, s.viewGrid),
+        Triple(DownloadsViewMode.Deck, Icons.Rounded.ViewCarousel, s.viewDeck),
+        Triple(DownloadsViewMode.List, Icons.Rounded.ViewList, s.viewList)
+    )
+    Row(
+        modifier = Modifier
+            .liquidGlassSurface(
+                tier = GlassTier.Chip,
+                shape = RoundedCornerShape(AniRadii.Pill),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for ((mode, icon, label) in options) {
+            val selected = viewMode == mode
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(AniRadii.Pill))
+                    .background(if (selected) AniColors.Accent else Color.Transparent)
+                    .clickable { onSelect(mode) }
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadFolderDeckCard(
+    group: DownloadFolderGroup,
+    cardWidth: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+    overlayModifier: Modifier = Modifier,
+    actionsEnabled: Boolean = true,
+    onCardClick: () -> Unit,
+    onRequestDeleteFolder: () -> Unit
+) {
+    val s = LocalStrings.current
+    val countLabel = when {
+        group.isMovie -> "1 ${s.movieSingular}"
+        group.items.size == 1 -> "1 ${s.episodeSingular}"
+        else -> "${group.items.size} ${s.episodes}"
+    }
+    Column(
+        modifier = modifier
+            .width(cardWidth)
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .then(overlayModifier)
+            .clickable(onClick = onCardClick)
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            PosterCard(
+                coverUrl = group.coverUrl,
+                title = group.displayTitle,
+                topBadge = group.seasonBadge,
+                topBadgeColor = AniColors.Accent,
+                topBadgeTextColor = AniColors.OnAccent,
+                onClick = onCardClick
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC2A0E14))
+                    .border(1.dp, AniColors.ErrorText.copy(alpha = 0.55f), CircleShape)
+                    .then(if (actionsEnabled) Modifier.clickable(onClick = onRequestDeleteFolder) else Modifier),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Delete,
+                    contentDescription = s.deleteFolder,
+                    tint = AniColors.ErrorText,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+        Text(
+            group.displayTitle,
+            color = AniColors.TextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusPill(group.seasonBadge, AniColors.AccentSubtle, AniColors.AccentHover)
+            Text(
+                "$countLabel · ${formatBytes(group.totalBytes)}",
+                color = AniColors.TextSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun DownloadFolderListRow(
+    group: DownloadFolderGroup,
+    onOpenFolder: () -> Unit,
+    onRequestDeleteFolder: () -> Unit
+) {
+    val s = LocalStrings.current
+    val countLabel = when {
+        group.isMovie -> "1 ${s.movieSingular}"
+        group.items.size == 1 -> "1 ${s.episodeSingular}"
+        else -> "${group.items.size} ${s.episodes}"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .clickable(onClick = onOpenFolder)
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        PosterCard(
+            coverUrl = group.coverUrl,
+            title = group.displayTitle,
+            compact = true,
+            modifier = Modifier.width(52.dp),
+            onClick = onOpenFolder
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                group.displayTitle,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(group.seasonBadge, AniColors.AccentSubtle, AniColors.AccentHover)
+                Text(
+                    countLabel,
+                    color = AniColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                formatBytes(group.totalBytes),
+                color = AniColors.TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onRequestDeleteFolder, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Rounded.Delete, s.deleteFolder, tint = AniColors.ErrorText, modifier = Modifier.size(18.dp))
+            }
+            IconButton(onClick = onOpenFolder, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, s.details, tint = AniColors.AccentHover, modifier = Modifier.size(22.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadFolderCardCell(
+    group: DownloadFolderGroup,
+    modifier: Modifier = Modifier,
+    onOpenFolder: () -> Unit,
+    onRequestDeleteFolder: () -> Unit
+) {
+    val s = LocalStrings.current
+    val countLabel = when {
+        group.isMovie -> "1 ${s.movieSingular}"
+        group.items.size == 1 -> "1 ${s.episodeSingular}"
+        else -> "${group.items.size} ${s.episodes}"
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // Clickable Search-style Season/Movie Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlassSurface(
+                    tier = GlassTier.Card,
+                    shape = RoundedCornerShape(AniRadii.Card),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
+                .clickable(onClick = onOpenFolder)
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            PosterCard(
+                coverUrl = group.coverUrl,
+                title = group.displayTitle,
+                topBadge = group.seasonBadge,
+                topBadgeColor = AniColors.Accent,
+                topBadgeTextColor = AniColors.OnAccent,
+                onClick = onOpenFolder
+            )
+            Text(
+                group.displayTitle,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(group.seasonBadge, AniColors.AccentSubtle, AniColors.AccentHover)
+                Text(
+                    countLabel,
+                    color = AniColors.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                formatBytes(group.totalBytes),
+                color = AniColors.TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+        }
+
+        // Delete Folder Button strictly OUTSIDE the card
+        OutlinedButton(
+            onClick = onRequestDeleteFolder,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+        ) {
+            Icon(Icons.Default.Delete, null, tint = AniColors.ErrorText, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(s.deleteFolder, color = AniColors.ErrorText, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun FolderEpisodeRow(
+    item: SavedDownload,
+    selectMode: Boolean,
+    selected: Boolean,
+    onToggleSelect: () -> Unit,
+    onPlay: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val s = LocalStrings.current
+    var confirmDel by remember(item.videoPath) { mutableStateOf(false) }
+
+    val epLabel = when {
+        item.anilistId.startsWith("mv_") || item.seasonName.equals("Movies", ignoreCase = true) ||
+            File(item.videoPath).nameWithoutExtension.equals("Movie", ignoreCase = true) -> s.fullMovie
+        item.anilistId.startsWith("tv_") -> item.episode
+        else -> "${s.episodeShort} ${item.episode}"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                accentBorder = if (selectMode && selected) AniColors.Accent else null,
+                solidFill = AniColors.BgSurface,
+                solidBorder = if (selectMode && selected) AniColors.Accent else AniColors.BorderSubtle
+            )
+            .clickable { if (selectMode) onToggleSelect() else onPlay() }
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (selectMode) {
+            Checkbox(
+                checked = selected,
+                onCheckedChange = { onToggleSelect() },
+                colors = CheckboxDefaults.colors(
+                    checkedColor = AniColors.Accent,
+                    uncheckedColor = AniColors.TextSecondary
+                )
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(epLabel, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill(s.offlineReady, AniColors.BadgeArabic)
+                if ((!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) || item.hasEmbeddedSubtitle) {
+                    StatusPill("AR Sub", AniColors.BadgeBlue)
+                }
+            }
+            Text(
+                "${formatBytes(item.fileSizeBytes)} · ${File(item.videoPath).name}",
+                color = AniColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (!selectMode) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onPlay,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                    modifier = Modifier.height(34.dp)
+                ) { Text(s.play, fontSize = 12.sp) }
+                if (confirmDel) {
+                    Button(
+                        onClick = { confirmDel = false; onDelete() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.DestructiveFill,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) { Text(s.confirmDelete, fontSize = 11.sp) }
+                } else {
+                    IconButton(onClick = { confirmDel = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Delete, s.delete, tint = AniColors.ErrorText, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -338,21 +1114,26 @@ private fun ActiveDownloadCard(
         DownloadStatus.Downloading -> s.downloading to AniColors.Accent
         DownloadStatus.Muxing -> s.merging to AniColors.BadgeBlue
         DownloadStatus.Paused -> s.paused to AniColors.BadgeWarn
-        DownloadStatus.Failed -> s.failed to AniColors.DestructiveFill
+        DownloadStatus.Failed -> s.failed to AniColors.ErrorText
         DownloadStatus.Completed -> s.offlineReady to AniColors.BadgeArabic
     }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-            .border(
-                1.dp,
-                when (job.status) {
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                accentBorder = when (job.status) {
+                    DownloadStatus.Downloading -> AniColors.Accent
+                    DownloadStatus.Muxing -> AniColors.BadgeBlue
+                    else -> null
+                },
+                solidFill = AniColors.BgSurface,
+                solidBorder = when (job.status) {
                     DownloadStatus.Downloading -> AniColors.Accent
                     DownloadStatus.Muxing -> AniColors.BadgeBlue
                     else -> AniColors.BorderSubtle
-                },
-                RoundedCornerShape(10.dp)
+                }
             )
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -426,10 +1207,15 @@ private fun ActiveDownloadCard(
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val sizeText = if (job.totalBytes > 0L) {
+            val bytesText = if (job.totalBytes > 0L) {
                 "${formatBytes(job.downloadedBytes)} / ${formatBytes(job.totalBytes)}"
             } else {
                 formatBytes(job.downloadedBytes)
+            }
+            val sizeText = if (job.totalSegments > 0) {
+                "$bytesText · ${job.completedSegments}/${job.totalSegments}"
+            } else {
+                bytesText
             }
             Text(sizeText, color = AniColors.TextSecondary, fontSize = 11.5.sp)
             if (job.speedBytesPerSec > 100.0 && job.status == DownloadStatus.Downloading) {
@@ -438,99 +1224,6 @@ private fun ActiveDownloadCard(
         }
         if (!job.error.isNullOrBlank()) {
             Text(job.error, color = AniColors.ErrorText, fontSize = 11.5.sp)
-        }
-    }
-}
-
-@Composable
-private fun SavedDownloadCard(
-    item: SavedDownload,
-    selectMode: Boolean,
-    selected: Boolean,
-    onToggleSelect: () -> Unit,
-    onPlay: () -> Unit,
-    onDetails: () -> Unit,
-    onDelete: () -> Unit
-) {
-    val s = LocalStrings.current
-    var confirmDel by remember(item.videoPath) { mutableStateOf(false) }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(AniColors.BgSurface, RoundedCornerShape(10.dp))
-            .border(
-                width = if (selectMode && selected) 1.5.dp else 1.dp,
-                color = if (selectMode && selected) AniColors.Accent else AniColors.BorderSubtle,
-                shape = RoundedCornerShape(10.dp)
-            )
-            .let { if (selectMode) it.clickable(onClick = onToggleSelect) else it }
-            .padding(10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (selectMode) {
-            Checkbox(
-                checked = selected,
-                onCheckedChange = { onToggleSelect() },
-                colors = CheckboxDefaults.colors(
-                    checkedColor = AniColors.Accent,
-                    uncheckedColor = AniColors.TextSecondary
-                )
-            )
-        }
-        PosterCard(
-            coverUrl = item.coverUrl,
-            title = item.title,
-            modifier = Modifier.width(62.dp),
-            onClick = if (selectMode) onToggleSelect else onPlay
-        )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(item.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val savedEpMeta = when {
-                item.anilistId.startsWith("mv_") || item.seasonName.equals("Movies", ignoreCase = true) ->
-                    "${item.seasonName} · ${s.fullMovie}"
-                item.anilistId.startsWith("tv_") -> "${item.seasonName} · ${item.episode}"
-                else -> "${item.seasonName} · ${s.episodeShort} ${item.episode}"
-            }
-            Text(savedEpMeta, color = AniColors.TextSecondary, fontSize = 12.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatusPill(s.offlineReady, AniColors.BadgeArabic)
-                if ((!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) || item.hasEmbeddedSubtitle) {
-                    StatusPill("AR Sub", AniColors.BadgeBlue)
-                }
-            }
-            Text("${formatBytes(item.fileSizeBytes)} · ${File(item.videoPath).name}", color = AniColors.TextMuted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (!selectMode) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
-                    Button(
-                        onClick = onPlay,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AniColors.Accent,
-                            contentColor = AniColors.OnAccent
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) { Text(s.play, fontSize = 12.sp) }
-                    OutlinedButton(
-                        onClick = onDetails,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) { Text(s.details, color = AniColors.TextPrimary, fontSize = 12.sp) }
-                    if (confirmDel) {
-                        Button(
-                            onClick = { confirmDel = false; onDelete() },
-                            colors = ButtonDefaults.buttonColors(containerColor = AniColors.DestructiveFill),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) { Text(s.confirmDelete, fontSize = 11.sp) }
-                    } else {
-                        IconButton(onClick = { confirmDel = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Delete, s.delete, tint = AniColors.ErrorText, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -550,7 +1243,7 @@ fun DownloadQualityModal(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = AniColors.BgSurface,
+        containerColor = if (LocalLiquidGlassEnabled.current) Color(0xF0111624) else AniColors.BgSurface,
         title = {
             Column {
                 Text(s.selectQualityTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -606,7 +1299,7 @@ fun DownloadQualityModal(
                                         RawSubtitleRef.None -> "External/None" to AniColors.TextMuted
                                     }
                                     StatusPill(st, sc)
-                                    StatusPill(if (cand.isHls) "HLS" else "MP4", AniColors.BgCanvas, AniColors.TextSecondary)
+                                    StatusPill(if (cand.isHls) "HLS" else "MP4", AniColors.TextSecondary)
                                 }
                             }
                             Text(

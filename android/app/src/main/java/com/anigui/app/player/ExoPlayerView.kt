@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.util.Log
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -28,6 +29,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -35,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,6 +73,13 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -111,6 +122,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -132,11 +144,17 @@ import com.anigui.app.data.RawSubtitleRef
 import com.anigui.app.data.ResolvedSubtitle
 import com.anigui.app.data.formatTimeMmSs
 import com.anigui.app.ui.AniColors
+import com.anigui.app.ui.AniRadii
+import com.anigui.app.ui.FrostedChromeBackdrop
+import com.anigui.app.ui.GlassTier
 import com.anigui.app.ui.LocalFloatingNavBottomPadding
+import com.anigui.app.ui.LocalLiquidGlassEnabled
 import com.anigui.app.ui.LocalStrings
 import com.anigui.app.ui.StatusPill
 import com.anigui.app.ui.SubtitleOverlayText
 import com.anigui.app.ui.SubtitleSettingsBody
+import com.anigui.app.ui.liquidGlassSurface
+import com.anigui.app.ui.screenCanvasBackground
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -156,7 +174,12 @@ private enum class DragGestureMode {
     Seek
 }
 
-@OptIn(UnstableApi::class)
+private sealed interface PlayerFeedbackBadge {
+    data class Seek(val deltaSecs: Int) : PlayerFeedbackBadge
+    data class AspectRatio(val label: String) : PlayerFeedbackBadge
+}
+
+@kotlin.OptIn(UnstableApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun NowPlayingScreen(
     session: PlaybackSession,
@@ -196,6 +219,9 @@ fun NowPlayingScreen(
     // Build ExoPlayer instance keyed by anime + episode + active stream URL
     val exoPlayer = remember(session.anime.anilistId, session.episode, candidate?.videoUrl, candidate?.audioUrl) {
         ExoPlayer.Builder(context).build().apply {
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
             playWhenReady = true
         }
     }
@@ -211,8 +237,9 @@ fun NowPlayingScreen(
     var resizeModeIdx by remember { mutableIntStateOf(0) } // 0=FIT, 1=ZOOM, 2=FILL
     var isHolding2x by remember { mutableStateOf(false) }
     var isDraggingGesture by remember { mutableStateOf(false) }
-    var centerBadge by remember { mutableStateOf<String?>(null) }
-    var centerBadgeSeq by remember { mutableIntStateOf(0) }
+    var feedbackBadge by remember { mutableStateOf<PlayerFeedbackBadge?>(null) }
+    var feedbackBadgeSeq by remember { mutableIntStateOf(0) }
+    var feedbackLastSeekAtMs by remember { mutableLongStateOf(0L) }
     var previousEpisode by remember { mutableStateOf(session.episode) }
     var switchingToEp by remember { mutableStateOf<String?>(null) }
     var startedEpisodeBanner by remember { mutableStateOf<String?>(null) }
@@ -245,8 +272,21 @@ fun NowPlayingScreen(
         val target = if (dur != null) rawTarget.coerceAtMost(dur) else rawTarget
         player.seekTo(target)
         positionMs = target
-        centerBadge = if (deltaMs >= 0L) "+10s ⏩" else "⏪ -10s"
-        centerBadgeSeq++
+        val stepSecs = (deltaMs / 1000L).toInt()
+        val now = System.currentTimeMillis()
+        val prev = feedbackBadge as? PlayerFeedbackBadge.Seek
+        val combinedSecs = if (
+            prev != null &&
+            (now - feedbackLastSeekAtMs) <= 850L &&
+            ((prev.deltaSecs >= 0 && stepSecs >= 0) || (prev.deltaSecs < 0 && stepSecs < 0))
+        ) {
+            prev.deltaSecs + stepSecs
+        } else {
+            stepSecs
+        }
+        feedbackLastSeekAtMs = now
+        feedbackBadge = PlayerFeedbackBadge.Seek(combinedSecs)
+        feedbackBadgeSeq++
     }
 
     LaunchedEffect(exoPlayer, session.anime.anilistId, session.episode) {
@@ -260,7 +300,8 @@ fun NowPlayingScreen(
         volumeHud = null
         seekDragTargetMs = null
         seekDragDeltaMs = 0L
-        centerBadge = null
+        feedbackBadge = null
+        feedbackLastSeekAtMs = 0L
         playerError = null
     }
 
@@ -297,7 +338,12 @@ fun NowPlayingScreen(
         val dataSourceFactory = DefaultDataSource.Factory(context, okFactory)
 
         fun buildSource(urlOrPath: String, forceHls: Boolean): androidx.media3.exoplayer.source.MediaSource {
-            val uri = if (urlOrPath.startsWith("http://") || urlOrPath.startsWith("https://")) {
+            val uri = if (
+                urlOrPath.startsWith("http://") ||
+                urlOrPath.startsWith("https://") ||
+                urlOrPath.startsWith("content://") ||
+                urlOrPath.startsWith("file://")
+            ) {
                 Uri.parse(urlOrPath)
             } else {
                 Uri.fromFile(File(urlOrPath))
@@ -399,7 +445,8 @@ fun NowPlayingScreen(
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                playerError = error.localizedMessage ?: "Stream playback error"
+                Log.e("ExoPlayerView", "Playback error [${error.errorCodeName}]: ${error.message}", error)
+                playerError = "${error.localizedMessage ?: "Stream playback error"} (${error.errorCodeName})"
                 onPlaybackStateActive(false)
             }
         }
@@ -512,10 +559,10 @@ fun NowPlayingScreen(
         }
     }
 
-    LaunchedEffect(centerBadge, centerBadgeSeq) {
-        if (centerBadge != null) {
+    LaunchedEffect(feedbackBadge, feedbackBadgeSeq) {
+        if (feedbackBadge != null) {
             delay(900L)
-            centerBadge = null
+            feedbackBadge = null
         }
     }
 
@@ -874,27 +921,100 @@ fun NowPlayingScreen(
             }
 
             if (isHolding2x) {
-                Box(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 14.dp)
                         .background(AniColors.Accent.copy(alpha = 0.92f), RoundedCornerShape(20.dp))
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
-                    Text("2.0× ⏩", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("2.0×", color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Icon(
+                        Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = AniColors.OnAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
                 }
             }
 
-            // Double-tap / Aspect-ratio feedback badge
-            centerBadge?.let { badge ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .background(Color(0xC8090B10), RoundedCornerShape(24.dp))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
-                        .padding(horizontal = 20.dp, vertical = 9.dp)
-                ) {
-                    Text(badge, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            // Top-area Double-tap Seek / Aspect-ratio feedback pill (unobstructive Liquid Glass pill)
+            var lastRenderedFeedback by remember { mutableStateOf<PlayerFeedbackBadge?>(null) }
+            if (feedbackBadge != null) {
+                lastRenderedFeedback = feedbackBadge
+            }
+            AnimatedVisibility(
+                visible = feedbackBadge != null,
+                enter = fadeIn(tween(180)) +
+                    slideInVertically(tween(220)) { -it / 2 } +
+                    scaleIn(
+                        initialScale = 0.92f,
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium)
+                    ),
+                exit = fadeOut(tween(190)) + slideOutVertically(tween(190)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (isHolding2x) 54.dp else 16.dp)
+            ) {
+                val activeBadge = feedbackBadge ?: lastRenderedFeedback
+                if (activeBadge != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .liquidGlassSurface(
+                                tier = GlassTier.Chrome,
+                                shape = RoundedCornerShape(24.dp),
+                                solidFill = Color(0xD8090D16),
+                                solidBorder = Color.White.copy(alpha = 0.16f)
+                            )
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        when (activeBadge) {
+                            is PlayerFeedbackBadge.Seek -> {
+                                val forward = activeBadge.deltaSecs >= 0
+                                val label = if (forward) "+${activeBadge.deltaSecs}s" else "${activeBadge.deltaSecs}s"
+                                if (!forward) {
+                                    Icon(
+                                        Icons.Rounded.Replay10,
+                                        contentDescription = null,
+                                        tint = AniColors.AccentHover,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Text(
+                                    text = label,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                if (forward) {
+                                    Icon(
+                                        Icons.Rounded.Forward10,
+                                        contentDescription = null,
+                                        tint = AniColors.AccentHover,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            is PlayerFeedbackBadge.AspectRatio -> {
+                                Icon(
+                                    Icons.Rounded.AspectRatio,
+                                    contentDescription = null,
+                                    tint = AniColors.AccentHover,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = activeBadge.label,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -936,14 +1056,17 @@ fun NowPlayingScreen(
 
             // Floating Skip Intro / Recap / Outro / Next Episode Pill
             if (!isLocked && (activeSkip != null || nearEnd)) {
+                val isNextAction = (activeSkip?.kind == "ed" && hasNext) || (activeSkip == null)
                 val (pillLabel, pillAction) = when {
                     activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
                     activeSkip?.kind == "recap" -> s.skipRecap to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    activeSkip?.kind == "ed" && hasNext -> "${s.nextEp} $nextEpLabel ▶▶" to triggerNextWithAnim
+                    activeSkip?.kind == "ed" && hasNext -> "${s.nextEp} $nextEpLabel" to triggerNextWithAnim
                     activeSkip?.kind == "ed" -> s.skipOutro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    else -> "${s.nextEp} $nextEpLabel ▶▶" to triggerNextWithAnim
+                    else -> "${s.nextEp} $nextEpLabel" to triggerNextWithAnim
                 }
-                Box(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = if (showControls) 84.dp else 22.dp)
@@ -954,6 +1077,14 @@ fun NowPlayingScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(pillLabel, color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    if (isNextAction) {
+                        Icon(
+                            Icons.Rounded.SkipNext,
+                            contentDescription = null,
+                            tint = AniColors.OnAccent,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
                 }
             }
 
@@ -1219,8 +1350,8 @@ fun NowPlayingScreen(
                                 IconButton(
                                     onClick = {
                                         resizeModeIdx = (resizeModeIdx + 1) % resizeModes.size
-                                        centerBadge = resizeModes[resizeModeIdx].second
-                                        centerBadgeSeq++
+                                        feedbackBadge = PlayerFeedbackBadge.AspectRatio(resizeModes[resizeModeIdx].second)
+                                        feedbackBadgeSeq++
                                     },
                                     modifier = Modifier.size(34.dp)
                                 ) {
@@ -1251,214 +1382,6 @@ fun NowPlayingScreen(
                     }
                 }
             }
-
-            // In-Player Modal Overlays (MX-style side/center panels that work in BOTH Fullscreen & Portrait!)
-            activeSheet?.let { sheet ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x99000000))
-                        .clickable { activeSheet = null },
-                    contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(12.dp)
-                            .widthIn(max = if (isFullscreen) 380.dp else 360.dp)
-                            .fillMaxWidth(if (isFullscreen) 0.56f else 0.94f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xF0111622))
-                            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
-                            .clickable(enabled = false) {}
-                            .verticalScroll(rememberScrollState())
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val title = when (sheet) {
-                                PlayerSheet.Subtitles -> s.subtitleSettings
-                                PlayerSheet.Speed -> s.playbackSpeed
-                                PlayerSheet.Sources -> s.changeSourceQuality
-                            }
-                            Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            IconButton(onClick = { activeSheet = null }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Default.Close, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(18.dp))
-                            }
-                        }
-
-                        when (sheet) {
-                            PlayerSheet.Subtitles -> {
-                                SubtitleSettingsBody(
-                                    settings = settings,
-                                    onUpdateSettings = onUpdateSettings,
-                                    showCaptionToggle = true,
-                                    captionsVisible = session.captionsVisible,
-                                    onToggleCaptions = onToggleCaptions,
-                                    showLiveSync = true,
-                                    subDelayMs = session.subDelayMs,
-                                    onAdjustSubDelay = onAdjustSubDelay,
-                                    onResetSubDelay = onResetSubDelay
-                                )
-                                if (!session.isOffline) {
-                                    LaunchedEffect(session.episode, session.selectedIndex) {
-                                        onLoadSubOptions(false)
-                                    }
-                                    Spacer(Modifier.height(6.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            s.changeSubtitle,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp
-                                        )
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            ActionChip(s.refreshSubtitle, Icons.Default.Replay) {
-                                                onRefetchSub()
-                                                onLoadSubOptions(true)
-                                            }
-                                        }
-                                    }
-                                    if (session.subOptionsLoading) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.padding(vertical = 6.dp)
-                                        ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(16.dp),
-                                                strokeWidth = 2.dp,
-                                                color = AniColors.AccentHover
-                                            )
-                                            Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
-                                        }
-                                    } else if (session.subOptions.isEmpty()) {
-                                        Text(s.noSubOptions, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                    } else {
-                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            session.subOptions.forEach { opt ->
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(AniColors.BgElevated)
-                                                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-                                                        .clickable {
-                                                            onApplySubOption(opt)
-                                                        }
-                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
-                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                                    ) {
-                                                        Text(
-                                                            opt.provider,
-                                                            color = AniColors.BadgeArabic,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 11.sp
-                                                        )
-                                                        Text(
-                                                            opt.label,
-                                                            color = Color.White,
-                                                            fontSize = 12.sp,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                    }
-                                                    Text(
-                                                        s.applySub,
-                                                        color = AniColors.AccentHover,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 12.sp
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            PlayerSheet.Speed -> {
-                                val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    speeds.chunked(4).forEach { rowSpeeds ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            rowSpeeds.forEach { spd ->
-                                                val selected = abs(session.playbackSpeed - spd) < 0.01f
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(if (selected) AniColors.Accent else AniColors.BgElevated)
-                                                        .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-                                                        .clickable {
-                                                            onSetSpeed(spd)
-                                                            activeSheet = null
-                                                        }
-                                                        .padding(vertical = 10.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text("${spd}×", color = if (selected) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            PlayerSheet.Sources -> {
-                                session.candidates.forEachIndexed { idx, cand ->
-                                    val isActive = idx == session.selectedIndex
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (isActive) AniColors.AccentSoftTint else AniColors.BgElevated)
-                                            .border(1.dp, if (isActive) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                onSelectCandidate(idx)
-                                                activeSheet = null
-                                            }
-                                            .padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text("${cand.quality} · ${cand.server}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 3.dp)) {
-                                                val (st, sc) = when (cand.subtitle) {
-                                                    is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
-                                                    is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
-                                                    RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
-                                                }
-                                                StatusPill(st, sc)
-                                                if (cand.isHls) StatusPill("HLS", AniColors.BgCanvas, AniColors.TextSecondary)
-                                            }
-                                        }
-                                        Text(
-                                            if (isActive) s.active else s.switchPlay,
-                                            color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1473,7 +1396,10 @@ fun NowPlayingScreen(
         onToggleFullscreen()
     }
 
+    val glassOn = LocalLiquidGlassEnabled.current
+
     // Keep MxVideoViewport at the same slot in both Fullscreen & Portrait so the ExoPlayer surface never recreates or loses position
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = if (isFullscreen) {
             Modifier
@@ -1482,7 +1408,7 @@ fun NowPlayingScreen(
         } else {
             Modifier
                 .fillMaxSize()
-                .background(AniColors.BgCanvas)
+                .screenCanvasBackground()
                 .verticalScroll(portraitScrollState)
         }
     ) {
@@ -1507,8 +1433,12 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
+                        )
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -1530,8 +1460,9 @@ fun NowPlayingScreen(
                             Icon(Icons.Default.Fullscreen, null, tint = AniColors.AccentHover)
                         }
                     }
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     val cardEpTag = when {
@@ -1539,9 +1470,9 @@ fun NowPlayingScreen(
                         session.anime.isSeries() -> session.episode
                         else -> "${s.episodeShort} ${session.episode}"
                     }
-                    StatusPill(cardEpTag, AniColors.Accent, textColor = AniColors.OnAccent)
-                    StatusPill(session.mode.wire.uppercase(), AniColors.BgElevated, AniColors.TextPrimary)
-                    if (candidate != null) StatusPill(candidate.quality, AniColors.BgElevated, AniColors.TextPrimary)
+                    StatusPill(cardEpTag, AniColors.Accent, textColor = AniColors.OnAccent, solid = true)
+                    StatusPill(session.mode.wire.uppercase(), AniColors.TextPrimary)
+                    if (candidate != null) StatusPill(candidate.quality, AniColors.TextPrimary)
                     val (subLabel, subColor) = when (val rs = session.resolvedSubtitle) {
                         is ResolvedSubtitle.RemoteNativeArabic -> s.subNativeAr to AniColors.BadgeArabic
                         is ResolvedSubtitle.LocalExternalArabic -> "${rs.provider}${if (rs.syncNote.isNotBlank()) " · ${rs.syncNote}" else ""}" to AniColors.BadgeArabic
@@ -1585,8 +1516,12 @@ fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1603,17 +1538,24 @@ fun NowPlayingScreen(
                         fontSize = 13.sp
                     )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    SmallSyncBtn("-1.0s", Modifier.weight(1f)) { onAdjustSubDelay(-1000L) }
-                    SmallSyncBtn("-0.25s", Modifier.weight(1f)) { onAdjustSubDelay(-250L) }
-                    SmallSyncBtn("-0.1s", Modifier.weight(1f)) { onAdjustSubDelay(-100L) }
-                    SmallSyncBtn("+0.1s", Modifier.weight(1f)) { onAdjustSubDelay(100L) }
-                    SmallSyncBtn("+0.25s", Modifier.weight(1f)) { onAdjustSubDelay(250L) }
-                    SmallSyncBtn("+1.0s", Modifier.weight(1f)) { onAdjustSubDelay(1000L) }
-                    SmallSyncBtn("0s", Modifier.weight(0.9f), highlight = true) { onResetSubDelay() }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SmallSyncBtn("-1.0s", Modifier.weight(1f)) { onAdjustSubDelay(-1000L) }
+                        SmallSyncBtn("-0.25s", Modifier.weight(1f)) { onAdjustSubDelay(-250L) }
+                        SmallSyncBtn("-0.1s", Modifier.weight(1f)) { onAdjustSubDelay(-100L) }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SmallSyncBtn("+0.1s", Modifier.weight(1f)) { onAdjustSubDelay(100L) }
+                        SmallSyncBtn("+0.25s", Modifier.weight(1f)) { onAdjustSubDelay(250L) }
+                        SmallSyncBtn("+1.0s", Modifier.weight(1f)) { onAdjustSubDelay(1000L) }
+                        SmallSyncBtn("0s", Modifier.weight(0.9f), highlight = true) { onResetSubDelay() }
+                    }
                 }
                 val hasEnTrack = !session.isOffline && session.candidates.any { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }
                 if (hasEnTrack) {
@@ -1628,8 +1570,12 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
+                        )
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -1646,10 +1592,11 @@ fun NowPlayingScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp
                         )
-                        Text(
-                            if (showSourceDrawer) "▲" else "▼",
-                            color = AniColors.TextSecondary,
-                            fontSize = 12.sp
+                        Icon(
+                            if (showSourceDrawer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = AniColors.TextSecondary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     if (showSourceDrawer) {
@@ -1658,9 +1605,13 @@ fun NowPlayingScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isActive) AniColors.AccentSubtle else AniColors.BgElevated)
-                                    .border(1.dp, if (isActive) AniColors.Accent else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                    .liquidGlassSurface(
+                                        tier = GlassTier.Elevated,
+                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                        accentBorder = if (isActive) AniColors.Accent else null,
+                                        solidFill = if (isActive) AniColors.AccentSubtle else AniColors.BgElevated,
+                                        solidBorder = if (isActive) AniColors.Accent else AniColors.BorderSubtle
+                                    )
                                     .clickable { onSelectCandidate(idx) }
                                     .padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1675,7 +1626,7 @@ fun NowPlayingScreen(
                                             RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
                                         }
                                         StatusPill(st, sc)
-                                        if (cand.isHls) StatusPill("HLS", AniColors.BgCanvas, AniColors.TextSecondary)
+                                        if (cand.isHls) StatusPill("HLS", AniColors.TextSecondary)
                                     }
                                 }
                                 Text(
@@ -1694,8 +1645,12 @@ fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AniColors.BgSurface, RoundedCornerShape(12.dp))
-                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
                     .padding(12.dp)
             ) {
                 Row(
@@ -1752,6 +1707,241 @@ fun NowPlayingScreen(
             Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
         }
         }
+    }
+
+    // Hoisted In-Player Modal Overlays (spacious in BOTH Fullscreen & Portrait)
+    activeSheet?.let { sheet ->
+        val sheetShape = RoundedCornerShape(AniRadii.Modal)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0x99000000))
+                .clickable { activeSheet = null },
+            contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(14.dp)
+                    .widthIn(max = if (isFullscreen) 400.dp else 420.dp)
+                    .fillMaxWidth(if (isFullscreen) 0.56f else 0.94f)
+                    .heightIn(max = if (isFullscreen) 620.dp else 560.dp)
+            ) {
+                if (glassOn) {
+                    FrostedChromeBackdrop(
+                        shape = sheetShape,
+                        modifier = Modifier.matchParentSize()
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassSurface(
+                            tier = GlassTier.Modal,
+                            shape = sheetShape,
+                            solidFill = Color(0xF0111622),
+                            solidBorder = Color.White.copy(alpha = 0.16f)
+                        )
+                        .clickable(enabled = false) {}
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val title = when (sheet) {
+                            PlayerSheet.Subtitles -> s.subtitleSettings
+                            PlayerSheet.Speed -> s.playbackSpeed
+                            PlayerSheet.Sources -> s.changeSourceQuality
+                        }
+                        Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        IconButton(onClick = { activeSheet = null }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    when (sheet) {
+                        PlayerSheet.Subtitles -> {
+                            SubtitleSettingsBody(
+                                settings = settings,
+                                onUpdateSettings = onUpdateSettings,
+                                showCaptionToggle = true,
+                                captionsVisible = session.captionsVisible,
+                                onToggleCaptions = onToggleCaptions,
+                                showLiveSync = true,
+                                subDelayMs = session.subDelayMs,
+                                onAdjustSubDelay = onAdjustSubDelay,
+                                onResetSubDelay = onResetSubDelay
+                            )
+                            if (!session.isOffline) {
+                                LaunchedEffect(session.episode, session.selectedIndex) {
+                                    onLoadSubOptions(false)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        s.changeSubtitle,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        ActionChip(s.refreshSubtitle, Icons.Default.Replay) {
+                                            onRefetchSub()
+                                            onLoadSubOptions(true)
+                                        }
+                                    }
+                                }
+                                if (session.subOptionsLoading) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(vertical = 6.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = AniColors.AccentHover
+                                        )
+                                        Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                                    }
+                                } else if (session.subOptions.isEmpty()) {
+                                    Text(s.noSubOptions, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        session.subOptions.forEach { opt ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .liquidGlassSurface(
+                                                        tier = GlassTier.Elevated,
+                                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                                        solidFill = AniColors.BgElevated,
+                                                        solidBorder = AniColors.BorderSubtle
+                                                    )
+                                                    .clickable {
+                                                        onApplySubOption(opt)
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Text(
+                                                        opt.provider,
+                                                        color = AniColors.BadgeArabic,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 11.sp
+                                                    )
+                                                    Text(
+                                                        opt.label,
+                                                        color = Color.White,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Text(
+                                                    s.applySub,
+                                                    color = AniColors.AccentHover,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PlayerSheet.Speed -> {
+                            val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                speeds.chunked(4).forEach { rowSpeeds ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        rowSpeeds.forEach { spd ->
+                                            val selected = abs(session.playbackSpeed - spd) < 0.01f
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (selected) AniColors.Accent else AniColors.BgElevated)
+                                                    .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        onSetSpeed(spd)
+                                                        activeSheet = null
+                                                    }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("${spd}×", color = if (selected) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                            }
+                                        }
+                                        repeat(4 - rowSpeeds.size) {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PlayerSheet.Sources -> {
+                            session.candidates.forEachIndexed { idx, cand ->
+                                val isActive = idx == session.selectedIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .liquidGlassSurface(
+                                            tier = GlassTier.Elevated,
+                                            shape = RoundedCornerShape(AniRadii.Tile),
+                                            accentBorder = if (isActive) AniColors.AccentHover else null,
+                                            solidFill = if (isActive) AniColors.AccentSoftTint else AniColors.BgElevated,
+                                            solidBorder = if (isActive) AniColors.AccentHover else AniColors.BorderSubtle
+                                        )
+                                        .clickable {
+                                            onSelectCandidate(idx)
+                                            activeSheet = null
+                                        }
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${cand.quality} · ${cand.server}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 3.dp)) {
+                                            val (st, sc) = when (cand.subtitle) {
+                                                is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
+                                                is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
+                                                RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
+                                            }
+                                            StatusPill(st, sc)
+                                            if (cand.isHls) StatusPill("HLS", AniColors.TextSecondary)
+                                        }
+                                    }
+                                    Text(
+                                        if (isActive) s.active else s.switchPlay,
+                                        color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     }
 }
 
@@ -1844,9 +2034,9 @@ private fun ActionChip(
 private fun SmallSyncBtn(label: String, modifier: Modifier = Modifier, highlight: Boolean = false, onClick: () -> Unit) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(if (highlight) AniColors.AccentSoftTint else AniColors.BgElevated)
-            .border(1.dp, if (highlight) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(6.dp))
+            .border(1.dp, if (highlight) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -1855,7 +2045,9 @@ private fun SmallSyncBtn(label: String, modifier: Modifier = Modifier, highlight
             label,
             color = if (highlight) AniColors.AccentHover else AniColors.TextPrimary,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

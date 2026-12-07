@@ -7,6 +7,34 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 static IMPERSONATE_CURL: OnceLock<Option<String>> = OnceLock::new();
+static SHARED_DOWNLOAD_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static SHARED_PROBE_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+pub fn shared_download_agent() -> &'static ureq::Agent {
+    SHARED_DOWNLOAD_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(8)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(12)
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(9))
+            .user_agent(DEFAULT_USER_AGENT)
+            .build()
+    })
+}
+
+pub fn shared_probe_agent() -> &'static ureq::Agent {
+    SHARED_PROBE_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(8)
+            .max_idle_connections(24)
+            .max_idle_connections_per_host(12)
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(5))
+            .user_agent(DEFAULT_USER_AGENT)
+            .build()
+    })
+}
 
 fn detect_impersonate_curl() -> Option<String> {
     let candidates = [

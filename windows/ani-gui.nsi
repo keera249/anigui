@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "E-MA"
-!define APP_VERSION "1.0.6"
+!define APP_VERSION "2.0.0"
 !define APP_EXE "ani-gui.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\E-MA"
 

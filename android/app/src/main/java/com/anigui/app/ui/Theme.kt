@@ -1,14 +1,20 @@
 package com.anigui.app.ui
 
 import android.graphics.BitmapFactory
+import android.graphics.RenderEffect as AndroidRenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
@@ -30,9 +37,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -51,7 +67,26 @@ import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
 
 val LocalAppTheme = compositionLocalOf { AppTheme.Crimson }
+val LocalLiquidGlassEnabled = compositionLocalOf { true }
 val LocalFloatingNavBottomPadding = compositionLocalOf { 104.dp }
+
+object AniRadii {
+    val Card = 14.dp
+    val Poster = 10.dp
+    val Tile = 10.dp
+    val Pill = 16.dp
+    val Badge = 6.dp
+    val Modal = 18.dp
+    val NavDock = 30.dp
+}
+
+enum class GlassTier {
+    Card,
+    Elevated,
+    Chip,
+    Modal,
+    Chrome
+}
 
 object AniColors {
     val BgCanvas = Color(0xFF0B0D12)
@@ -118,6 +153,7 @@ object AniColors {
 @Composable
 fun AniGuiTheme(
     appTheme: AppTheme = AppTheme.Crimson,
+    liquidGlassEnabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
     AniColors.applyTheme(appTheme)
@@ -156,9 +192,181 @@ fun AniGuiTheme(
             onError = appTheme.onAccent
         )
     }
-    CompositionLocalProvider(LocalAppTheme provides appTheme) {
+    CompositionLocalProvider(
+        LocalAppTheme provides appTheme,
+        LocalLiquidGlassEnabled provides liquidGlassEnabled
+    ) {
         MaterialTheme(colorScheme = colors, typography = typography, content = content)
     }
+}
+
+@Composable
+fun LiquidGlassBackdrop(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val glassOn = LocalLiquidGlassEnabled.current
+    val theme = LocalAppTheme.current
+    if (!glassOn) {
+        Box(
+            modifier = modifier.background(AniColors.BgCanvas),
+            content = content
+        )
+        return
+    }
+    Box(
+        modifier = modifier
+            .background(Color(0xFF07090F))
+            .drawBehind {
+                val primary = theme.primaryAccent
+                val hover = theme.accentHover
+                val minDim = size.minDimension.coerceAtLeast(1f)
+                val maxDim = size.maxDimension.coerceAtLeast(1f)
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(primary.copy(alpha = 0.17f), Color.Transparent),
+                        center = Offset(size.width * 0.14f, size.height * 0.12f),
+                        radius = maxDim * 0.62f
+                    )
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(hover.copy(alpha = 0.09f), Color.Transparent),
+                        center = Offset(size.width * 0.88f, size.height * 0.34f),
+                        radius = minDim * 0.72f
+                    )
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(primary.copy(alpha = 0.13f), Color.Transparent),
+                        center = Offset(size.width * 0.76f, size.height * 0.90f),
+                        radius = maxDim * 0.58f
+                    )
+                )
+            },
+        content = content
+    )
+}
+
+@Composable
+fun Modifier.screenCanvasBackground(): Modifier =
+    background(if (LocalLiquidGlassEnabled.current) Color.Transparent else AniColors.BgCanvas)
+
+fun Modifier.liquidGlassSurface(
+    tier: GlassTier = GlassTier.Card,
+    shape: Shape = RoundedCornerShape(AniRadii.Card),
+    accentBorder: Color? = null,
+    solidFill: Color? = null,
+    solidBorder: Color? = null
+): Modifier = composed {
+    val glassOn = LocalLiquidGlassEnabled.current
+    val theme = LocalAppTheme.current
+
+    if (!glassOn) {
+        val fill = solidFill ?: when (tier) {
+            GlassTier.Card -> AniColors.BgSurface
+            GlassTier.Elevated, GlassTier.Chip -> AniColors.BgElevated
+            GlassTier.Modal -> AniColors.BgSurface
+            GlassTier.Chrome -> AniColors.BgSurface
+        }
+        val borderCol = accentBorder ?: solidBorder ?: AniColors.BorderSubtle
+        return@composed this
+            .clip(shape)
+            .background(fill, shape)
+            .border(1.dp, borderCol, shape)
+    }
+
+    val baseFill = when (tier) {
+        GlassTier.Card -> Color(0xA6131824)
+        GlassTier.Elevated -> Color(0xB81A2030)
+        GlassTier.Chip -> Color(0x9E192030)
+        GlassTier.Modal -> Color(0xE00F1420)
+        GlassTier.Chrome -> Color(0xCC111623)
+    }
+    val tintAlpha = when (tier) {
+        GlassTier.Card -> 0.045f
+        GlassTier.Elevated -> 0.055f
+        GlassTier.Chip -> 0.045f
+        GlassTier.Modal -> 0.065f
+        GlassTier.Chrome -> 0.06f
+    }
+    val topRim = accentBorder?.copy(alpha = 0.78f) ?: Color.White.copy(
+        alpha = when (tier) {
+            GlassTier.Modal, GlassTier.Chrome -> 0.30f
+            else -> 0.24f
+        }
+    )
+    val midRim = accentBorder?.copy(alpha = 0.36f) ?: theme.accentHover.copy(alpha = 0.16f)
+    val bottomRim = accentBorder?.copy(alpha = 0.18f) ?: Color.White.copy(alpha = 0.06f)
+
+    this
+        .clip(shape)
+        .background(baseFill, shape)
+        .background(theme.primaryAccent.copy(alpha = tintAlpha), shape)
+        .drawWithContent {
+            drawContent()
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.09f), Color.Transparent),
+                    startY = 0f,
+                    endY = size.height * 0.36f
+                )
+            )
+        }
+        .border(
+            width = if (accentBorder != null) 1.dp else 0.85.dp,
+            brush = Brush.linearGradient(
+                colorStops = arrayOf(
+                    0.0f to topRim,
+                    0.48f to midRim,
+                    1.0f to bottomRim
+                )
+            ),
+            shape = shape
+        )
+}
+
+@Composable
+fun FrostedChromeBackdrop(
+    shape: Shape,
+    modifier: Modifier = Modifier
+) {
+    val glassOn = LocalLiquidGlassEnabled.current
+    val theme = LocalAppTheme.current
+    if (!glassOn) return
+
+    val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Modifier.graphicsLayer {
+            renderEffect = AndroidRenderEffect
+                .createBlurEffect(22f, 22f, Shader.TileMode.CLAMP)
+                .asComposeRenderEffect()
+        }
+    } else {
+        Modifier
+    }
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .then(blurMod)
+            .drawBehind {
+                drawRect(Color(0x9A0E1320))
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(theme.primaryAccent.copy(alpha = 0.22f), Color.Transparent),
+                        center = Offset(size.width * 0.22f, size.height * 0.15f),
+                        radius = size.maxDimension * 0.72f
+                    )
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(theme.accentHover.copy(alpha = 0.14f), Color.Transparent),
+                        center = Offset(size.width * 0.82f, size.height * 0.85f),
+                        radius = size.maxDimension * 0.65f
+                    )
+                )
+            }
+    )
 }
 
 @Composable
@@ -166,18 +374,60 @@ fun StatusPill(
     text: String,
     color: Color,
     textColor: Color = Color.White,
+    solid: Boolean = false,
+    icon: ImageVector? = null,
     modifier: Modifier = Modifier
 ) {
-    Box(
+    val shape = RoundedCornerShape(AniRadii.Badge)
+    if (solid) {
+        Row(
+            modifier = modifier
+                .clip(shape)
+                .background(color)
+                .border(0.85.dp, Color.White.copy(alpha = 0.22f), shape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = textColor, modifier = Modifier.size(11.dp))
+            }
+            Text(
+                text = text,
+                color = textColor,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        return
+    }
+
+    val isDarkDestructive = color == AniColors.DestructiveFill
+    val pillTint = if (isDarkDestructive) AniColors.ErrorText else color
+    val resolvedTextColor = when {
+        isDarkDestructive -> AniColors.ErrorText
+        textColor != Color.White && textColor != AniColors.OnAccent -> textColor
+        color == AniColors.Accent || color == AniColors.NetflixRed -> AniColors.AccentHover
+        else -> color
+    }
+
+    Row(
         modifier = modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(color.copy(alpha = 0.22f))
-            .border(1.dp, color.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
+            .clip(shape)
+            .background(pillTint.copy(alpha = 0.22f))
+            .border(1.dp, pillTint.copy(alpha = 0.62f), shape)
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = resolvedTextColor, modifier = Modifier.size(11.dp))
+        }
         Text(
             text = text,
-            color = if (textColor == Color.White && color != AniColors.Accent && color != AniColors.NetflixRed) color else textColor,
+            color = resolvedTextColor,
             fontSize = 10.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -209,6 +459,7 @@ fun PosterCard(
     title: String,
     modifier: Modifier = Modifier,
     topBadge: String? = null,
+    topBadgeIcon: ImageVector? = null,
     topBadgeColor: Color = AniColors.BgCanvas.copy(alpha = 0.88f),
     topBadgeTextColor: Color = AniColors.TextPrimary,
     bottomProgress: Float? = null,
@@ -221,12 +472,23 @@ fun PosterCard(
     val reqHeight = if (compact) 270 else 540
     var imageLoaded by remember(coverUrl) { mutableStateOf(false) }
 
+    val glassOn = LocalLiquidGlassEnabled.current
+    val theme = LocalAppTheme.current
+    val posterShape = RoundedCornerShape(AniRadii.Poster)
+    val posterBorder = if (glassOn) {
+        Brush.linearGradient(
+            listOf(Color.White.copy(alpha = 0.24f), theme.accentHover.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+        )
+    } else {
+        Brush.linearGradient(listOf(AniColors.BorderSubtle, AniColors.BorderSubtle))
+    }
+
     Box(
         modifier = clickMod
             .aspectRatio(2f / 3f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(AniColors.BgElevated)
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+            .clip(posterShape)
+            .background(if (glassOn) Color(0xB3161B28) else AniColors.BgElevated)
+            .border(if (glassOn) 0.85.dp else 1.dp, posterBorder, posterShape)
     ) {
         if (!coverUrl.isNullOrBlank()) {
             if (!imageLoaded) {
@@ -254,15 +516,25 @@ fun PosterCard(
         }
 
         if (!topBadge.isNullOrBlank()) {
-            Box(
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(5.dp))
                     .background(topBadgeColor)
                     .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(5.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
+                if (topBadgeIcon != null) {
+                    Icon(
+                        topBadgeIcon,
+                        contentDescription = null,
+                        tint = topBadgeTextColor,
+                        modifier = Modifier.size(10.dp)
+                    )
+                }
                 Text(
                     topBadge,
                     color = topBadgeTextColor,
@@ -387,7 +659,7 @@ fun AvatarCircle(
         } else {
             Text(
                 text = initials,
-                color = Color.White,
+                color = if (isAdmin) AniColors.OnAccent else Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = (size.value * 0.36f).sp
             )

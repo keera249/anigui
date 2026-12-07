@@ -13,16 +13,19 @@ object SyncBackend {
 
     data class LoginResult(
         val profile: PublicProfile,
-        val state: ProfileSyncBundle?
+        val state: ProfileSyncBundle?,
+        val meta: StartupSocialMeta = StartupSocialMeta()
     )
 
     data class CredentialLoginResult(
         val profile: PublicProfile,
         val pinHash: String,
-        val state: ProfileSyncBundle?
+        val state: ProfileSyncBundle?,
+        val meta: StartupSocialMeta = StartupSocialMeta()
     )
 
     class AuthFailedException(message: String) : IOException(message)
+    class NetworkOrServerException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     const val GENERIC_LOGIN_ERROR = "Invalid username or password."
 
@@ -30,7 +33,8 @@ object SyncBackend {
         val profile: PublicProfile?,
         val rev: Long,
         val pushed: Boolean,
-        val throttled: Boolean = false
+        val throttled: Boolean = false,
+        val meta: StartupSocialMeta? = null
     )
 
     private fun baseUrl(raw: String): String = raw.trim().trimEnd('/')
@@ -66,56 +70,99 @@ object SyncBackend {
         return out
     }
 
+    private fun isExplicitInvalidCredentials(code: Int, json: JSONObject?, body: String): Boolean {
+        if (code != 401 && code != 403) return false
+        val errCode = json?.optString("code", "").orEmpty()
+        if (errCode.equals("INVALID_CREDENTIALS", ignoreCase = true)) return true
+        val msg = json?.optString("error", "").orEmpty().ifBlank { body }
+        return msg.contains("invalid username or password", ignoreCase = true) ||
+            msg.contains("unauthorized", ignoreCase = true) ||
+            msg.contains("pin verification failed", ignoreCase = true)
+    }
+
+    private fun friendlyNetworkError(err: Throwable): NetworkOrServerException {
+        if (err is NetworkOrServerException) return err
+        val msg = err.message.orEmpty()
+        return NetworkOrServerException(
+            if (msg.isBlank()) "Could not reach sync server. Check your internet connection and try again."
+            else "Could not reach sync server ($msg)",
+            err
+        )
+    }
+
     fun loginRemote(serverUrl: String, id: String, pinHash: String): LoginResult {
         val base = requireHttpsBaseUrl(serverUrl)
-        val payload = JSONObject().put("id", id).put("pin_hash", pinHash).toString()
-        val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        val normId = normalizeUsername(id)
+        val normHash = pinHash.trim().lowercase()
+        val payload = JSONObject().put("id", normId).put("pin_hash", normHash).toString()
+        val (code, body) = try {
+            HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        } catch (e: IOException) {
+            throw friendlyNetworkError(e)
+        }
         val json = runCatching { JSONObject(body) }.getOrNull()
-        if (code == 401 || code == 404) {
+        if (isExplicitInvalidCredentials(code, json, body)) {
+            throw AuthFailedException(GENERIC_LOGIN_ERROR)
+        }
+        if (code == 404 && json != null && json.optString("code").equals("USER_NOT_FOUND", ignoreCase = true)) {
             throw AuthFailedException(GENERIC_LOGIN_ERROR)
         }
         if (code != 200 || json == null || !json.optBoolean("ok", false)) {
-            throw IOException(json?.optString("error")?.ifBlank { null } ?: "Login failed (HTTP $code)")
+            val serverMsg = json?.optString("error")?.ifBlank { null }
+                ?: "Sync server error (HTTP $code)"
+            throw NetworkOrServerException(serverMsg)
         }
         val profile = PublicProfile.fromJson(json.getJSONObject("profile"))
         val state = if (json.isNull("state")) null else ProfileSyncBundle.fromJson(json.getJSONObject("state"))
-        return LoginResult(profile, state)
+        val meta = StartupSocialMeta.fromJson(json)
+        return LoginResult(profile, state, meta)
     }
 
     fun loginWithCredentials(serverUrl: String, username: String, pin: String): CredentialLoginResult {
-        val trimmed = username.trim()
-        if (trimmed.isBlank() || !isValidPin(pin)) {
+        val normUser = normalizeUsername(username)
+        val normPin = normalizePinDigits(pin)
+        if (normUser.isBlank() || !isValidPin(normPin)) {
             throw AuthFailedException(GENERIC_LOGIN_ERROR)
         }
         val base = requireHttpsBaseUrl(serverUrl)
-        val payload = JSONObject().put("username", trimmed).put("pin", pin).toString()
-        val (code, body) = HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        val payload = JSONObject().put("username", normUser).put("pin", normPin).toString()
+        val (code, body) = try {
+            HttpClient.postJson("$base/login", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        } catch (e: IOException) {
+            throw friendlyNetworkError(e)
+        }
         val json = runCatching { JSONObject(body) }.getOrNull()
         if (code == 200 && json != null && json.optBoolean("ok", false)) {
             val profile = PublicProfile.fromJson(json.getJSONObject("profile"))
             val state = if (json.isNull("state")) null else ProfileSyncBundle.fromJson(json.getJSONObject("state"))
-            return CredentialLoginResult(profile, hashPin(profile.id, pin), state)
+            val meta = StartupSocialMeta.fromJson(json)
+            return CredentialLoginResult(profile, hashPin(profile.id, normPin), state, meta)
         }
-        // Compatibility fallback if remote Worker hasn't been redeployed with { username, pin } yet:
-        // Older Worker sees empty `id` and returns 404 "User not found".
-        if (code == 404) {
-            val profiles = fetchProfiles(serverUrl)
-            val matched = profiles.firstOrNull {
-                it.id.equals(trimmed, ignoreCase = true) || it.name.trim().equals(trimmed, ignoreCase = true)
-            } ?: throw AuthFailedException(GENERIC_LOGIN_ERROR)
-            val pinHash = hashPin(matched.id, pin)
-            val res = loginRemote(serverUrl, matched.id, pinHash)
-            return CredentialLoginResult(res.profile, pinHash, res.state)
-        }
-        if (code == 401 || code == 400) {
+        if (isExplicitInvalidCredentials(code, json, body)) {
             throw AuthFailedException(GENERIC_LOGIN_ERROR)
         }
-        throw IOException(json?.optString("error")?.ifBlank { null } ?: "Login failed (HTTP $code)")
+        // Compatibility fallback ONLY if older Worker returns JSON {"error":"User not found"} on 404:
+        if (code == 404 && json != null && json.optString("error").contains("User not found", ignoreCase = true)) {
+            val profiles = try {
+                fetchProfiles(serverUrl)
+            } catch (e: IOException) {
+                throw friendlyNetworkError(e)
+            }
+            val matched = profiles.firstOrNull {
+                normalizeUsername(it.id) == normUser || normalizeUsername(it.name) == normUser
+            } ?: throw AuthFailedException(GENERIC_LOGIN_ERROR)
+            val pinHash = hashPin(matched.id, normPin)
+            val res = loginRemote(serverUrl, matched.id, pinHash)
+            return CredentialLoginResult(res.profile, pinHash, res.state, res.meta)
+        }
+        val serverMsg = json?.optString("error")?.ifBlank { null }
+            ?: "Sync server error (HTTP $code)"
+        throw NetworkOrServerException(serverMsg)
     }
 
     fun fetchStateRemote(serverUrl: String, id: String, pinHash: String, timeoutSec: Long = 12): LoginResult {
         val base = requireHttpsBaseUrl(serverUrl)
-        val payload = JSONObject().put("id", id).put("pin_hash", pinHash).toString()
+        val payload = JSONObject().put("id", normalizeUsername(id)).put("pin_hash", pinHash.trim().lowercase()).toString()
         val (code, body) = HttpClient.postJson("$base/state/get", payload, timeoutSec = timeoutSec, userAgent = HttpClient.SYNC_UA)
         if (code == 404 && body.contains("Not found", ignoreCase = true)) {
             return loginRemote(serverUrl, id, pinHash)
@@ -126,7 +173,8 @@ object SyncBackend {
         }
         val profile = PublicProfile.fromJson(json.getJSONObject("profile"))
         val state = if (json.isNull("state")) null else ProfileSyncBundle.fromJson(json.getJSONObject("state"))
-        return LoginResult(profile, state)
+        val meta = StartupSocialMeta.fromJson(json)
+        return LoginResult(profile, state, meta)
     }
 
     sealed class PutStateResponse {
@@ -200,10 +248,17 @@ object SyncBackend {
         return PublicProfile.fromJson(json.getJSONObject("profile"))
     }
 
-    fun pushAdminAccounts(serverUrl: String, adminPinHash: String, accounts: List<AccountProfile>) {
+    fun pushAdminAccounts(
+        serverUrl: String,
+        adminPinHash: String,
+        accounts: List<AccountProfile>,
+        adminId: String = ADMIN_USER_ID
+    ) {
         val base = requireHttpsBaseUrl(serverUrl)
         val payload = JSONObject().apply {
-            put("admin_pin_hash", adminPinHash)
+            put("id", normalizeUsername(adminId))
+            put("pin_hash", adminPinHash.trim().lowercase())
+            put("admin_pin_hash", adminPinHash.trim().lowercase())
             put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson()) } })
         }.toString()
         val (code, body) = HttpClient.postJson("$base/admin/accounts", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
@@ -211,6 +266,145 @@ object SyncBackend {
         if (code != 200 || json == null || !json.optBoolean("ok", false)) {
             throw IOException(json?.optString("error")?.ifBlank { null } ?: "Admin sync failed (HTTP $code)")
         }
+    }
+
+    // --- Friends, Recommendations & Admin Broadcasts ---
+
+    private fun postAuthed(
+        serverUrl: String,
+        endpoint: String,
+        id: String,
+        pinHash: String,
+        extra: JSONObject.() -> Unit = {}
+    ): JSONObject {
+        val base = requireHttpsBaseUrl(serverUrl)
+        val payload = JSONObject().apply {
+            put("id", normalizeUsername(id))
+            put("pin_hash", pinHash.trim().lowercase())
+            extra()
+        }.toString()
+        val (code, body) = HttpClient.postJson("$base$endpoint", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code != 200 || json == null || !json.optBoolean("ok", false)) {
+            throw IOException(json?.optString("error")?.ifBlank { null } ?: "Request failed (HTTP $code)")
+        }
+        return json
+    }
+
+    fun fetchSocialInbox(serverUrl: String, id: String, pinHash: String): SocialInboxPayload {
+        val json = postAuthed(serverUrl, "/social/inbox", id, pinHash)
+        val recs = buildList {
+            val arr = json.optJSONArray("recommendations")
+            if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(RecommendationItem.fromJson(it)) }
+        }
+        val friends = buildList {
+            val arr = json.optJSONArray("friends")
+            if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(FriendUser.fromJson(it)) }
+        }
+        val incoming = buildList {
+            val arr = json.optJSONArray("incoming_requests")
+            if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(FriendRequestItem.fromJson(it)) }
+        }
+        val outgoing = buildList {
+            val arr = json.optJSONArray("outgoing_requests")
+            if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(FriendRequestItem.fromJson(it)) }
+        }
+        return SocialInboxPayload(
+            recommendations = recs,
+            friends = friends,
+            incomingRequests = incoming,
+            outgoingRequests = outgoing,
+            unreadRecommendationsCount = json.optInt("unread_recommendations_count", recs.count { !it.isRead }),
+            pendingFriendRequestsCount = json.optInt("pending_friend_requests_count", incoming.size)
+        )
+    }
+
+    fun sendFriendRequest(serverUrl: String, id: String, pinHash: String, targetUsername: String): String {
+        val json = postAuthed(serverUrl, "/friends/request", id, pinHash) {
+            put("target_username", targetUsername.trim())
+        }
+        return json.optString("status", "pending")
+    }
+
+    fun respondFriendRequest(serverUrl: String, id: String, pinHash: String, friendshipId: Long, accept: Boolean) {
+        postAuthed(serverUrl, "/friends/respond", id, pinHash) {
+            put("friendship_id", friendshipId)
+            put("action", if (accept) "accept" else "reject")
+        }
+    }
+
+    fun removeFriend(serverUrl: String, id: String, pinHash: String, friendId: String) {
+        postAuthed(serverUrl, "/friends/remove", id, pinHash) {
+            put("friend_id", normalizeUsername(friendId))
+        }
+    }
+
+    fun sendRecommendations(
+        serverUrl: String,
+        id: String,
+        pinHash: String,
+        receiverIds: List<String>,
+        anime: AnimeSearchResult,
+        note: String
+    ): Pair<Int, Int> {
+        val mediaType = when (anime.inferredMediaKind()) {
+            MediaKind.Movie -> "movie"
+            MediaKind.Series -> "series"
+            MediaKind.Anime -> "anime"
+        }
+        val cleanNote = note.replace("\r", " ").replace("\n", " ").trim().take(80)
+        val json = postAuthed(serverUrl, "/recommendations/send", id, pinHash) {
+            put("receiver_ids", JSONArray(receiverIds.map { normalizeUsername(it) }))
+            put("media_id", anime.anilistId.ifBlank { anime.animeId })
+            put("media_type", mediaType)
+            put("title", anime.title)
+            put("poster_url", anime.thumbnailUrl() ?: JSONObject.NULL)
+            put("note", cleanNote)
+        }
+        return json.optInt("sent_count", 0) to json.optInt("skipped_count", 0)
+    }
+
+    fun markRecommendationsRead(
+        serverUrl: String,
+        id: String,
+        pinHash: String,
+        ids: List<Long>,
+        markAll: Boolean = false
+    ): Int {
+        val json = postAuthed(serverUrl, "/recommendations/read", id, pinHash) {
+            put("mark_all", markAll)
+            put("recommendation_ids", JSONArray(ids))
+        }
+        return json.optInt("unread_recommendations_count", 0)
+    }
+
+    fun deleteRecommendation(serverUrl: String, id: String, pinHash: String, recId: Long): Int {
+        val json = postAuthed(serverUrl, "/recommendations/delete", id, pinHash) {
+            put("recommendation_id", recId)
+        }
+        return json.optInt("unread_recommendations_count", 0)
+    }
+
+    fun publishBroadcast(
+        serverUrl: String,
+        id: String,
+        pinHash: String,
+        title: String,
+        body: String,
+        actionLabel: String,
+        actionUrl: String
+    ): BroadcastMessage {
+        val json = postAuthed(serverUrl, "/admin/broadcast/publish", id, pinHash) {
+            put("title", title.trim())
+            put("body", body.trim())
+            put("action_label", actionLabel.trim())
+            put("action_url", actionUrl.trim())
+        }
+        return BroadcastMessage.fromJson(json.getJSONObject("broadcast"))
+    }
+
+    fun clearBroadcast(serverUrl: String, id: String, pinHash: String) {
+        postAuthed(serverUrl, "/admin/broadcast/clear", id, pinHash)
     }
 
     fun encodeAvatarImage(imageBytes: ByteArray): String {
@@ -578,10 +772,12 @@ object SyncBackend {
 
         var remoteProfile: PublicProfile? = null
         var remoteState: ProfileSyncBundle? = initialRemote
+        var remoteMeta: StartupSocialMeta? = null
         if (remoteState == null) {
             val fetched = fetchStateRemote(base, profileId, pinHash, timeoutSec)
             remoteProfile = fetched.profile
             remoteState = fetched.state
+            remoteMeta = fetched.meta
         }
 
         repeat(3) {
@@ -595,13 +791,13 @@ object SyncBackend {
             if (!needsPush) {
                 val rev = remoteState?.rev ?: local.rev
                 applyBundleToDisk(store, profileId, merged, rev)
-                return SyncResult(remoteProfile, rev, false)
+                return SyncResult(remoteProfile, rev, false, meta = remoteMeta)
             }
             val baseRev = remoteState?.rev ?: 0L
             when (val res = putStateRemote(base, profileId, pinHash, merged, baseRev, timeoutSec, force = force)) {
                 is PutStateResponse.Ok -> {
                     applyBundleToDisk(store, profileId, merged, res.rev)
-                    return SyncResult(remoteProfile, res.rev, pushed = !res.throttled, throttled = res.throttled)
+                    return SyncResult(remoteProfile, res.rev, pushed = !res.throttled, throttled = res.throttled, meta = remoteMeta)
                 }
                 is PutStateResponse.Conflict -> {
                     remoteState = res.remoteState ?: fetchStateRemote(base, profileId, pinHash, timeoutSec).state
@@ -612,6 +808,6 @@ object SyncBackend {
         val finalMerged = mergeBundles(store, finalLocal, remoteState)
         val rev = remoteState?.rev ?: finalLocal.rev
         applyBundleToDisk(store, profileId, finalMerged, rev)
-        return SyncResult(remoteProfile, rev, false)
+        return SyncResult(remoteProfile, rev, false, meta = remoteMeta)
     }
 }

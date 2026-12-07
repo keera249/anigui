@@ -1,6 +1,6 @@
-use egui::{Color32, ColorImage, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureId, Vec2};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // Cinematic Dark Mode Palette (Crunchyroll / Plex / Stremio aesthetic)
 // Deep charcoal/slate canvases, crisp 1px borders, dynamic accent theme.
@@ -135,6 +135,15 @@ impl AppTheme {
 }
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+static LIQUID_GLASS: AtomicBool = AtomicBool::new(true);
+
+pub fn is_liquid_glass() -> bool {
+    LIQUID_GLASS.load(Ordering::Relaxed)
+}
+
+pub fn set_liquid_glass(enabled: bool) {
+    LIQUID_GLASS.store(enabled, Ordering::Relaxed);
+}
 
 pub fn active_theme() -> AppTheme {
     AppTheme::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
@@ -164,44 +173,66 @@ pub fn on_accent() -> Color32 {
     active_theme().on_accent()
 }
 
-pub fn draw_ema_brand_logo(ui: &mut egui::Ui, theme: AppTheme, size: f32) {
-    let tex_id = ui.make_persistent_id(("ema_brand_logo_tex", theme.id()));
-    let tex: Option<TextureHandle> = ui
-        .ctx()
-        .data(|d| d.get_temp::<TextureHandle>(tex_id))
+fn get_or_load_ema_brand_logo_texture(
+    ctx: &egui::Context,
+    theme: AppTheme,
+) -> Option<TextureHandle> {
+    let tex_id = egui::Id::new(("ema_brand_logo_tex", theme.id()));
+    ctx.data(|d| d.get_temp::<TextureHandle>(tex_id))
         .or_else(|| {
             let img = image::load_from_memory(theme.logo_png_bytes()).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             let color_img =
                 ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
-            let handle = ui.ctx().load_texture(
+            let handle = ctx.load_texture(
                 format!("ema_brand_logo_{}", theme.id()),
                 color_img,
                 egui::TextureOptions::LINEAR,
             );
-            ui.ctx().data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+            ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
             Some(handle)
-        });
+        })
+}
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let rounding = CornerRadius::same((size * 0.25).round().clamp(4.0, 12.0) as u8);
-    if let Some(handle) = tex {
-        ui.painter().image(
-            handle.id(),
+pub fn draw_ema_brand_logo_at(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    theme: AppTheme,
+    rect: Rect,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    let side = rect.width().min(rect.height());
+    let rounding = CornerRadius::same((side * 0.25).round().clamp(4.0, 22.0) as u8);
+    if let Some(handle) = get_or_load_ema_brand_logo_texture(ctx, theme) {
+        let shape = egui::epaint::RectShape::filled(
             rect,
+            rounding,
+            Color32::WHITE.gamma_multiply(a),
+        )
+        .with_texture(
+            handle.id(),
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
         );
+        painter.add(egui::Shape::Rect(shape));
     } else {
-        ui.painter().rect_filled(rect, rounding, theme.primary_accent());
+        painter.rect_filled(rect, rounding, theme.primary_accent().gamma_multiply(a));
     }
     let c = theme.primary_accent();
-    ui.painter().rect_stroke(
+    painter.rect_stroke(
         rect,
         rounding,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 122)),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (122.0 * a).round() as u8),
+        ),
         StrokeKind::Inside,
     );
+}
+
+pub fn draw_ema_brand_logo(ui: &mut egui::Ui, theme: AppTheme, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    draw_ema_brand_logo_at(ui.painter(), ui.ctx(), theme, rect, 1.0);
 }
 
 pub fn apply_cinematic_theme(ctx: &egui::Context) {
@@ -210,53 +241,358 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
 
+    let glass = is_liquid_glass();
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_CANVAS;
-    visuals.window_fill = BG_SURFACE;
-    visuals.extreme_bg_color = Color32::from_rgb(8, 9, 13);
-    visuals.faint_bg_color = BG_ELEVATED;
+    let radius = CornerRadius::same(if glass { 8 } else { 6 });
+    visuals.panel_fill = if glass {
+        Color32::from_rgb(7, 9, 15)
+    } else {
+        BG_CANVAS
+    };
+    visuals.window_fill = if glass {
+        Color32::from_rgba_unmultiplied(16, 21, 34, 224)
+    } else {
+        BG_SURFACE
+    };
+    visuals.extreme_bg_color = if glass {
+        Color32::from_rgba_unmultiplied(8, 10, 18, 210)
+    } else {
+        Color32::from_rgb(8, 9, 13)
+    };
+    visuals.faint_bg_color = if glass {
+        Color32::from_rgba_unmultiplied(24, 30, 46, 175)
+    } else {
+        BG_ELEVATED
+    };
 
     visuals.selection.bg_fill = accent_subtle();
     visuals.selection.stroke = Stroke::new(1.0, accent());
 
-    visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    let subtle_stroke = if glass {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+    } else {
+        BORDER_SUBTLE
+    };
+    let strong_stroke = if glass {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 72)
+    } else {
+        BORDER_STRONG
+    };
+
+    visuals.widgets.noninteractive.bg_fill = if glass {
+        Color32::from_rgba_unmultiplied(19, 24, 36, 175)
+    } else {
+        BG_SURFACE
+    };
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, subtle_stroke);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_fill = if glass {
+        Color32::from_rgba_unmultiplied(26, 32, 48, 185)
+    } else {
+        BG_ELEVATED
+    };
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, subtle_stroke);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = radius;
 
-    visuals.widgets.hovered.bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.hovered.bg_fill = if glass {
+        Color32::from_rgba_unmultiplied(38, 46, 68, 215)
+    } else {
+        BG_HOVER
+    };
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, strong_stroke);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = radius;
 
     visuals.widgets.active.bg_fill = accent();
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent_hover());
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, on_accent());
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = radius;
 
     style.visuals = visuals;
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+fn blend_tint(base: Color32, tint: Color32, tint_weight: f32, alpha: u8) -> Color32 {
+    let w = tint_weight.clamp(0.0, 1.0);
+    let r = (base.r() as f32 * (1.0 - w) + tint.r() as f32 * w).round() as u8;
+    let g = (base.g() as f32 * (1.0 - w) + tint.g() as f32 * w).round() as u8;
+    let b = (base.b() as f32 * (1.0 - w) + tint.b() as f32 * w).round() as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+pub fn glass_card_fill() -> Color32 {
+    if is_liquid_glass() {
+        blend_tint(Color32::from_rgb(18, 23, 36), accent(), 0.05, 178)
+    } else {
+        BG_SURFACE
+    }
+}
+
+pub fn glass_elevated_fill() -> Color32 {
+    if is_liquid_glass() {
+        blend_tint(Color32::from_rgb(26, 32, 48), accent(), 0.06, 194)
+    } else {
+        BG_ELEVATED
+    }
+}
+
+pub fn glass_border_subtle() -> Color32 {
+    if is_liquid_glass() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+    } else {
+        BORDER_SUBTLE
+    }
+}
+
+pub fn glass_border_strong() -> Color32 {
+    if is_liquid_glass() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 72)
+    } else {
+        BORDER_STRONG
+    }
+}
+
+pub(crate) fn draw_radial_glow(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+    center_alpha: u8,
+) {
+    if radius <= 1.0 || center_alpha == 0 {
+        return;
+    }
+    let steps = 28usize;
+    let mut mesh = egui::Mesh::default();
+    let center_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), center_alpha);
+    let edge_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color: center_col,
+    });
+    for i in 0..=steps {
+        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius),
+            uv: egui::epaint::WHITE_UV,
+            color: edge_col,
+        });
+    }
+    for i in 1..=steps {
+        mesh.indices.push(0);
+        mesh.indices.push(i as u32);
+        mesh.indices.push((i + 1) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints the deep obsidian + theme-tinted radial ambient backdrop behind Liquid Glass surfaces,
+/// or solid `BG_CANVAS` when Liquid Glass is disabled.
+pub fn draw_ambient_backdrop(painter: &egui::Painter, rect: Rect) {
+    if !is_liquid_glass() {
+        painter.rect_filled(rect, CornerRadius::ZERO, BG_CANVAS);
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(7, 9, 15));
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let primary = accent();
+    let hover = accent_hover();
+    draw_radial_glow(
+        painter,
+        Pos2::new(rect.left() + w * 0.16, rect.top() + h * 0.14),
+        w.max(h) * 0.56,
+        primary,
+        40,
+    );
+    draw_radial_glow(
+        painter,
+        Pos2::new(rect.left() + w * 0.86, rect.top() + h * 0.30),
+        w.min(h) * 0.62,
+        hover,
+        22,
+    );
+    draw_radial_glow(
+        painter,
+        Pos2::new(rect.left() + w * 0.78, rect.top() + h * 0.88),
+        w.max(h) * 0.52,
+        primary,
+        30,
+    );
+}
+
+/// Paints a delicate top inner gloss sheen + specular top/left rim on a glass container.
+pub fn paint_glass_sheen(painter: &egui::Painter, rect: Rect, radius: f32, active: bool) {
+    if !is_liquid_glass() || rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    let sheen_h = (rect.height() * 0.30).clamp(6.0, 44.0);
+    let sheen_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), sheen_h));
+    let top_col = Color32::from_rgba_unmultiplied(255, 255, 255, if active { 22 } else { 15 });
+    let bot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+    let mut mesh = egui::Mesh::default();
+    let inset = (radius * 0.35).min(rect.width() * 0.15);
+    let tl = Pos2::new(sheen_rect.left() + inset, sheen_rect.top() + 1.0);
+    let tr = Pos2::new(sheen_rect.right() - inset, sheen_rect.top() + 1.0);
+    let bl = Pos2::new(sheen_rect.left() + 1.0, sheen_rect.bottom());
+    let br = Pos2::new(sheen_rect.right() - 1.0, sheen_rect.bottom());
+    mesh.vertices.extend_from_slice(&[
+        egui::epaint::Vertex { pos: tl, uv: egui::epaint::WHITE_UV, color: top_col },
+        egui::epaint::Vertex { pos: tr, uv: egui::epaint::WHITE_UV, color: top_col },
+        egui::epaint::Vertex { pos: br, uv: egui::epaint::WHITE_UV, color: bot_col },
+        egui::epaint::Vertex { pos: bl, uv: egui::epaint::WHITE_UV, color: bot_col },
+    ]);
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Specular top highlight line
+    let rim_col = if active {
+        let a = accent_hover();
+        Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 145)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 62)
+    };
+    let line_inset = (radius * 0.6).clamp(3.0, rect.width() * 0.25);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + line_inset, rect.top() + 1.0),
+            Pos2::new(rect.right() - line_inset, rect.top() + 1.0),
+        ],
+        Stroke::new(1.0, rim_col),
+    );
+}
+
+/// Draws a rounded-corner textured image so square image corners never bleed outside rounded frames.
+pub fn draw_rounded_image(
+    painter: &egui::Painter,
+    tex_id: TextureId,
+    rect: Rect,
+    uv: Rect,
+    radius: CornerRadius,
+) {
+    let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+        .with_texture(tex_id, uv);
+    painter.add(egui::Shape::Rect(shape));
+}
+
+pub fn glass_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired_size = Vec2::new(42.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track_fill = if *on {
+        accent()
+    } else if is_liquid_glass() {
+        Color32::from_rgba_unmultiplied(36, 44, 62, 200)
+    } else {
+        BG_HOVER
+    };
+    let track_stroke = if *on {
+        accent_hover()
+    } else {
+        glass_border_strong()
+    };
+    let r = rect.height() * 0.5;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(r.round() as u8), track_fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r.round() as u8),
+        Stroke::new(1.0, track_stroke),
+        StrokeKind::Inside,
+    );
+    let knob_x = egui::lerp((rect.left() + r)..=(rect.right() - r), how_on);
+    let knob_col = if *on { on_accent() } else { TEXT_PRIMARY };
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), r - 3.0, knob_col);
+    resp
+}
+
 pub fn surface_card() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(BG_SURFACE)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 12))
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+    if is_liquid_glass() {
+        egui::Frame::NONE
+            .fill(glass_card_fill())
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.0, glass_border_subtle()))
+    } else {
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+    }
 }
 
 pub fn active_card() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(BG_SURFACE)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 12))
-        .stroke(Stroke::new(1.0, accent()))
+    if is_liquid_glass() {
+        egui::Frame::NONE
+            .fill(blend_tint(Color32::from_rgb(20, 26, 40), accent(), 0.09, 196))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.2, accent()))
+    } else {
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.0, accent()))
+    }
+}
+
+pub fn modal_frame() -> egui::Frame {
+    if is_liquid_glass() {
+        egui::Frame::NONE
+            .fill(blend_tint(Color32::from_rgb(15, 20, 32), accent(), 0.06, 232))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(18))
+            .stroke(Stroke::new(1.0, glass_border_strong()))
+    } else {
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(18))
+            .stroke(Stroke::new(1.0, BORDER_STRONG))
+    }
+}
+
+pub fn chrome_bar_frame() -> egui::Frame {
+    if is_liquid_glass() {
+        egui::Frame::NONE
+            .fill(blend_tint(Color32::from_rgb(14, 19, 31), accent(), 0.05, 212))
+            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0, glass_border_subtle()))
+    } else {
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+    }
+}
+
+pub fn floating_nav_capsule_frame() -> egui::Frame {
+    if is_liquid_glass() {
+        egui::Frame::NONE
+            .fill(blend_tint(Color32::from_rgb(15, 20, 34), accent(), 0.06, 206))
+            .corner_radius(CornerRadius::same(22))
+            .inner_margin(Margin::symmetric(8, 12))
+            .stroke(Stroke::new(1.0, glass_border_strong()))
+    } else {
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .inner_margin(Margin::symmetric(10, 14))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+    }
 }
 
 pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
@@ -267,14 +603,25 @@ pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
     )
     .fill(accent())
     .stroke(Stroke::new(1.0, accent_hover()))
-    .corner_radius(CornerRadius::same(6))
+    .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
 }
 
 pub fn secondary_button(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(TEXT_PRIMARY))
-        .fill(BG_ELEVATED)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
+        .fill(glass_elevated_fill())
+        .stroke(Stroke::new(1.0, glass_border_subtle()))
+        .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
+}
+
+pub fn destructive_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label.into())
+            .color(Color32::WHITE)
+            .strong(),
+    )
+    .fill(Color32::from_rgb(148, 28, 38))
+    .stroke(Stroke::new(1.0, Color32::from_rgb(220, 68, 82)))
+    .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
 }
 
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
@@ -340,4 +687,453 @@ pub fn responsive_grid_metrics(
     let outer_w = (w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
     let inner_w = (outer_w - chrome_w).clamp(min_inner_w, max_inner_w);
     (cols, inner_w.floor())
+}
+
+pub(crate) fn ease_out_cubic(x: f32) -> f32 {
+    let inv = 1.0 - x.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+pub(crate) fn ease_out_back(x: f32) -> f32 {
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    let t = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+pub(crate) fn ease_in_out_cubic(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Draws the E-MA hero medallion (glass/solid frame, top sheen, diagonal shimmer sweep, and logo).
+pub fn draw_ema_medallion(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    medallion_rect: Rect,
+    theme: AppTheme,
+    glass_on: bool,
+    alpha: f32,
+    sweep_p: f32,
+) {
+    let primary = theme.primary_accent();
+    let hover = theme.accent_hover();
+    let medallion_size = medallion_rect.width().min(medallion_rect.height());
+    let rounding_val = ((medallion_size * 0.25).round() as u8).clamp(14, 28);
+    let medallion_rounding = CornerRadius::same(rounding_val);
+
+    if glass_on {
+        painter.rect_filled(
+            medallion_rect,
+            medallion_rounding,
+            Color32::from_rgba_unmultiplied(24, 29, 43, (182.0 * alpha).round() as u8),
+        );
+        let cp = painter.with_clip_rect(medallion_rect);
+        let sheen_h = medallion_size * 0.36;
+        let mut sheen_mesh = egui::Mesh::default();
+        let top_c = Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * alpha).round() as u8);
+        let bot_c = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+        sheen_mesh.vertices.extend_from_slice(&[
+            egui::epaint::Vertex {
+                pos: medallion_rect.left_top(),
+                uv: egui::epaint::WHITE_UV,
+                color: top_c,
+            },
+            egui::epaint::Vertex {
+                pos: medallion_rect.right_top(),
+                uv: egui::epaint::WHITE_UV,
+                color: top_c,
+            },
+            egui::epaint::Vertex {
+                pos: Pos2::new(medallion_rect.right(), medallion_rect.top() + sheen_h),
+                uv: egui::epaint::WHITE_UV,
+                color: bot_c,
+            },
+            egui::epaint::Vertex {
+                pos: Pos2::new(medallion_rect.left(), medallion_rect.top() + sheen_h),
+                uv: egui::epaint::WHITE_UV,
+                color: bot_c,
+            },
+        ]);
+        sheen_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        cp.add(egui::Shape::mesh(sheen_mesh));
+
+        if sweep_p > 0.0 && sweep_p < 1.0 {
+            let travel = medallion_size * 2.2;
+            let sx = medallion_rect.left() - medallion_size * 0.6 + travel * sweep_p;
+            let band_w = 24.0;
+            let sw_c = Color32::from_rgba_unmultiplied(255, 255, 255, (64.0 * alpha).round() as u8);
+            let edge_c = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+            let mut sw_mesh = egui::Mesh::default();
+            sw_mesh.vertices.extend_from_slice(&[
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx - band_w, medallion_rect.top()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: edge_c,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx, medallion_rect.top()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: sw_c,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx + band_w, medallion_rect.top()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: edge_c,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx + 20.0 - band_w, medallion_rect.bottom()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: edge_c,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx + 20.0, medallion_rect.bottom()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: sw_c,
+                },
+                egui::epaint::Vertex {
+                    pos: Pos2::new(sx + 20.0 + band_w, medallion_rect.bottom()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: edge_c,
+                },
+            ]);
+            sw_mesh
+                .indices
+                .extend_from_slice(&[0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]);
+            cp.add(egui::Shape::mesh(sw_mesh));
+        }
+
+        painter.rect_stroke(
+            medallion_rect,
+            medallion_rounding,
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(
+                    hover.r(),
+                    hover.g(),
+                    hover.b(),
+                    (130.0 * alpha).round() as u8,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(
+            medallion_rect,
+            medallion_rounding,
+            Color32::from_rgba_unmultiplied(20, 23, 32, (255.0 * alpha).round() as u8),
+        );
+        painter.rect_stroke(
+            medallion_rect,
+            medallion_rounding,
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(
+                    primary.r(),
+                    primary.g(),
+                    primary.b(),
+                    (132.0 * alpha).round() as u8,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
+    let logo_rect = Rect::from_center_size(
+        medallion_rect.center(),
+        Vec2::splat(medallion_size * 0.75),
+    );
+    draw_ema_brand_logo_at(painter, ctx, theme, logo_rect, alpha);
+}
+
+/// Draws the symmetric expanding horizontal accent shimmer bar used in Launch Intro & Login.
+pub fn draw_expanding_accent_bar(
+    painter: &egui::Painter,
+    center_x: f32,
+    bar_y: f32,
+    bar_w: f32,
+    hover: Color32,
+    alpha: f32,
+) {
+    if bar_w <= 2.0 || alpha <= 0.005 {
+        return;
+    }
+    let half = bar_w * 0.5;
+    let a_bar = (240.0 * alpha.clamp(0.0, 1.0)).round() as u8;
+    let mid_c = Color32::from_rgba_unmultiplied(hover.r(), hover.g(), hover.b(), a_bar);
+    let end_c = Color32::from_rgba_unmultiplied(hover.r(), hover.g(), hover.b(), 0);
+    let mut bar_mesh = egui::Mesh::default();
+    bar_mesh.vertices.extend_from_slice(&[
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x - half, bar_y),
+            uv: egui::epaint::WHITE_UV,
+            color: end_c,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x, bar_y),
+            uv: egui::epaint::WHITE_UV,
+            color: mid_c,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x + half, bar_y),
+            uv: egui::epaint::WHITE_UV,
+            color: end_c,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x - half, bar_y + 2.0),
+            uv: egui::epaint::WHITE_UV,
+            color: end_c,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x, bar_y + 2.0),
+            uv: egui::epaint::WHITE_UV,
+            color: mid_c,
+        },
+        egui::epaint::Vertex {
+            pos: Pos2::new(center_x + half, bar_y + 2.0),
+            uv: egui::epaint::WHITE_UV,
+            color: end_c,
+        },
+    ]);
+    bar_mesh
+        .indices
+        .extend_from_slice(&[0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]);
+    painter.add(egui::Shape::mesh(bar_mesh));
+}
+
+/// Renders the startup splash animation across the viewport.
+/// Returns `true` while active, or `false` once finished or skipped by user input.
+pub fn render_launch_intro_overlay(
+    ctx: &egui::Context,
+    theme: AppTheme,
+    lang: crate::i18n::AppLanguage,
+    version: &str,
+    elapsed_secs: f32,
+) -> bool {
+    const DURATION_SECS: f32 = 1.35;
+    if elapsed_secs >= DURATION_SECS {
+        return false;
+    }
+    if ctx.input(|i| {
+        i.key_pressed(egui::Key::Escape)
+            || i.key_pressed(egui::Key::Space)
+            || i.key_pressed(egui::Key::Enter)
+    }) {
+        return false;
+    }
+
+    let t = (elapsed_secs / DURATION_SECS).clamp(0.0, 1.0);
+    let exit_eased = ease_in_out_cubic(((t - 0.72) / 0.28).clamp(0.0, 1.0));
+    let overlay_alpha = (1.0 - exit_eased).clamp(0.0, 1.0);
+
+    let emblem_p = (t / 0.42).clamp(0.0, 1.0);
+    let emblem_alpha = ease_out_cubic((t / 0.22).clamp(0.0, 1.0)) * overlay_alpha;
+    let emblem_scale =
+        (0.66 + 0.34 * ease_out_back(emblem_p)) * (1.0 + 0.08 * exit_eased);
+    let emblem_lift_y = 16.0 * (1.0 - ease_out_cubic(emblem_p));
+
+    let title_p = ease_out_cubic(((t - 0.18) / 0.30).clamp(0.0, 1.0));
+    let bar_p = ease_out_cubic(((t - 0.26) / 0.30).clamp(0.0, 1.0));
+    let sub_p = ease_out_cubic(((t - 0.34) / 0.26).clamp(0.0, 1.0));
+    let bloom_p = ease_out_cubic((t / 0.44).clamp(0.0, 1.0));
+    let sweep_p = ((t - 0.28) / 0.38).clamp(0.0, 1.0);
+    let ring1_p = ((t - 0.08) / 0.64).clamp(0.0, 1.0);
+    let ring2_p = ((t - 0.20) / 0.62).clamp(0.0, 1.0);
+
+    let glass_on = is_liquid_glass();
+    let screen_rect = ctx.input(|i| i.content_rect());
+    let mut clicked_skip = false;
+
+    egui::Area::new(egui::Id::new("app_launch_intro_overlay"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            if resp.clicked() {
+                clicked_skip = true;
+            }
+            let painter = ui.painter();
+            let base_col = if glass_on {
+                Color32::from_rgb(7, 9, 15)
+            } else {
+                BG_CANVAS
+            };
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(
+                    base_col.r(),
+                    base_col.g(),
+                    base_col.b(),
+                    (255.0 * overlay_alpha).round() as u8,
+                ),
+            );
+
+            let w = rect.width().max(1.0);
+            let h = rect.height().max(1.0);
+            let min_dim = w.min(h);
+            let center = Pos2::new(rect.center().x, rect.top() + h * 0.46);
+            let primary = theme.primary_accent();
+            let hover = theme.accent_hover();
+
+            if glass_on {
+                draw_radial_glow(
+                    painter,
+                    Pos2::new(rect.left() + w * 0.16, rect.top() + h * 0.14),
+                    min_dim * 0.72,
+                    primary,
+                    (46.0 * bloom_p * overlay_alpha).round() as u8,
+                );
+                draw_radial_glow(
+                    painter,
+                    Pos2::new(rect.left() + w * 0.84, rect.top() + h * 0.86),
+                    min_dim * 0.68,
+                    hover,
+                    (32.0 * bloom_p * overlay_alpha).round() as u8,
+                );
+            }
+
+            // Center hero radial aurora behind medallion
+            let glow_radius = min_dim * (0.28 + 0.32 * bloom_p);
+            let center_alpha = if glass_on { 68.0 } else { 46.0 };
+            draw_radial_glow(
+                painter,
+                center,
+                glow_radius.max(80.0),
+                hover,
+                (center_alpha * bloom_p * overlay_alpha).round() as u8,
+            );
+
+            // Concentric pulse rings
+            if ring1_p > 0.0 && ring1_p < 1.0 {
+                let r1 = 56.0 + min_dim * 0.34 * ease_out_cubic(ring1_p);
+                let a1 = (130.0 * (1.0 - ring1_p).powf(1.4) * overlay_alpha).round() as u8;
+                painter.circle_stroke(
+                    center,
+                    r1,
+                    Stroke::new(
+                        2.0,
+                        Color32::from_rgba_unmultiplied(hover.r(), hover.g(), hover.b(), a1),
+                    ),
+                );
+            }
+            if ring2_p > 0.0 && ring2_p < 1.0 {
+                let r2 = 56.0 + min_dim * 0.28 * ease_out_cubic(ring2_p);
+                let a2 = (100.0 * (1.0 - ring2_p).powf(1.4) * overlay_alpha).round() as u8;
+                painter.circle_stroke(
+                    center,
+                    r2,
+                    Stroke::new(
+                        1.5,
+                        Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), a2),
+                    ),
+                );
+            }
+
+            // Center medallion container
+            let medallion_size = 104.0 * emblem_scale;
+            let medallion_center = Pos2::new(center.x, center.y - 26.0 + emblem_lift_y);
+            let medallion_rect =
+                Rect::from_center_size(medallion_center, Vec2::splat(medallion_size));
+            draw_ema_medallion(
+                painter,
+                ctx,
+                medallion_rect,
+                theme,
+                glass_on,
+                emblem_alpha,
+                sweep_p,
+            );
+
+            // Wordmark "E-MA"
+            let title_alpha = (title_p * overlay_alpha).clamp(0.0, 1.0);
+            let title_y = medallion_rect.bottom() + 26.0 + 10.0 * (1.0 - title_p);
+            painter.text(
+                Pos2::new(center.x, title_y),
+                egui::Align2::CENTER_TOP,
+                "E-MA",
+                egui::FontId::proportional(28.0),
+                Color32::from_rgba_unmultiplied(
+                    TEXT_PRIMARY.r(),
+                    TEXT_PRIMARY.g(),
+                    TEXT_PRIMARY.b(),
+                    (255.0 * title_alpha).round() as u8,
+                ),
+            );
+
+            // Expanding horizontal accent bar
+            let bar_w = 112.0 * bar_p;
+            let bar_y = title_y + 40.0;
+            draw_expanding_accent_bar(painter, center.x, bar_y, bar_w, hover, bar_p * overlay_alpha);
+
+            // Subtitle & version pill
+            let sub_alpha = (sub_p * overlay_alpha).clamp(0.0, 1.0);
+            let sub_y = bar_y + 14.0 + 6.0 * (1.0 - sub_p);
+            let tagline = if lang == crate::i18n::AppLanguage::Arabic {
+                crate::arabic_text::shape_for_egui("أنمي · أفلام · مسلسلات")
+            } else {
+                "ANIME · MOVIES · SERIES".to_string()
+            };
+            painter.text(
+                Pos2::new(center.x, sub_y),
+                egui::Align2::CENTER_TOP,
+                tagline,
+                egui::FontId::proportional(11.5),
+                Color32::from_rgba_unmultiplied(
+                    TEXT_SECONDARY.r(),
+                    TEXT_SECONDARY.g(),
+                    TEXT_SECONDARY.b(),
+                    (235.0 * sub_alpha).round() as u8,
+                ),
+            );
+
+            let ver_y = sub_y + 24.0;
+            let ver_rect = Rect::from_center_size(Pos2::new(center.x, ver_y + 10.0), Vec2::new(66.0, 20.0));
+            painter.rect_filled(
+                ver_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(
+                    primary.r(),
+                    primary.g(),
+                    primary.b(),
+                    (36.0 * sub_alpha).round() as u8,
+                ),
+            );
+            painter.rect_stroke(
+                ver_rect,
+                CornerRadius::same(10),
+                Stroke::new(
+                    0.8,
+                    Color32::from_rgba_unmultiplied(
+                        primary.r(),
+                        primary.g(),
+                        primary.b(),
+                        (92.0 * sub_alpha).round() as u8,
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                ver_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("v{version}"),
+                egui::FontId::proportional(10.5),
+                Color32::from_rgba_unmultiplied(
+                    hover.r(),
+                    hover.g(),
+                    hover.b(),
+                    (245.0 * sub_alpha).round() as u8,
+                ),
+            );
+        });
+
+    if clicked_skip {
+        return false;
+    }
+    ctx.request_repaint();
+    true
 }

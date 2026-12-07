@@ -95,6 +95,9 @@ class ThemeManager(context: Context) {
     private val _syncAppIcon = MutableStateFlow(prefs.getBoolean(KEY_SYNC_APP_ICON, true))
     val syncAppIcon: StateFlow<Boolean> = _syncAppIcon.asStateFlow()
 
+    private val _liquidGlassEnabled = MutableStateFlow(prefs.getBoolean(KEY_LIQUID_GLASS, true))
+    val liquidGlassEnabled: StateFlow<Boolean> = _liquidGlassEnabled.asStateFlow()
+
     @Volatile
     private var pendingLauncherIconTheme: AppTheme? = null
 
@@ -110,6 +113,11 @@ class ThemeManager(context: Context) {
         prefs.edit().putBoolean(KEY_SYNC_APP_ICON, enabled).apply()
         _syncAppIcon.value = enabled
         queueLauncherIconUpdate(if (enabled) _activeTheme.value else AppTheme.Crimson)
+    }
+
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIQUID_GLASS, enabled).apply()
+        _liquidGlassEnabled.value = enabled
     }
 
     /**
@@ -185,5 +193,6 @@ class ThemeManager(context: Context) {
         private const val PREFS_NAME = "anigui_theme_prefs"
         private const val KEY_THEME_ID = "theme_id"
         private const val KEY_SYNC_APP_ICON = "sync_app_icon"
+        private const val KEY_LIQUID_GLASS = "liquid_glass_enabled"
     }
 }

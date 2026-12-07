@@ -4,8 +4,9 @@ use crate::models::{HistoryEntry, ResumeInfo};
 use crate::posters::{cover_crop_uv, draw_poster_2_3, format_release_age};
 use crate::theme;
 use crate::ui::{AniGuiApp, NavTab};
+use crate::views::deck::{self, DeckCardParams, lerp_color};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke,
     UiBuilder, Vec2,
 };
 use egui_phosphor::regular as icons;
@@ -83,9 +84,9 @@ fn draw_netflix_poster(
     };
     if let Some(tex) = app.posters.textures.get(anilist_id) {
         let uv = cover_crop_uv(tex.size(), rect.size());
-        painter.image(tex.id(), rect, uv, Color32::WHITE);
+        theme::draw_rounded_image(painter, tex.id(), rect, uv, radius);
     } else {
-        painter.rect_filled(rect, radius, theme::BG_ELEVATED);
+        painter.rect_filled(rect, radius, theme::glass_elevated_fill());
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0)),
             CornerRadius::ZERO,
@@ -109,12 +110,13 @@ fn draw_netflix_poster(
     }
 }
 
-fn render_netflix_cw_card(
+fn render_netflix_cw_card_in_rect(
     app: &mut AniGuiApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     entry: &HistoryEntry,
-    card_w: f32,
+    card_rect: Rect,
+    params: DeckCardParams,
 ) {
     let cat_title = app
         .library
@@ -122,32 +124,44 @@ fn render_netflix_cw_card(
         .map(|a| a.title.clone())
         .unwrap_or_else(|| entry.title.clone());
 
-    let poster_h = (card_w * 1.38).round();
-    let footer_h = 52.0_f32;
-    let total_size = Vec2::new(card_w, poster_h + footer_h);
-
-    let hover_id = ui.make_persistent_id(("cw_nf_hover", &entry.anilist_id));
-    let was_hovered = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(hover_id))
-        .unwrap_or(false);
-
-    let (card_rect, card_resp) =
-        ui.allocate_exact_size(total_size, Sense::click());
-
+    let card_w = card_rect.width().max(60.0);
+    let poster_h = ((card_w * 1.5).round()).min((card_rect.height() - 38.0).max(40.0));
     let poster_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_w, poster_h));
     let footer_rect = Rect::from_min_max(
         Pos2::new(card_rect.left(), poster_rect.bottom()),
         card_rect.max,
     );
 
-    let painter = ui.painter_at(card_rect);
-    let card_bg = if was_hovered {
-        NETFLIX_CARD_HOVER_BG
+    let hover_id = ui.make_persistent_id(("cw_nf_hover", &entry.anilist_id, &entry.ep_no));
+    let was_hovered = params.hovered_override.unwrap_or_else(|| {
+        ui.ctx()
+            .data(|d| d.get_temp::<bool>(hover_id))
+            .unwrap_or(false)
+    });
+    let focus = if was_hovered {
+        params.focus.max(1.0)
     } else {
-        NETFLIX_CARD_BG
+        params.focus.clamp(0.0, 1.0)
     };
-    painter.rect_filled(card_rect, CornerRadius::same(8), card_bg);
+    let glass = theme::is_liquid_glass();
+    let corner_val: u8 = if glass { 12 } else { 8 };
+    let card_radius = CornerRadius::same(corner_val);
+
+    // Soft elevation shadow & theme-tinted focus glow behind the card
+    if params.draw_shadow {
+        deck::paint_deck_card_elevation(ui.painter(), card_rect, corner_val, focus, glass);
+    }
+
+    let card_id = ui.make_persistent_id(("cw_nf_card", &entry.anilist_id, &entry.ep_no));
+    let card_resp = ui.interact(card_rect, card_id, Sense::click());
+
+    let painter = ui.painter_at(card_rect);
+    let card_bg = if glass {
+        lerp_color(theme::glass_card_fill(), theme::glass_elevated_fill(), focus)
+    } else {
+        lerp_color(NETFLIX_CARD_BG, NETFLIX_CARD_HOVER_BG, focus)
+    };
+    painter.rect_filled(card_rect, card_radius, card_bg);
 
     // Full-bleed poster with rounded top corners
     draw_netflix_poster(
@@ -156,37 +170,41 @@ fn render_netflix_cw_card(
         &entry.anilist_id,
         &cat_title,
         poster_rect,
-        8,
+        corner_val,
     );
     draw_scrim_band(&painter, poster_rect);
 
     // Centered circular Play button on artwork (Netflix style)
+    let scale_ratio = (card_w / 160.0).clamp(0.84, 1.15);
     let play_center = poster_rect.center();
-    let play_r = if was_hovered { 23.0 } else { 20.0 };
-    let circle_fill = if was_hovered {
-        theme::accent_hover()
-    } else {
-        Color32::from_rgba_unmultiplied(15, 15, 20, 175)
-    };
-    let circle_stroke = if was_hovered {
-        Stroke::new(2.0, Color32::WHITE)
-    } else {
-        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 210))
-    };
+    let play_r = (20.0 + 3.0 * focus) * scale_ratio;
+    let circle_fill = lerp_color(
+        Color32::from_rgba_unmultiplied(15, 15, 20, 175),
+        theme::accent_hover(),
+        focus,
+    );
+    let circle_stroke = Stroke::new(
+        1.5 + 0.5 * focus,
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            Color32::WHITE,
+            focus,
+        ),
+    );
     painter.circle_filled(play_center, play_r, circle_fill);
     painter.circle_stroke(play_center, play_r, circle_stroke);
     draw_painted_play_triangle(
         &painter,
         play_center,
         play_r * 0.62,
-        if was_hovered {
+        if focus > 0.55 {
             theme::on_accent()
         } else {
             Color32::WHITE
         },
     );
 
-    // Iconic Netflix thin red progress bar pinned to bottom of poster
+    // Iconic Netflix thin progress bar pinned to bottom of poster
     let bar_h = 4.0_f32;
     let bar_rect = Rect::from_min_max(
         Pos2::new(poster_rect.left(), poster_rect.bottom() - bar_h),
@@ -201,7 +219,6 @@ fn render_netflix_cw_card(
         );
         painter.rect_filled(fill_rect, CornerRadius::ZERO, theme::accent());
     } else {
-        // Episode completed; subtle indicator showing ready for next episode
         let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), bar_h));
         let ac = theme::accent();
         painter.rect_filled(
@@ -212,7 +229,7 @@ fn render_netflix_cw_card(
     }
 
     // Top-right quick action circular pills (Info & Remove)
-    let btn_sz = Vec2::new(24.0, 24.0);
+    let btn_sz = Vec2::splat((24.0 * scale_ratio).clamp(20.0, 26.0));
     let remove_rect = Rect::from_min_size(
         Pos2::new(poster_rect.right() - 8.0 - btn_sz.x, poster_rect.top() + 8.0),
         btn_sz,
@@ -222,80 +239,117 @@ fn render_netflix_cw_card(
         btn_sz,
     );
 
-    let pill_alpha = if was_hovered { 225u8 } else { 135u8 };
-    let info_resp = ui
-        .scope_builder(UiBuilder::new().max_rect(info_rect), |ui| {
-            ui.add(
-                egui::Button::new(
-                    RichText::new(icons::INFO.to_string())
-                        .size(12.5)
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if was_hovered { 120 } else { 55 }),
-                ))
-                .corner_radius(CornerRadius::same(12))
-                .min_size(btn_sz),
-            )
-        })
-        .inner
-        .on_hover_text(
-            if entry.anilist_id.starts_with("mv_")
-                || app
-                    .library
-                    .get_anime(&entry.anilist_id)
-                    .is_some_and(|a| a.is_movie_display())
-            {
-                "Movie Info"
-            } else {
-                "Episodes & Info"
-            },
-        );
-
-    let remove_resp = ui
-        .scope_builder(UiBuilder::new().max_rect(remove_rect), |ui| {
-            ui.add(
-                egui::Button::new(
-                    RichText::new(icons::X.to_string())
-                        .size(12.5)
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if was_hovered { 120 } else { 55 }),
-                ))
-                .corner_radius(CornerRadius::same(12))
-                .min_size(btn_sz),
-            )
-        })
-        .inner
-        .on_hover_text("Remove from Continue Watching");
-
-    // Clean metadata footer (Title + Episode & Time)
-    let footer_pad_x = 10.0;
-    let text_max_w = (card_w - footer_pad_x * 2.0).max(40.0);
-    let title_galley = painter.layout(
-        shape_for_egui(&cat_title),
-        FontId::proportional(13.0),
-        Color32::WHITE,
-        f32::INFINITY,
-    );
-    let title_clip = Rect::from_min_size(
-        Pos2::new(footer_rect.left() + footer_pad_x, footer_rect.top() + 7.0),
-        Vec2::new(text_max_w, 18.0),
-    );
-    ui.painter_at(title_clip)
-        .galley(title_clip.min, title_galley, Color32::WHITE);
-
-    let lang = app.lang();
+    let pill_alpha = (135.0 + 90.0 * focus).round() as u8;
+    let stroke_alpha = (55.0 + 65.0 * focus).round() as u8;
     let is_movie = entry.anilist_id.starts_with("mv_")
         || app
             .library
             .get_anime(&entry.anilist_id)
             .is_some_and(|a| a.is_movie_display());
+
+    let mut info_clicked = false;
+    let mut info_hovered = false;
+    let mut remove_clicked = false;
+    let mut remove_hovered = false;
+
+    if params.interactive_actions {
+        let mut info_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(info_rect)
+                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        let info_resp = info_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(icons::INFO.to_string())
+                        .size(12.5 * scale_ratio)
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .min_size(btn_sz),
+            )
+            .on_hover_text(if is_movie {
+                "Movie Info"
+            } else {
+                "Episodes & Info"
+            });
+        info_clicked = info_resp.clicked();
+        info_hovered = info_resp.hovered();
+
+        let mut remove_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(remove_rect)
+                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        let remove_resp = remove_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(icons::X.to_string())
+                        .size(12.5 * scale_ratio)
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .min_size(btn_sz),
+            )
+            .on_hover_text("Remove from Continue Watching");
+        remove_clicked = remove_resp.clicked();
+        remove_hovered = remove_resp.hovered();
+    } else {
+        for (r, icon) in [(info_rect, icons::INFO), (remove_rect, icons::X)] {
+            painter.circle_filled(
+                r.center(),
+                btn_sz.x * 0.5,
+                Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha),
+            );
+            painter.circle_stroke(
+                r.center(),
+                btn_sz.x * 0.5,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)),
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                FontId::proportional(12.0 * scale_ratio),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+            );
+        }
+    }
+
+    // Clean metadata footer (Title + Episode & Time with clean ellipsis truncation)
+    let footer_pad_x = (10.0 * scale_ratio).round();
+    let text_max_w = (card_w - footer_pad_x * 2.0).max(40.0);
+    let title_top_pad = ((footer_rect.height() - 36.0) * 0.42).clamp(4.0, 8.0);
+    let title_clip = Rect::from_min_size(
+        Pos2::new(footer_rect.left() + footer_pad_x, footer_rect.top() + title_top_pad),
+        Vec2::new(text_max_w, 18.0),
+    );
+    let mut title_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(title_clip)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    title_ui.add(
+        egui::Label::new(
+            RichText::new(shape_for_egui(&cat_title))
+                .size((13.0 * scale_ratio).clamp(11.5, 14.0))
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .truncate(),
+    );
+
+    let lang = app.lang();
     let is_series = entry.anilist_id.starts_with("tv_");
     let ep_tag = if is_movie {
         t_raw(lang, "details.full_movie").to_string()
@@ -334,41 +388,42 @@ fn render_netflix_cw_card(
     } else {
         format!("{ep_tag} · {}", t_raw(lang, "home.play_next"))
     };
-    let sub_galley = painter.layout(
-        sub_text,
-        FontId::proportional(11.2),
-        Color32::from_rgb(175, 178, 188),
-        f32::INFINITY,
-    );
     let sub_clip = Rect::from_min_size(
-        Pos2::new(footer_rect.left() + footer_pad_x, footer_rect.top() + 27.0),
+        Pos2::new(
+            footer_rect.left() + footer_pad_x,
+            footer_rect.top() + title_top_pad + 19.0,
+        ),
         Vec2::new(text_max_w, 16.0),
     );
-    ui.painter_at(sub_clip).galley(
-        sub_clip.min,
-        sub_galley,
-        Color32::from_rgb(175, 178, 188),
+    let mut sub_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(sub_clip)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    sub_ui.add(
+        egui::Label::new(
+            RichText::new(sub_text)
+                .size((11.2 * scale_ratio).clamp(10.0, 12.0))
+                .color(Color32::from_rgb(175, 178, 188)),
+        )
+        .truncate(),
     );
 
-    // Outer border (subtle white/crimson ring on hover)
-    let border_stroke = if was_hovered {
-        Stroke::new(1.5, theme::accent())
-    } else {
-        Stroke::new(1.0, Color32::from_rgb(38, 38, 48))
-    };
-    painter.rect_stroke(card_rect, CornerRadius::same(8), border_stroke, StrokeKind::Inside);
+    deck::paint_deck_card_overlay(&painter, card_rect, corner_val, focus, params.dim, glass);
 
-    let hovered_now = card_resp.hovered() || info_resp.hovered() || remove_resp.hovered();
-    ui.ctx().data_mut(|d| d.insert_temp(hover_id, hovered_now));
-    if hovered_now {
+    let hovered_now = card_resp.hovered() || info_hovered || remove_hovered;
+    if params.hovered_override.is_none() {
+        ui.ctx().data_mut(|d| d.insert_temp(hover_id, hovered_now));
+    }
+    if hovered_now || params.hovered_override == Some(true) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    if remove_resp.clicked() {
+    if remove_clicked {
         app.pending_remove_history = Some((entry.anilist_id.clone(), cat_title));
         return;
     }
-    if info_resp.clicked() {
+    if info_clicked {
         app.open_details_by_history(entry.clone(), ctx.clone());
         return;
     }
@@ -411,7 +466,7 @@ fn render_netflix_cw_card(
         )
     };
     let card_with_tip = card_resp.on_hover_text(hover_tip);
-    if card_with_tip.clicked() && !info_resp.hovered() && !remove_resp.hovered() {
+    if card_with_tip.clicked() && !info_hovered && !remove_hovered {
         app.trigger_history_action(entry.clone(), entry.is_resume(), false, ctx.clone());
     }
     card_with_tip.context_menu(|ui| {
@@ -455,6 +510,41 @@ fn render_netflix_cw_card(
     });
 }
 
+fn render_netflix_cw_card(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    entry: &HistoryEntry,
+    card_w: f32,
+) {
+    let poster_h = (card_w * 1.5).round();
+    let footer_h = 52.0_f32;
+    let total_size = Vec2::new(card_w, poster_h + footer_h);
+    let (card_rect, _) = ui.allocate_exact_size(total_size, Sense::empty());
+    render_netflix_cw_card_in_rect(app, ui, ctx, entry, card_rect, DeckCardParams::default());
+}
+
+fn render_cw_stacked_deck(
+    app: &mut AniGuiApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    entries: &[HistoryEntry],
+    base_w: f32,
+) {
+    let base_h = (base_w * 1.5).round() + 52.0;
+    deck::render_stacked_deck(
+        ui,
+        ctx,
+        "cw_stacked_deck",
+        entries.len(),
+        base_w,
+        base_h,
+        |ui, i, card_rect, params| {
+            render_netflix_cw_card_in_rect(app, ui, ctx, &entries[i], card_rect, params);
+        },
+    );
+}
+
 pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
@@ -479,10 +569,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             .strong()
                             .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
                     )
-                    .fill(if selected { theme::accent() } else { theme::BG_SURFACE })
+                    .fill(if selected { theme::accent() } else { theme::glass_card_fill() })
                     .stroke(Stroke::new(
                         1.0,
-                        if selected { theme::accent() } else { theme::BORDER_SUBTLE },
+                        if selected { theme::accent() } else { theme::glass_border_subtle() },
                     ))
                     .corner_radius(CornerRadius::same(16))
                     .min_size(Vec2::new(68.0, 28.0));
@@ -605,10 +695,10 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
             if cw_entries.is_empty() {
                 egui::Frame::NONE
-                    .fill(NETFLIX_HERO_BG)
-                    .corner_radius(CornerRadius::same(10))
+                    .fill(if theme::is_liquid_glass() { theme::glass_card_fill() } else { NETFLIX_HERO_BG })
+                    .corner_radius(CornerRadius::same(if theme::is_liquid_glass() { 12 } else { 10 }))
                     .inner_margin(Margin::same(18))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 42, 52)))
+                    .stroke(Stroke::new(1.0, theme::glass_border_subtle()))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -645,12 +735,16 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 let cw_card_w = (home_avail_w * 0.17).clamp(142.0, 184.0).floor();
                 let scroll_out = scroll.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
-                        for entry in &entries {
-                            render_netflix_cw_card(app, ui, ctx, entry, cw_card_w);
-                        }
-                    });
+                    if deck::uses_stacked_deck(entries.len()) {
+                        render_cw_stacked_deck(app, ui, ctx, &entries, cw_card_w);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+                            for entry in &entries {
+                                render_netflix_cw_card(app, ui, ctx, entry, cw_card_w);
+                            }
+                        });
+                    }
                 });
                 let actual_x = scroll_out.state.offset.x;
                 ui.ctx()
@@ -816,15 +910,21 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                                 ),
                                             }
                                         };
-                                        ui.label(RichText::new(sub).size(11.5).color(
-                                            if is_unwatched_new {
-                                                theme::accent_hover()
-                                            } else {
-                                                theme::TEXT_SECONDARY
-                                            },
-                                        ));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub)
+                                                    .size(11.5)
+                                                    .color(if is_unwatched_new {
+                                                        theme::accent_hover()
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    }),
+                                            )
+                                            .truncate(),
+                                        );
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                                             let play_ep_lbl = if rtl {
                                                 ui_text(
                                                     lang,
@@ -838,10 +938,12 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             } else {
                                                 format!("{} Play Ep {}", icons::PLAY, alert.latest_ep)
                                             };
+                                            let play_w = (card_w - 36.0).max(64.0);
                                             if ui
                                                 .add(
                                                     theme::primary_button(play_ep_lbl)
-                                                        .min_size(Vec2::new(card_w - 38.0, 26.0)),
+                                                        .truncate()
+                                                        .min_size(Vec2::new(play_w, 26.0)),
                                                 )
                                                 .clicked()
                                             {
@@ -874,5 +976,6 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(12.0);
                 }
             }
+            ui.add_space(18.0);
         });
 }

@@ -266,19 +266,22 @@ class DownloadForegroundService : Service() {
             -1
         }
 
+        val segSuffix = if (active != null && active.totalSegments > 0) {
+            " · ${active.completedSegments}/${active.totalSegments}"
+        } else ""
         val statusText = when {
             active == null -> "Starting download queue..."
             active.status == DownloadStatus.Muxing -> "Merging video, audio & subtitles..."
             active.status == DownloadStatus.Paused -> {
-                if (pct >= 0) "$pct% · Paused" else "Paused"
+                if (pct >= 0) "$pct%$segSuffix · Paused" else "Paused"
             }
             active.status == DownloadStatus.Queued -> "Queued..."
             pct >= 0 && active.speedBytesPerSec > 100.0 -> {
                 val mbps = "%.1f MB/s".format(java.util.Locale.US, active.speedBytesPerSec / (1024.0 * 1024.0))
-                "$pct% · $mbps"
+                "$pct%$segSuffix · $mbps"
             }
-            pct >= 0 -> "$pct%"
-            active.downloadedBytes > 0L -> formatBytes(active.downloadedBytes)
+            pct >= 0 -> "$pct%$segSuffix"
+            active.downloadedBytes > 0L -> "${formatBytes(active.downloadedBytes)}$segSuffix"
             else -> "Downloading..."
         }
         val contentText = if (queueCount > 1) "$statusText · $queueCount in queue" else statusText

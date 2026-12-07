@@ -91,14 +91,35 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// Validates that a PIN is exactly 4 ASCII digits (`0000`-`9999`).
+/// Normalizes Arabic-Indic (`٠-٩`), Eastern Arabic/Persian (`۰-۹`), and fullwidth (`０-９`)
+/// numerals into ASCII `'0'..'9'`, trimming surrounding whitespace.
+pub fn normalize_pin_digits(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| match c {
+            '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
+            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Normalizes a username consistently via `trim()` + lowercase.
+pub fn normalize_username(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// Validates that a PIN is exactly 4 digits (`0000`-`9999`) after numeral normalization.
 pub fn is_valid_pin(pin: &str) -> bool {
-    pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit())
+    let norm = normalize_pin_digits(pin);
+    norm.len() == 4 && norm.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Hashes a 4-digit PIN bound to a stable profile ID using SHA-256.
 pub fn hash_pin(profile_id: &str, pin: &str) -> String {
-    let payload = format!("ani-gui-pin-v1:{profile_id}:{pin}");
+    let norm_pin = normalize_pin_digits(pin);
+    let payload = format!("ani-gui-pin-v1:{profile_id}:{norm_pin}");
     let sum = digest::digest(&digest::SHA256, payload.as_bytes());
     let mut hex = String::with_capacity(sum.as_ref().len() * 2);
     for b in sum.as_ref() {
@@ -233,36 +254,38 @@ impl AccountsStore {
     }
 
     pub fn find_by_username(&self, username: &str) -> Option<&AccountProfile> {
-        let trimmed = username.trim();
-        if trimmed.is_empty() {
+        let needle = normalize_username(username);
+        if needle.is_empty() {
             return None;
         }
         self.profiles.iter().find(|p| {
-            p.id.eq_ignore_ascii_case(trimmed) || p.name.trim().eq_ignore_ascii_case(trimmed)
+            normalize_username(&p.id) == needle || normalize_username(&p.name) == needle
         })
     }
 
     pub fn verify_pin(&self, id: &str, pin: &str) -> bool {
-        if !is_valid_pin(pin) {
+        let norm_pin = normalize_pin_digits(pin);
+        if !is_valid_pin(&norm_pin) {
             return false;
         }
         self.find(id)
-            .map(|p| p.pin_hash == hash_pin(id, pin))
+            .map(|p| p.pin_hash.eq_ignore_ascii_case(&hash_pin(id, &norm_pin)))
             .unwrap_or(false)
     }
 
     pub fn add_user(&mut self, name: &str, pin: &str) -> Result<AccountProfile> {
         let trimmed = name.trim();
+        let norm_pin = normalize_pin_digits(pin);
         if trimmed.is_empty() {
             bail!("User name cannot be empty.");
         }
-        if !is_valid_pin(pin) {
+        if !is_valid_pin(&norm_pin) {
             bail!("Password must be exactly 4 digits (e.g. 1234).");
         }
         if self
             .profiles
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .any(|p| p.name.trim().eq_ignore_ascii_case(trimmed))
         {
             bail!("A user named '{trimmed}' already exists.");
         }
@@ -270,7 +293,7 @@ impl AccountsStore {
         let existing: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
         let id = unique_profile_id(trimmed, &existing);
         let profile = AccountProfile {
-            pin_hash: hash_pin(&id, pin),
+            pin_hash: hash_pin(&id, &norm_pin),
             id,
             name: trimmed.to_string(),
             is_admin: false,
@@ -305,7 +328,8 @@ impl AccountsStore {
     }
 
     pub fn change_pin(&mut self, id: &str, new_pin: &str) -> Result<()> {
-        if !is_valid_pin(new_pin) {
+        let norm_pin = normalize_pin_digits(new_pin);
+        if !is_valid_pin(&norm_pin) {
             bail!("Password must be exactly 4 digits (e.g. 1234).");
         }
         let target = self
@@ -313,7 +337,7 @@ impl AccountsStore {
             .iter_mut()
             .find(|p| p.id == id)
             .with_context(|| format!("User '{id}' not found"))?;
-        target.pin_hash = hash_pin(&target.id, new_pin);
+        target.pin_hash = hash_pin(&target.id, &norm_pin);
         target.using_default_pin = false;
         target.updated_at = unix_now();
         Ok(())
@@ -359,7 +383,7 @@ impl AccountsStore {
         for rp in remote {
             let cached = prev_map.get(&rp.id);
             let keep_cached_hash = cached
-                .filter(|c| !c.pin_hash.is_empty() && c.updated_at >= rp.updated_at)
+                .filter(|c| !c.pin_hash.is_empty())
                 .map(|c| c.pin_hash.clone())
                 .unwrap_or_default();
             merged.push(AccountProfile {
@@ -1222,15 +1246,80 @@ pub fn fetch_remote_profiles(base_url: &str) -> Result<Vec<PublicProfile>> {
     Ok(profiles)
 }
 
+fn post_json_classified(url: &str, payload: &serde_json::Value) -> std::result::Result<serde_json::Value, LoginError> {
+    let resp = sync_agent()
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .send_string(&payload.to_string());
+    match resp {
+        Ok(r) => {
+            let text = r
+                .into_string()
+                .map_err(|e| LoginError::NetworkOrServer(format!("Could not read server response ({e})")))?;
+            serde_json::from_str(&text)
+                .map_err(|e| LoginError::NetworkOrServer(format!("Malformed response from sync server ({e})")))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let err_code = parsed
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let err_msg = parsed
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.as_str())
+                .unwrap_or("");
+            if (code == 401 || code == 403)
+                && (err_code.eq_ignore_ascii_case("INVALID_CREDENTIALS")
+                    || err_msg.to_ascii_lowercase().contains("invalid username or password")
+                    || err_msg.to_ascii_lowercase().contains("unauthorized")
+                    || err_msg.to_ascii_lowercase().contains("pin verification failed"))
+            {
+                return Err(LoginError::InvalidCredentials);
+            }
+            if code == 404 && err_code.eq_ignore_ascii_case("USER_NOT_FOUND") {
+                return Err(LoginError::InvalidCredentials);
+            }
+            if code == 404 && err_msg.eq_ignore_ascii_case("User not found") {
+                return Err(LoginError::NetworkOrServer("LEGACY_USER_NOT_FOUND".to_string()));
+            }
+            let detail = if !err_msg.is_empty() {
+                err_msg.to_string()
+            } else if !body.trim().is_empty() {
+                body.trim().to_string()
+            } else {
+                format!("Sync server error (HTTP {code})")
+            };
+            Err(LoginError::NetworkOrServer(detail))
+        }
+        Err(other) => Err(LoginError::NetworkOrServer(format!(
+            "Could not reach sync server ({other})"
+        ))),
+    }
+}
+
 pub fn remote_login_and_fetch_state(
     base_url: &str,
     id: &str,
     pin_hash: &str,
 ) -> Result<(PublicProfile, Option<ProfileSyncBundle>)> {
+    let (profile, bundle, _) = remote_login_and_fetch_state_ex(base_url, id, pin_hash)?;
+    Ok((profile, bundle))
+}
+
+pub fn remote_login_and_fetch_state_ex(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+) -> Result<(PublicProfile, Option<ProfileSyncBundle>, StartupSocialMeta)> {
     let url = format!("{}/login", base_url.trim_end_matches('/'));
     let payload = serde_json::json!({
-        "id": id,
-        "pin_hash": pin_hash,
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
     });
     let v = post_json(&url, &payload)?;
     let profile: PublicProfile = serde_json::from_value(
@@ -1242,71 +1331,266 @@ pub fn remote_login_and_fetch_state(
         Some(s) if !s.is_null() => Some(serde_json::from_value(s.clone())?),
         _ => None,
     };
-    Ok((profile, bundle))
+    let meta = StartupSocialMeta::from_value(&v);
+    Ok((profile, bundle, meta))
 }
 
 /// Authenticates privately using username (display name or ID) + 4-digit PIN without exposing
 /// any list of accounts in the UI. Falls back gracefully if the remote Worker has not yet been
-/// updated with `{ username, pin }` support.
+/// updated with `{ username, pin }` support, and separates invalid credentials from network/server errors.
 pub fn remote_login_with_credentials(
     base_url: &str,
     username: &str,
     pin: &str,
-) -> Result<(PublicProfile, String, Option<ProfileSyncBundle>)> {
-    let trimmed = username.trim();
-    if trimmed.is_empty() || !is_valid_pin(pin) {
-        bail!("{GENERIC_LOGIN_ERROR}");
+) -> std::result::Result<(PublicProfile, String, Option<ProfileSyncBundle>, StartupSocialMeta), LoginError> {
+    let norm_user = normalize_username(username);
+    let norm_pin = normalize_pin_digits(pin);
+    if norm_user.is_empty() || !is_valid_pin(&norm_pin) {
+        return Err(LoginError::InvalidCredentials);
     }
     let url = format!("{}/login", base_url.trim_end_matches('/'));
     let payload = serde_json::json!({
-        "username": trimmed,
-        "pin": pin,
+        "username": norm_user,
+        "pin": norm_pin,
     });
-    match post_json(&url, &payload) {
+    match post_json_classified(&url, &payload) {
         Ok(v) => {
-            let profile: PublicProfile = serde_json::from_value(
-                v.get("profile")
-                    .cloned()
-                    .context("Missing profile in login response")?,
-            )?;
+            let profile: PublicProfile = v
+                .get("profile")
+                .cloned()
+                .ok_or_else(|| LoginError::NetworkOrServer("Missing profile in login response".to_string()))
+                .and_then(|pv| {
+                    serde_json::from_value(pv)
+                        .map_err(|e| LoginError::NetworkOrServer(format!("Malformed profile JSON: {e}")))
+                })?;
             let bundle: Option<ProfileSyncBundle> = match v.get("state") {
-                Some(s) if !s.is_null() => Some(serde_json::from_value(s.clone())?),
+                Some(s) if !s.is_null() => Some(
+                    serde_json::from_value(s.clone())
+                        .map_err(|e| LoginError::NetworkOrServer(format!("Malformed state JSON: {e}")))?,
+                ),
                 _ => None,
             };
-            let pin_hash = hash_pin(&profile.id, pin);
-            Ok((profile, pin_hash, bundle))
+            let meta = StartupSocialMeta::from_value(&v);
+            let pin_hash = hash_pin(&profile.id, &norm_pin);
+            Ok((profile, pin_hash, bundle, meta))
         }
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.starts_with("Could not reach sync server") {
-                return Err(e);
-            }
-            // Compatibility fallback for older Worker deployments that expect `{ id, pin_hash }`:
-            // Older Worker returns 404 "User not found" when `id` is omitted.
-            if msg.contains("User not found") || msg.contains("HTTP 404") {
-                let profiles = fetch_remote_profiles(base_url)?;
-                let matched = profiles.into_iter().find(|p| {
-                    p.id.eq_ignore_ascii_case(trimmed)
-                        || p.name.trim().eq_ignore_ascii_case(trimmed)
-                });
-                let Some(prof) = matched else {
-                    bail!("{GENERIC_LOGIN_ERROR}");
-                };
-                let pin_hash = hash_pin(&prof.id, pin);
-                return match remote_login_and_fetch_state(base_url, &prof.id, &pin_hash) {
-                    Ok((profile, bundle)) => Ok((profile, pin_hash, bundle)),
-                    Err(err) => {
-                        if err.to_string().starts_with("Could not reach sync server") {
-                            Err(err)
-                        } else {
-                            bail!("{GENERIC_LOGIN_ERROR}")
-                        }
-                    }
-                };
-            }
-            bail!("{GENERIC_LOGIN_ERROR}")
+        Err(LoginError::InvalidCredentials) => Err(LoginError::InvalidCredentials),
+        Err(LoginError::NetworkOrServer(msg)) if msg == "LEGACY_USER_NOT_FOUND" => {
+            let profiles = fetch_remote_profiles(base_url)
+                .map_err(|e| LoginError::NetworkOrServer(e.to_string()))?;
+            let matched = profiles.into_iter().find(|p| {
+                normalize_username(&p.id) == norm_user || normalize_username(&p.name) == norm_user
+            });
+            let Some(prof) = matched else {
+                return Err(LoginError::InvalidCredentials);
+            };
+            let pin_hash = hash_pin(&prof.id, &norm_pin);
+            let payload_legacy = serde_json::json!({
+                "id": prof.id,
+                "pin_hash": pin_hash,
+            });
+            let v = post_json_classified(&url, &payload_legacy)?;
+            let profile: PublicProfile = v
+                .get("profile")
+                .cloned()
+                .ok_or_else(|| LoginError::NetworkOrServer("Missing profile in login response".to_string()))
+                .and_then(|pv| {
+                    serde_json::from_value(pv)
+                        .map_err(|e| LoginError::NetworkOrServer(format!("Malformed profile JSON: {e}")))
+                })?;
+            let bundle: Option<ProfileSyncBundle> = match v.get("state") {
+                Some(s) if !s.is_null() => Some(
+                    serde_json::from_value(s.clone())
+                        .map_err(|e| LoginError::NetworkOrServer(format!("Malformed state JSON: {e}")))?,
+                ),
+                _ => None,
+            };
+            let meta = StartupSocialMeta::from_value(&v);
+            Ok((profile, pin_hash, bundle, meta))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendUser {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRequestItem {
+    pub friendship_id: i64,
+    pub user_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendationItem {
+    pub id: i64,
+    pub sender_id: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_avatar: Option<String>,
+    pub media_id: String,
+    pub media_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub is_read: bool,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+impl RecommendationItem {
+    pub fn to_anime_search_result(&self) -> crate::models::AnimeSearchResult {
+        use crate::models::{AnimeSearchResult, MediaKind};
+        let clean_al = self.media_id.trim_start_matches("al:").trim().to_string();
+        let kind = if self.media_type.eq_ignore_ascii_case("movie") || clean_al.starts_with("mv_") {
+            MediaKind::Movie
+        } else if self.media_type.eq_ignore_ascii_case("series") || clean_al.starts_with("tv_") {
+            MediaKind::Series
+        } else {
+            MediaKind::Anime
+        };
+        let imdb_id = clean_al
+            .strip_prefix("mv_")
+            .or_else(|| clean_al.strip_prefix("tv_"))
+            .filter(|s| s.starts_with("tt"))
+            .map(|s| s.to_string());
+        AnimeSearchResult {
+            anime_id: if kind.is_cinema() {
+                clean_al.clone()
+            } else {
+                format!("{clean_al}::")
+            },
+            anilist_id: clean_al,
+            miruro_id: String::new(),
+            mal_id: String::new(),
+            title: self.title.clone(),
+            english_title: None,
+            romaji_title: None,
+            format: match kind {
+                MediaKind::Movie => Some("MOVIE".to_string()),
+                MediaKind::Series => Some("SERIES".to_string()),
+                MediaKind::Anime => None,
+            },
+            cover_url: self.poster_url.clone(),
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: Vec::new(),
+            description: None,
+            media_kind: kind,
+            imdb_id,
+            tmdb_id: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialInboxPayload {
+    #[serde(default)]
+    pub recommendations: Vec<RecommendationItem>,
+    #[serde(default)]
+    pub friends: Vec<FriendUser>,
+    #[serde(default)]
+    pub incoming_requests: Vec<FriendRequestItem>,
+    #[serde(default)]
+    pub outgoing_requests: Vec<FriendRequestItem>,
+    #[serde(default)]
+    pub unread_recommendations_count: usize,
+    #[serde(default)]
+    pub pending_friend_requests_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastMessage {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub action_url: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupSocialMeta {
+    pub unread_recommendations_count: usize,
+    pub pending_friend_requests_count: usize,
+    pub active_broadcast: Option<BroadcastMessage>,
+}
+
+impl StartupSocialMeta {
+    pub fn from_value(v: &serde_json::Value) -> Self {
+        let unread = v
+            .get("unread_recommendations_count")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        let pending = v
+            .get("pending_friend_requests_count")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        let active_broadcast = v
+            .get("active_broadcast")
+            .filter(|b| !b.is_null())
+            .and_then(|b| serde_json::from_value::<BroadcastMessage>(b.clone()).ok())
+            .filter(|b| b.id > 0 && !b.title.trim().is_empty());
+        Self {
+            unread_recommendations_count: unread,
+            pending_friend_requests_count: pending,
+            active_broadcast,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    InvalidCredentials,
+    NetworkOrServer(String),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginError::InvalidCredentials => f.write_str(GENERIC_LOGIN_ERROR),
+            LoginError::NetworkOrServer(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn dismissed_broadcast_path() -> PathBuf {
+    global_ani_dir().join("dismissed-broadcast.json")
+}
+
+pub fn load_dismissed_broadcast_id() -> i64 {
+    std::fs::read_to_string(dismissed_broadcast_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("dismissed_id").and_then(|n| n.as_i64()))
+        .unwrap_or(0)
+}
+
+pub fn save_dismissed_broadcast_id(id: i64) {
+    if id <= 0 {
+        return;
+    }
+    let path = dismissed_broadcast_path();
+    let payload = serde_json::json!({ "dismissed_id": id }).to_string();
+    let _ = write_atomic_text(&path, &payload);
 }
 
 #[derive(Debug, Clone)]
@@ -1326,6 +1610,8 @@ pub struct SyncOutcome {
     pub pulled_changes: bool,
     pub pushed: bool,
     pub throttled: bool,
+    pub profile: Option<PublicProfile>,
+    pub meta: Option<StartupSocialMeta>,
 }
 
 pub fn should_skip_playback_sync(
@@ -1349,19 +1635,24 @@ pub fn fetch_remote_state_with_timeout(
     id: &str,
     pin_hash: &str,
     timeout_secs: u64,
-) -> Result<Option<ProfileSyncBundle>> {
+) -> Result<(Option<PublicProfile>, Option<ProfileSyncBundle>, StartupSocialMeta)> {
     let url = format!("{}/state/get", base_url.trim_end_matches('/'));
     let payload = serde_json::json!({
-        "id": id,
-        "pin_hash": pin_hash,
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
     });
     let agent = sync_agent_with_timeout(timeout_secs.min(8), timeout_secs);
     let v = post_json_with_agent(&agent, &url, &payload)?;
+    let profile: Option<PublicProfile> = v
+        .get("profile")
+        .filter(|p| !p.is_null())
+        .and_then(|p| serde_json::from_value(p.clone()).ok());
     let bundle: Option<ProfileSyncBundle> = match v.get("state") {
         Some(s) if !s.is_null() => Some(serde_json::from_value(s.clone())?),
         _ => None,
     };
-    Ok(bundle)
+    let meta = StartupSocialMeta::from_value(&v);
+    Ok((profile, bundle, meta))
 }
 
 pub fn push_remote_state_v2(
@@ -1447,18 +1738,20 @@ pub fn sync_profile_bidirectional_ex(
     if profile_id == ADMIN_USER_ID {
         migrate_legacy_keera_state_if_needed();
     }
-    let mut remote_opt = match fetch_remote_state_with_timeout(base_url, profile_id, pin_hash, timeout_secs) {
-        Ok(r) => r,
-        Err(e) => {
-            // Backwards compatibility if remote Worker hasn't been updated with /state/get yet
-            let msg = e.to_string();
-            if msg.contains("HTTP 404") || msg.contains("Not found") {
-                remote_login_and_fetch_state(base_url, profile_id, pin_hash)?.1
-            } else {
-                return Err(e);
+    let (remote_profile, mut remote_opt, remote_meta) =
+        match fetch_remote_state_with_timeout(base_url, profile_id, pin_hash, timeout_secs) {
+            Ok((p, b, m)) => (p, b, Some(m)),
+            Err(e) => {
+                // Backwards compatibility if remote Worker hasn't been updated with /state/get yet
+                let msg = e.to_string();
+                if msg.contains("HTTP 404") || msg.contains("Not found") {
+                    let (p, b, m) = remote_login_and_fetch_state_ex(base_url, profile_id, pin_hash)?;
+                    (Some(p), b, Some(m))
+                } else {
+                    return Err(e);
+                }
             }
-        }
-    };
+        };
 
     for _attempt in 0..3 {
         let local = collect_local_bundle(profile_id);
@@ -1487,6 +1780,8 @@ pub fn sync_profile_bidirectional_ex(
                         pulled_changes,
                         pushed: false,
                         throttled: false,
+                        profile: remote_profile.clone(),
+                        meta: remote_meta.clone(),
                     });
                 }
 
@@ -1511,6 +1806,8 @@ pub fn sync_profile_bidirectional_ex(
                             pulled_changes,
                             pushed: !throttled,
                             throttled,
+                            profile: remote_profile.clone(),
+                            meta: remote_meta.clone(),
                         });
                     }
                     PushStateOutcome::Conflict { remote_state } => {
@@ -1521,7 +1818,8 @@ pub fn sync_profile_bidirectional_ex(
                                 profile_id,
                                 pin_hash,
                                 timeout_secs,
-                            )?,
+                            )?
+                            .1,
                         };
                         continue;
                     }
@@ -1533,6 +1831,8 @@ pub fn sync_profile_bidirectional_ex(
                         pulled_changes: false,
                         pushed: false,
                         throttled: false,
+                        profile: remote_profile.clone(),
+                        meta: remote_meta.clone(),
                     });
                 }
                 let mut payload = local.clone();
@@ -1558,6 +1858,8 @@ pub fn sync_profile_bidirectional_ex(
                             pulled_changes: false,
                             pushed: !throttled,
                             throttled,
+                            profile: remote_profile.clone(),
+                            meta: remote_meta.clone(),
                         });
                     }
                     PushStateOutcome::Conflict { remote_state } => {
@@ -1568,7 +1870,8 @@ pub fn sync_profile_bidirectional_ex(
                                 profile_id,
                                 pin_hash,
                                 timeout_secs,
-                            )?,
+                            )?
+                            .1,
                         };
                         continue;
                     }
@@ -1585,9 +1888,21 @@ pub fn push_admin_accounts(
     admin_pin_hash: &str,
     accounts: &[AccountProfile],
 ) -> Result<()> {
+    push_admin_accounts_as(base_url, ADMIN_USER_ID, admin_pin_hash, accounts)
+}
+
+pub fn push_admin_accounts_as(
+    base_url: &str,
+    admin_id: &str,
+    admin_pin_hash: &str,
+    accounts: &[AccountProfile],
+) -> Result<()> {
     let url = format!("{}/admin/accounts", base_url.trim_end_matches('/'));
+    let norm_hash = admin_pin_hash.trim().to_ascii_lowercase();
     let payload = serde_json::json!({
-        "admin_pin_hash": admin_pin_hash,
+        "id": normalize_username(admin_id),
+        "pin_hash": norm_hash,
+        "admin_pin_hash": norm_hash,
         "accounts": accounts,
     });
     let v = post_json(&url, &payload)?;
@@ -1596,6 +1911,198 @@ pub fn push_admin_accounts(
     } else {
         bail!("Failed updating accounts on sync server")
     }
+}
+
+pub fn fetch_social_inbox(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+) -> Result<SocialInboxPayload> {
+    let url = format!("{}/social/inbox", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+    });
+    let v = post_json(&url, &payload)?;
+    let inbox: SocialInboxPayload =
+        serde_json::from_value(v).context("Malformed social inbox response")?;
+    Ok(inbox)
+}
+
+pub fn send_friend_request(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    target_username: &str,
+) -> Result<String> {
+    let url = format!("{}/friends/request", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "target_username": target_username.trim(),
+    });
+    let v = post_json(&url, &payload)?;
+    Ok(v.get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("pending")
+        .to_string())
+}
+
+pub fn respond_friend_request(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    friendship_id: i64,
+    accept: bool,
+) -> Result<()> {
+    let url = format!("{}/friends/respond", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "friendship_id": friendship_id,
+        "action": if accept { "accept" } else { "reject" },
+    });
+    let _ = post_json(&url, &payload)?;
+    Ok(())
+}
+
+pub fn remove_friend(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    friend_id: &str,
+) -> Result<()> {
+    let url = format!("{}/friends/remove", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "friend_id": normalize_username(friend_id),
+    });
+    let _ = post_json(&url, &payload)?;
+    Ok(())
+}
+
+pub fn send_recommendations(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    receiver_ids: &[String],
+    anime: &crate::models::AnimeSearchResult,
+    note: &str,
+) -> Result<(usize, usize)> {
+    let url = format!("{}/recommendations/send", base_url.trim_end_matches('/'));
+    let media_type = if anime.is_movie() {
+        "movie"
+    } else if anime.is_series() {
+        "series"
+    } else {
+        "anime"
+    };
+    let clean_note: String = note
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    let media_id = if anime.anilist_id.trim().is_empty() {
+        anime.anime_id.trim()
+    } else {
+        anime.anilist_id.trim()
+    };
+    let normalized_receivers: Vec<String> = receiver_ids
+        .iter()
+        .map(|s| normalize_username(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "receiver_ids": normalized_receivers,
+        "media_id": media_id,
+        "media_type": media_type,
+        "title": anime.title,
+        "poster_url": anime.cover_url,
+        "note": clean_note,
+    });
+    let v = post_json(&url, &payload)?;
+    let sent = v.get("sent_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+    let skipped = v.get("skipped_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+    Ok((sent, skipped))
+}
+
+pub fn mark_recommendations_read(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    ids: &[i64],
+    mark_all: bool,
+) -> Result<usize> {
+    let url = format!("{}/recommendations/read", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "recommendation_ids": ids,
+        "mark_all": mark_all,
+    });
+    let v = post_json(&url, &payload)?;
+    Ok(v.get("unread_recommendations_count")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as usize)
+}
+
+pub fn delete_recommendation(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    rec_id: i64,
+) -> Result<usize> {
+    let url = format!("{}/recommendations/delete", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "recommendation_id": rec_id,
+    });
+    let v = post_json(&url, &payload)?;
+    Ok(v.get("unread_recommendations_count")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as usize)
+}
+
+pub fn publish_broadcast(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    title: &str,
+    body: &str,
+    action_label: &str,
+    action_url: &str,
+) -> Result<BroadcastMessage> {
+    let url = format!("{}/admin/broadcast/publish", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "title": title.trim(),
+        "body": body.trim(),
+        "action_label": action_label.trim(),
+        "action_url": action_url.trim(),
+    });
+    let v = post_json(&url, &payload)?;
+    let b: BroadcastMessage = serde_json::from_value(
+        v.get("broadcast")
+            .cloned()
+            .context("Missing broadcast in response")?,
+    )?;
+    Ok(b)
+}
+
+pub fn clear_broadcast(base_url: &str, id: &str, pin_hash: &str) -> Result<()> {
+    let url = format!("{}/admin/broadcast/clear", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+    });
+    let _ = post_json(&url, &payload)?;
+    Ok(())
 }
 
 pub fn push_user_avatar(
@@ -2249,5 +2756,36 @@ mod tests {
             true
         ));
         assert!(!should_skip_playback_sync(None, "167152", "9", 120.0, false));
+    }
+
+    #[test]
+    fn normalizes_arabic_indic_and_persian_digits_in_pins_and_usernames() {
+        assert_eq!(normalize_pin_digits(" ٠١٢٣ "), "0123");
+        assert_eq!(normalize_pin_digits("۰۴۸۹"), "0489");
+        assert!(is_valid_pin("١٢٣٤"));
+        assert!(is_valid_pin("۹۸۷۶"));
+        assert_eq!(hash_pin("keera", "١٢٣٤"), hash_pin("keera", "1234"));
+        assert_eq!(normalize_username("  KeErA  "), "keera");
+
+        let store = AccountsStore::default();
+        assert!(store.verify_pin("keera", "٠٠٠٠"));
+        assert!(store.verify_pin("keera", "۰۰۰۰"));
+        assert_eq!(store.find_by_username("  KEERA ").unwrap().id, "keera");
+    }
+
+    #[test]
+    fn merge_public_profiles_preserves_cached_pin_hash_across_updates() {
+        let mut store = AccountsStore::default();
+        let ali = store.add_user("Ali", "2580").unwrap();
+        let pub_newer = PublicProfile {
+            id: ali.id.clone(),
+            name: "Ali Updated".to_string(),
+            is_admin: false,
+            using_default_pin: false,
+            avatar: Some("preset:kitsune_mask".to_string()),
+            updated_at: ali.updated_at + 1000,
+        };
+        store.merge_public_profiles(&[pub_newer]);
+        assert!(store.verify_pin(&ali.id, "2580"));
     }
 }

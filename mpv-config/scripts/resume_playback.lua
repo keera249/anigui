@@ -257,7 +257,7 @@ mp.register_event("file-loaded", function()
     end
     if restored_pos then
         local target = restored_pos
-        mp.osd_message("▶ Resumed at " .. format_time(target), 3.0)
+        mp.osd_message("Resumed at " .. format_time(target), 3.0)
         restore_timer = mp.add_timeout(0.5, function()
             restore_timer = nil
             if my_gen ~= file_gen or not loaded_ok then

@@ -723,6 +723,8 @@ pub struct DownloadProgressSnapshot {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: f64,
+    pub completed_segments: usize,
+    pub total_segments: usize,
 }
 
 impl DownloadProgressSnapshot {
@@ -826,6 +828,13 @@ impl DownloadControl {
                 g.total_bytes = Some(downloaded);
             }
             g.speed_bytes_per_sec = speed;
+        }
+    }
+
+    pub fn set_segment_progress(&self, completed: usize, total: usize) {
+        if let Ok(mut g) = self.progress.lock() {
+            g.completed_segments = completed;
+            g.total_segments = total;
         }
     }
 
@@ -1208,12 +1217,28 @@ fn probe_content_length_head(agent: &ureq::Agent, url: &str, candidate: &StreamC
     }
 }
 
+fn parse_stream_inf_bandwidth(line: &str) -> (u64, Option<u64>) {
+    let bw = line
+        .split("BANDWIDTH=")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let avg_bw = line
+        .split("AVERAGE-BANDWIDTH=")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    (bw, avg_bw.or_else(|| (bw > 0).then_some(bw)))
+}
+
 fn fetch_resolved_hls_playlist(
     agent: &ureq::Agent,
     playlist_url: &str,
     candidate: &StreamCandidate,
     depth: u8,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<u64>)> {
     if depth > 2 {
         return None;
     }
@@ -1229,40 +1254,38 @@ fn fetch_resolved_hls_playlist(
     // Master playlist (#EXT-X-STREAM-INF): follow highest-bandwidth variant sub-playlist
     if text.contains("#EXT-X-STREAM-INF") {
         let mut best_bw: u64 = 0;
+        let mut best_effective_bw: Option<u64> = None;
         let mut best_variant: Option<String> = None;
-        let mut expect_bw: Option<u64> = None;
+        let mut expect_bw: Option<(u64, Option<u64>)> = None;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
             if line.starts_with("#EXT-X-STREAM-INF") {
-                let bw = line
-                    .split("BANDWIDTH=")
-                    .nth(1)
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                expect_bw = Some(bw);
+                expect_bw = Some(parse_stream_inf_bandwidth(line));
             } else if !line.starts_with('#') {
-                let bw = expect_bw.take().unwrap_or(0);
+                let (bw, eff_bw) = expect_bw.take().unwrap_or((0, None));
                 if best_variant.is_none() || bw > best_bw {
                     best_bw = bw;
+                    best_effective_bw = eff_bw;
                     best_variant = Some(resolve_m3u8_url(line, playlist_url));
                 }
             }
         }
         if let Some(variant_url) = best_variant {
-            return fetch_resolved_hls_playlist(agent, &variant_url, candidate, depth + 1);
+            let (resolved, sub_text, sub_bw) =
+                fetch_resolved_hls_playlist(agent, &variant_url, candidate, depth + 1)?;
+            return Some((resolved, sub_text, sub_bw.or(best_effective_bw)));
         }
         return None;
     }
 
-    Some((playlist_url.to_string(), text))
+    Some((playlist_url.to_string(), text, None))
 }
 
-/// Selects representative interior segment indices for HLS bitrate/size estimation,
-/// avoiding segment 0 (intro) and the final segment (often a short trailing partial).
+/// Selects representative evenly distributed interior segment indices (beginning, middle, end)
+/// for HLS bitrate/size estimation, avoiding segment 0 (intro) and the final trailing partial.
 fn select_hls_sample_indices(total_segs: usize) -> Vec<usize> {
     if total_segs == 0 {
         return Vec::new();
@@ -1270,9 +1293,9 @@ fn select_hls_sample_indices(total_segs: usize) -> Vec<usize> {
     if total_segs <= 8 {
         return (0..total_segs).collect();
     }
-    let mut out = Vec::with_capacity(5);
-    for num in 1..=5 {
-        let idx = ((num * total_segs) / 6).min(total_segs - 2).max(1);
+    let mut out = Vec::with_capacity(7);
+    for num in 1..=7 {
+        let idx = ((num * total_segs) / 8).min(total_segs - 2).max(1);
         if !out.contains(&idx) {
             out.push(idx);
         }
@@ -1301,19 +1324,20 @@ fn extrapolate_hls_total_bytes(
     (est > 0).then_some(est)
 }
 
-fn parse_hls_playlist_total_bytes(
+fn estimate_hls_playlist_bytes_from_text(
     agent: &ureq::Agent,
-    playlist_url: &str,
+    resolved_url: &str,
+    text: &str,
+    variant_bw_bps: Option<u64>,
     candidate: &StreamCandidate,
 ) -> Option<u64> {
-    let (resolved_url, text) = fetch_resolved_hls_playlist(agent, playlist_url, candidate, 0)?;
-
     let mut byterange_total = 0u64;
     let mut has_byterange = false;
     let mut segment_entries: Vec<(String, f64)> = Vec::new();
     let mut pending_extinf_secs: f64 = 0.0;
     let mut total_duration_secs: f64 = 0.0;
     let mut init_url: Option<String> = None;
+    let mut init_byterange_len: Option<u64> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1337,20 +1361,35 @@ fn parse_hls_playlist_total_bytes(
         } else if line.starts_with("#EXT-X-MAP:") {
             if let Some(after) = line.split("URI=\"").nth(1) {
                 if let Some(uri) = after.split('"').next() {
-                    init_url = Some(resolve_m3u8_url(uri, &resolved_url));
+                    init_url = Some(resolve_m3u8_url(uri, resolved_url));
+                }
+            }
+            if let Some(after) = line.split("BYTERANGE=\"").nth(1) {
+                if let Some(br_spec) = after.split('"').next() {
+                    if let Some(len) = br_spec
+                        .split('@')
+                        .next()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&l| l > 0)
+                    {
+                        init_byterange_len = Some(len);
+                    }
                 }
             }
         } else if !line.starts_with('#') {
             let dur = pending_extinf_secs;
             pending_extinf_secs = 0.0;
             total_duration_secs += dur;
-            segment_entries.push((resolve_m3u8_url(line, &resolved_url), dur));
+            segment_entries.push((resolve_m3u8_url(line, resolved_url), dur));
         }
     }
 
-    let init_bytes = init_url
-        .as_deref()
-        .and_then(|u| probe_content_length_head(agent, u, candidate))
+    let init_bytes = init_byterange_len
+        .or_else(|| {
+            init_url
+                .as_deref()
+                .and_then(|u| probe_content_length_head(agent, u, candidate))
+        })
         .unwrap_or(0);
 
     if has_byterange && byterange_total > 0 {
@@ -1361,30 +1400,62 @@ fn parse_hls_playlist_total_bytes(
     }
 
     let sample_indices = select_hls_sample_indices(segment_entries.len());
-    let mut samples: Vec<(u64, f64)> = Vec::with_capacity(sample_indices.len());
-    for idx in sample_indices {
-        let (ref seg_url, dur) = segment_entries[idx];
-        if let Some(len) = probe_content_length_head(agent, seg_url, candidate) {
-            samples.push((len, dur));
+    let samples: Vec<(u64, f64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = sample_indices
+            .iter()
+            .map(|&idx| {
+                let (ref seg_url, dur) = segment_entries[idx];
+                s.spawn(move || {
+                    probe_content_length_head(agent, seg_url, candidate).map(|len| (len, dur))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    if let Some(est) =
+        extrapolate_hls_total_bytes(init_bytes, &samples, segment_entries.len(), total_duration_secs)
+    {
+        return Some(est);
+    }
+
+    // Fallback to AVERAGE-BANDWIDTH / BANDWIDTH * total duration when HEAD omits Content-Length
+    if let Some(bw) = variant_bw_bps.filter(|&b| b > 0)
+        && total_duration_secs > 0.0
+    {
+        let bw_bytes = ((bw as f64 / 8.0) * total_duration_secs).round() as u64;
+        let est = init_bytes.saturating_add(bw_bytes);
+        if est > 0 {
+            return Some(est);
         }
     }
-    extrapolate_hls_total_bytes(init_bytes, &samples, segment_entries.len(), total_duration_secs)
+
+    None
+}
+
+fn parse_hls_playlist_total_bytes(
+    agent: &ureq::Agent,
+    playlist_url: &str,
+    candidate: &StreamCandidate,
+) -> Option<u64> {
+    let (resolved_url, text, variant_bw) =
+        fetch_resolved_hls_playlist(agent, playlist_url, candidate, 0)?;
+    estimate_hls_playlist_bytes_from_text(agent, &resolved_url, &text, variant_bw, candidate)
 }
 
 fn estimate_hls_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(8)
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(6))
-        .user_agent(DEFAULT_USER_AGENT)
-        .build();
-    let video_est = parse_hls_playlist_total_bytes(&agent, &candidate.video_url, candidate)?;
-    let audio_est = if !candidate.audio_url.is_empty() {
-        parse_hls_playlist_total_bytes(&agent, &candidate.audio_url, candidate).unwrap_or(0)
-    } else {
-        0
-    };
-    Some(video_est + audio_est)
+    let agent = crate::http::shared_probe_agent();
+    std::thread::scope(|s| {
+        let v_handle = s.spawn(|| parse_hls_playlist_total_bytes(agent, &candidate.video_url, candidate));
+        let a_handle = (!candidate.audio_url.is_empty())
+            .then(|| s.spawn(|| parse_hls_playlist_total_bytes(agent, &candidate.audio_url, candidate)));
+        let video_est = v_handle.join().ok().flatten()?;
+        let audio_est = a_handle.and_then(|h| h.join().ok().flatten()).unwrap_or(0);
+        Some(video_est + audio_est)
+    })
 }
 
 pub fn estimate_candidate_total_bytes(candidate: &StreamCandidate) -> Option<u64> {
@@ -1394,15 +1465,10 @@ pub fn estimate_candidate_total_bytes(candidate: &StreamCandidate) -> Option<u64
     if candidate.is_hls {
         return estimate_hls_total_bytes(candidate);
     }
-    let agent = ureq::AgentBuilder::new()
-        .redirects(8)
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(6))
-        .user_agent(DEFAULT_USER_AGENT)
-        .build();
-    let video_bytes = probe_content_length_head(&agent, &candidate.video_url, candidate)?;
+    let agent = crate::http::shared_probe_agent();
+    let video_bytes = probe_content_length_head(agent, &candidate.video_url, candidate)?;
     let audio_bytes = if !candidate.audio_url.is_empty() {
-        probe_content_length_head(&agent, &candidate.audio_url, candidate).unwrap_or(0)
+        probe_content_length_head(agent, &candidate.audio_url, candidate).unwrap_or(0)
     } else {
         0
     };
@@ -1435,14 +1501,9 @@ fn download_direct_mp4_resumable(
     gen_id: u64,
 ) -> std::result::Result<(), DownloadFailure> {
     const MAX_RETRIES: u32 = 5;
-    const STALL_TIMEOUT_SECS: u64 = 20;
+    const STALL_TIMEOUT_SECS: u64 = 10;
 
-    let agent = ureq::AgentBuilder::new()
-        .redirects(8)
-        .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(STALL_TIMEOUT_SECS))
-        .user_agent(DEFAULT_USER_AGENT)
-        .build();
+    let agent = crate::http::shared_download_agent();
 
     let mut known_total: Option<u64> = None;
     let mut last_err = String::from("Direct HTTP failed");
@@ -1808,7 +1869,7 @@ fn build_ffmpeg_download_args(
             "-user_agent".to_string(),
             DEFAULT_USER_AGENT.to_string(),
             "-rw_timeout".to_string(),
-            "15000000".to_string(),
+            "10000000".to_string(),
             "-reconnect".to_string(),
             "1".to_string(),
             "-reconnect_streamed".to_string(),
@@ -1903,7 +1964,7 @@ fn download_via_ytdlp(
                 "--progress-template",
                 "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
                 "--socket-timeout",
-                "15",
+                "10",
                 "--retries",
                 "4",
                 "--fragment-retries",
@@ -1914,7 +1975,7 @@ fn download_via_ytdlp(
                 "fragment:exp=1:12",
                 "--no-skip-unavailable-fragments",
                 "-N",
-                "16",
+                "5",
                 "-P",
             ])
             .arg(&ctx.control.part_dir)
@@ -2256,7 +2317,11 @@ where
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
-            let backoff = Duration::from_millis(500 * (1u64 << (attempt - 1).min(4)));
+            let backoff = if last_err.contains("HTTP 429") {
+                Duration::from_millis(1500 * (attempt.min(3) as u64))
+            } else {
+                Duration::from_millis(300 * (1u64 << (attempt - 1).min(3))).min(Duration::from_secs(4))
+            };
             if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(SegmentDownloadError::Stopped(if control.is_cancelled() {
@@ -2271,6 +2336,10 @@ where
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) if matches!(code, 403 | 404 | 410 | 451) => {
                 return Err(SegmentDownloadError::Fatal(format!("Segment HTTP {code}")));
+            }
+            Err(ureq::Error::Status(429, _)) => {
+                last_err = "Segment HTTP 429".to_string();
+                continue;
             }
             Err(e) => {
                 last_err = format!("Segment request error: {e}");
@@ -2391,19 +2460,13 @@ fn download_via_hls_parallel(
     ctx: &DownloadJobContext<'_>,
     ffmpeg_path: &Path,
 ) -> ParallelHlsOutcome {
-    const PARALLEL_WORKERS: usize = 10;
+    const PARALLEL_WORKERS: usize = 5;
 
-    let agent = Arc::new(
-        ureq::AgentBuilder::new()
-            .redirects(8)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(15))
-            .user_agent(DEFAULT_USER_AGENT)
-            .build(),
-    );
+    let probe_agent = crate::http::shared_probe_agent();
+    let dl_agent = crate::http::shared_download_agent();
 
-    let Some((v_resolved_url, v_text)) =
-        fetch_resolved_hls_playlist(&agent, &ctx.candidate.video_url, ctx.candidate, 0)
+    let Some((v_resolved_url, v_text, v_bw)) =
+        fetch_resolved_hls_playlist(probe_agent, &ctx.candidate.video_url, ctx.candidate, 0)
     else {
         return ParallelHlsOutcome::Fallback(None);
     };
@@ -2411,19 +2474,51 @@ fn download_via_hls_parallel(
         return ParallelHlsOutcome::Fallback(None);
     };
 
-    let a_urls = if !ctx.candidate.audio_url.is_empty() {
-        let Some((a_resolved_url, a_text)) =
-            fetch_resolved_hls_playlist(&agent, &ctx.candidate.audio_url, ctx.candidate, 0)
+    let (a_resolved_pair, a_urls) = if !ctx.candidate.audio_url.is_empty() {
+        let Some((a_resolved_url, a_text, a_bw)) =
+            fetch_resolved_hls_playlist(probe_agent, &ctx.candidate.audio_url, ctx.candidate, 0)
         else {
             return ParallelHlsOutcome::Fallback(None);
         };
         let Some(urls) = parse_simple_hls_segments(&a_resolved_url, &a_text) else {
             return ParallelHlsOutcome::Fallback(None);
         };
-        urls
+        (Some((a_resolved_url, a_text, a_bw)), urls)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
+
+    // Upfront stable total size calculation BEFORE starting segment downloads
+    if !ctx.control.has_authoritative_total() {
+        let upfront_est = std::thread::scope(|s| {
+            let v_h = s.spawn(|| {
+                estimate_hls_playlist_bytes_from_text(
+                    probe_agent,
+                    &v_resolved_url,
+                    &v_text,
+                    v_bw,
+                    ctx.candidate,
+                )
+            });
+            let a_h = a_resolved_pair.as_ref().map(|(a_url, a_txt, a_bw)| {
+                s.spawn(|| {
+                    estimate_hls_playlist_bytes_from_text(
+                        probe_agent,
+                        a_url,
+                        a_txt,
+                        *a_bw,
+                        ctx.candidate,
+                    )
+                })
+            });
+            let v_est = v_h.join().ok().flatten()?;
+            let a_est = a_h.and_then(|h| h.join().ok().flatten()).unwrap_or(0);
+            Some(v_est + a_est)
+        });
+        if let Some(est) = upfront_est.filter(|&v| v > 0) {
+            ctx.control.set_measured_total(est);
+        }
+    }
 
     let segs_dir = ctx.control.part_dir.join("hls_segs");
     if let Err(e) = std::fs::create_dir_all(&segs_dir) {
@@ -2468,6 +2563,7 @@ fn download_via_hls_parallel(
 
     let total_v_segs = v_paths.len();
     let total_a_segs = a_paths.len();
+    let total_segs_all = total_v_segs + total_a_segs;
     let live_bytes = Arc::new(AtomicU64::new(already_bytes));
     let done_v_bytes = Arc::new(AtomicU64::new(init_v_bytes));
     let done_v_segs = Arc::new(AtomicUsize::new(init_v_count));
@@ -2475,7 +2571,7 @@ fn download_via_hls_parallel(
     let done_a_segs = Arc::new(AtomicUsize::new(init_a_count));
     let speed_state = Arc::new(Mutex::new((Instant::now(), already_bytes, 0.0_f64)));
 
-    let compute_dynamic_hls_total = {
+    let compute_one_shot_hls_total = {
         let done_v_bytes = Arc::clone(&done_v_bytes);
         let done_v_segs = Arc::clone(&done_v_segs);
         let done_a_bytes = Arc::clone(&done_a_bytes);
@@ -2502,11 +2598,17 @@ fn download_via_hls_parallel(
         }
     };
 
+    ctx.control
+        .set_segment_progress(init_v_count + init_a_count, total_segs_all);
     if already_bytes > 0 {
         let est = if ctx.control.has_authoritative_total() {
             None
         } else {
-            compute_dynamic_hls_total(already_bytes)
+            let e = compute_one_shot_hls_total(already_bytes);
+            if let Some(val) = e {
+                ctx.control.set_measured_total(val);
+            }
+            e
         };
         ctx.control.set_progress(already_bytes, est, 0.0);
     }
@@ -2514,13 +2616,15 @@ fn download_via_hls_parallel(
     let report_progress = Arc::new({
         let control = Arc::clone(ctx.control);
         let speed_state = Arc::clone(&speed_state);
-        let compute_dyn = compute_dynamic_hls_total.clone();
+        let done_v_segs = Arc::clone(&done_v_segs);
+        let done_a_segs = Arc::clone(&done_a_segs);
+        let compute_one_shot = compute_one_shot_hls_total.clone();
         move |cur_bytes: u64, force: bool| {
             let Ok(mut st) = speed_state.try_lock() else {
                 return;
             };
             let dt = st.0.elapsed().as_secs_f64();
-            if dt >= 0.20 || force {
+            if dt >= 0.22 || force {
                 let inst = if dt > 0.0 {
                     cur_bytes.saturating_sub(st.1) as f64 / dt
                 } else {
@@ -2536,12 +2640,16 @@ fn download_via_hls_parallel(
                 let spd = st.2;
                 drop(st);
 
-                let tot_opt = if control.has_authoritative_total() {
-                    None
-                } else {
-                    compute_dyn(cur_bytes)
-                };
-                control.set_progress(cur_bytes, tot_opt, spd);
+                let done_segs = done_v_segs.load(Ordering::Relaxed) + done_a_segs.load(Ordering::Relaxed);
+                control.set_segment_progress(done_segs, total_segs_all);
+
+                // Keep upfront total locked; only compute once as fallback if probe failed, then lock.
+                if !control.has_authoritative_total() {
+                    if let Some(est) = compute_one_shot(cur_bytes) {
+                        control.set_measured_total(est);
+                    }
+                }
+                control.set_progress(cur_bytes, None, spd);
             }
         }
     });
@@ -2549,14 +2657,30 @@ fn download_via_hls_parallel(
     if !pending_jobs.is_empty() {
         let next_idx = Arc::new(AtomicUsize::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let workers_done = Arc::new(AtomicBool::new(false));
         let fatal_stop: Arc<Mutex<Option<SegmentDownloadError>>> = Arc::new(Mutex::new(None));
         let jobs = Arc::new(pending_jobs);
         let workers = PARALLEL_WORKERS.min(jobs.len());
         let gen_id = ctx.gen_id;
 
+        let heartbeat_handle = {
+            let workers_done = Arc::clone(&workers_done);
+            let control = Arc::clone(ctx.control);
+            let live_bytes = Arc::clone(&live_bytes);
+            let report = Arc::clone(&report_progress);
+            std::thread::spawn(move || {
+                while !workers_done.load(Ordering::Acquire) && !control.should_stop_for_generation(gen_id) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if workers_done.load(Ordering::Acquire) || control.should_stop_for_generation(gen_id) {
+                        break;
+                    }
+                    report(live_bytes.load(Ordering::Relaxed), false);
+                }
+            })
+        };
+
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            let agent = Arc::clone(&agent);
             let jobs = Arc::clone(&jobs);
             let next_idx = Arc::clone(&next_idx);
             let stop_flag = Arc::clone(&stop_flag);
@@ -2582,7 +2706,7 @@ fn download_via_hls_parallel(
                     let (ref url, ref path, is_video) = jobs[idx];
                     let chunk_cb = |bytes_now: u64| report(bytes_now, false);
                     match download_hls_segment_to_file(
-                        &agent,
+                        dl_agent,
                         url,
                         &cand,
                         path,
@@ -2619,6 +2743,8 @@ fn download_via_hls_parallel(
         for h in handles {
             let _ = h.join();
         }
+        workers_done.store(true, Ordering::Release);
+        let _ = heartbeat_handle.join();
 
         if let Some(err) = fatal_stop.lock().ok().and_then(|mut g| g.take()) {
             return match err {
@@ -2644,6 +2770,7 @@ fn download_via_hls_parallel(
     }
 
     let final_dl = live_bytes.load(Ordering::Relaxed);
+    ctx.control.set_segment_progress(total_segs_all, total_segs_all);
     ctx.control.set_progress(final_dl, Some(final_dl), 0.0);
 
     // Check segment format (MPEG-TS / ADTS) before fast streaming concatenation + local remux
@@ -2786,15 +2913,11 @@ pub fn download_episode_with_progress(
         }
     }
 
-    if candidate.is_hls {
-        spawn_hls_size_probe(candidate, control, gen_id);
-    }
-
     let ytdlp_bin = which_binary("yt-dlp");
     let ffmpeg_bin = which_binary("ffmpeg");
 
-    // 2. For HLS streams: try 10-connection parallel Rust downloader + fast local ffmpeg mux first
-    //    (saturates Wi-Fi and supports exact Pause/Resume per segment), falling back cleanly to
+    // 2. For HLS streams: try 5-connection pooled parallel Rust downloader + fast local ffmpeg mux first
+    //    (avoids CDN 429 stalls and supports exact Pause/Resume per segment), falling back cleanly to
     //    streaming ffmpeg / yt-dlp for encrypted (#EXT-X-KEY), fMP4 (#EXT-X-MAP), or edge streams.
     if candidate.is_hls || !candidate.audio_url.is_empty() {
         if candidate.is_hls
@@ -2808,6 +2931,9 @@ pub fn download_episode_with_progress(
                 ParallelHlsOutcome::Fallback(Some(msg)) => errors.push(msg),
                 ParallelHlsOutcome::Fallback(None) => {}
             }
+        }
+        if candidate.is_hls && !control.has_authoritative_total() {
+            spawn_hls_size_probe(candidate, control, gen_id);
         }
         if let Some(ref ff_path) = ffmpeg_bin {
             match download_via_ffmpeg(&job_ctx, ff_path) {
@@ -3119,7 +3245,7 @@ mod tests {
             &control,
         )
         .expect("resume should finish cleanly");
-        assert_eq!(art.video_path, tmp.join("Test Show").join("Season 1").join("Episode 01.mp4"));
+        assert_eq!(art.video_path, tmp.join("Test Show s1").join("Episode 01.mp4"));
         assert_eq!(std::fs::read(&art.video_path).unwrap(), payload);
         assert!(!part_dir.exists());
 
@@ -3272,7 +3398,7 @@ mod tests {
 
         assert!(video_hits.load(Ordering::SeqCst) >= 2, "expected Range retry after early drop");
         assert_eq!(control.snapshot().total_bytes, Some(payload.len() as u64));
-        assert_eq!(art.video_path, tmp.join("My Show").join("Season 2").join("Episode 03.mp4"));
+        assert_eq!(art.video_path, tmp.join("My Show s2").join("Episode 03.mp4"));
         assert_eq!(std::fs::read(&art.video_path).unwrap(), payload);
         assert_eq!(art.season_name, "Season 2");
         assert_eq!(art.skip_times, "op:10.0-90.0");
@@ -3535,7 +3661,7 @@ mod tests {
     #[test]
     fn hls_sampling_avoids_edge_segments_and_extrapolates_by_duration() {
         let indices = select_hls_sample_indices(120);
-        assert_eq!(indices.len(), 5);
+        assert_eq!(indices.len(), 7);
         assert!(!indices.contains(&0), "must skip segment 0 intro");
         assert!(!indices.contains(&119), "must skip trailing partial segment");
 
@@ -3549,6 +3675,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(est, 76_500_000);
+    }
+
+    #[test]
+    fn hls_estimator_supports_byterange_and_bandwidth_fallback_and_segment_counts() {
+        let agent = crate::http::shared_probe_agent();
+        let cand = StreamCandidate {
+            quality: "1080p".to_string(),
+            server: "local".to_string(),
+            video_url: "https://example.com/master.m3u8".to_string(),
+            referer: String::new(),
+            origin: String::new(),
+            is_hls: true,
+            audio_url: String::new(),
+            subtitle: RawSubtitleRef::None,
+            skip_times: String::new(),
+        };
+
+        // 1. EXT-X-BYTERANGE exact sum + EXT-X-MAP BYTERANGE
+        let byterange_m3u8 = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"700@0\"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:100000@700
+media.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:150000
+media.mp4
+#EXT-X-ENDLIST
+";
+        assert_eq!(
+            estimate_hls_playlist_bytes_from_text(
+                agent,
+                "https://example.com/media.m3u8",
+                byterange_m3u8,
+                Some(2_000_000),
+                &cand,
+            ),
+            Some(250_700)
+        );
+
+        // 2. AVERAGE-BANDWIDTH / BANDWIDTH * total duration fallback when HEAD fails
+        let no_head_m3u8 = "\
+#EXTM3U
+#EXTINF:10.0,
+http://127.0.0.1:9/seg0.ts
+#EXTINF:10.0,
+http://127.0.0.1:9/seg1.ts
+#EXT-X-ENDLIST
+";
+        // 800_000 bps * 20s / 8 = 2_000_000 bytes
+        assert_eq!(
+            estimate_hls_playlist_bytes_from_text(
+                agent,
+                "https://example.com/media.m3u8",
+                no_head_m3u8,
+                Some(800_000),
+                &cand,
+            ),
+            Some(2_000_000)
+        );
+
+        // 3. Segment count telemetry on DownloadControl
+        let ctl = DownloadControl::new(PathBuf::from("/tmp/ani_seg_test"));
+        ctl.set_segment_progress(42, 140);
+        let snap = ctl.snapshot();
+        assert_eq!(snap.completed_segments, 42);
+        assert_eq!(snap.total_segments, 140);
     }
 
     #[test]

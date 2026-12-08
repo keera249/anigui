@@ -42,6 +42,18 @@ local sub_delay = 0.0
 local audio_delay = 0.0
 local sub_sync_manual = false
 local cc_menu_open = false
+local wp_menu_open = false
+local wp_cmd_seq = 0
+local wp_state = {
+    active = false,
+    room_id = "",
+    is_host = false,
+    host_name = "",
+    allow_guests_control = false,
+    member_count = 1,
+}
+local wp_toast_text = ""
+local wp_toast_visible = false
 local esc_bound = false
 local media_title = ""
 local show_remaining = false
@@ -455,9 +467,43 @@ local seek_toast_timer = mp.add_timeout(1.0, function()
     end)
 end, true)
 
+local wp_toast_timer = mp.add_timeout(3.2, function()
+    safe_call("wp_toast_timer", function()
+        wp_toast_visible = false
+        render(true)
+    end)
+end, true)
+
+local function show_wp_toast(txt, dur_sec)
+    wp_toast_text = tostring(txt or "")
+    if wp_toast_text == "" then
+        return
+    end
+    wp_toast_visible = true
+    wp_toast_timer.timeout = safe_number(dur_sec, 3.2)
+    wp_toast_timer:kill()
+    wp_toast_timer:resume()
+    render(true)
+end
+
+local function send_wp_cmd(action)
+    wp_cmd_seq = wp_cmd_seq + 1
+    local opts = mp.get_property_native("script-opts") or {}
+    opts["ani_wp_cmd"] = tostring(wp_cmd_seq) .. ":" .. tostring(action)
+    mp.set_property_native("script-opts", opts)
+end
+
+local function wp_guest_locked()
+    return wp_state.active and not wp_state.is_host and not wp_state.allow_guests_control
+end
+
+local function show_wp_guest_locked_toast()
+    show_wp_toast("المضيف يتحكم بالمشاهدة · اضغط «انتظروني» للتنبيه", 2.4)
+end
+
 local bar_timer = mp.add_timeout(BAR_HIDE_DELAY, function()
     safe_call("bar_timer", function()
-        if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open then
+        if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open or wp_menu_open then
             return
         end
         bar_visible = false
@@ -481,6 +527,10 @@ show_bar_temporarily = function(duration_sec)
 end
 
 local function seek_relative(delta_sec)
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
     if is_loading or not is_finite_number(delta_sec) then
         return
     end
@@ -538,6 +588,10 @@ local function seek_relative(delta_sec)
 end
 
 switch_episode = function(delta)
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
     if not session or #episodes == 0 then
         return
     end
@@ -598,6 +652,9 @@ switch_episode = function(delta)
 
         ep_idx = target_idx
         session.ep_no = target_ep
+        if wp_state.active and (wp_state.is_host or wp_state.allow_guests_control) then
+            send_wp_cmd("ep_switched:" .. tostring(target_ep))
+        end
         session.skip_times = kv.skip_times or ""
         if kv.mal_id and kv.mal_id ~= "" then
             session.mal_id = kv.mal_id
@@ -666,6 +723,10 @@ switch_episode = function(delta)
 end
 
 local function skip_active_segment()
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return false
+    end
     local live_pos = mp.get_property_number("time-pos")
     if is_finite_number(live_pos) and live_pos >= 0 then
         cur_pos = live_pos
@@ -687,6 +748,10 @@ local function skip_active_segment()
 end
 
 local function cycle_speed()
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
     local steps = { 1.0, 1.25, 1.5, 2.0 }
     local next_spd = 1.0
     for i, sp in ipairs(steps) do
@@ -699,6 +764,10 @@ local function cycle_speed()
 end
 
 local function reset_speed()
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
     mp.set_property_number("speed", 1.0)
 end
 
@@ -927,10 +996,22 @@ local function draw_fullscreen_icon(lines, cx, cy, r, is_fs, color_bgr)
     draw_shape(lines, a.text, color_bgr, "00", color_bgr, "FF", 0)
 end
 
+local function has_arabic_bytes(s)
+    for i = 1, #s do
+        local b = s:byte(i)
+        if b and b >= 216 and b <= 219 then
+            return true
+        end
+    end
+    return false
+end
+
 local function draw_label(lines, cx, cy, text, font_size, color_hex, bold, align)
+    local str = tostring(text or "")
+    local fn = has_arabic_bytes(str) and "Noto Naskh Arabic" or "Sans"
     lines[#lines + 1] = string.format(
-        "{\\an%d\\pos(%.1f,%.1f)\\fnSans\\fs%.1f\\b%d\\bord0\\shad0\\1c&H%s&\\1a&H00&}%s",
-        align or 5, cx, cy, font_size, bold and 1 or 0, color_hex, ass_escape(text)
+        "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%.1f\\b%d\\bord0\\shad0\\1c&H%s&\\1a&H00&}%s",
+        align or 5, cx, cy, fn, font_size, bold and 1 or 0, color_hex, ass_escape(str)
     )
 end
 
@@ -954,6 +1035,10 @@ end
 local function on_mouse_left(ev)
     if ev.event == "down" then
         if hovered_id == "seekbar" then
+            if wp_guest_locked() then
+                show_wp_guest_locked_toast()
+                return
+            end
             dragging = "seekbar"
             seek_to_mouse_x(mouse_x, true, false)
             return
@@ -1084,17 +1169,18 @@ sync_click_binding = function()
         click_bound = false
     end
 
-    if cc_menu_open and not esc_bound then
+    if (cc_menu_open or wp_menu_open) and not esc_bound then
         mp.add_forced_key_binding("ESC", "ani-vlc-cc-esc", function()
             safe_call("ESC", function()
                 cc_menu_open = false
+                wp_menu_open = false
                 sync_click_binding()
                 show_bar_temporarily(BAR_HIDE_DELAY)
                 render(true)
             end)
         end)
         esc_bound = true
-    elseif not cc_menu_open and esc_bound then
+    elseif not (cc_menu_open or wp_menu_open) and esc_bound then
         mp.remove_key_binding("ani-vlc-cc-esc")
         esc_bound = false
     end
@@ -1147,7 +1233,7 @@ local function render_impl(force)
     local prev_ep = get_prev_ep()
     local next_ep = get_next_ep()
     local near_end = (next_ep ~= nil and cur_dur > 120 and cur_pos > 0 and (cur_dur - cur_pos) <= NEAR_END_SECONDS)
-    local show_vlc_bar = (bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open)
+    local show_vlc_bar = (bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open)
 
     local bar_h = math.floor(82 * s)
     local seek_hover_bucket = (hovered_id == "seekbar" or dragging == "seekbar") and math.floor(mouse_x / 4) or -1
@@ -1163,7 +1249,11 @@ local function render_impl(force)
         tostring(is_loading), loading_label,
         tostring(is_fullscreen),
         tostring(sub_visible), tostring(has_sub_tracks), sub_track_label,
-        tostring(cc_menu_open), tostring(sub_sync_manual), string.format("%.2f", sub_delay), string.format("%.2f", audio_delay),
+        tostring(cc_menu_open), tostring(wp_menu_open),
+        tostring(wp_state.active), wp_state.room_id, tostring(wp_state.is_host),
+        tostring(wp_state.allow_guests_control), tostring(wp_state.member_count),
+        tostring(wp_toast_visible), wp_toast_text,
+        tostring(sub_sync_manual), string.format("%.2f", sub_delay), string.format("%.2f", audio_delay),
         string.format("%.2f", cur_speed),
         tostring(math.floor(cur_vol + 0.5)), tostring(is_muted),
         tostring(show_remaining),
@@ -1357,6 +1447,10 @@ local function render_impl(force)
                 draw_pause_icon(lines, cx, cy, 10.5 * s, col)
             end
         end, true, function()
+            if wp_guest_locked() then
+                show_wp_guest_locked_toast()
+                return
+            end
             mp.command("cycle pause")
         end)
 
@@ -1477,6 +1571,9 @@ local function render_impl(force)
             id = "sub_btn", x1 = sub_x1, y1 = row2_y1, x2 = sub_x2, y2 = row2_y2,
             action = function()
                 cc_menu_open = not cc_menu_open
+                if cc_menu_open then
+                    wp_menu_open = false
+                end
                 sync_click_binding()
                 if not cc_menu_open then
                     show_bar_temporarily(BAR_HIDE_DELAY)
@@ -1504,6 +1601,188 @@ local function render_impl(force)
             action = cycle_speed,
             rclick = reset_speed,
         }
+        rx = spd_x1 - 8 * s
+
+        -- Watch Party ("مشاهدة مشتركة") active session pill + quick guest "انتظروني" button
+        local wp_x2 = rx
+        if wp_state.active then
+            local wp_lbl = "مشاهدة مشتركة · " .. tostring(wp_state.member_count)
+            local wp_w = 136 * s
+            local wp_x1 = rx - wp_w
+            if wp_x1 > x + 12 * s then
+                local wp_hov = (hovered_id == "wp_btn")
+                draw_rect(
+                    lines, wp_x1, row2_y1, wp_x2, row2_y2, 6 * s,
+                    (wp_hov or wp_menu_open) and C_BTN_HOV or C_BTN_ACT,
+                    (wp_hov or wp_menu_open) and "08" or "32",
+                    C_ORANGE,
+                    "08",
+                    1.0 * s
+                )
+                draw_label(lines, (wp_x1 + wp_x2) / 2, row2_cy, wp_lbl, 12.5 * s, C_ORANGE_HI, true, 5)
+                active_buttons[#active_buttons + 1] = {
+                    id = "wp_btn", x1 = wp_x1, y1 = row2_y1, x2 = wp_x2, y2 = row2_y2,
+                    action = function()
+                        wp_menu_open = not wp_menu_open
+                        if wp_menu_open then
+                            cc_menu_open = false
+                        else
+                            show_bar_temporarily(BAR_HIDE_DELAY)
+                        end
+                        sync_click_binding()
+                        render(true)
+                    end,
+                }
+                rx = wp_x1 - 8 * s
+
+                if not wp_state.is_host and not wp_state.allow_guests_control then
+                    local wait_w = 78 * s
+                    local wait_x1 = rx - wait_w
+                    if wait_x1 > x + 10 * s then
+                        local wait_hov = (hovered_id == "wp_wait_quick")
+                        draw_rect(
+                            lines, wait_x1, row2_y1, rx, row2_y2, 6 * s,
+                            wait_hov and C_ORANGE_HI or C_ORANGE,
+                            wait_hov and "08" or "18",
+                            C_ORANGE_HI, "15", 1.0 * s
+                        )
+                        draw_label(lines, (wait_x1 + rx) / 2, row2_cy, "انتظروني", 12.5 * s, "111111", true, 5)
+                        active_buttons[#active_buttons + 1] = {
+                            id = "wp_wait_quick", x1 = wait_x1, y1 = row2_y1, x2 = rx, y2 = row2_y2,
+                            action = function()
+                                send_wp_cmd("ping")
+                                show_wp_toast("تم إرسال تنبيه «انتظروني» للمضيف", 2.2)
+                            end,
+                        }
+                        rx = wait_x1 - 8 * s
+                    end
+                end
+            end
+        end
+
+        -- Watch Party Popover Overlay (only when already inside an active session)
+        if wp_menu_open and wp_state.active then
+            local menu_w = math.min(w - 28 * s, 326 * s)
+            local menu_h = 216 * s
+            local menu_x2 = clamp(wp_x2 + 24 * s, 14 * s + menu_w, w - 14 * s)
+            local menu_x1 = menu_x2 - menu_w
+            local menu_y2 = bar_y1 - 10 * s
+            local menu_y1 = math.max(54 * s, menu_y2 - menu_h)
+            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.2 * s)
+            active_buttons[#active_buttons + 1] = {
+                id = "wp_menu_bg", x1 = menu_x1, y1 = menu_y1, x2 = menu_x2, y2 = menu_y2,
+            }
+
+            local mpad = 14 * s
+            local mx1 = menu_x1 + mpad
+            local mx2 = menu_x2 - mpad
+            local cy = menu_y1 + 20 * s
+
+            draw_label(lines, mx1, cy, "المشاهدة المشتركة", 13.5 * s, C_ORANGE_HI, true, 4)
+            local cls_sz = 22 * s
+            local cls_x1 = mx2 - cls_sz
+            local cls_y1 = cy - cls_sz / 2
+            local cls_hov = (hovered_id == "wp_close")
+            draw_rect(lines, cls_x1, cls_y1, mx2, cls_y1 + cls_sz, 5 * s, cls_hov and C_BTN_HOV or C_BTN_ACT, "20", cls_hov and C_ORANGE or C_BAR_TOP, "50", 1.0 * s)
+            draw_label(lines, cls_x1 + cls_sz / 2, cy, "×", 15 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "wp_close", x1 = cls_x1, y1 = cls_y1, x2 = mx2, y2 = cls_y1 + cls_sz,
+                action = function()
+                    wp_menu_open = false
+                    sync_click_binding()
+                    show_bar_temporarily(BAR_HIDE_DELAY)
+                    render(true)
+                end,
+            }
+
+            -- Room Code + Copy + Invite Friends row
+            cy = cy + 30 * s
+            local row_h = 28 * s
+            local half_gap = 8 * s
+            local half_w = ((mx2 - mx1) - half_gap) / 2
+
+            local code_hov = (hovered_id == "wp_copy")
+            draw_rect(lines, mx1, cy - row_h / 2, mx1 + half_w, cy + row_h / 2, 6 * s, code_hov and C_BTN_HOV or C_BTN_ACT, "18", code_hov and C_ORANGE or C_BAR_TOP, "55", 1.0 * s)
+            draw_label(lines, mx1 + half_w / 2, cy, "نسخ: " .. tostring(wp_state.room_id), 12 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "wp_copy", x1 = mx1, y1 = cy - row_h / 2, x2 = mx1 + half_w, y2 = cy + row_h / 2,
+                action = function()
+                    send_wp_cmd("copy_code")
+                    show_wp_toast("تم نسخ رمز الغرفة: " .. tostring(wp_state.room_id), 2.2)
+                end,
+            }
+
+            local inv_x1 = mx1 + half_w + half_gap
+            local inv_hov = (hovered_id == "wp_invite")
+            draw_rect(lines, inv_x1, cy - row_h / 2, mx2, cy + row_h / 2, 6 * s, inv_hov and C_ORANGE_HI or C_ORANGE, "18", C_ORANGE_HI, "20", 1.0 * s)
+            draw_label(lines, inv_x1 + half_w / 2, cy, "دعوة أصدقاء", 12 * s, "111111", true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "wp_invite", x1 = inv_x1, y1 = cy - row_h / 2, x2 = mx2, y2 = cy + row_h / 2,
+                action = function()
+                    wp_menu_open = false
+                    send_wp_cmd("invite")
+                    sync_click_binding()
+                    render(true)
+                end,
+            }
+
+            -- Member & Host Summary
+            cy = cy + 28 * s
+            local role_txt = wp_state.is_host
+                and ("أنت المضيف · المتصلون: " .. tostring(wp_state.member_count))
+                or ("المضيف: " .. tostring(wp_state.host_name) .. " · المتصلون: " .. tostring(wp_state.member_count))
+            draw_label(lines, (mx1 + mx2) / 2, cy, role_txt, 11.5 * s, C_MUTED, false, 5)
+
+            -- Host Control Toggle OR Guest Wait Button
+            cy = cy + 28 * s
+            if wp_state.is_host then
+                local tog_hov = (hovered_id == "wp_toggle_ctrl")
+                local tog_on = (wp_state.allow_guests_control == true)
+                local tog_lbl = "السماح للأصدقاء بالتحكم: " .. (tog_on and "مفعل" or "مغلق")
+                draw_rect(
+                    lines, mx1, cy - row_h / 2, mx2, cy + row_h / 2, 6 * s,
+                    tog_on and C_VOL_GREEN or (tog_hov and C_BTN_HOV or C_BTN_ACT),
+                    tog_on and "22" or "18",
+                    tog_on and C_VOL_GREEN or (tog_hov and C_ORANGE or C_BAR_TOP),
+                    "40", 1.0 * s
+                )
+                draw_label(lines, (mx1 + mx2) / 2, cy, tog_lbl, 12 * s, C_WHITE, true, 5)
+                active_buttons[#active_buttons + 1] = {
+                    id = "wp_toggle_ctrl", x1 = mx1, y1 = cy - row_h / 2, x2 = mx2, y2 = cy + row_h / 2,
+                    action = function()
+                        send_wp_cmd("toggle_control")
+                    end,
+                }
+            elseif not wp_state.allow_guests_control then
+                local png_hov = (hovered_id == "wp_ping_btn")
+                draw_rect(lines, mx1, cy - row_h / 2, mx2, cy + row_h / 2, 6 * s, png_hov and C_ORANGE_HI or C_ORANGE, "18", C_ORANGE_HI, "20", 1.0 * s)
+                draw_label(lines, (mx1 + mx2) / 2, cy, "انتظروني", 12.5 * s, "111111", true, 5)
+                active_buttons[#active_buttons + 1] = {
+                    id = "wp_ping_btn", x1 = mx1, y1 = cy - row_h / 2, x2 = mx2, y2 = cy + row_h / 2,
+                    action = function()
+                        send_wp_cmd("ping")
+                        show_wp_toast("تم إرسال تنبيه «انتظروني» للمضيف", 2.2)
+                    end,
+                }
+            else
+                draw_label(lines, (mx1 + mx2) / 2, cy, "التحكم المشترك مفعل للجميع", 12 * s, C_VOL_GREEN, true, 5)
+            end
+
+            -- Leave Watch Party button
+            cy = cy + 36 * s
+            local lv_hov = (hovered_id == "wp_leave")
+            draw_rect(lines, mx1, cy - row_h / 2, mx2, cy + row_h / 2, 6 * s, lv_hov and C_VOL_RED or C_BTN_ACT, lv_hov and "20" or "25", C_VOL_RED, "40", 1.0 * s)
+            draw_label(lines, (mx1 + mx2) / 2, cy, wp_state.is_host and "إنهاء المشاهدة المشتركة" or "مغادرة الغرفة", 12 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "wp_leave", x1 = mx1, y1 = cy - row_h / 2, x2 = mx2, y2 = cy + row_h / 2,
+                action = function()
+                    wp_menu_open = false
+                    send_wp_cmd("leave")
+                    sync_click_binding()
+                    render(true)
+                end,
+            }
+        end
 
         -- Caption & Subtitle Settings Popover Menu (above CC button)
         if cc_menu_open then
@@ -1753,7 +2032,7 @@ local function render_impl(force)
         }
     end
 
-    if not is_loading and not cc_menu_open then
+    if not is_loading and not cc_menu_open and not wp_menu_open then
         if seg and (seg.kind == "op" or seg.kind == "recap") then
             local y1 = math.floor(mid_y - p_h / 2)
             draw_prompt_btn(
@@ -1817,6 +2096,18 @@ local function render_impl(force)
         end
     end
 
+    if wp_toast_visible and wp_toast_text ~= "" then
+        local pill_w = math.min(w - 40 * s, math.max(190 * s, (#wp_toast_text * 6.2 + 44) * s))
+        local pill_h = 36 * s
+        local base_y = (show_vlc_bar and 58 or 20) * s
+        local pill_y1 = seek_toast_visible and (base_y + 42 * s) or base_y
+        local pill_x1 = (w - pill_w) / 2
+        local pill_x2 = pill_x1 + pill_w
+        local pill_cy = pill_y1 + pill_h / 2
+        draw_rect(lines, pill_x1, pill_y1, pill_x2, pill_y1 + pill_h, 18 * s, C_BAR_BG, "12", C_ORANGE_HI, "20", 1.3 * s)
+        draw_label(lines, (pill_x1 + pill_x2) / 2, pill_cy, wp_toast_text, 14.5 * s, C_WHITE, true, 5)
+    end
+
     if #lines > 0 then
         overlay.res_x = w
         overlay.res_y = h
@@ -1855,6 +2146,10 @@ end
 -- ---------------------------------------------------------------------------
 
 local function handle_tab_skip()
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
     local live_pos = mp.get_property_number("time-pos")
     if is_finite_number(live_pos) and live_pos >= 0 then
         cur_pos = live_pos
@@ -1947,7 +2242,7 @@ end)
 mp.observe_property("demuxer-cache-time", "number", function(_, val)
     if is_finite_number(val) and val >= 0 then
         cur_cache_time = val
-        if bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open then
+        if bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open then
             render(false)
         end
     end
@@ -2069,7 +2364,7 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
         local had_hov = (hovered_id ~= nil)
         hovered_id = nil
         sync_click_binding()
-        if bar_visible and not is_loading and not cc_menu_open then
+        if bar_visible and not is_loading and not cc_menu_open and not wp_menu_open then
             bar_timer.timeout = BAR_HIDE_DELAY
             bar_timer:kill()
             bar_timer:resume()
@@ -2211,6 +2506,35 @@ mp.register_event("end-file", function()
     avsync_drift_started = nil
     last_render_key = ""
     sync_click_binding()
+end)
+
+mp.register_script_message("wp-update", function(raw_json)
+    safe_call("wp-update", function()
+        local parsed = utils.parse_json(tostring(raw_json or ""))
+        if type(parsed) ~= "table" then
+            return
+        end
+        local was_active = wp_state.active
+        wp_state.active = (parsed.active == true)
+        wp_state.room_id = tostring(parsed.room_id or "")
+        wp_state.is_host = (parsed.is_host == true)
+        wp_state.host_name = tostring(parsed.host_name or "")
+        wp_state.allow_guests_control = (parsed.allow_guests_control == true)
+        wp_state.member_count = tonumber(parsed.member_count) or 1
+        if not wp_state.active then
+            wp_menu_open = false
+            if was_active then
+                sync_click_binding()
+            end
+        end
+        render(true)
+    end)
+end)
+
+mp.register_script_message("wp-toast", function(msg_txt)
+    safe_call("wp-toast", function()
+        show_wp_toast(msg_txt, 3.4)
+    end)
 end)
 
 load_session()

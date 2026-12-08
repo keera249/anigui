@@ -64,7 +64,7 @@ fun EmaHeroMedallion(
     sweepProgress: Float = 0f,
     modifier: Modifier = Modifier
 ) {
-    val corner = (size.value * 0.26f).coerceIn(14f, 28f).dp
+    val corner = (size.value * 0.16f).coerceIn(10f, 16f).dp
     val medallionShape = RoundedCornerShape(corner)
     val logoSize = (size.value * 0.74f).dp
 
@@ -189,7 +189,7 @@ fun AppLaunchIntroOverlay(
     val ring2P = ((t - 0.20f) / 0.62f).coerceIn(0f, 1f)
 
     val baseCanvas = if (glassOn) Color(0xFF07090F) else Color(0xFF0B0D12)
-    val medallionShape = RoundedCornerShape(28.dp)
+    val medallionShape = RoundedCornerShape(16.dp)
 
     Box(
         modifier = Modifier
@@ -348,9 +348,9 @@ fun AppLaunchIntroOverlay(
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(AniRadii.Tile))
                         .background(theme.primaryAccent.copy(alpha = 0.14f))
-                        .border(0.75.dp, theme.primaryAccent.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+                        .border(0.75.dp, theme.primaryAccent.copy(alpha = 0.35f), RoundedCornerShape(AniRadii.Tile))
                         .padding(horizontal = 10.dp, vertical = 3.dp)
                 )
             }

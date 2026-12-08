@@ -1,16 +1,24 @@
 // Ani-GUI Free Cloud Sync Server (Cloudflare Workers + D1 / KV)
-// Targets live Cloudflare D1 tables (`accounts`, `states`, `friendships`, `recommendations`, `broadcasts`)
+// Targets live Cloudflare D1 tables (`accounts`, `states`, `friendships`, `recommendations`, `broadcasts`, `watch_invites`)
 // via binding `DB`, with seamless fallback to KV (`ANI_SYNC`) for accounts/states.
 // Required Worker Secret when bootstrapping a fresh empty database: ADMIN_BOOTSTRAP_PIN (or ADMIN_BOOTSTRAP_PIN_HASH).
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-};
+function getCorsHeaders(env) {
+  const headers = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  };
+  const origin = String(env?.CORS_ORIGIN ?? "").trim();
+  if (origin) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
 
 const NORMAL_WRITE_THROTTLE_SECS = 60;
 const THIRTY_DAYS_SECS = 30 * 24 * 60 * 60;
+const WATCH_INVITE_TTL_SECS = 2 * 60 * 60;
+const MAX_WATCH_INVITE_RECEIVERS = 10;
 const MAX_RECS_PER_RECEIVER = 50;
 const MAX_REC_NOTE_CHARS = 80;
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
@@ -27,12 +35,12 @@ class BootstrapSecretError extends Error {
   }
 }
 
-function jsonResponse(data, status = 200) {
+function jsonResponse(data, status = 200, env = null) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
+      ...getCorsHeaders(env),
     },
   });
 }
@@ -275,6 +283,34 @@ async function ensureD1Tables(db) {
       `CREATE INDEX IF NOT EXISTS idx_broadcasts_active_created
        ON broadcasts (is_active, created_at DESC)`,
     ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS watch_invites (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        receiver_id TEXT NOT NULL,
+        media_id TEXT NOT NULL,
+        media_type TEXT NOT NULL CHECK(media_type IN ('anime', 'series', 'movie')),
+        title TEXT NOT NULL,
+        episode_label TEXT,
+        episode_number INTEGER,
+        source_id TEXT,
+        poster_url TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        UNIQUE(room_id, receiver_id)
+      )`,
+    ),
+    db.prepare(
+      `CREATE INDEX IF NOT EXISTS idx_watch_invites_receiver_expires
+       ON watch_invites (receiver_id, expires_at DESC)`,
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS server_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )`,
+    ),
   ]);
   try {
     await db
@@ -286,7 +322,7 @@ async function ensureD1Tables(db) {
   initializedDbs.add(db);
 }
 
-function tooManyAttemptsResponse(retryAfterSec) {
+function tooManyAttemptsResponse(retryAfterSec, env = null) {
   return jsonResponse(
     {
       error: "Too many failed attempts. Please try again in 5 minutes.",
@@ -294,7 +330,50 @@ function tooManyAttemptsResponse(retryAfterSec) {
       retry_after_sec: Math.max(1, Number(retryAfterSec || LOGIN_LOCKOUT_SECS)),
     },
     429,
+    env,
   );
+}
+
+function authErrorResponse(auth, env = null) {
+  if (auth.errorStatus === 429) {
+    return tooManyAttemptsResponse(auth.retryAfterSec, env);
+  }
+  return jsonResponse(
+    { error: auth.errorMessage, code: auth.errorCode },
+    auth.errorStatus,
+    env,
+  );
+}
+
+async function getAccountsRev(env) {
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    const row = await env.DB.prepare(
+      "SELECT value FROM server_meta WHERE key = 'accounts_rev' LIMIT 1",
+    ).first();
+    const parsed = Number(row?.value ?? 1);
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.trunc(parsed) : 1;
+  }
+  const raw = await env.ANI_SYNC.get("accounts_rev");
+  const parsed = Number(raw ?? 1);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.trunc(parsed) : 1;
+}
+
+async function bumpAccountsRev(env) {
+  const next = (await getAccountsRev(env)) + 1;
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    await env.DB.prepare(
+      `INSERT INTO server_meta (key, value)
+       VALUES ('accounts_rev', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+      .bind(String(next))
+      .run();
+  } else {
+    await env.ANI_SYNC.put("accounts_rev", String(next));
+  }
+  return next;
 }
 
 async function getLoginAttemptRecord(env, accountKey) {
@@ -440,6 +519,40 @@ function toPublicProfile(user, env) {
   };
 }
 
+async function persistSeedAccounts(env, accounts) {
+  if (env.DB) {
+    await ensureD1Tables(env.DB);
+    for (const u of accounts) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO accounts (id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          String(u.id),
+          String(u.name || u.id),
+          u.is_admin ? 1 : 0,
+          normalizeHash(u.pin_hash || ""),
+          u.using_default_pin ? 1 : 0,
+          typeof u.avatar === "string" && u.avatar ? u.avatar : null,
+          Number(u.updated_at || 0),
+          Number(u.token_version || 1),
+        )
+        .run();
+    }
+    const res = await env.DB.prepare(
+      "SELECT id, name, is_admin, pin_hash, using_default_pin, avatar, updated_at, token_version FROM accounts",
+    ).all();
+    const rows = Array.isArray(res?.results) ? res.results : [];
+    if (rows.length > 0) {
+      return rows.map(mapAccountRow);
+    }
+    return accounts;
+  }
+
+  await env.ANI_SYNC.put("accounts", JSON.stringify(accounts));
+  return accounts;
+}
+
 async function loadAccounts(env) {
   if (env.DB) {
     await ensureD1Tables(env.DB);
@@ -453,7 +566,9 @@ async function loadAccounts(env) {
         seeded: false,
       };
     }
-    return { accounts: await defaultSeedAccounts(env), seeded: true };
+    const seededAccounts = await defaultSeedAccounts(env);
+    const persisted = await persistSeedAccounts(env, seededAccounts);
+    return { accounts: persisted, seeded: false };
   }
 
   const stored = await env.ANI_SYNC.get("accounts", "json");
@@ -463,7 +578,9 @@ async function loadAccounts(env) {
       seeded: false,
     };
   }
-  return { accounts: await defaultSeedAccounts(env), seeded: true };
+  const seededAccounts = await defaultSeedAccounts(env);
+  const persisted = await persistSeedAccounts(env, seededAccounts);
+  return { accounts: persisted, seeded: false };
 }
 
 async function findAccountByUsername(env, rawUsername) {
@@ -480,18 +597,15 @@ async function findAccountByUsername(env, rawUsername) {
       .bind(needle, needle)
       .first();
     if (row) return mapAccountRow(row);
-    // Fallback if accounts table is empty and needs bootstrap seed
-    const { accounts, seeded } = await loadAccounts(env);
-    if (seeded) {
-      return (
-        accounts.find(
-          (u) =>
-            normalizeUsername(u.id) === needle ||
-            normalizeUsername(u.name) === needle,
-        ) || null
-      );
-    }
-    return null;
+    // Ensure bootstrap admin exists if accounts table was empty
+    const { accounts } = await loadAccounts(env);
+    return (
+      accounts.find(
+        (u) =>
+          normalizeUsername(u.id) === needle ||
+          normalizeUsername(u.name) === needle,
+      ) || null
+    );
   }
 
   const { accounts } = await loadAccounts(env);
@@ -501,6 +615,283 @@ async function findAccountByUsername(env, rawUsername) {
         normalizeUsername(u.id) === needle ||
         normalizeUsername(u.name) === needle,
     ) || null
+  );
+}
+
+function extractTimestampMap(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const num = Number(v || 0);
+    if (Number.isFinite(num) && num > 0) {
+      out[String(k)] = num;
+    }
+  }
+  return out;
+}
+
+function extractCwHiddenTimestamps(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out = {};
+  for (const [k, entry] of Object.entries(parsed)) {
+    if (!entry || typeof entry !== "object") continue;
+    const hiddenAt = Number(entry.hidden_at || 0);
+    const histTs = Number(entry.history_timestamp || 0);
+    const effective = Math.max(
+      Number.isFinite(hiddenAt) ? hiddenAt : 0,
+      Number.isFinite(histTs) ? histTs : 0,
+    );
+    if (effective > 0) {
+      out[String(k)] = effective;
+    }
+  }
+  return out;
+}
+
+function extractLibraryTombstones(rawLibraryJson) {
+  let parsed = rawLibraryJson;
+  if (typeof rawLibraryJson === "string") {
+    const trimmed = rawLibraryJson.trim();
+    if (!trimmed) return {};
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(extractTimestampMap(parsed.status_tombstones))) {
+    out[`st:${k}`] = v;
+  }
+  for (const [k, v] of Object.entries(extractTimestampMap(parsed.deleted_list_ids))) {
+    out[`dl:${k}`] = v;
+  }
+  for (const [k, v] of Object.entries(extractTimestampMap(parsed.deleted_collection_ids))) {
+    out[`dc:${k}`] = v;
+  }
+  if (
+    parsed.collection_removals &&
+    typeof parsed.collection_removals === "object" &&
+    !Array.isArray(parsed.collection_removals)
+  ) {
+    for (const [cid, inner] of Object.entries(parsed.collection_removals)) {
+      for (const [al, v] of Object.entries(extractTimestampMap(inner))) {
+        out[`cr:${cid}:${al}`] = v;
+      }
+    }
+  }
+  if (Array.isArray(parsed.status_lists)) {
+    for (const rawList of parsed.status_lists) {
+      if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) continue;
+      const id = String(rawList.id ?? "").trim();
+      const ts = Number(rawList.privacy_updated_at || 0);
+      if (id && Number.isFinite(ts) && ts > 0) {
+        out[`pv:l:${id}`] = ts;
+      }
+    }
+  }
+  if (Array.isArray(parsed.collections)) {
+    for (const rawCol of parsed.collections) {
+      if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
+      const id = String(rawCol.id ?? "").trim();
+      const ts = Number(rawCol.privacy_updated_at || 0);
+      if (id && Number.isFinite(ts) && ts > 0) {
+        out[`pv:c:${id}`] = ts;
+      }
+    }
+  }
+  return out;
+}
+
+function sanitizeFriendLibrary(rawLibraryJson) {
+  let parsed = rawLibraryJson;
+  if (typeof rawLibraryJson === "string") {
+    const trimmed = rawLibraryJson.trim();
+    if (!trimmed) {
+      parsed = {};
+    } else {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = {};
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    parsed = {};
+  }
+
+  const defaultLists = [
+    { id: "watching", name: "Watching", is_default: true },
+    { id: "completed", name: "Completed", is_default: true },
+    { id: "plan_to_watch", name: "Plan to Watch", is_default: true },
+  ];
+  const defaultIds = new Set(defaultLists.map((d) => d.id));
+
+  const statusLists = [];
+  const seenListIds = new Set();
+  const hiddenListIds = new Set();
+  if (Array.isArray(parsed.status_lists)) {
+    for (const rawList of parsed.status_lists) {
+      if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) continue;
+      const id = String(rawList.id ?? "").trim();
+      if (!id || seenListIds.has(id) || hiddenListIds.has(id)) continue;
+      if (rawList.visible_to_friends === false) {
+        hiddenListIds.add(id);
+        continue;
+      }
+      seenListIds.add(id);
+      const name = String(rawList.name ?? "").trim() || id;
+      const isDefault = Boolean(rawList.is_default) || defaultIds.has(id);
+      const itemSet = new Set();
+      const items = [];
+      if (Array.isArray(rawList.items)) {
+        for (const rawItem of rawList.items) {
+          const itemId = String(rawItem ?? "").trim();
+          if (itemId && !itemSet.has(itemId)) {
+            itemSet.add(itemId);
+            items.push(itemId);
+          }
+        }
+      }
+      statusLists.push({
+        id,
+        name,
+        is_default: isDefault,
+        items,
+      });
+    }
+  }
+  for (const def of defaultLists) {
+    if (!seenListIds.has(def.id) && !hiddenListIds.has(def.id)) {
+      seenListIds.add(def.id);
+      statusLists.push({
+        id: def.id,
+        name: def.name,
+        is_default: true,
+        items: [],
+      });
+    }
+  }
+
+  const collections = [];
+  const seenColIds = new Set();
+  if (Array.isArray(parsed.collections)) {
+    for (const rawCol of parsed.collections) {
+      if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
+      const id = String(rawCol.id ?? "").trim();
+      if (!id || seenColIds.has(id)) continue;
+      if (rawCol.visible_to_friends === false) continue;
+      seenColIds.add(id);
+      const name = String(rawCol.name ?? "").trim() || id;
+      const itemSet = new Set();
+      const items = [];
+      if (Array.isArray(rawCol.items)) {
+        for (const rawItem of rawCol.items) {
+          const itemId = String(rawItem ?? "").trim();
+          if (itemId && !itemSet.has(itemId)) {
+            itemSet.add(itemId);
+            items.push(itemId);
+          }
+        }
+      }
+      collections.push({
+        id,
+        name,
+        items,
+      });
+    }
+  }
+
+  const referencedIds = new Set();
+  for (const list of statusLists) {
+    for (const itemId of list.items) {
+      referencedIds.add(itemId);
+      const stripped = itemId.replace(/^al:/, "").trim();
+      if (stripped) referencedIds.add(stripped);
+    }
+  }
+  for (const col of collections) {
+    for (const itemId of col.items) {
+      referencedIds.add(itemId);
+      const stripped = itemId.replace(/^al:/, "").trim();
+      if (stripped) referencedIds.add(stripped);
+    }
+  }
+
+  const catalog = {};
+  if (parsed.catalog && typeof parsed.catalog === "object" && !Array.isArray(parsed.catalog)) {
+    for (const [key, entry] of Object.entries(parsed.catalog)) {
+      const rawKey = String(key ?? "").trim();
+      const strippedKey = rawKey.replace(/^al:/, "").trim();
+      if (!rawKey || (!referencedIds.has(rawKey) && !referencedIds.has(strippedKey))) {
+        continue;
+      }
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        catalog[rawKey] = entry;
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    status_lists: statusLists,
+    collections,
+    catalog,
+  };
+}
+
+function hasNewerTombstoneEntry(existingMap, incomingMap) {
+  for (const [key, ts] of Object.entries(incomingMap)) {
+    const prev = Number(existingMap[key] || 0);
+    if (ts > prev) return true;
+  }
+  return false;
+}
+
+function hasNewerTombstones(existingState, incomingState) {
+  if (!incomingState || typeof incomingState !== "object") return false;
+  if (!existingState || typeof existingState !== "object") {
+    return (
+      Object.keys(extractTimestampMap(incomingState.deleted_continue_watching)).length > 0 ||
+      Object.keys(extractTimestampMap(incomingState.history_tombstones)).length > 0 ||
+      Object.keys(extractTimestampMap(incomingState.resume_tombstones)).length > 0 ||
+      Object.keys(extractCwHiddenTimestamps(incomingState.cw_hidden_json)).length > 0 ||
+      Object.keys(extractLibraryTombstones(incomingState.library_json)).length > 0
+    );
+  }
+  return (
+    hasNewerTombstoneEntry(
+      extractTimestampMap(existingState.deleted_continue_watching),
+      extractTimestampMap(incomingState.deleted_continue_watching),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractTimestampMap(existingState.history_tombstones),
+      extractTimestampMap(incomingState.history_tombstones),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractTimestampMap(existingState.resume_tombstones),
+      extractTimestampMap(incomingState.resume_tombstones),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractCwHiddenTimestamps(existingState.cw_hidden_json),
+      extractCwHiddenTimestamps(incomingState.cw_hidden_json),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractLibraryTombstones(existingState.library_json),
+      extractLibraryTombstones(incomingState.library_json),
+    )
   );
 }
 
@@ -518,11 +909,8 @@ async function findAccountById(env, rawId) {
       .bind(needle)
       .first();
     if (row) return mapAccountRow(row);
-    const { accounts, seeded } = await loadAccounts(env);
-    if (seeded) {
-      return accounts.find((u) => normalizeUsername(u.id) === needle) || null;
-    }
-    return null;
+    const { accounts } = await loadAccounts(env);
+    return accounts.find((u) => normalizeUsername(u.id) === needle) || null;
   }
   const { accounts } = await loadAccounts(env);
   return accounts.find((u) => normalizeUsername(u.id) === needle) || null;
@@ -539,10 +927,36 @@ async function authenticateUser(env, rawId, rawPinHash) {
       errorStatus: 401,
       errorCode: "INVALID_CREDENTIALS",
       errorMessage: "Unauthorized",
+      retryAfterSec: 0,
+    };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const attemptRecord = await getLoginAttemptRecord(env, idNorm);
+  if (attemptRecord && attemptRecord.locked_until > nowSec) {
+    return {
+      user: null,
+      needsUpgrade: false,
+      matchedClientHash: null,
+      errorStatus: 429,
+      errorCode: "TOO_MANY_ATTEMPTS",
+      errorMessage: "Too many failed attempts. Please try again in 5 minutes.",
+      retryAfterSec: attemptRecord.locked_until - nowSec,
     };
   }
   const user = await findAccountById(env, idNorm);
   if (!user) {
+    const failed = await recordFailedLoginAttempt(env, idNorm, attemptRecord, nowSec);
+    if (failed.locked) {
+      return {
+        user: null,
+        needsUpgrade: false,
+        matchedClientHash: null,
+        errorStatus: 429,
+        errorCode: "TOO_MANY_ATTEMPTS",
+        errorMessage: "Too many failed attempts. Please try again in 5 minutes.",
+        retryAfterSec: failed.lockedUntil - nowSec,
+      };
+    }
     return {
       user: null,
       needsUpgrade: false,
@@ -550,10 +964,23 @@ async function authenticateUser(env, rawId, rawPinHash) {
       errorStatus: 404,
       errorCode: "USER_NOT_FOUND",
       errorMessage: "User not found",
+      retryAfterSec: 0,
     };
   }
   const check = await verifyClientHashAgainstStored(user.pin_hash, hashNorm);
   if (!check.valid) {
+    const failed = await recordFailedLoginAttempt(env, idNorm, attemptRecord, nowSec);
+    if (failed.locked) {
+      return {
+        user: null,
+        needsUpgrade: false,
+        matchedClientHash: null,
+        errorStatus: 429,
+        errorCode: "TOO_MANY_ATTEMPTS",
+        errorMessage: "Too many failed attempts. Please try again in 5 minutes.",
+        retryAfterSec: failed.lockedUntil - nowSec,
+      };
+    }
     return {
       user: null,
       needsUpgrade: false,
@@ -561,15 +988,23 @@ async function authenticateUser(env, rawId, rawPinHash) {
       errorStatus: 401,
       errorCode: "INVALID_CREDENTIALS",
       errorMessage: "Unauthorized",
+      retryAfterSec: 0,
     };
+  }
+  if (attemptRecord !== null) {
+    await clearLoginAttempts(env, idNorm);
+  }
+  if (check.needsUpgrade && check.matchedClientHash) {
+    await upgradeLegacyPinHash(env, user, check.matchedClientHash);
   }
   return {
     user,
-    needsUpgrade: check.needsUpgrade,
+    needsUpgrade: false,
     matchedClientHash: check.matchedClientHash,
     errorStatus: 200,
     errorCode: null,
     errorMessage: null,
+    retryAfterSec: 0,
   };
 }
 
@@ -699,11 +1134,27 @@ async function applyAdminAccountChanges(env, currentAccounts, seeded, plan) {
     }
     for (const oldUser of currentAccounts) {
       if (!nextIds.has(oldUser.id)) {
+        const oldNorm = normalizeUsername(oldUser.id);
         await env.DB.prepare("DELETE FROM states WHERE profile_id = ?")
           .bind(oldUser.id)
           .run();
         await env.DB.prepare("DELETE FROM login_attempts WHERE account_key = ?")
-          .bind(normalizeUsername(oldUser.id))
+          .bind(oldNorm)
+          .run();
+        await env.DB.prepare(
+          "DELETE FROM friendships WHERE LOWER(TRIM(requester_id)) = ? OR LOWER(TRIM(addressee_id)) = ?",
+        )
+          .bind(oldNorm, oldNorm)
+          .run();
+        await env.DB.prepare(
+          "DELETE FROM recommendations WHERE LOWER(TRIM(sender_id)) = ? OR LOWER(TRIM(receiver_id)) = ?",
+        )
+          .bind(oldNorm, oldNorm)
+          .run();
+        await env.DB.prepare(
+          "DELETE FROM watch_invites WHERE LOWER(TRIM(sender_id)) = ? OR LOWER(TRIM(receiver_id)) = ?",
+        )
+          .bind(oldNorm, oldNorm)
           .run();
         const delRes = await env.DB.prepare("DELETE FROM accounts WHERE id = ?")
           .bind(oldUser.id)
@@ -859,11 +1310,13 @@ async function loadStartupMeta(env, userId) {
     return {
       unread_recommendations_count: 0,
       pending_friend_requests_count: 0,
+      pending_watch_invites_count: 0,
       active_broadcast: null,
     };
   }
   await ensureD1Tables(env.DB);
   const uid = normalizeUsername(userId);
+  const nowSec = Math.floor(Date.now() / 1000);
   const results = await env.DB.batch([
     env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM recommendations WHERE LOWER(TRIM(receiver_id)) = ? AND is_read = 0",
@@ -878,14 +1331,19 @@ async function loadStartupMeta(env, userId) {
        ORDER BY created_at DESC, id DESC
        LIMIT 1`,
     ),
+    env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM watch_invites WHERE LOWER(TRIM(receiver_id)) = ? AND expires_at > ?",
+    ).bind(uid, nowSec),
   ]);
 
   const unreadCount = Number(results[0]?.results?.[0]?.cnt || 0);
   const pendingCount = Number(results[1]?.results?.[0]?.cnt || 0);
   const broadcastRow = results[2]?.results?.[0] || null;
+  const watchInvitesCount = Number(results[3]?.results?.[0]?.cnt || 0);
   return {
     unread_recommendations_count: unreadCount,
     pending_friend_requests_count: pendingCount,
+    pending_watch_invites_count: watchInvitesCount,
     active_broadcast: mapBroadcastRow(broadcastRow),
   };
 }
@@ -904,13 +1362,14 @@ function isValidHttpUrl(raw) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: getCorsHeaders(env) });
     }
 
     if (!env.DB && !env.ANI_SYNC) {
       return jsonResponse(
         { error: "Missing storage binding (DB for D1 or ANI_SYNC for KV) in Cloudflare Worker settings." },
         500,
+        env,
       );
     }
 
@@ -919,20 +1378,67 @@ export default {
 
     try {
       if (request.method === "GET" && path === "/health") {
-        return jsonResponse({
-          ok: true,
-          service: "ani-gui-sync",
-          storage: env.DB ? "D1-optimized" : "kv",
-          throttle_sec: NORMAL_WRITE_THROTTLE_SECS,
-          schema_version: 3,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            service: "ani-gui-sync",
+            storage: env.DB ? "D1-optimized" : "kv",
+            throttle_sec: NORMAL_WRITE_THROTTLE_SECS,
+            schema_version: 2,
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "GET" && path === "/profiles") {
+        const allowPublic =
+          String(env?.ALLOW_PUBLIC_PROFILES || "").trim().toLowerCase() === "true";
+        if (!allowPublic) {
+          return jsonResponse(
+            {
+              error: "Admin authentication required. Use POST /admin/profiles.",
+              code: "FORBIDDEN",
+            },
+            403,
+            env,
+          );
+        }
         const { accounts } = await loadAccounts(env);
-        return jsonResponse({
-          profiles: accounts.map((u) => toPublicProfile(u, env)),
-        });
+        return jsonResponse(
+          {
+            profiles: accounts.map((u) => toPublicProfile(u, env)),
+          },
+          200,
+          env,
+        );
+      }
+
+      if (request.method === "POST" && path === "/admin/profiles") {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
+        }
+        const auth = await authenticateUser(env, body?.id, body?.pin_hash);
+        if (!auth.user) {
+          return authErrorResponse(auth, env);
+        }
+        if (!isAdminUser(auth.user, env)) {
+          return jsonResponse({ error: "Admin privileges required.", code: "FORBIDDEN" }, 403, env);
+        }
+        const { accounts } = await loadAccounts(env);
+        const accountsRev = await getAccountsRev(env);
+        return jsonResponse(
+          {
+            ok: true,
+            profiles: accounts.map((u) => toPublicProfile(u, env)),
+            accounts_rev: accountsRev,
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/login") {
@@ -940,7 +1446,7 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const id = normalizeUsername(body?.id);
         const pinHash = normalizeHash(body?.pin_hash);
@@ -958,7 +1464,7 @@ export default {
         const accountKey = user ? normalizeUsername(user.id) : (username || id);
         const attemptRecord = accountKey ? await getLoginAttemptRecord(env, accountKey) : null;
         if (attemptRecord && attemptRecord.locked_until > nowSec) {
-          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
+          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec, env);
         }
 
         let check = { valid: false, needsUpgrade: false, matchedClientHash: null };
@@ -976,12 +1482,13 @@ export default {
           if (accountKey) {
             const failed = await recordFailedLoginAttempt(env, accountKey, attemptRecord, nowSec);
             if (failed.locked) {
-              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
+              return tooManyAttemptsResponse(failed.lockedUntil - nowSec, env);
             }
           }
           return jsonResponse(
             { error: "Invalid username or password.", code: "INVALID_CREDENTIALS" },
             401,
+            env,
           );
         }
 
@@ -994,12 +1501,16 @@ export default {
 
         const row = await loadStateRow(env, user.id);
         const meta = await loadStartupMeta(env, user.id);
-        return jsonResponse({
-          ok: true,
-          profile: toPublicProfile(user, env),
-          state: row ? row.state : null,
-          ...meta,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            profile: toPublicProfile(user, env),
+            state: row ? row.state : null,
+            ...meta,
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/state/get") {
@@ -1007,20 +1518,24 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         const row = await loadStateRow(env, auth.user.id);
         const meta = await loadStartupMeta(env, auth.user.id);
-        return jsonResponse({
-          ok: true,
-          profile: toPublicProfile(auth.user, env),
-          state: row ? row.state : null,
-          ...meta,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            profile: toPublicProfile(auth.user, env),
+            state: row ? row.state : null,
+            ...meta,
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/state/put") {
@@ -1028,7 +1543,7 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const state = body?.state;
         const force = body?.force === true;
@@ -1036,10 +1551,10 @@ export default {
         const baseRev = hasBaseRev ? Number(body.base_rev) : null;
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!state || typeof state !== "object") {
-          return jsonResponse({ error: "Missing state payload", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Missing state payload", code: "BAD_REQUEST" }, 400, env);
         }
 
         const user = auth.user;
@@ -1055,6 +1570,7 @@ export default {
               state: existing,
             },
             409,
+            env,
           );
         }
 
@@ -1063,20 +1579,25 @@ export default {
           existing?.server_written_at || existingRow?.updatedAt || existing?.updated_at || 0,
         );
         const elapsedSec = nowSec - lastWriteSec;
+        const effectiveForce = force || hasNewerTombstones(existing, state);
         if (
-          !force &&
+          !effectiveForce &&
           existing &&
           lastWriteSec > 0 &&
           elapsedSec >= 0 &&
           elapsedSec < NORMAL_WRITE_THROTTLE_SECS
         ) {
-          return jsonResponse({
-            ok: true,
-            throttled: true,
-            rev: existingRev,
-            updated_at: Number(existing.updated_at || lastWriteSec),
-            retry_after_sec: Math.max(1, NORMAL_WRITE_THROTTLE_SECS - elapsedSec),
-          });
+          return jsonResponse(
+            {
+              ok: true,
+              throttled: true,
+              rev: existingRev,
+              updated_at: Number(existing.updated_at || lastWriteSec),
+              retry_after_sec: Math.max(1, NORMAL_WRITE_THROTTLE_SECS - elapsedSec),
+            },
+            200,
+            env,
+          );
         }
 
         const newRev = existingRev + 1;
@@ -1088,12 +1609,16 @@ export default {
         state.updated_at = updatedAt;
 
         await saveStateRow(env, user.id, state, newRev, schemaVersion, nowSec);
-        return jsonResponse({
-          ok: true,
-          throttled: false,
-          rev: newRev,
-          updated_at: updatedAt,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            throttled: false,
+            rev: newRev,
+            updated_at: updatedAt,
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/profile/avatar") {
@@ -1101,15 +1626,15 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const avatar = body?.avatar == null ? null : String(body.avatar);
         if (avatar !== null && avatar.length > 160000) {
-          return jsonResponse({ error: "Profile photo is too large" }, 400);
+          return jsonResponse({ error: "Profile photo is too large" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         const { accounts, seeded } = await loadAccounts(env);
         const updated = await updateAccountAvatar(
@@ -1120,7 +1645,7 @@ export default {
           avatar,
           Math.floor(Date.now() / 1000),
         );
-        return jsonResponse({ ok: true, profile: toPublicProfile(updated, env) });
+        return jsonResponse({ ok: true, profile: toPublicProfile(updated, env) }, 200, env);
       }
 
       if (request.method === "POST" && path === "/profile/pin") {
@@ -1128,37 +1653,25 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
-        const idNorm = normalizeUsername(body?.id);
         const currentPinHash = normalizeHash(body?.pin_hash);
         const newPinHash = normalizeHash(body?.new_pin_hash);
         if (!isRawClientPinHash(newPinHash)) {
-          return jsonResponse({ error: "Invalid new PIN hash", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid new PIN hash", code: "BAD_REQUEST" }, 400, env);
         }
 
         const nowSec = Math.floor(Date.now() / 1000);
-        const targetUser = idNorm ? await findAccountById(env, idNorm) : null;
-        const accountKey = targetUser ? normalizeUsername(targetUser.id) : idNorm;
-        const attemptRecord = accountKey ? await getLoginAttemptRecord(env, accountKey) : null;
-        if (attemptRecord && attemptRecord.locked_until > nowSec) {
-          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
-        }
-
         const auth = await authenticateUser(env, body?.id, currentPinHash);
         if (!auth.user) {
-          if (auth.errorStatus === 401 && accountKey) {
-            const failed = await recordFailedLoginAttempt(env, accountKey, attemptRecord, nowSec);
-            if (failed.locked) {
-              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
-            }
+          if (auth.errorStatus === 401) {
+            return jsonResponse(
+              { error: "Current PIN verification failed", code: auth.errorCode },
+              401,
+              env,
+            );
           }
-          const msg = auth.errorStatus === 401 ? "Current PIN verification failed" : auth.errorMessage;
-          return jsonResponse({ error: msg, code: auth.errorCode }, auth.errorStatus);
-        }
-
-        if (attemptRecord !== null) {
-          await clearLoginAttempts(env, accountKey);
+          return authErrorResponse(auth, env);
         }
 
         const { accounts, seeded } = await loadAccounts(env);
@@ -1170,7 +1683,7 @@ export default {
           newPinHash,
           nowSec,
         );
-        return jsonResponse({ ok: true, profile: toPublicProfile(updated, env) });
+        return jsonResponse({ ok: true, profile: toPublicProfile(updated, env) }, 200, env);
       }
 
       if (request.method === "POST" && path === "/admin/accounts") {
@@ -1178,13 +1691,13 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const adminIdInput = normalizeUsername(body?.id);
         const adminPinHash = normalizeHash(body?.pin_hash || body?.admin_pin_hash);
         const incoming = body?.accounts;
         if (!Array.isArray(incoming) || incoming.length === 0) {
-          return jsonResponse({ error: "Accounts list cannot be empty" }, 400);
+          return jsonResponse({ error: "Accounts list cannot be empty" }, 400, env);
         }
 
         const adminId = normalizeUsername(env.ADMIN_USER_ID || "keera") || "keera";
@@ -1192,16 +1705,20 @@ export default {
         const nowSec = Math.floor(Date.now() / 1000);
         const attemptRecord = throttleKey ? await getLoginAttemptRecord(env, throttleKey) : null;
         if (attemptRecord && attemptRecord.locked_until > nowSec) {
-          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec);
+          return tooManyAttemptsResponse(attemptRecord.locked_until - nowSec, env);
         }
 
         const { accounts: current, seeded } = await loadAccounts(env);
         let authorizedAdmin = null;
+        let adminCheck = null;
         if (adminIdInput && adminPinHash) {
           const candidate = current.find((u) => normalizeUsername(u.id) === adminIdInput);
           if (candidate && isAdminUser(candidate, env)) {
             const check = await verifyClientHashAgainstStored(candidate.pin_hash, adminPinHash);
-            if (check.valid) authorizedAdmin = candidate;
+            if (check.valid) {
+              authorizedAdmin = candidate;
+              adminCheck = check;
+            }
           }
         } else if (adminPinHash) {
           for (const candidate of current) {
@@ -1209,6 +1726,7 @@ export default {
             const check = await verifyClientHashAgainstStored(candidate.pin_hash, adminPinHash);
             if (check.valid) {
               authorizedAdmin = candidate;
+              adminCheck = check;
               break;
             }
           }
@@ -1217,14 +1735,38 @@ export default {
           if (throttleKey) {
             const failed = await recordFailedLoginAttempt(env, throttleKey, attemptRecord, nowSec);
             if (failed.locked) {
-              return tooManyAttemptsResponse(failed.lockedUntil - nowSec);
+              return tooManyAttemptsResponse(failed.lockedUntil - nowSec, env);
             }
           }
-          return jsonResponse({ error: "Admin PIN verification failed", code: "FORBIDDEN" }, 403);
+          return jsonResponse({ error: "Admin PIN verification failed", code: "FORBIDDEN" }, 403, env);
         }
         if (attemptRecord !== null) {
           await clearLoginAttempts(env, throttleKey);
         }
+        if (adminCheck?.needsUpgrade && adminCheck?.matchedClientHash) {
+          await upgradeLegacyPinHash(env, authorizedAdmin, adminCheck.matchedClientHash);
+        }
+
+        const hasExpectedRev = body?.expected_rev !== undefined && body?.expected_rev !== null;
+        const currentAccountsRev = await getAccountsRev(env);
+        if (hasExpectedRev && Number(body.expected_rev) !== currentAccountsRev) {
+          return jsonResponse(
+            {
+              error: "Accounts changed on server. Refresh and try again.",
+              code: "CONFLICT",
+              current_rev: currentAccountsRev,
+            },
+            409,
+            env,
+          );
+        }
+
+        const explicitDeleteSet = new Set(
+          (Array.isArray(body?.delete_ids) ? body.delete_ids : [])
+            .map((x) => normalizeUsername(x))
+            .filter((nid) => nid && nid !== adminId && nid !== "keera"),
+        );
+        const allowImplicitDelete = body?.allow_delete === true && hasExpectedRev;
 
         const existingMap = new Map(current.map((u) => [normalizeUsername(u.id), u]));
         const seenIds = new Set();
@@ -1232,7 +1774,7 @@ export default {
         for (const u of incoming) {
           if (!u || typeof u.id !== "string" || !u.id.trim()) continue;
           const normId = normalizeUsername(u.id);
-          if (!normId || seenIds.has(normId)) continue;
+          if (!normId || seenIds.has(normId) || explicitDeleteSet.has(normId)) continue;
           seenIds.add(normId);
 
           const existing = existingMap.get(normId) || null;
@@ -1266,6 +1808,7 @@ export default {
               return jsonResponse(
                 { error: `Invalid PIN hash format for account '${finalId}'`, code: "BAD_REQUEST" },
                 400,
+                env,
               );
             }
 
@@ -1294,6 +1837,7 @@ export default {
               return jsonResponse(
                 { error: `New account '${finalId}' requires a valid PIN hash`, code: "BAD_REQUEST" },
                 400,
+                env,
               );
             }
             const saltedNewPin = await hashClientPinForStorage(incomingPinHash);
@@ -1313,15 +1857,41 @@ export default {
           }
         }
 
+        // Preserve any existing server accounts not explicitly listed for deletion.
+        for (const oldUser of current) {
+          const oldNorm = normalizeUsername(oldUser.id);
+          if (seenIds.has(oldNorm)) continue;
+          const shouldDelete =
+            explicitDeleteSet.has(oldNorm) ||
+            (allowImplicitDelete && oldNorm !== adminId && oldNorm !== "keera");
+          if (!shouldDelete) {
+            seenIds.add(oldNorm);
+            plan.push({
+              op: "noop",
+              account: oldUser,
+            });
+          }
+        }
+
         if (!plan.some((item) => {
           const nid = normalizeUsername(item.account.id);
           return nid === adminId || nid === "keera";
         })) {
-          return jsonResponse({ error: `Admin account '${adminId}' is required` }, 400);
+          return jsonResponse({ error: `Admin account '${adminId}' is required` }, 400, env);
         }
 
         await applyAdminAccountChanges(env, current, seeded, plan);
-        return jsonResponse({ ok: true, count: plan.length });
+        const nextRev = await bumpAccountsRev(env);
+        return jsonResponse(
+          {
+            ok: true,
+            count: plan.length,
+            accounts_rev: nextRev,
+            profiles: plan.map((item) => toPublicProfile(item.account, env)),
+          },
+          200,
+          env,
+        );
       }
 
       // --- Friends & Recommendations (Privacy-First, No Chat) ---
@@ -1331,19 +1901,20 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Friends & Recommendations require D1 storage." }, 501);
+          return jsonResponse({ error: "Friends & Recommendations require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const me = normalizeUsername(auth.user.id);
+        const nowSec = Math.floor(Date.now() / 1000);
 
-        const [recsRes, friendsRes, incRes, outRes] = await env.DB.batch([
+        const [recsRes, friendsRes, incRes, outRes, invitesRes] = await env.DB.batch([
           env.DB.prepare(
             `SELECT r.id, r.sender_id, r.media_id, r.media_type, r.title, r.poster_url, r.note, r.is_read, r.created_at,
                     a.name AS sender_name, a.avatar AS sender_avatar
@@ -1382,6 +1953,17 @@ export default {
              WHERE LOWER(TRIM(f.requester_id)) = ? AND f.status = 'pending'
              ORDER BY f.created_at DESC, f.id DESC`,
           ).bind(me),
+          env.DB.prepare(
+            `SELECT w.id, w.room_id, w.sender_id, w.media_id, w.media_type, w.title,
+                    w.episode_label, w.episode_number, w.source_id, w.poster_url,
+                    w.created_at, w.expires_at,
+                    a.name AS sender_name, a.avatar AS sender_avatar
+             FROM watch_invites w
+             LEFT JOIN accounts a ON LOWER(TRIM(a.id)) = LOWER(TRIM(w.sender_id))
+             WHERE LOWER(TRIM(w.receiver_id)) = ? AND w.expires_at > ?
+             ORDER BY w.created_at DESC, w.id DESC
+             LIMIT 25`,
+          ).bind(me, nowSec),
         ]);
 
         const recommendations = (recsRes?.results || []).map((r) => ({
@@ -1396,6 +1978,25 @@ export default {
           note: typeof r.note === "string" ? r.note : "",
           is_read: Boolean(r.is_read),
           created_at: Number(r.created_at || 0),
+        }));
+        const watchInvites = (invitesRes?.results || []).map((w) => ({
+          id: Number(w.id),
+          room_id: String(w.room_id),
+          sender_id: String(w.sender_id),
+          sender_name: String(w.sender_name || w.sender_id),
+          sender_avatar: typeof w.sender_avatar === "string" && w.sender_avatar ? w.sender_avatar : null,
+          media_id: String(w.media_id),
+          media_type: String(w.media_type),
+          title: String(w.title),
+          episode_label: typeof w.episode_label === "string" && w.episode_label ? w.episode_label : null,
+          episode_number:
+            w.episode_number !== null && w.episode_number !== undefined && Number.isFinite(Number(w.episode_number))
+              ? Math.trunc(Number(w.episode_number))
+              : null,
+          source_id: typeof w.source_id === "string" && w.source_id ? w.source_id : null,
+          poster_url: typeof w.poster_url === "string" && w.poster_url ? w.poster_url : null,
+          created_at: Number(w.created_at || 0),
+          expires_at: Number(w.expires_at || 0),
         }));
         const friends = (friendsRes?.results || []).map((f) => ({
           id: String(f.peer_id),
@@ -1420,12 +2021,14 @@ export default {
         return jsonResponse({
           ok: true,
           recommendations,
+          watch_invites: watchInvites,
           friends,
           incoming_requests: incomingRequests,
           outgoing_requests: outgoingRequests,
           unread_recommendations_count: recommendations.filter((r) => !r.is_read).length,
           pending_friend_requests_count: incomingRequests.length,
-        });
+          pending_watch_invites_count: watchInvites.length,
+        }, 200, env);
       }
 
       if (request.method === "POST" && path === "/friends/request") {
@@ -1433,28 +2036,28 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Friends require D1 storage." }, 501);
+          return jsonResponse({ error: "Friends require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const targetInput = normalizeUsername(body?.target_username);
         if (!targetInput) {
-          return jsonResponse({ error: "Username is required." }, 400);
+          return jsonResponse({ error: "Username is required." }, 400, env);
         }
         const target = await findAccountByUsername(env, targetInput);
         if (!target) {
-          return jsonResponse({ error: "User not found." }, 404);
+          return jsonResponse({ error: "User not found." }, 404, env);
         }
         const me = normalizeUsername(auth.user.id);
         const them = normalizeUsername(target.id);
         if (me === them) {
-          return jsonResponse({ error: "You cannot add yourself as a friend." }, 400);
+          return jsonResponse({ error: "You cannot add yourself as a friend." }, 400, env);
         }
 
         const existing = await env.DB.prepare(
@@ -1470,7 +2073,7 @@ export default {
         const nowSec = Math.floor(Date.now() / 1000);
         if (existing) {
           if (existing.status === "accepted") {
-            return jsonResponse({ ok: true, status: "already_friends" });
+            return jsonResponse({ ok: true, status: "already_friends" }, 200, env);
           }
           if (normalizeUsername(existing.requester_id) === them) {
             // Mutual request: auto-accept immediately
@@ -1479,9 +2082,9 @@ export default {
             )
               .bind(nowSec, existing.id)
               .run();
-            return jsonResponse({ ok: true, status: "accepted" });
+            return jsonResponse({ ok: true, status: "accepted" }, 200, env);
           }
-          return jsonResponse({ ok: true, status: "already_pending" });
+          return jsonResponse({ ok: true, status: "already_pending" }, 200, env);
         }
 
         await env.DB.prepare(
@@ -1490,7 +2093,7 @@ export default {
         )
           .bind(me, them, nowSec, nowSec)
           .run();
-        return jsonResponse({ ok: true, status: "pending" });
+        return jsonResponse({ ok: true, status: "pending" }, 200, env);
       }
 
       if (request.method === "POST" && path === "/friends/respond") {
@@ -1498,20 +2101,20 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Friends require D1 storage." }, 501);
+          return jsonResponse({ error: "Friends require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const friendshipId = Number(body?.friendship_id || 0);
         const action = String(body?.action || "").trim().toLowerCase();
         if (!Number.isInteger(friendshipId) || friendshipId <= 0 || !["accept", "reject"].includes(action)) {
-          return jsonResponse({ error: "Invalid friend request action." }, 400);
+          return jsonResponse({ error: "Invalid friend request action." }, 400, env);
         }
         const me = normalizeUsername(auth.user.id);
         const row = await env.DB.prepare(
@@ -1520,7 +2123,7 @@ export default {
           .bind(friendshipId, me)
           .first();
         if (!row) {
-          return jsonResponse({ error: "Friend request not found." }, 404);
+          return jsonResponse({ error: "Friend request not found." }, 404, env);
         }
         if (action === "accept") {
           const nowSec = Math.floor(Date.now() / 1000);
@@ -1532,7 +2135,7 @@ export default {
             .bind(friendshipId)
             .run();
         }
-        return jsonResponse({ ok: true, action });
+        return jsonResponse({ ok: true, action }, 200, env);
       }
 
       if (request.method === "POST" && path === "/friends/remove") {
@@ -1540,19 +2143,19 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Friends require D1 storage." }, 501);
+          return jsonResponse({ error: "Friends require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const friendId = normalizeUsername(body?.friend_id);
         if (!friendId) {
-          return jsonResponse({ error: "Missing friend_id." }, 400);
+          return jsonResponse({ error: "Missing friend_id." }, 400, env);
         }
         const me = normalizeUsername(auth.user.id);
         await env.DB.prepare(
@@ -1562,7 +2165,74 @@ export default {
         )
           .bind(me, friendId, friendId, me)
           .run();
-        return jsonResponse({ ok: true });
+        return jsonResponse({ ok: true }, 200, env);
+      }
+
+      if (request.method === "POST" && path === "/friends/library") {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
+        }
+        const auth = await authenticateUser(env, body?.id, body?.pin_hash);
+        if (!auth.user) {
+          return authErrorResponse(auth, env);
+        }
+        if (!env.DB) {
+          return jsonResponse({ error: "Friends require D1 storage." }, 501, env);
+        }
+        await ensureD1Tables(env.DB);
+        const friendId = normalizeUsername(body?.friend_id);
+        if (!friendId) {
+          return jsonResponse({ error: "Missing friend_id." }, 400, env);
+        }
+        const me = normalizeUsername(auth.user.id);
+        const accepted = await env.DB.prepare(
+          `SELECT 1 AS ok
+           FROM friendships
+           WHERE ((LOWER(TRIM(requester_id)) = ? AND LOWER(TRIM(addressee_id)) = ?)
+               OR (LOWER(TRIM(requester_id)) = ? AND LOWER(TRIM(addressee_id)) = ?))
+             AND status = 'accepted'
+           LIMIT 1`,
+        )
+          .bind(me, friendId, friendId, me)
+          .first();
+        if (!accepted) {
+          return jsonResponse(
+            {
+              error: "You can only view lists and collections of accepted friends.",
+              code: "FORBIDDEN",
+            },
+            403,
+            env,
+          );
+        }
+        const friendAccount = await findAccountById(env, friendId);
+        if (!friendAccount) {
+          return jsonResponse({ error: "User not found." }, 404, env);
+        }
+        let row = await loadStateRow(env, friendAccount.id);
+        if (!row && friendAccount.id !== friendId) {
+          row = await loadStateRow(env, friendId);
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            friend: {
+              id: friendId,
+              name: String(friendAccount.name || friendAccount.id),
+              avatar:
+                typeof friendAccount.avatar === "string" && friendAccount.avatar
+                  ? friendAccount.avatar
+                  : null,
+            },
+            updated_at: Number(row?.updatedAt || 0),
+            library: sanitizeFriendLibrary(row?.state?.library_json),
+          },
+          200,
+          env,
+        );
       }
 
       if (request.method === "POST" && path === "/recommendations/send") {
@@ -1570,14 +2240,14 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Recommendations require D1 storage." }, 501);
+          return jsonResponse({ error: "Recommendations require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
 
@@ -1586,7 +2256,7 @@ export default {
           new Set(rawReceivers.map(normalizeUsername).filter(Boolean)),
         ).slice(0, 25);
         if (receiverIds.length === 0) {
-          return jsonResponse({ error: "Select at least one friend." }, 400);
+          return jsonResponse({ error: "Select at least one friend." }, 400, env);
         }
 
         const mediaId = String(body?.media_id || "").trim().slice(0, 128);
@@ -1600,7 +2270,7 @@ export default {
         );
 
         if (!mediaId || !title || !VALID_MEDIA_TYPES.has(mediaType)) {
-          return jsonResponse({ error: "Invalid media metadata for recommendation." }, 400);
+          return jsonResponse({ error: "Invalid media metadata for recommendation." }, 400, env);
         }
 
         const me = normalizeUsername(auth.user.id);
@@ -1620,6 +2290,7 @@ export default {
           return jsonResponse(
             { error: "You can only send recommendations to accepted friends.", code: "FORBIDDEN" },
             403,
+            env,
           );
         }
 
@@ -1644,14 +2315,14 @@ export default {
           // Prune read recommendations older than 30 days and cap at latest 50 per receiver
           await env.DB.batch([
             env.DB.prepare(
-              "DELETE FROM recommendations WHERE receiver_id = ? AND is_read = 1 AND created_at < ?",
+              "DELETE FROM recommendations WHERE LOWER(TRIM(receiver_id)) = ? AND is_read = 1 AND created_at < ?",
             ).bind(receiverId, pruneBefore),
             env.DB.prepare(
               `DELETE FROM recommendations
-               WHERE receiver_id = ?
+               WHERE LOWER(TRIM(receiver_id)) = ?
                  AND id NOT IN (
                    SELECT id FROM recommendations
-                   WHERE receiver_id = ?
+                   WHERE LOWER(TRIM(receiver_id)) = ?
                    ORDER BY created_at DESC, id DESC
                    LIMIT ?
                  )`,
@@ -1663,7 +2334,7 @@ export default {
           ok: true,
           sent_count: sentCount,
           skipped_count: skippedCount,
-        });
+        }, 200, env);
       }
 
       if (request.method === "POST" && path === "/recommendations/read") {
@@ -1671,14 +2342,14 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Recommendations require D1 storage." }, 501);
+          return jsonResponse({ error: "Recommendations require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const me = normalizeUsername(auth.user.id);
@@ -1709,7 +2380,7 @@ export default {
         return jsonResponse({
           ok: true,
           unread_recommendations_count: Number(row?.cnt || 0),
-        });
+        }, 200, env);
       }
 
       if (request.method === "POST" && path === "/recommendations/delete") {
@@ -1717,20 +2388,20 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Recommendations require D1 storage." }, 501);
+          return jsonResponse({ error: "Recommendations require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         const me = normalizeUsername(auth.user.id);
         const recId = Number(body?.recommendation_id || 0);
         if (!Number.isInteger(recId) || recId <= 0) {
-          return jsonResponse({ error: "Invalid recommendation_id." }, 400);
+          return jsonResponse({ error: "Invalid recommendation_id." }, 400, env);
         }
         await env.DB.prepare(
           "DELETE FROM recommendations WHERE id = ? AND LOWER(TRIM(receiver_id)) = ?",
@@ -1745,7 +2416,198 @@ export default {
         return jsonResponse({
           ok: true,
           unread_recommendations_count: Number(row?.cnt || 0),
-        });
+        }, 200, env);
+      }
+
+      // --- Watch Party Friend Invitations (2-Hour Ephemeral D1 Layer) ---
+
+      if (request.method === "POST" && path === "/watchparty/invite") {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
+        }
+        const auth = await authenticateUser(env, body?.id, body?.pin_hash);
+        if (!auth.user) {
+          return authErrorResponse(auth, env);
+        }
+        if (!env.DB) {
+          return jsonResponse({ error: "Watch Party invitations require D1 storage." }, 501, env);
+        }
+        await ensureD1Tables(env.DB);
+
+        const roomId = String(body?.room_id || "").trim();
+        if (!/^[A-Za-z0-9_-]{4,64}$/.test(roomId)) {
+          return jsonResponse({ error: "Invalid room_id." }, 400, env);
+        }
+
+        const rawReceivers = Array.isArray(body?.receiver_ids) ? body.receiver_ids : [];
+        const receiverIds = Array.from(
+          new Set(rawReceivers.map(normalizeUsername).filter(Boolean)),
+        ).slice(0, MAX_WATCH_INVITE_RECEIVERS);
+        if (receiverIds.length === 0) {
+          return jsonResponse({ error: "Select at least one friend." }, 400, env);
+        }
+
+        const mediaId = String(body?.media_id || "").trim().slice(0, 128);
+        const mediaType = String(body?.media_type || "").trim().toLowerCase();
+        const title = truncateChars(String(body?.title || "").replace(/[\r\n]+/g, " ").trim(), 180);
+        const episodeLabel =
+          body?.episode_label == null
+            ? null
+            : truncateChars(String(body.episode_label).replace(/[\r\n]+/g, " ").trim(), 64) || null;
+        let episodeNumber = null;
+        if (
+          body?.episode_number !== null &&
+          body?.episode_number !== undefined &&
+          body?.episode_number !== ""
+        ) {
+          const parsedEp = Number(body.episode_number);
+          if (Number.isFinite(parsedEp)) {
+            episodeNumber = Math.trunc(parsedEp);
+          }
+        }
+        const sourceId =
+          body?.source_id == null
+            ? null
+            : truncateChars(String(body.source_id).replace(/[\r\n]+/g, " ").trim(), 160) || null;
+        const rawPoster = body?.poster_url == null ? "" : String(body.poster_url).trim();
+        const posterUrl = isValidHttpUrl(rawPoster) ? rawPoster : null;
+
+        if (!mediaId || !title || !VALID_MEDIA_TYPES.has(mediaType)) {
+          return jsonResponse({ error: "Invalid media metadata for Watch Party invitation." }, 400, env);
+        }
+
+        const me = normalizeUsername(auth.user.id);
+        const acceptedRows = await env.DB.prepare(
+          `SELECT CASE WHEN LOWER(TRIM(requester_id)) = ? THEN LOWER(TRIM(addressee_id)) ELSE LOWER(TRIM(requester_id)) END AS peer_id
+           FROM friendships
+           WHERE (LOWER(TRIM(requester_id)) = ? OR LOWER(TRIM(addressee_id)) = ?)
+             AND status = 'accepted'`,
+        )
+          .bind(me, me, me)
+          .all();
+        const acceptedSet = new Set(
+          (acceptedRows?.results || []).map((r) => normalizeUsername(r.peer_id)),
+        );
+        const allowedReceivers = receiverIds.filter((rid) => rid !== me && acceptedSet.has(rid));
+        if (allowedReceivers.length === 0) {
+          return jsonResponse(
+            { error: "You can only invite accepted friends to a Watch Party.", code: "FORBIDDEN" },
+            403,
+            env,
+          );
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expiresAt = nowSec + WATCH_INVITE_TTL_SECS;
+        const stmts = [
+          env.DB.prepare("DELETE FROM watch_invites WHERE expires_at <= ?").bind(nowSec),
+        ];
+        for (const receiverId of allowedReceivers) {
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO watch_invites
+                 (room_id, sender_id, receiver_id, media_id, media_type, title, episode_label, episode_number, source_id, poster_url, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(room_id, receiver_id) DO UPDATE SET
+                 sender_id = excluded.sender_id,
+                 media_id = excluded.media_id,
+                 media_type = excluded.media_type,
+                 title = excluded.title,
+                 episode_label = excluded.episode_label,
+                 episode_number = excluded.episode_number,
+                 source_id = excluded.source_id,
+                 poster_url = excluded.poster_url,
+                 created_at = excluded.created_at,
+                 expires_at = excluded.expires_at`,
+            ).bind(
+              roomId,
+              me,
+              receiverId,
+              mediaId,
+              mediaType,
+              title,
+              episodeLabel,
+              episodeNumber,
+              sourceId,
+              posterUrl,
+              nowSec,
+              expiresAt,
+            ),
+          );
+        }
+        await env.DB.batch(stmts);
+
+        return jsonResponse({
+          ok: true,
+          room_id: roomId,
+          sent_count: allowedReceivers.length,
+          expires_at: expiresAt,
+        }, 200, env);
+      }
+
+      if (request.method === "POST" && path === "/watchparty/dismiss") {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
+        }
+        const auth = await authenticateUser(env, body?.id, body?.pin_hash);
+        if (!auth.user) {
+          return authErrorResponse(auth, env);
+        }
+        if (!env.DB) {
+          return jsonResponse({ error: "Watch Party invitations require D1 storage." }, 501, env);
+        }
+        await ensureD1Tables(env.DB);
+        const me = normalizeUsername(auth.user.id);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const inviteId = Number(body?.invite_id ?? body?.id_invite ?? 0);
+        const roomId = String(body?.room_id || "").trim();
+        const cleanupRoom = body?.cleanup_room === true;
+
+        if (Number.isInteger(inviteId) && inviteId > 0) {
+          await env.DB.batch([
+            env.DB.prepare(
+              "DELETE FROM watch_invites WHERE id = ? AND LOWER(TRIM(receiver_id)) = ?",
+            ).bind(inviteId, me),
+            env.DB.prepare(
+              "DELETE FROM watch_invites WHERE LOWER(TRIM(receiver_id)) = ? AND expires_at <= ?",
+            ).bind(me, nowSec),
+          ]);
+        } else if (roomId) {
+          const statements = [
+            env.DB.prepare(
+              "DELETE FROM watch_invites WHERE room_id = ? AND LOWER(TRIM(receiver_id)) = ?",
+            ).bind(roomId, me),
+            env.DB.prepare(
+              "DELETE FROM watch_invites WHERE LOWER(TRIM(receiver_id)) = ? AND expires_at <= ?",
+            ).bind(me, nowSec),
+          ];
+          if (cleanupRoom) {
+            statements.unshift(
+              env.DB.prepare(
+                "DELETE FROM watch_invites WHERE room_id = ? AND LOWER(TRIM(sender_id)) = ?",
+              ).bind(roomId, me),
+            );
+          }
+          await env.DB.batch(statements);
+        } else {
+          return jsonResponse({ error: "Invalid invite_id or room_id." }, 400, env);
+        }
+
+        const row = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM watch_invites WHERE LOWER(TRIM(receiver_id)) = ? AND expires_at > ?",
+        )
+          .bind(me, nowSec)
+          .first();
+        return jsonResponse({
+          ok: true,
+          pending_watch_invites_count: Number(row?.cnt || 0),
+        }, 200, env);
       }
 
       // --- Admin Broadcasts (Server-Side Admin Authorization) ---
@@ -1755,17 +2617,17 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!isAdminUser(auth.user, env)) {
-          return jsonResponse({ error: "Admin privileges required.", code: "FORBIDDEN" }, 403);
+          return jsonResponse({ error: "Admin privileges required.", code: "FORBIDDEN" }, 403, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Broadcasts require D1 storage." }, 501);
+          return jsonResponse({ error: "Broadcasts require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
 
@@ -1777,10 +2639,10 @@ export default {
         );
         const rawActionUrl = String(body?.action_url || "").trim();
         if (!title || !msgBody) {
-          return jsonResponse({ error: "Broadcast title and message body are required." }, 400);
+          return jsonResponse({ error: "Broadcast title and message body are required." }, 400, env);
         }
         if (rawActionUrl && !isValidHttpUrl(rawActionUrl)) {
-          return jsonResponse({ error: "Action URL must start with http:// or https://." }, 400);
+          return jsonResponse({ error: "Action URL must start with http:// or https://." }, 400, env);
         }
         const finalLabel = rawActionUrl ? (actionLabel || "Open Link") : null;
         const finalUrl = rawActionUrl || null;
@@ -1809,7 +2671,7 @@ export default {
             action_url: finalUrl,
             created_at: nowSec,
           },
-        });
+        }, 200, env);
       }
 
       if (request.method === "POST" && path === "/admin/broadcast/clear") {
@@ -1817,29 +2679,29 @@ export default {
         try {
           body = await request.json();
         } catch {
-          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400);
+          return jsonResponse({ error: "Invalid JSON body", code: "BAD_REQUEST" }, 400, env);
         }
         const auth = await authenticateUser(env, body?.id, body?.pin_hash);
         if (!auth.user) {
-          return jsonResponse({ error: auth.errorMessage, code: auth.errorCode }, auth.errorStatus);
+          return authErrorResponse(auth, env);
         }
         if (!isAdminUser(auth.user, env)) {
-          return jsonResponse({ error: "Admin privileges required.", code: "FORBIDDEN" }, 403);
+          return jsonResponse({ error: "Admin privileges required.", code: "FORBIDDEN" }, 403, env);
         }
         if (!env.DB) {
-          return jsonResponse({ error: "Broadcasts require D1 storage." }, 501);
+          return jsonResponse({ error: "Broadcasts require D1 storage." }, 501, env);
         }
         await ensureD1Tables(env.DB);
         await env.DB.prepare("UPDATE broadcasts SET is_active = 0 WHERE is_active = 1").run();
-        return jsonResponse({ ok: true });
+        return jsonResponse({ ok: true }, 200, env);
       }
 
-      return jsonResponse({ error: "Not found" }, 404);
+      return jsonResponse({ error: "Not found" }, 404, env);
     } catch (err) {
       if (err instanceof BootstrapSecretError) {
-        return jsonResponse({ error: err.message, code: "BOOTSTRAP_ERROR" }, 500);
+        return jsonResponse({ error: err.message, code: "BOOTSTRAP_ERROR" }, 500, env);
       }
-      return jsonResponse({ error: "Internal server error", code: "SERVER_ERROR" }, 500);
+      return jsonResponse({ error: "Internal server error", code: "SERVER_ERROR" }, 500, env);
     }
   },
 };

@@ -3,6 +3,7 @@ package com.anigui.app.data
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.Format
@@ -603,7 +604,11 @@ object MediaMuxerHelper {
             ): BufferedSample? {
                 while (true) {
                     var buf = getBuf()
-                    val estSize = runCatching { extractor.sampleSize }.getOrDefault(-1L)
+                    val estSize = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        runCatching { extractor.sampleSize }.getOrDefault(-1L)
+                    } else {
+                        -1L
+                    }
                     if (estSize > buf.capacity().toLong()) {
                         buf = ByteBuffer.allocateDirect((estSize.toInt() + 64 * 1024).coerceAtLeast(buf.capacity() * 2))
                         setBuf(buf)

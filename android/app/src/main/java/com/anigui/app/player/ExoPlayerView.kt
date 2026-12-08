@@ -74,19 +74,30 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.automirrored.rounded.ExitToApp
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -108,6 +119,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -116,6 +128,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -138,14 +153,21 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.anigui.app.data.AppSettings
 import com.anigui.app.data.ArabicSubOption
+import com.anigui.app.data.FriendUser
 import com.anigui.app.data.HttpClient
+import com.anigui.app.data.MAX_WATCH_PARTY_INVITE_RECEIVERS
 import com.anigui.app.data.PlaybackSession
 import com.anigui.app.data.PlaybackSyncReason
 import com.anigui.app.data.RawSubtitleRef
 import com.anigui.app.data.ResolvedSubtitle
+import com.anigui.app.data.WATCH_PARTY_DRIFT_TOLERANCE_SECS
+import com.anigui.app.data.WatchPartyClient
+import com.anigui.app.data.WatchPartyRoomSnapshot
 import com.anigui.app.data.formatTimeMmSs
+import com.anigui.app.ui.AniButtonShape
 import com.anigui.app.ui.AniColors
 import com.anigui.app.ui.AniRadii
+import com.anigui.app.ui.AvatarCircle
 import com.anigui.app.ui.FrostedChromeBackdrop
 import com.anigui.app.ui.GlassTier
 import com.anigui.app.ui.LocalFloatingNavBottomPadding
@@ -165,7 +187,8 @@ import kotlin.math.abs
 private enum class PlayerSheet {
     Subtitles,
     Speed,
-    Sources
+    Sources,
+    WatchParty
 }
 
 private enum class DragGestureMode {
@@ -180,7 +203,8 @@ private sealed interface PlayerFeedbackBadge {
     data class AspectRatio(val label: String) : PlayerFeedbackBadge
 }
 
-@kotlin.OptIn(UnstableApi::class, ExperimentalLayoutApi::class)
+@OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NowPlayingScreen(
     session: PlaybackSession,
@@ -204,7 +228,21 @@ fun NowPlayingScreen(
     onLoadSubOptions: (Boolean) -> Unit,
     onApplySubOption: (ArabicSubOption) -> Unit,
     onRefetchSub: () -> Unit,
-    onForceAutoTranslate: () -> Unit
+    onForceAutoTranslate: () -> Unit,
+    watchPartyRoom: WatchPartyRoomSnapshot? = null,
+    isWatchPartyHost: Boolean = false,
+    canControlWatchParty: Boolean = true,
+    watchPartyBusy: Boolean = false,
+    watchPartySendingInvites: Boolean = false,
+    watchPartyToast: String? = null,
+    friends: List<FriendUser> = emptyList(),
+    onSendWatchPartyInvites: (List<String>, () -> Unit) -> Unit = { _, _ -> },
+    onToggleAllowGuestsControl: (Boolean) -> Unit = {},
+    onSendWaitPing: () -> Unit = {},
+    onLeaveWatchParty: () -> Unit = {},
+    onLocalWatchPartyStateChanged: (isPlaying: Boolean, posSec: Double) -> Unit = { _, _ -> },
+    onOpenFriends: () -> Unit = {},
+    onRefreshFriends: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -223,14 +261,24 @@ fun NowPlayingScreen(
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .build()
-            playWhenReady = true
+            playWhenReady = session.initialPlayWhenReady
         }
     }
 
-    var isPlaying by remember { mutableStateOf(true) }
+    var isPlaying by remember { mutableStateOf(session.initialPlayWhenReady) }
     var isBuffering by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(session.initialSeekMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
+
+    // Watch Party sync guards (prevent feedback loops & handle local buffering without pausing room)
+    var wpSuppressWritesUntilMs by remember(exoPlayer) { mutableLongStateOf(0L) }
+    var wpWasBuffering by remember(exoPlayer) { mutableStateOf(false) }
+    val currentWpRoom by rememberUpdatedState(watchPartyRoom)
+    val currentCanControlWp by rememberUpdatedState(canControlWatchParty)
+    val currentOnLocalWpChange by rememberUpdatedState(onLocalWatchPartyStateChanged)
+    val inWatchParty = watchPartyRoom != null
+    val playbackControlsAllowed = !inWatchParty || canControlWatchParty
+    val currentPlaybackControlsAllowed by rememberUpdatedState(playbackControlsAllowed)
     var showControls by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
     var showUnlockButton by remember { mutableStateOf(false) }
@@ -365,16 +413,90 @@ fun NowPlayingScreen(
         } else vSource
 
         exoPlayer.setMediaSource(finalSource)
-        if (session.initialSeekMs > 5000L) {
+        val seekThresholdMs = if (currentWpRoom != null) 1000L else 5000L
+        if (session.initialSeekMs > seekThresholdMs) {
+            wpSuppressWritesUntilMs = System.currentTimeMillis() + 1200L
             exoPlayer.seekTo(session.initialSeekMs)
         }
+        exoPlayer.playWhenReady = session.initialPlayWhenReady
         exoPlayer.prepare()
     }
 
-    // Apply speed (normal or hold-2x)
-    LaunchedEffect(exoPlayer, session.playbackSpeed, isHolding2x) {
-        val targetSpeed = if (isHolding2x) 2.0f else session.playbackSpeed
+    // Watch Party Smooth Sync Engine: apply remote state with 2.0s drift tolerance & feedback guard
+    LaunchedEffect(
+        exoPlayer,
+        watchPartyRoom?.roomId,
+        watchPartyRoom?.state?.isPlaying,
+        watchPartyRoom?.state?.positionSec,
+        watchPartyRoom?.state?.updatedAtMs
+    ) {
+        val room = watchPartyRoom ?: return@LaunchedEffect
+        val targetSec = room.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+        val localSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+        val drift = abs(localSec - targetSec)
+        val needPlayChange = exoPlayer.playWhenReady != room.state.isPlaying
+        val needSeek = drift > WATCH_PARTY_DRIFT_TOLERANCE_SECS
+        if (needPlayChange || needSeek) {
+            wpSuppressWritesUntilMs = System.currentTimeMillis() + 1100L
+            if (needSeek) {
+                val dur = exoPlayer.duration.takeIf { it > 0L }
+                val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L).let {
+                    if (dur != null) it.coerceAtMost(dur) else it
+                }
+                exoPlayer.seekTo(targetMs)
+                positionMs = targetMs
+            }
+            if (needPlayChange) {
+                exoPlayer.playWhenReady = room.state.isPlaying
+            }
+        }
+    }
+
+    // Periodic gentle drift check (every 1.8s) so guests stay locked to host without micro-stutter
+    LaunchedEffect(exoPlayer, watchPartyRoom?.roomId) {
+        if (watchPartyRoom == null) return@LaunchedEffect
+        while (true) {
+            delay(1800L)
+            val room = currentWpRoom ?: break
+            if (currentCanControlWp || System.currentTimeMillis() < wpSuppressWritesUntilMs) continue
+            if (isBuffering || isDraggingGesture) continue
+            val st = exoPlayer.playbackState
+            if (st != Player.STATE_READY) continue
+            val targetSec = room.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+            val localSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+            val needPlayChange = exoPlayer.playWhenReady != room.state.isPlaying
+            val needSeek = abs(localSec - targetSec) > WATCH_PARTY_DRIFT_TOLERANCE_SECS
+            if (needPlayChange || needSeek) {
+                wpSuppressWritesUntilMs = System.currentTimeMillis() + 1000L
+                if (needSeek) {
+                    val dur = exoPlayer.duration.takeIf { it > 0L }
+                    val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L).let {
+                        if (dur != null) it.coerceAtMost(dur) else it
+                    }
+                    exoPlayer.seekTo(targetMs)
+                    positionMs = targetMs
+                }
+                if (needPlayChange) {
+                    exoPlayer.playWhenReady = room.state.isPlaying
+                }
+            }
+        }
+    }
+
+    // Apply speed (normal or hold-2x; locked to 1.0x for non-controlling Watch Party guests)
+    LaunchedEffect(exoPlayer, session.playbackSpeed, isHolding2x, inWatchParty, playbackControlsAllowed) {
+        val targetSpeed = when {
+            inWatchParty && !playbackControlsAllowed -> 1.0f
+            isHolding2x -> 2.0f
+            else -> session.playbackSpeed
+        }
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
+    }
+
+    LaunchedEffect(inWatchParty) {
+        if (!inWatchParty && activeSheet == PlayerSheet.WatchParty) {
+            activeSheet = null
+        }
     }
 
     // Enable embedded container text tracks only as fallback when no external cues are active
@@ -392,7 +514,7 @@ fun NowPlayingScreen(
     // Listener + debounced seek + pause/exit/completion resume sync
     var completionSynced by remember(session.anime.anilistId, session.episode) { mutableStateOf(false) }
     var seekSyncJob by remember(exoPlayer) { mutableStateOf<Job?>(null) }
-    var initialSeekHandled by remember(exoPlayer) { mutableStateOf(session.initialSeekMs <= 5000L) }
+    var initialSeekHandled by remember(exoPlayer) { mutableStateOf(session.initialSeekMs <= (if (watchPartyRoom != null) 1000L else 5000L)) }
 
     fun scheduleSeekSettledSync() {
         seekSyncJob?.cancel()
@@ -414,6 +536,17 @@ fun NowPlayingScreen(
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                // Local play/pause intent ONLY (never fires on local buffering!)
+                val room = currentWpRoom ?: return
+                if (!currentCanControlWp) return
+                if (System.currentTimeMillis() < wpSuppressWritesUntilMs) return
+                val posSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+                if (playWhenReady != room.state.isPlaying) {
+                    currentOnLocalWpChange(playWhenReady, posSec)
+                }
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 val st = exoPlayer.playbackState
@@ -435,17 +568,43 @@ fun NowPlayingScreen(
                         initialSeekHandled = true
                     } else {
                         scheduleSeekSettledSync()
+                        if (currentWpRoom != null && currentCanControlWp && System.currentTimeMillis() >= wpSuppressWritesUntilMs) {
+                            currentOnLocalWpChange(
+                                exoPlayer.playWhenReady,
+                                newPosition.positionMs.coerceAtLeast(0L) / 1000.0
+                            )
+                        }
                     }
                 }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_BUFFERING && currentWpRoom != null) {
+                    // Local buffering NEVER pauses the room
+                    wpWasBuffering = true
+                }
                 when (state) {
                     Player.STATE_READY -> {
                         durationMs = exoPlayer.duration.coerceAtLeast(0L)
                         positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         onPlaybackStateActive(true)
+                        // When local buffering finishes in a Watch Party, snap back to current live target position
+                        val room = currentWpRoom
+                        if (wpWasBuffering && room != null) {
+                            wpWasBuffering = false
+                            val targetSec = room.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+                            val localSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+                            if (abs(localSec - targetSec) > WATCH_PARTY_DRIFT_TOLERANCE_SECS) {
+                                wpSuppressWritesUntilMs = System.currentTimeMillis() + 1000L
+                                val dur = exoPlayer.duration.takeIf { it > 0L }
+                                val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L).let {
+                                    if (dur != null) it.coerceAtMost(dur) else it
+                                }
+                                exoPlayer.seekTo(targetMs)
+                                positionMs = targetMs
+                            }
+                        }
                     }
                     Player.STATE_ENDED -> {
                         onPlaybackStateActive(false)
@@ -663,12 +822,12 @@ fun NowPlayingScreen(
                             }
                         },
                         onDoubleTap = { offset ->
-                            if (currentIsLocked || currentActiveSheet != null) return@detectTapGestures
+                            if (currentIsLocked || currentActiveSheet != null || !currentPlaybackControlsAllowed) return@detectTapGestures
                             val isRight = offset.x > size.width / 2f
                             seekByDelta(if (isRight) 10_000L else -10_000L)
                         },
                         onPress = {
-                            if (currentIsLocked || currentActiveSheet != null) return@detectTapGestures
+                            if (currentIsLocked || currentActiveSheet != null || !currentPlaybackControlsAllowed) return@detectTapGestures
                             var activated = false
                             val holdWatcher = uiScope.launch {
                                 delay(320L)
@@ -741,7 +900,7 @@ fun NowPlayingScreen(
                             if (mode == DragGestureMode.None) {
                                 if (abs(accumX) < 16f && abs(accumY) < 16f) return@detectDragGestures
                                 mode = if (abs(accumX) > abs(accumY) * 1.15f) {
-                                    DragGestureMode.Seek
+                                    if (currentPlaybackControlsAllowed) DragGestureMode.Seek else return@detectDragGestures
                                 } else if (startX < size.width / 2f) {
                                     DragGestureMode.Brightness
                                 } else {
@@ -865,8 +1024,8 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .background(Color(0xCC090B10), RoundedCornerShape(14.dp))
-                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                        .background(Color(0xCC090B10), RoundedCornerShape(AniRadii.Card))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(AniRadii.Card))
                         .padding(horizontal = 22.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -895,6 +1054,41 @@ fun NowPlayingScreen(
                 )
             }
 
+            // Watch Party Floating Toast Alert (e.g. Guest "انتظروني" ping shown to host)
+            AnimatedVisibility(
+                visible = !watchPartyToast.isNullOrBlank(),
+                enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
+                exit = fadeOut(tween(220)) + slideOutVertically(tween(200)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp, start = 16.dp, end = 16.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AniRadii.Card))
+                        .background(Color(0xF00B111E))
+                        .border(1.5.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Card))
+                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.NotificationsActive,
+                        contentDescription = null,
+                        tint = AniColors.AccentHover,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = watchPartyToast.orEmpty(),
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
             // Next Episode Transition Animation Overlay (Tap -> Resolving -> Episode Started)
             AnimatedVisibility(
                 visible = switchingToEp != null || startedEpisodeBanner != null,
@@ -916,9 +1110,9 @@ fun NowPlayingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(AniRadii.Card))
                         .background(Color(0xEC090D16))
-                        .border(1.5.dp, accentBorder, RoundedCornerShape(24.dp))
+                        .border(1.5.dp, accentBorder, RoundedCornerShape(AniRadii.Card))
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
                     if (!started) {
@@ -957,7 +1151,7 @@ fun NowPlayingScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 14.dp)
-                        .background(AniColors.Accent.copy(alpha = 0.92f), RoundedCornerShape(20.dp))
+                        .background(AniColors.Accent.copy(alpha = 0.92f), RoundedCornerShape(AniRadii.Card))
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
                     Text("2.0×", color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -996,7 +1190,7 @@ fun NowPlayingScreen(
                         modifier = Modifier
                             .liquidGlassSurface(
                                 tier = GlassTier.Chrome,
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(AniRadii.Card),
                                 solidFill = Color(0xD8090D16),
                                 solidBorder = Color.White.copy(alpha = 0.16f)
                             )
@@ -1064,8 +1258,8 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .background(AniColors.BgSurface.copy(alpha = 0.94f), RoundedCornerShape(12.dp))
-                        .border(1.dp, AniColors.Accent, RoundedCornerShape(12.dp))
+                        .background(AniColors.BgSurface.copy(alpha = 0.94f), RoundedCornerShape(AniRadii.Card))
+                        .border(1.dp, AniColors.Accent, RoundedCornerShape(AniRadii.Card))
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -1085,7 +1279,7 @@ fun NowPlayingScreen(
             }
 
             // Floating Skip Intro / Recap / Outro / Next Episode Pill
-            if (!isLocked && (activeSkip != null || nearEnd)) {
+            if (!isLocked && playbackControlsAllowed && (activeSkip != null || nearEnd)) {
                 val isNextAction = (activeSkip?.kind == "ed" && hasNext) || (activeSkip == null)
                 val (pillLabel, pillAction) = when {
                     activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
@@ -1100,9 +1294,9 @@ fun NowPlayingScreen(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = if (showControls) 84.dp else 22.dp)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(AniRadii.Card))
                         .background(AniColors.Accent.copy(alpha = 0.90f))
-                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(AniRadii.Card))
                         .clickable { pillAction() }
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
@@ -1131,9 +1325,9 @@ fun NowPlayingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(AniRadii.Card))
                         .background(Color(0xCC090B10))
-                        .border(1.dp, AniColors.AccentHover, RoundedCornerShape(24.dp))
+                        .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Card))
                         .clickable {
                             isLocked = false
                             showUnlockButton = false
@@ -1213,10 +1407,12 @@ fun NowPlayingScreen(
                             )
                         }
                         // MX Quick Top-Right Pills: Speed, HD Sources, CC Subtitle Settings, Download
-                        MxTopPill(label = "${session.playbackSpeed}×") {
-                            activeSheet = PlayerSheet.Speed
+                        if (playbackControlsAllowed) {
+                            MxTopPill(label = "${session.playbackSpeed}×") {
+                                activeSheet = PlayerSheet.Speed
+                            }
+                            Spacer(Modifier.width(4.dp))
                         }
-                        Spacer(Modifier.width(4.dp))
                         if (!session.isOffline && session.candidates.isNotEmpty()) {
                             IconButton(onClick = { activeSheet = PlayerSheet.Sources }, modifier = Modifier.size(36.dp)) {
                                 Icon(Icons.Default.Hd, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
@@ -1238,49 +1434,83 @@ fun NowPlayingScreen(
                     }
 
                     // MX Center Transport Row (Prev, -10s, Big Play/Pause, +10s, Next)
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (hasPrev) {
-                            IconButton(onClick = onPrevEpisode, modifier = Modifier.size(40.dp)) {
-                                Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                    if (playbackControlsAllowed) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (hasPrev) {
+                                IconButton(onClick = onPrevEpisode, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = { seekByDelta(-10_000L) },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(Icons.Default.FastRewind, null, tint = Color.White, modifier = Modifier.size(32.dp))
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isFullscreen) 64.dp else 56.dp)
+                                    .clip(CircleShape)
+                                    .background(AniColors.Accent.copy(alpha = 0.85f))
+                                    .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
+                                    .clickable {
+                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = AniColors.OnAccent,
+                                    modifier = Modifier.size(if (isFullscreen) 38.dp else 34.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { seekByDelta(10_000L) },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
+                            }
+                            if (hasNext) {
+                                IconButton(onClick = triggerNextWithAnim, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                                }
                             }
                         }
-                        IconButton(
-                            onClick = { seekByDelta(-10_000L) },
-                            modifier = Modifier.size(44.dp)
+                    } else {
+                        // Guest synced-to-host center pill + quick "انتظروني" button
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.FastRewind, null, tint = Color.White, modifier = Modifier.size(32.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(if (isFullscreen) 64.dp else 56.dp)
-                                .clip(CircleShape)
-                                .background(AniColors.Accent.copy(alpha = 0.85f))
-                                .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-                                .clickable {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                tint = AniColors.OnAccent,
-                                modifier = Modifier.size(if (isFullscreen) 38.dp else 34.dp)
+                            Text(
+                                text = s.watchPartyHostControlsOnly,
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Card))
+                                    .background(Color(0xB8090B10))
+                                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(AniRadii.Card))
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
                             )
-                        }
-                        IconButton(
-                            onClick = { seekByDelta(10_000L) },
-                            modifier = Modifier.size(44.dp)
-                        ) {
-                            Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
-                        }
-                        if (hasNext) {
-                            IconButton(onClick = triggerNextWithAnim, modifier = Modifier.size(40.dp)) {
-                                Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Card))
+                                    .background(AniColors.Accent)
+                                    .border(1.5.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(AniRadii.Card))
+                                    .clickable { onSendWaitPing() }
+                                    .padding(horizontal = 18.dp, vertical = 9.dp)
+                            ) {
+                                Icon(Icons.Rounded.NotificationsActive, null, tint = AniColors.OnAccent, modifier = Modifier.size(18.dp))
+                                Text(s.watchPartyWaitForMe, color = AniColors.OnAccent, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
                             }
                         }
                     }
@@ -1309,13 +1539,17 @@ fun NowPlayingScreen(
                             )
                             Slider(
                                 value = frac,
+                                enabled = playbackControlsAllowed,
                                 onValueChange = {
+                                    if (!playbackControlsAllowed) return@Slider
                                     dragging = true
                                     dragFrac = it
                                 },
                                 onValueChangeFinished = {
                                     dragging = false
-                                    if (durationMs > 0L) exoPlayer.seekTo((dragFrac * durationMs).toLong())
+                                    if (playbackControlsAllowed && durationMs > 0L) {
+                                        exoPlayer.seekTo((dragFrac * durationMs).toLong())
+                                    }
                                 },
                                 colors = SliderDefaults.colors(
                                     thumbColor = AniColors.AccentHover,
@@ -1365,13 +1599,67 @@ fun NowPlayingScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .clip(RoundedCornerShape(AniRadii.Card))
                                         .background(Color.White.copy(alpha = 0.14f))
                                         .clickable { activeSheet = PlayerSheet.Subtitles }
                                         .padding(horizontal = 9.dp, vertical = 4.dp)
                                 ) {
                                     Icon(Icons.Default.Subtitles, null, tint = AniColors.AccentHover, modifier = Modifier.size(15.dp))
                                     Text(s.subtitleSettings, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                // Active Watch Party ("مشاهدة مشتركة") session pill + quick guest "انتظروني" pill
+                                val wpRoom = watchPartyRoom
+                                if (wpRoom != null) {
+                                    val wpLabel = "${s.watchParty} (${wpRoom.members.size.coerceAtLeast(1)})"
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AniRadii.Card))
+                                            .background(AniColors.Accent.copy(alpha = 0.90f))
+                                            .border(
+                                                width = 1.dp,
+                                                color = Color.White.copy(alpha = 0.45f),
+                                                shape = RoundedCornerShape(AniRadii.Card)
+                                            )
+                                            .clickable(enabled = !watchPartyBusy) {
+                                                activeSheet = PlayerSheet.WatchParty
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        if (watchPartyBusy) {
+                                            CircularProgressIndicator(color = Color.White, strokeWidth = 1.6.dp, modifier = Modifier.size(13.dp))
+                                        } else {
+                                            Icon(
+                                                Icons.Rounded.Group,
+                                                null,
+                                                tint = AniColors.OnAccent,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                        Text(
+                                            wpLabel,
+                                            color = AniColors.OnAccent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    // Quick Guest "انتظروني" pill when host-only control is active
+                                    if (!isWatchPartyHost && !canControlWatchParty) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(AniRadii.Card))
+                                                .background(AniColors.BadgeWarn.copy(alpha = 0.92f))
+                                                .clickable { onSendWaitPing() }
+                                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.NotificationsActive, null, tint = Color(0xFF0F172A), modifier = Modifier.size(14.dp))
+                                            Text(s.watchPartyWaitForMe, color = Color(0xFF0F172A), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                        }
+                                    }
                                 }
                             }
 
@@ -1518,11 +1806,11 @@ fun NowPlayingScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ActionChip(s.prevEp, Icons.Default.SkipPrevious, enabled = hasPrev, modifier = Modifier.weight(1f), onClick = onPrevEpisode)
-                        ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
+                        ActionChip(s.prevEp, Icons.Default.SkipPrevious, enabled = hasPrev && playbackControlsAllowed, modifier = Modifier.weight(1f), onClick = onPrevEpisode)
+                        ActionChip(s.replay, Icons.Default.Replay, enabled = playbackControlsAllowed, modifier = Modifier.weight(1f)) {
                             exoPlayer.seekTo(0L); exoPlayer.play()
                         }
-                        ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
+                        ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext && playbackControlsAllowed, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
                     }
                 }
                 Row(
@@ -1530,7 +1818,7 @@ fun NowPlayingScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (isMoviePlayer) {
-                        ActionChip(s.replay, Icons.Default.Replay, modifier = Modifier.weight(1f)) {
+                        ActionChip(s.replay, Icons.Default.Replay, enabled = playbackControlsAllowed, modifier = Modifier.weight(1f)) {
                             exoPlayer.seekTo(0L); exoPlayer.play()
                         }
                     }
@@ -1539,6 +1827,30 @@ fun NowPlayingScreen(
                     }
                     ActionChip(s.download, Icons.Default.Download, modifier = Modifier.weight(1f), onClick = onDownloadCurrent)
                     ActionChip(if (isMoviePlayer) s.details else s.episodes, Icons.Default.Tune, modifier = Modifier.weight(1f), onClick = onOpenDetails)
+                }
+                val wpRoom = watchPartyRoom
+                if (wpRoom != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ActionChip(
+                            label = "${s.watchParty} · ${wpRoom.roomId} (${wpRoom.members.size.coerceAtLeast(1)})",
+                            icon = Icons.Rounded.Group,
+                            enabled = !watchPartyBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            activeSheet = PlayerSheet.WatchParty
+                        }
+                        if (!isWatchPartyHost && !canControlWatchParty) {
+                            ActionChip(
+                                label = s.watchPartyWaitForMe,
+                                icon = Icons.Rounded.NotificationsActive,
+                                modifier = Modifier.weight(0.75f),
+                                onClick = onSendWaitPing
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1739,16 +2051,43 @@ fun NowPlayingScreen(
         }
     }
 
-    // Hoisted In-Player Modal Overlays (spacious in BOTH Fullscreen & Portrait)
+    // Hoisted In-Player Modal Overlays rendered in a top-level Dialog above SurfaceView/TextureView & fullscreen chrome
+    LaunchedEffect(activeSheet) {
+        if (activeSheet == PlayerSheet.WatchParty) {
+            onRefreshFriends()
+        }
+    }
     activeSheet?.let { sheet ->
-        val sheetShape = RoundedCornerShape(AniRadii.Modal)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0x99000000))
-                .clickable { activeSheet = null },
-            contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
+        Dialog(
+            onDismissRequest = { activeSheet = null },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
         ) {
+            val dialogView = LocalView.current
+            LaunchedEffect(isFullscreen) {
+                val window = (dialogView.parent as? DialogWindowProvider)?.window
+                if (window != null) {
+                    WindowCompat.setDecorFitsSystemWindows(window, false)
+                    window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    val ctrl = WindowInsetsControllerCompat(window, dialogView)
+                    if (isFullscreen) {
+                        ctrl.hide(WindowInsetsCompat.Type.systemBars())
+                        ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    } else {
+                        ctrl.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+            val sheetShape = RoundedCornerShape(AniRadii.Modal)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    .clickable { activeSheet = null },
+                contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
+            ) {
             Box(
                 modifier = Modifier
                     .padding(14.dp)
@@ -1785,6 +2124,7 @@ fun NowPlayingScreen(
                             PlayerSheet.Subtitles -> s.subtitleSettings
                             PlayerSheet.Speed -> s.playbackSpeed
                             PlayerSheet.Sources -> s.changeSourceQuality
+                            PlayerSheet.WatchParty -> s.watchParty
                         }
                         Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         IconButton(onClick = { activeSheet = null }, modifier = Modifier.size(28.dp)) {
@@ -1939,6 +2279,7 @@ fun NowPlayingScreen(
                                             solidBorder = if (isActive) AniColors.AccentHover else AniColors.BorderSubtle
                                         )
                                         .clickable {
+                                            onUpdatePositionMs(exoPlayer.currentPosition.coerceAtLeast(0L))
                                             onSelectCandidate(idx)
                                             activeSheet = null
                                         }
@@ -1967,11 +2308,251 @@ fun NowPlayingScreen(
                                 }
                             }
                         }
+                        PlayerSheet.WatchParty -> {
+                            val room = watchPartyRoom
+                            if (room == null) {
+                                Text(s.watchPartyEnded, color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                            } else {
+                                var selectedInviteIds by remember(room.roomId) { mutableStateOf<Set<String>>(emptySet()) }
+                                var copiedCode by remember(room.roomId) { mutableStateOf(false) }
+                                LaunchedEffect(copiedCode) {
+                                    if (copiedCode) {
+                                        delay(2000L)
+                                        copiedCode = false
+                                    }
+                                }
+
+                                // Copyable Short Room Code Card
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .liquidGlassSurface(
+                                            tier = GlassTier.Elevated,
+                                            shape = RoundedCornerShape(AniRadii.Tile),
+                                            accentBorder = AniColors.Accent.copy(alpha = 0.55f),
+                                            solidFill = AniColors.BgElevated,
+                                            solidBorder = AniColors.Accent.copy(alpha = 0.55f)
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column {
+                                        Text(s.watchPartyRoomCode, color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                        Text(
+                                            room.roomId,
+                                            color = Color.White,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 20.sp,
+                                            letterSpacing = 2.sp
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AniRadii.Tile))
+                                            .background(AniColors.Accent)
+                                            .clickable {
+                                                clipboard.setText(AnnotatedString(room.roomId))
+                                                copiedCode = true
+                                            }
+                                            .padding(horizontal = 11.dp, vertical = 7.dp)
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, null, tint = AniColors.OnAccent, modifier = Modifier.size(15.dp))
+                                        Text(
+                                            if (copiedCode) s.watchPartyCodeCopied else s.watchPartyCopyCode,
+                                            color = AniColors.OnAccent,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                }
+
+                                // Host-Only Toggle: "السماح للأصدقاء بالتحكم"
+                                if (isWatchPartyHost) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .liquidGlassSurface(
+                                                tier = GlassTier.Elevated,
+                                                shape = RoundedCornerShape(AniRadii.Tile),
+                                                solidFill = AniColors.BgElevated,
+                                                solidBorder = AniColors.BorderSubtle
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            s.watchPartyAllowGuestsControl,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Switch(
+                                            checked = room.allowGuestsControl,
+                                            onCheckedChange = { onToggleAllowGuestsControl(it) },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = AniColors.OnAccent,
+                                                checkedTrackColor = AniColors.Accent
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    // Guest "انتظروني" ping button
+                                    Button(
+                                        shape = AniButtonShape,
+                                        onClick = { onSendWaitPing() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AniColors.BadgeWarn,
+                                            contentColor = Color(0xFF0F172A)
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Rounded.NotificationsActive, null, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(s.watchPartyWaitForMe, fontWeight = FontWeight.ExtraBold)
+                                    }
+                                }
+
+                                // Connected Members
+                                Text(
+                                    "${s.watchPartyMembers} (${room.members.size.coerceAtLeast(1)})",
+                                    color = Color(0xFFCBD5E1),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    room.members.values.forEach { m ->
+                                        val isMemberHost = m.uid == room.hostUid
+                                        val label = if (isMemberHost) "${m.name} · ${s.watchPartyHostBadge}" else m.name
+                                        StatusPill(label, if (isMemberHost) AniColors.AccentHover else AniColors.BadgeArabic)
+                                    }
+                                }
+
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                                // Friend-Picker Sheet (Accepted Friends -> POST /watchparty/invite)
+                                Text(
+                                    s.watchPartyInviteFriends,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                if (friends.isEmpty()) {
+                                    Text(s.watchPartyNoFriendsHint, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                    OutlinedButton(
+                                        shape = AniButtonShape,
+                                        onClick = {
+                                            activeSheet = null
+                                            onOpenFriends()
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(s.friendsAndInbox, color = Color.White, fontWeight = FontWeight.Bold)
+                                    }
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        friends.forEach { f ->
+                                            val isSelected = f.id in selectedInviteIds
+                                            val canAddMore = isSelected || selectedInviteIds.size < MAX_WATCH_PARTY_INVITE_RECEIVERS
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .liquidGlassSurface(
+                                                        tier = GlassTier.Elevated,
+                                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                                        accentBorder = if (isSelected) AniColors.Accent else null,
+                                                        solidFill = if (isSelected) AniColors.AccentSubtle else AniColors.BgElevated,
+                                                        solidBorder = if (isSelected) AniColors.Accent else AniColors.BorderSubtle
+                                                    )
+                                                    .clickable(enabled = canAddMore) {
+                                                        selectedInviteIds = if (isSelected) selectedInviteIds - f.id else selectedInviteIds + f.id
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                            ) {
+                                                AvatarCircle(avatar = f.avatar, name = f.name, isAdmin = false, size = 30.dp)
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(f.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("@${f.id}", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(20.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (isSelected) AniColors.Accent else Color.Transparent)
+                                                        .border(1.5.dp, if (isSelected) AniColors.Accent else Color.White.copy(alpha = 0.35f), CircleShape),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (isSelected) {
+                                                        Icon(Icons.Rounded.Check, null, tint = AniColors.OnAccent, modifier = Modifier.size(13.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Button(
+                                        shape = AniButtonShape,
+                                        onClick = {
+                                            onSendWatchPartyInvites(selectedInviteIds.toList()) {
+                                                selectedInviteIds = emptySet()
+                                            }
+                                        },
+                                        enabled = !watchPartySendingInvites && selectedInviteIds.isNotEmpty(),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AniColors.Accent,
+                                            contentColor = AniColors.OnAccent
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        if (watchPartySendingInvites) {
+                                            CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                        } else {
+                                            Icon(Icons.AutoMirrored.Rounded.Send, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("${s.watchPartySendInvites} (${selectedInviteIds.size})", fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                                // Leave / End Room Button
+                                Button(
+                                    shape = AniButtonShape,
+                                    onClick = {
+                                        activeSheet = null
+                                        onLeaveWatchParty()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AniColors.DestructiveFill,
+                                        contentColor = AniColors.ErrorText
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.ExitToApp, null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (isWatchPartyHost) s.watchPartyEndRoom else s.watchPartyLeaveRoom, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-    }
+            }
+        }
     }
 }
 
@@ -1979,9 +2560,9 @@ fun NowPlayingScreen(
 private fun MxTopPill(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(AniRadii.Tile))
             .background(Color.White.copy(alpha = 0.16f))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(AniRadii.Tile))
             .clickable(onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center
@@ -2001,9 +2582,9 @@ private fun MxVerticalMeterHud(
     Column(
         modifier = modifier
             .width(44.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(AniRadii.Card))
             .background(Color(0xCC090B10))
-            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(AniRadii.Card))
             .padding(vertical = 10.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)

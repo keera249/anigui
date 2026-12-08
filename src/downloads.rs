@@ -3,7 +3,7 @@ use crate::models::AnimeSearchResult;
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
@@ -585,7 +585,7 @@ pub fn save_saved_downloads_at(manifest_path: &Path, items: &[SavedDownload]) ->
 pub fn load_and_scan_saved_downloads_at(
     manifest_path: &Path,
     dl_dir: &Path,
-    catalog: &HashMap<String, AnimeSearchResult>,
+    catalog: &BTreeMap<String, AnimeSearchResult>,
 ) -> Vec<SavedDownload> {
     let loaded: Vec<SavedDownload> = std::fs::read_to_string(manifest_path)
         .ok()
@@ -766,7 +766,7 @@ pub fn load_and_scan_saved_downloads_at(
 
 pub fn load_and_scan_saved_downloads(
     dl_dir: &Path,
-    catalog: &HashMap<String, AnimeSearchResult>,
+    catalog: &BTreeMap<String, AnimeSearchResult>,
 ) -> Vec<SavedDownload> {
     load_and_scan_saved_downloads_at(&downloads_manifest_path(), dl_dir, catalog)
 }
@@ -1063,7 +1063,7 @@ mod tests {
         std::fs::write(&video, b"fake mp4 payload").unwrap();
         std::fs::write(&sub, b"[Events]\nDialogue: test").unwrap();
 
-        let mut catalog = HashMap::new();
+        let mut catalog = BTreeMap::new();
         catalog.insert(
             "151807".to_string(),
             AnimeSearchResult {
@@ -1171,7 +1171,7 @@ mod tests {
             },
         );
 
-        let catalog = HashMap::new();
+        let catalog = BTreeMap::new();
         let items = load_and_scan_saved_downloads_at(&manifest, &dl_dir, &catalog);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].anilist_id, "20958");
@@ -1240,7 +1240,7 @@ mod tests {
         std::fs::write(&mv_flat, b"v2").unwrap();
         std::fs::write(&dn_legacy, b"v3").unwrap();
 
-        let mut catalog = HashMap::new();
+        let mut catalog = BTreeMap::new();
         catalog.insert("16498".to_string(), aot_s1);
 
         let mut scanned = load_and_scan_saved_downloads_at(&manifest, &dl_dir, &catalog);

@@ -19,6 +19,11 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(107, 114, 128); // #6B7280
 pub const BADGE_ARABIC: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E
 pub const BADGE_WARN: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
 
+pub const RADIUS_XS: u8 = 4; // badges, checkboxes, micro bars, skeleton text bars
+pub const RADIUS_SM: u8 = 6; // buttons, inputs, icon buttons, nav items, dropdown rows
+pub const RADIUS_MD: u8 = 8; // cards, posters, search bar, episode tiles, filter chips
+pub const RADIUS_LG: u8 = 10; // modals, hero/section panels, nav capsule, autocomplete dropdown
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppTheme {
@@ -113,6 +118,17 @@ impl AppTheme {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn icon_ico_bytes(self) -> &'static [u8] {
+        match self {
+            AppTheme::Crimson => include_bytes!("../assets/ani-gui-crimson.ico"),
+            AppTheme::Cyan => include_bytes!("../assets/ani-gui-cyan.ico"),
+            AppTheme::Purple => include_bytes!("../assets/ani-gui-purple.ico"),
+            AppTheme::Gold => include_bytes!("../assets/ani-gui-gold.ico"),
+            AppTheme::Emerald => include_bytes!("../assets/ani-gui-emerald.ico"),
+        }
+    }
+
     fn to_u8(self) -> u8 {
         match self {
             AppTheme::Crimson => 0,
@@ -203,7 +219,7 @@ pub fn draw_ema_brand_logo_at(
 ) {
     let a = alpha.clamp(0.0, 1.0);
     let side = rect.width().min(rect.height());
-    let rounding = CornerRadius::same((side * 0.25).round().clamp(4.0, 22.0) as u8);
+    let rounding = CornerRadius::same((side * 0.20).round().clamp(4.0, 12.0) as u8);
     if let Some(handle) = get_or_load_ema_brand_logo_texture(ctx, theme) {
         let shape = egui::epaint::RectShape::filled(
             rect,
@@ -243,7 +259,9 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
 
     let glass = is_liquid_glass();
     let mut visuals = egui::Visuals::dark();
-    let radius = CornerRadius::same(if glass { 8 } else { 6 });
+    let radius = CornerRadius::same(RADIUS_SM);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
     visuals.panel_fill = if glass {
         Color32::from_rgb(7, 9, 15)
     } else {
@@ -427,12 +445,25 @@ pub fn draw_ambient_backdrop(painter: &egui::Painter, rect: Rect) {
 
 /// Paints a delicate top inner gloss sheen + specular top/left rim on a glass container.
 pub fn paint_glass_sheen(painter: &egui::Painter, rect: Rect, radius: f32, active: bool) {
-    if !is_liquid_glass() || rect.width() < 8.0 || rect.height() < 8.0 {
+    paint_glass_sheen_alpha(painter, rect, radius, active, 1.0);
+}
+
+/// Alpha-scaled variant of `paint_glass_sheen` for animated overlays and drawers.
+pub fn paint_glass_sheen_alpha(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    active: bool,
+    alpha_scale: f32,
+) {
+    let scale = alpha_scale.clamp(0.0, 1.0);
+    if !is_liquid_glass() || rect.width() < 8.0 || rect.height() < 8.0 || scale <= 0.01 {
         return;
     }
     let sheen_h = (rect.height() * 0.30).clamp(6.0, 44.0);
     let sheen_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), sheen_h));
-    let top_col = Color32::from_rgba_unmultiplied(255, 255, 255, if active { 22 } else { 15 });
+    let top_alpha = ((if active { 22.0 } else { 15.0 }) * scale).round() as u8;
+    let top_col = Color32::from_rgba_unmultiplied(255, 255, 255, top_alpha);
     let bot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
     let mut mesh = egui::Mesh::default();
     let inset = (radius * 0.35).min(rect.width() * 0.15);
@@ -452,9 +483,9 @@ pub fn paint_glass_sheen(painter: &egui::Painter, rect: Rect, radius: f32, activ
     // Specular top highlight line
     let rim_col = if active {
         let a = accent_hover();
-        Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 145)
+        Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (145.0 * scale).round() as u8)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 62)
+        Color32::from_rgba_unmultiplied(255, 255, 255, (62.0 * scale).round() as u8)
     };
     let line_inset = (radius * 0.6).clamp(3.0, rect.width() * 0.25);
     painter.line_segment(
@@ -522,13 +553,13 @@ pub fn surface_card() -> egui::Frame {
     if is_liquid_glass() {
         egui::Frame::NONE
             .fill(glass_card_fill())
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::symmetric(14, 12))
             .stroke(Stroke::new(1.0, glass_border_subtle()))
     } else {
         egui::Frame::NONE
             .fill(BG_SURFACE)
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::symmetric(14, 12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
     }
@@ -538,13 +569,13 @@ pub fn active_card() -> egui::Frame {
     if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(20, 26, 40), accent(), 0.09, 196))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::symmetric(14, 12))
             .stroke(Stroke::new(1.2, accent()))
     } else {
         egui::Frame::NONE
             .fill(BG_SURFACE)
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::symmetric(14, 12))
             .stroke(Stroke::new(1.0, accent()))
     }
@@ -554,27 +585,35 @@ pub fn modal_frame() -> egui::Frame {
     if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(15, 20, 32), accent(), 0.06, 232))
-            .corner_radius(CornerRadius::same(14))
+            .corner_radius(CornerRadius::same(RADIUS_LG))
             .inner_margin(Margin::same(18))
             .stroke(Stroke::new(1.0, glass_border_strong()))
     } else {
         egui::Frame::NONE
             .fill(BG_SURFACE)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(RADIUS_LG))
             .inner_margin(Margin::same(18))
             .stroke(Stroke::new(1.0, BORDER_STRONG))
     }
 }
 
 pub fn chrome_bar_frame() -> egui::Frame {
+    let bottom_round = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: RADIUS_MD,
+        se: RADIUS_MD,
+    };
     if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(14, 19, 31), accent(), 0.05, 212))
+            .corner_radius(bottom_round)
             .inner_margin(Margin::symmetric(14, 10))
             .stroke(Stroke::new(1.0, glass_border_subtle()))
     } else {
         egui::Frame::NONE
             .fill(BG_SURFACE)
+            .corner_radius(bottom_round)
             .inner_margin(Margin::symmetric(14, 10))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
     }
@@ -584,13 +623,14 @@ pub fn floating_nav_capsule_frame() -> egui::Frame {
     if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(15, 20, 34), accent(), 0.06, 206))
-            .corner_radius(CornerRadius::same(22))
+            .corner_radius(CornerRadius::same(RADIUS_LG))
             .inner_margin(Margin::symmetric(8, 12))
             .stroke(Stroke::new(1.0, glass_border_strong()))
     } else {
         egui::Frame::NONE
             .fill(BG_SURFACE)
-            .inner_margin(Margin::symmetric(10, 14))
+            .corner_radius(CornerRadius::same(RADIUS_LG))
+            .inner_margin(Margin::symmetric(8, 12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
     }
 }
@@ -603,14 +643,14 @@ pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
     )
     .fill(accent())
     .stroke(Stroke::new(1.0, accent_hover()))
-    .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
+    .corner_radius(CornerRadius::same(RADIUS_SM))
 }
 
 pub fn secondary_button(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(TEXT_PRIMARY))
         .fill(glass_elevated_fill())
         .stroke(Stroke::new(1.0, glass_border_subtle()))
-        .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
+        .corner_radius(CornerRadius::same(RADIUS_SM))
 }
 
 pub fn destructive_button(label: impl Into<String>) -> egui::Button<'static> {
@@ -621,13 +661,13 @@ pub fn destructive_button(label: impl Into<String>) -> egui::Button<'static> {
     )
     .fill(Color32::from_rgb(148, 28, 38))
     .stroke(Stroke::new(1.0, Color32::from_rgb(220, 68, 82)))
-    .corner_radius(CornerRadius::same(if is_liquid_glass() { 8 } else { 6 }))
+    .corner_radius(CornerRadius::same(RADIUS_SM))
 }
 
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .corner_radius(CornerRadius::same(4))
+        .corner_radius(CornerRadius::same(RADIUS_XS))
         .inner_margin(Margin::symmetric(7, 2))
         .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 80)))
         .show(ui, |ui| {
@@ -723,7 +763,7 @@ pub fn draw_ema_medallion(
     let primary = theme.primary_accent();
     let hover = theme.accent_hover();
     let medallion_size = medallion_rect.width().min(medallion_rect.height());
-    let rounding_val = ((medallion_size * 0.25).round() as u8).clamp(14, 28);
+    let rounding_val = ((medallion_size * 0.16).round() as u8).clamp(8, 14);
     let medallion_rounding = CornerRadius::same(rounding_val);
 
     if glass_on {
@@ -1095,7 +1135,7 @@ pub fn render_launch_intro_overlay(
             let ver_rect = Rect::from_center_size(Pos2::new(center.x, ver_y + 10.0), Vec2::new(66.0, 20.0));
             painter.rect_filled(
                 ver_rect,
-                CornerRadius::same(10),
+                CornerRadius::same(RADIUS_SM),
                 Color32::from_rgba_unmultiplied(
                     primary.r(),
                     primary.g(),
@@ -1105,7 +1145,7 @@ pub fn render_launch_intro_overlay(
             );
             painter.rect_stroke(
                 ver_rect,
-                CornerRadius::same(10),
+                CornerRadius::same(RADIUS_SM),
                 Stroke::new(
                     0.8,
                     Color32::from_rgba_unmultiplied(

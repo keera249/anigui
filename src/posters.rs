@@ -1,4 +1,8 @@
 use crate::arabic_text::shape_for_egui;
+use crate::discovery::{
+    ItemFilterMeta, MediaStatusFilter, SearchFilters, SearchSort, YearFilter,
+    anilist_genre_for_key, normalize_media_status,
+};
 use crate::http::{http_get_bytes, http_post_json};
 use crate::models::{AnimeSearchResult, DiscoveryCategory, DiscoveryFeed, FranchiseEntry};
 use crate::theme;
@@ -61,6 +65,8 @@ pub struct AniListMetadata {
     pub season_year: Option<u32>,
     pub genres: Vec<String>,
     pub description: Option<String>,
+    pub status: Option<String>,
+    pub popularity: Option<u32>,
 }
 
 /// Fetches AniList high-resolution posters & rich metadata in a single batch GraphQL query.
@@ -87,7 +93,10 @@ pub fn fetch_anilist_metadata_batch(anilist_ids: &[String]) -> Vec<AniListMetada
               format
               episodes
               seasonYear
+              startDate { year }
               genres
+              status
+              popularity
               description(asHtml: false)
             }
           }
@@ -170,6 +179,16 @@ fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetada
         .and_then(|v| v.as_str())
         .map(strip_html_description)
         .filter(|s| !s.is_empty());
+    let status = item
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let popularity = item
+        .get("popularity")
+        .and_then(|v| v.as_u64())
+        .map(|p| p.min(u32::MAX as u64) as u32);
 
     Some(AniListMetadata {
         anilist_id: id.to_string(),
@@ -183,6 +202,8 @@ fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetada
         season_year,
         genres,
         description,
+        status,
+        popularity,
     })
 }
 
@@ -224,6 +245,8 @@ const ANILIST_DISCOVERY_MEDIA_FIELDS: &str = "id
           seasonYear
           startDate { year }
           genres
+          status
+          popularity
           description(asHtml: false)";
 
 pub fn parse_discovery_category_page_response(
@@ -320,6 +343,147 @@ pub fn fetch_anilist_discovery_category_page(
     });
     let resp = http_post_json(ANILIST_GRAPHQL, &payload, &[], 15).map_err(|e| e.to_string())?;
     Ok(parse_discovery_category_page_response(&resp, "/data/Page"))
+}
+
+pub fn fetch_anilist_filtered_discover(
+    filters: &SearchFilters,
+    page: u32,
+    per_page: u32,
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>, bool), String> {
+    let mut anilist_genres: Vec<&'static str> = Vec::new();
+    for key in &filters.genres {
+        if key == "animation" {
+            continue;
+        }
+        if let Some(ag) = anilist_genre_for_key(key) {
+            if !anilist_genres.contains(&ag) {
+                anilist_genres.push(ag);
+            }
+        } else {
+            return Ok((Vec::new(), HashMap::new(), false));
+        }
+    }
+
+    let mut var_decls = vec![
+        "$page: Int".to_string(),
+        "$perPage: Int".to_string(),
+        "$sort: [MediaSort]".to_string(),
+    ];
+    let mut media_args = vec![
+        "type: ANIME".to_string(),
+        "isAdult: false".to_string(),
+        "sort: $sort".to_string(),
+    ];
+    let sort_arr: Vec<&str> = match filters.effective_sort(false) {
+        SearchSort::TopRated => vec!["SCORE_DESC", "POPULARITY_DESC"],
+        SearchSort::Newest => vec!["START_DATE_DESC", "POPULARITY_DESC"],
+        SearchSort::MostPopular | SearchSort::Relevance => vec!["POPULARITY_DESC"],
+    };
+
+    let mut vars = serde_json::Map::new();
+    vars.insert("page".to_string(), serde_json::json!(page.max(1)));
+    vars.insert("perPage".to_string(), serde_json::json!(per_page.clamp(1, 50)));
+    vars.insert("sort".to_string(), serde_json::json!(sort_arr));
+
+    if !anilist_genres.is_empty() {
+        var_decls.push("$genres: [String]".to_string());
+        media_args.push("genre_in: $genres".to_string());
+        vars.insert("genres".to_string(), serde_json::json!(anilist_genres));
+    }
+
+    if filters.supports_status() {
+        match filters.status {
+            MediaStatusFilter::Ongoing => {
+                var_decls.push("$status: MediaStatus".to_string());
+                media_args.push("status: $status".to_string());
+                vars.insert("status".to_string(), serde_json::json!("RELEASING"));
+            }
+            MediaStatusFilter::Completed => {
+                var_decls.push("$status: MediaStatus".to_string());
+                media_args.push("status: $status".to_string());
+                vars.insert("status".to_string(), serde_json::json!("FINISHED"));
+            }
+            MediaStatusFilter::Any => {}
+        }
+    }
+
+    if let Some(min_greater) = filters.min_rating.anilist_greater_threshold() {
+        var_decls.push("$minScore: Int".to_string());
+        media_args.push("averageScore_greater: $minScore".to_string());
+        vars.insert("minScore".to_string(), serde_json::json!(min_greater));
+    }
+
+    match filters.year {
+        YearFilter::Any => {}
+        YearFilter::Exact(y) => {
+            var_decls.push("$startGreater: FuzzyDateInt".to_string());
+            var_decls.push("$startLesser: FuzzyDateInt".to_string());
+            media_args.push("startDate_greater: $startGreater".to_string());
+            media_args.push("startDate_lesser: $startLesser".to_string());
+            vars.insert("startGreater".to_string(), serde_json::json!(y * 10000));
+            vars.insert("startLesser".to_string(), serde_json::json!((y + 1) * 10000));
+        }
+        YearFilter::Range(start_y, end_y) => {
+            let (lo, hi) = if start_y <= end_y {
+                (start_y, end_y)
+            } else {
+                (end_y, start_y)
+            };
+            var_decls.push("$startGreater: FuzzyDateInt".to_string());
+            var_decls.push("$startLesser: FuzzyDateInt".to_string());
+            media_args.push("startDate_greater: $startGreater".to_string());
+            media_args.push("startDate_lesser: $startLesser".to_string());
+            vars.insert("startGreater".to_string(), serde_json::json!(lo * 10000));
+            vars.insert("startLesser".to_string(), serde_json::json!((hi + 1) * 10000));
+        }
+        YearFilter::Before(cutoff) => {
+            var_decls.push("$startLesser: FuzzyDateInt".to_string());
+            media_args.push("startDate_lesser: $startLesser".to_string());
+            vars.insert("startLesser".to_string(), serde_json::json!(cutoff * 10000));
+        }
+    }
+
+    let query = format!(
+        "query ({}) {{
+      Page(page: $page, perPage: $perPage) {{
+        pageInfo {{ hasNextPage }}
+        media({}) {{
+          {ANILIST_DISCOVERY_MEDIA_FIELDS}
+        }}
+      }}
+    }}",
+        var_decls.join(", "),
+        media_args.join(", "),
+    );
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": serde_json::Value::Object(vars)
+    });
+    let resp = http_post_json(ANILIST_GRAPHQL, &payload, &[], 15).map_err(|e| e.to_string())?;
+    let media_arr = resp
+        .pointer("/data/Page/media")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_next = resp
+        .pointer("/data/Page/pageInfo/hasNextPage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut items = Vec::new();
+    let mut meta_map = HashMap::new();
+    for m in &media_arr {
+        if let Some(meta) = parse_anilist_metadata_item(m) {
+            let filter_meta = ItemFilterMeta {
+                status: normalize_media_status(meta.status.as_deref()),
+                popularity: meta.popularity,
+            };
+            let item = metadata_to_search_result(meta);
+            meta_map.insert(item.anilist_id.clone(), filter_meta);
+            items.push(item);
+        }
+    }
+    Ok((items, meta_map, has_next))
 }
 
 fn is_franchise_relation_type(rel: &str) -> bool {
@@ -1100,7 +1264,7 @@ pub fn draw_poster_2_3_in_rect(
     let width = rect.width().max(1.0);
     let height = rect.height().max(1.0);
     let size = rect.size();
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(theme::RADIUS_MD);
 
     if let Some(tex) = textures.get(anilist_id) {
         let uv = cover_crop_uv(tex.size(), size);
@@ -1110,7 +1274,16 @@ pub fn draw_poster_2_3_in_rect(
         painter.rect_filled(rect, radius, theme::glass_elevated_fill());
         // Subtle top accent bar on fallback
         let bar_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0));
-        painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::accent());
+        painter.rect_filled(
+            bar_rect,
+            CornerRadius {
+                nw: theme::RADIUS_MD,
+                ne: theme::RADIUS_MD,
+                sw: 0,
+                se: 0,
+            },
+            theme::accent(),
+        );
 
         let initials: String = title
             .split_whitespace()
@@ -1154,12 +1327,12 @@ pub fn draw_poster_2_3_in_rect(
             );
             painter.rect_filled(
                 badge_rect,
-                CornerRadius::same(4),
+                CornerRadius::same(theme::RADIUS_XS),
                 Color32::from_rgba_unmultiplied(11, 13, 18, 220),
             );
             painter.rect_stroke(
                 badge_rect,
-                CornerRadius::same(4),
+                CornerRadius::same(theme::RADIUS_XS),
                 Stroke::new(1.0, theme::BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
             );

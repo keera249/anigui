@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "E-MA"
-!define APP_VERSION "2.0.0"
+!define APP_VERSION "2.1.0"
 !define APP_EXE "ani-gui.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\E-MA"
 
@@ -35,6 +35,11 @@ Section "E-MA (App + mpv + yt-dlp + ffmpeg)" SecMain
 
   File "bundle\${APP_EXE}"
   File "..\assets\ani-gui.ico"
+  File "..\assets\ani-gui-crimson.ico"
+  File "..\assets\ani-gui-cyan.ico"
+  File "..\assets\ani-gui-purple.ico"
+  File "..\assets\ani-gui-gold.ico"
+  File "..\assets\ani-gui-emerald.ico"
 
   SetOutPath "$INSTDIR\bin"
   File /r "bundle\bin\*.*"
@@ -69,6 +74,11 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\ani-gui.ico"
+  Delete "$INSTDIR\ani-gui-crimson.ico"
+  Delete "$INSTDIR\ani-gui-cyan.ico"
+  Delete "$INSTDIR\ani-gui-purple.ico"
+  Delete "$INSTDIR\ani-gui-gold.ico"
+  Delete "$INSTDIR\ani-gui-emerald.ico"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\bin"
   RMDir "$INSTDIR"

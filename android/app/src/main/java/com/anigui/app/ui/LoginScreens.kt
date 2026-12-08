@@ -202,7 +202,7 @@ fun LoginGateScreen(
                             .size(36.dp)
                             .liquidGlassSurface(
                                 tier = GlassTier.Chip,
-                                shape = RoundedCornerShape(18.dp),
+                                shape = RoundedCornerShape(AniRadii.Tile),
                                 solidFill = AniColors.BgSurface,
                                 solidBorder = AniColors.BorderSubtle
                             )
@@ -290,7 +290,7 @@ fun LoginGateScreen(
 
                     Spacer(Modifier.height(2.dp))
 
-                    val fieldShape = RoundedCornerShape(12.dp)
+                    val fieldShape = RoundedCornerShape(AniRadii.Card)
 
                     // Username input
                     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -355,7 +355,7 @@ fun LoginGateScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(AniRadii.Tile))
                             .clickable { rememberMe = !rememberMe }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -387,9 +387,9 @@ fun LoginGateScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(AniRadii.Tile))
                                 .background(Color(0xFF38141A))
-                                .border(1.dp, Color(0xFF991B1B), RoundedCornerShape(10.dp))
+                                .border(1.dp, Color(0xFF991B1B), RoundedCornerShape(AniRadii.Tile))
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -415,7 +415,7 @@ fun LoginGateScreen(
                             onSubmitCredentials(username, password, rememberMe)
                         },
                         enabled = canSubmit,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = AniButtonShape,
                         contentPadding = PaddingValues(vertical = 12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.Accent,

@@ -89,7 +89,12 @@ fn draw_netflix_poster(
         painter.rect_filled(rect, radius, theme::glass_elevated_fill());
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), 3.0)),
-            CornerRadius::ZERO,
+            CornerRadius {
+                nw: top_radius,
+                ne: top_radius,
+                sw: 0,
+                se: 0,
+            },
             theme::accent(),
         );
         let initials: String = title
@@ -144,7 +149,7 @@ fn render_netflix_cw_card_in_rect(
         params.focus.clamp(0.0, 1.0)
     };
     let glass = theme::is_liquid_glass();
-    let corner_val: u8 = if glass { 12 } else { 8 };
+    let corner_val: u8 = theme::RADIUS_MD;
     let card_radius = CornerRadius::same(corner_val);
 
     // Soft elevation shadow & theme-tinted focus glow behind the card
@@ -210,20 +215,20 @@ fn render_netflix_cw_card_in_rect(
         Pos2::new(poster_rect.left(), poster_rect.bottom() - bar_h),
         poster_rect.max,
     );
-    painter.rect_filled(bar_rect, CornerRadius::ZERO, NETFLIX_TRACK_BG);
+    painter.rect_filled(bar_rect, CornerRadius::same(2), NETFLIX_TRACK_BG);
     if let Some(ref r) = entry.resume {
         let frac = r.progress_fraction().clamp(0.03, 1.0);
         let fill_rect = Rect::from_min_size(
             bar_rect.min,
             Vec2::new((bar_rect.width() * frac).max(5.0), bar_h),
         );
-        painter.rect_filled(fill_rect, CornerRadius::ZERO, theme::accent());
+        painter.rect_filled(fill_rect, CornerRadius::same(2), theme::accent());
     } else {
         let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), bar_h));
         let ac = theme::accent();
         painter.rect_filled(
             fill_rect,
-            CornerRadius::ZERO,
+            CornerRadius::same(2),
             Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 110),
         );
     }
@@ -270,7 +275,7 @@ fn render_netflix_cw_card_in_rect(
                     1.0,
                     Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
                 ))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .min_size(btn_sz),
             )
             .on_hover_text(if is_movie {
@@ -298,7 +303,7 @@ fn render_netflix_cw_card_in_rect(
                     1.0,
                     Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
                 ))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .min_size(btn_sz),
             )
             .on_hover_text("Remove from Continue Watching");
@@ -306,15 +311,16 @@ fn render_netflix_cw_card_in_rect(
         remove_hovered = remove_resp.hovered();
     } else {
         for (r, icon) in [(info_rect, icons::INFO), (remove_rect, icons::X)] {
-            painter.circle_filled(
-                r.center(),
-                btn_sz.x * 0.5,
+            painter.rect_filled(
+                r,
+                CornerRadius::same(theme::RADIUS_SM),
                 Color32::from_rgba_unmultiplied(16, 16, 22, pill_alpha),
             );
-            painter.circle_stroke(
-                r.center(),
-                btn_sz.x * 0.5,
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(theme::RADIUS_SM),
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)),
+                egui::StrokeKind::Inside,
             );
             painter.text(
                 r.center(),
@@ -574,7 +580,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         1.0,
                         if selected { theme::accent() } else { theme::glass_border_subtle() },
                     ))
-                    .corner_radius(CornerRadius::same(16))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                     .min_size(Vec2::new(68.0, 28.0));
                     if ui.add(btn).clicked() {
                         app.media_filter = *f;
@@ -696,7 +702,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             if cw_entries.is_empty() {
                 egui::Frame::NONE
                     .fill(if theme::is_liquid_glass() { theme::glass_card_fill() } else { NETFLIX_HERO_BG })
-                    .corner_radius(CornerRadius::same(if theme::is_liquid_glass() { 12 } else { 10 }))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_LG))
                     .inner_margin(Margin::same(18))
                     .stroke(Stroke::new(1.0, theme::glass_border_subtle()))
                     .show(ui, |ui| {

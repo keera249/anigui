@@ -45,6 +45,7 @@ fn write_mpv_session_file(
         .unwrap_or_else(|| "ani-cli".to_string());
 
     let clean_title = anime.title.replace(['\n', '\r'], " ");
+    let lang_code = if settings.language.is_rtl() { "ar" } else { "en" };
     let body = format!(
         "anime_id={}\n\
          al_id={al_id}\n\
@@ -54,6 +55,7 @@ fn write_mpv_session_file(
          ep_list={ep_csv}\n\
          quality={}\n\
          mode={}\n\
+         lang={lang_code}\n\
          skip_times={}\n\
          ani_cli_bin={bin_path}\n",
         anime.anime_id,
@@ -81,6 +83,11 @@ fn mpv_ipc_socket_path(al_id: &str) -> PathBuf {
     {
         std::env::temp_dir().join(format!("ani_gui_mpv_{al_id}.sock"))
     }
+}
+
+pub fn mpv_ipc_socket_for_anilist_id(anilist_id: &str) -> PathBuf {
+    let al_id = extract_anilist_id(anilist_id);
+    mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id })
 }
 
 #[cfg(unix)]
@@ -362,6 +369,29 @@ pub fn launch_playback(
     settings: &AppSettings,
     wait_for_exit: bool,
 ) -> Result<Option<i32>> {
+    launch_playback_with_start(
+        anime,
+        ep_no,
+        episodes,
+        candidate,
+        resolved_sub,
+        settings,
+        wait_for_exit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_playback_with_start(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+    episodes: &[String],
+    candidate: &StreamCandidate,
+    resolved_sub: &ResolvedSubtitle,
+    settings: &AppSettings,
+    wait_for_exit: bool,
+    initial_sync_state: Option<(bool, f64)>,
+) -> Result<Option<i32>> {
     if settings.log_episode
         && !matches!(settings.player, PlayerKind::Debug | PlayerKind::Download)
     {
@@ -400,9 +430,17 @@ pub fn launch_playback(
     };
     let session_opt = write_mpv_session_file(anime, ep_no, episodes, candidate, settings)
         .map(|p| format!("--script-opts-append=ani_session_file={}", p.display()));
+    let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
+    #[cfg(unix)]
+    if sock_path.exists() {
+        // Remove stale dead IPC socket from an earlier player run so mpv binds cleanly.
+        if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+    }
     let ipc_opt = format!(
         "--input-ipc-server={}",
-        mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id }).display()
+        sock_path.display()
     );
     // ani_controls.lua already fetches AniSkip asynchronously inside mpv/Flatpak mpv, so don't
     // block launching the player window waiting on api.aniskip.com.
@@ -414,11 +452,24 @@ pub fn launch_playback(
     } else {
         Vec::new()
     };
-    let extra_flags: Vec<String> = settings
+    let mut extra_flags: Vec<String> = settings
         .player_extra_flags
         .split_whitespace()
         .map(String::from)
         .collect();
+    if let Some((start_playing, start_pos_sec)) = initial_sync_state {
+        if matches!(settings.player, PlayerKind::Mpv | PlayerKind::FlatpakMpv) {
+            let safe_start = if start_pos_sec.is_finite() && start_pos_sec >= 0.0 {
+                start_pos_sec
+            } else {
+                0.0
+            };
+            extra_flags.push(format!("--start={safe_start:.2}"));
+            if !start_playing {
+                extra_flags.push("--pause".to_string());
+            }
+        }
+    }
 
     let rdir = resume_dir();
     let _ = std::fs::create_dir_all(&rdir);

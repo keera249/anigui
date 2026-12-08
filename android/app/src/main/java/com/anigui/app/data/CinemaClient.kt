@@ -110,6 +110,7 @@ object CinemaClient {
         val description = m.optString("description", "").takeIf { it != "null" }?.trim().orEmpty()
         val canonical = cinemaCanonicalId(imdbId, kind)
         val format = if (kind == MediaKind.Movie) "MOVIE" else "SERIES"
+        val mediaStatus = inferStatus(m, kind)
 
         return AnimeSearchResult(
             animeId = canonical,
@@ -130,8 +131,98 @@ object CinemaClient {
             description = description,
             mediaKind = kind,
             imdbId = imdbId,
-            tmdbId = tmdbId
+            tmdbId = tmdbId,
+            mediaStatus = mediaStatus
         )
+    }
+
+    fun inferStatus(m: JSONObject, kind: MediaKind): String {
+        if (kind != MediaKind.Series) return ""
+        val rawStatus = m.optString("status", "").takeIf { it != "null" }?.trim().orEmpty()
+        SearchFilterEngine.normalizeStatus(rawStatus)?.let {
+            return if (it == MediaStatusFilter.Ongoing) "RELEASING" else "FINISHED"
+        }
+        val rel = m.optString("releaseInfo", "").takeIf { it != "null" }.orEmpty()
+            .ifBlank { m.optString("year", "").takeIf { it != "null" }.orEmpty() }
+            .trim()
+        if (rel.isEmpty()) return ""
+        if (rel.endsWith("-") || rel.endsWith("–") || rel.endsWith("Present")) {
+            return "RELEASING"
+        }
+        val years = YEAR_RE.findAll(rel).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+        if (years.size >= 2) return "FINISHED"
+        if (years.size == 1 && years[0] < 2026) return "FINISHED"
+        return ""
+    }
+
+    fun buildFilteredDiscoverUrl(kind: MediaKind, filters: SearchFilters, skip: Int): String {
+        val primaryGenre = filters.genres.firstOrNull()?.let { GenreCatalog.cinemetaGenreFor(it) }
+        val sort = filters.effectiveSort(hasQuery = false)
+        val (catId, genreParam) = when {
+            filters.year is YearFilter.Exact && primaryGenre == null -> "year" to filters.year.year.toString()
+            sort == SearchSort.TopRated -> "imdbRating" to primaryGenre
+            filters.year == YearFilter.Any && primaryGenre == null && sort == SearchSort.Newest -> "year" to null
+            else -> "top" to primaryGenre
+        }
+        val params = mutableListOf<String>()
+        if (!genreParam.isNullOrBlank()) {
+            val enc = URLEncoder.encode(genreParam, "UTF-8").replace("+", "%20")
+            params.add("genre=$enc")
+        }
+        if (skip > 0) {
+            params.add("skip=$skip")
+        }
+        return if (params.isEmpty()) {
+            "$CINEMETA_BASE/catalog/${typeStr(kind)}/$catId.json"
+        } else {
+            "$CINEMETA_BASE/catalog/${typeStr(kind)}/$catId/${params.joinToString("&")}.json"
+        }
+    }
+
+    fun fetchFilteredDiscover(
+        kind: MediaKind,
+        filters: SearchFilters,
+        startSkip: Int
+    ): Triple<List<AnimeSearchResult>, Int, Boolean> {
+        if (kind == MediaKind.Anime) return Triple(emptyList(), startSkip, false)
+        if (kind == MediaKind.Movie && filters.status != MediaStatusFilter.Any) {
+            return Triple(emptyList(), startSkip, false)
+        }
+        for (g in filters.genres) {
+            if (GenreCatalog.cinemetaGenreFor(g) == null) {
+                return Triple(emptyList(), startSkip, false)
+            }
+        }
+
+        val collected = mutableListOf<AnimeSearchResult>()
+        val seen = mutableSetOf<String>()
+        var curSkip = startSkip
+        var hasMore = false
+        val sortPop = filters.effectiveSort(hasQuery = false) == SearchSort.MostPopular
+
+        for (attempt in 0 until 3) {
+            val url = buildFilteredDiscoverUrl(kind, filters, curSkip)
+            val text = runCatching { HttpClient.getText(url, timeoutSec = 12) }.getOrNull() ?: break
+            val metas = runCatching { JSONObject(text).optJSONArray("metas") }.getOrNull() ?: break
+            val rawLen = metas.length()
+            curSkip += 50
+
+            for (i in 0 until rawLen) {
+                val obj = metas.optJSONObject(i) ?: continue
+                var item = parseCinemetaItem(obj, kind) ?: continue
+                if (sortPop) {
+                    item = item.copy(popularity = 1_000_000 - (startSkip + i))
+                }
+                if (SearchFilterEngine.matches(item, filters) && seen.add(item.anilistId)) {
+                    collected.add(item)
+                }
+            }
+            hasMore = rawLen >= 20
+            if (!hasMore || collected.size >= 20) break
+        }
+
+        val sorted = SearchFilterEngine.applyClientFiltersAndSort(collected, filters, hasQuery = false)
+        return Triple(sorted, curSkip, hasMore)
     }
 
     fun fetchDiscoveryCategoryPage(

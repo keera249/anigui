@@ -112,10 +112,11 @@ fun DownloadFolderCard(
             modifier = Modifier.fillMaxWidth()
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onBrowseDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+            OutlinedButton(onClick = onBrowseDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), shape = AniButtonShape) {
                 Text(s.browseFolder, color = AniColors.TextPrimary, fontSize = 12.sp)
             }
             Button(
+                shape = AniButtonShape,
                 onClick = { onSaveDownloadDir(draftPath) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AniColors.Accent,
@@ -125,13 +126,14 @@ fun DownloadFolderCard(
             ) {
                 Text(s.saveFolder, fontSize = 12.sp)
             }
-            OutlinedButton(onClick = onResetDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+            OutlinedButton(onClick = onResetDownloadFolder, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), shape = AniButtonShape) {
                 Text(s.resetDefaultFolder, color = AniColors.TextSecondary, fontSize = 12.sp)
             }
         }
         if (!hasStorageAccess) {
             Text(s.storagePermissionNeeded, color = AniColors.BadgeWarn, fontSize = 12.sp)
             Button(
+                shape = AniButtonShape,
                 onClick = onGrantStorageAccess,
                 colors = ButtonDefaults.buttonColors(containerColor = AniColors.BadgeWarn, contentColor = Color.Black),
                 modifier = Modifier.fillMaxWidth()
@@ -354,6 +356,7 @@ fun DownloadsScreen(
             },
             confirmButton = {
                 Button(
+                    shape = AniButtonShape,
                     onClick = {
                         pendingDeleteFolder = null
                         onDeleteFolder(targetGroup.folderPath, targetGroup.items)
@@ -368,7 +371,7 @@ fun DownloadsScreen(
                 ) { Text(s.confirmDelete) }
             },
             dismissButton = {
-                OutlinedButton(onClick = { pendingDeleteFolder = null }) {
+                OutlinedButton(onClick = { pendingDeleteFolder = null }, shape = AniButtonShape) {
                     Text(s.cancel, color = AniColors.TextPrimary)
                 }
             }
@@ -420,6 +423,7 @@ fun DownloadsScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = { onOpenDetails(folderItems.first()) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
@@ -480,6 +484,7 @@ fun DownloadsScreen(
                     fontSize = 15.sp
                 )
                 OutlinedButton(
+                    shape = AniButtonShape,
                     onClick = {
                         selectMode = !selectMode
                         confirmBulkDelete = false
@@ -502,6 +507,7 @@ fun DownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = {
                             selectedPaths = validPaths.toSet()
                             confirmBulkDelete = false
@@ -512,6 +518,7 @@ fun DownloadsScreen(
                     }
                     if (activeSelection.isNotEmpty()) {
                         OutlinedButton(
+                            shape = AniButtonShape,
                             onClick = {
                                 selectedPaths = emptySet()
                                 confirmBulkDelete = false
@@ -521,6 +528,7 @@ fun DownloadsScreen(
                             Text(s.clearSelection, color = AniColors.TextSecondary, fontSize = 12.sp)
                         }
                         Button(
+                            shape = AniButtonShape,
                             onClick = {
                                 if (!confirmBulkDelete) {
                                     confirmBulkDelete = true
@@ -590,7 +598,7 @@ fun DownloadsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(s.downloads, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-            OutlinedButton(onClick = onScanFolder, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+            OutlinedButton(onClick = onScanFolder, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
                 Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary, modifier = Modifier.size(16.dp))
                 Text(" ${s.scanFolder}", color = AniColors.TextPrimary, fontSize = 12.sp)
             }
@@ -608,7 +616,7 @@ fun DownloadsScreen(
                     StatusPill("${activeJobs.size}", AniColors.Accent)
                 }
                 if (hasFailed) {
-                    OutlinedButton(onClick = onDismissFailed, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    OutlinedButton(onClick = onDismissFailed, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp), shape = AniButtonShape) {
                         Text(s.dismissFailed, color = AniColors.ErrorText, fontSize = 11.5.sp)
                     }
                 }
@@ -997,6 +1005,7 @@ private fun DownloadFolderCardCell(
 
         // Delete Folder Button strictly OUTSIDE the card
         OutlinedButton(
+            shape = AniButtonShape,
             onClick = onRequestDeleteFolder,
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             modifier = Modifier
@@ -1073,6 +1082,7 @@ private fun FolderEpisodeRow(
         if (!selectMode) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button(
+                    shape = AniButtonShape,
                     onClick = onPlay,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AniColors.Accent,
@@ -1083,6 +1093,7 @@ private fun FolderEpisodeRow(
                 ) { Text(s.play, fontSize = 12.sp) }
                 if (confirmDel) {
                     Button(
+                        shape = AniButtonShape,
                         onClick = { confirmDel = false; onDelete() },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.DestructiveFill,
@@ -1355,6 +1366,7 @@ fun DownloadQualityModal(
         },
         confirmButton = {
             Button(
+                shape = AniButtonShape,
                 onClick = onConfirm,
                 enabled = !state.probing && state.error == null && state.candidates.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(
@@ -1366,7 +1378,7 @@ fun DownloadQualityModal(
             }
         },
         dismissButton = {
-            OutlinedButton(onClick = onDismiss) { Text(s.cancel, color = AniColors.TextPrimary) }
+            OutlinedButton(onClick = onDismiss, shape = AniButtonShape) { Text(s.cancel, color = AniColors.TextPrimary) }
         }
     )
 }

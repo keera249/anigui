@@ -1,22 +1,23 @@
 use crate::arabic_text::shape_for_egui;
+use crate::discovery::{
+    MediaStatusFilter, MinRatingFilter, SearchSort, YearFilter, genre_label_raw,
+    genres_for_media_filter, normalize_genre_key,
+};
 use crate::i18n::{
     AppLanguage, icon_label, localize_list_name, ltr_iso, t, t_raw, ui_text,
 };
-use crate::models::{AnimeSearchResult, DiscoveryCategory, MediaFilter, MediaKind};
+use crate::models::{AnimeSearchResult, DiscoveryCategory, DiscoveryFeed, MediaFilter, MediaKind};
 use crate::posters::{draw_poster_2_3, draw_poster_2_3_in_rect};
 use crate::theme;
 use crate::ui::AniGuiApp;
 use crate::views::deck::{self, DeckCardParams, lerp_color};
-use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2,
+};
 use egui_phosphor::regular as icons;
+use std::collections::HashSet;
 
-fn media_kind_label(lang: AppLanguage, kind: MediaKind) -> String {
-    match kind {
-        MediaKind::Anime => t(lang, "media.anime"),
-        MediaKind::Movie => t(lang, "media.movies"),
-        MediaKind::Series => t(lang, "media.series"),
-    }
-}
+// unused helper removed
 
 fn media_filter_label(lang: AppLanguage, filter: MediaFilter) -> String {
     match filter {
@@ -24,6 +25,648 @@ fn media_filter_label(lang: AppLanguage, filter: MediaFilter) -> String {
         MediaFilter::Anime => t(lang, "media.anime"),
         MediaFilter::Movie => t(lang, "media.movies"),
         MediaFilter::Series => t(lang, "media.series"),
+    }
+}
+
+fn sort_label(lang: AppLanguage, sort: SearchSort) -> String {
+    match sort {
+        SearchSort::MostPopular => t(lang, "filter.sort_popular"),
+        SearchSort::TopRated => t(lang, "filter.sort_top_rated"),
+        SearchSort::Newest => t(lang, "filter.sort_newest"),
+        SearchSort::Relevance => t(lang, "filter.sort_relevance"),
+    }
+}
+
+fn status_filter_label(lang: AppLanguage, st: MediaStatusFilter) -> String {
+    match st {
+        MediaStatusFilter::Any => t(lang, "filter.year_any"),
+        MediaStatusFilter::Ongoing => t(lang, "filter.status_ongoing"),
+        MediaStatusFilter::Completed => t(lang, "filter.status_completed"),
+    }
+}
+
+fn combined_all_discovery_feed(app: &AniGuiApp) -> DiscoveryFeed {
+    let feeds: Vec<&DiscoveryFeed> = [MediaKind::Anime, MediaKind::Movie, MediaKind::Series]
+        .iter()
+        .filter_map(|k| app.discovery_feeds.get(k))
+        .collect();
+    let interleave = |pick: fn(&DiscoveryFeed) -> &[AnimeSearchResult]| -> Vec<AnimeSearchResult> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let max_len = feeds.iter().map(|f| pick(f).len()).max().unwrap_or(0);
+        for i in 0..max_len {
+            for f in &feeds {
+                if let Some(item) = pick(f).get(i) {
+                    if seen.insert(item.anilist_id.clone()) {
+                        out.push(item.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
+    DiscoveryFeed {
+        latest_releases: interleave(|f| &f.latest_releases),
+        trending: interleave(|f| &f.trending),
+        top_rated: interleave(|f| &f.top_rated),
+    }
+}
+
+fn render_removable_chip(ui: &mut egui::Ui, label: &str, accent: bool) -> bool {
+    let fill = if accent {
+        theme::accent_subtle()
+    } else {
+        theme::glass_elevated_fill()
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if accent {
+            theme::accent()
+        } else {
+            theme::glass_border_strong()
+        },
+    );
+    let btn = egui::Button::new(
+        RichText::new(format!("{label}  {}", icons::X))
+            .size(11.5)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+    .min_size(Vec2::new(0.0, 26.0));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn render_filter_toolbar(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let has_query = !app.search_query.trim().is_empty();
+    let active_count = app.search_filters.active_filter_count();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        for f in MediaFilter::all() {
+            let selected = app.search_filters.media_type == *f;
+            let btn = egui::Button::new(
+                RichText::new(media_filter_label(lang, *f))
+                    .size(12.5)
+                    .strong()
+                    .color(if selected {
+                        theme::on_accent()
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            )
+            .fill(if selected {
+                theme::accent()
+            } else {
+                theme::glass_card_fill()
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if selected {
+                    theme::accent_hover()
+                } else {
+                    theme::glass_border_subtle()
+                },
+            ))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .min_size(Vec2::new(66.0, 28.0));
+            let resp = ui.add(btn);
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() && !selected {
+                app.search_filters.set_media_type(*f);
+                app.media_filter = *f;
+                match *f {
+                    MediaFilter::Anime => app.discover_kind = MediaKind::Anime,
+                    MediaFilter::Movie => app.discover_kind = MediaKind::Movie,
+                    MediaFilter::Series => app.discover_kind = MediaKind::Series,
+                    MediaFilter::All => {}
+                }
+                if !has_query && !app.search_filters.has_active_discover_mode() {
+                    app.ensure_discovery_loaded(ctx.clone(), false);
+                } else {
+                    app.schedule_search_or_filter_refresh(ctx.clone());
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+
+        let cur_sort = app.search_filters.effective_sort(has_query);
+        let sort_options: &[SearchSort] = if has_query {
+            &[
+                SearchSort::Relevance,
+                SearchSort::MostPopular,
+                SearchSort::TopRated,
+                SearchSort::Newest,
+            ]
+        } else {
+            &[
+                SearchSort::MostPopular,
+                SearchSort::TopRated,
+                SearchSort::Newest,
+            ]
+        };
+        let sort_display = ui_text(
+            lang,
+            &format!(
+                "{}: {}",
+                t_raw(lang, "filter.sort"),
+                match cur_sort {
+                    SearchSort::MostPopular => t_raw(lang, "filter.sort_popular"),
+                    SearchSort::TopRated => t_raw(lang, "filter.sort_top_rated"),
+                    SearchSort::Newest => t_raw(lang, "filter.sort_newest"),
+                    SearchSort::Relevance => t_raw(lang, "filter.sort_relevance"),
+                }
+            ),
+        );
+        egui::ComboBox::from_id_salt("search_filter_sort_combo")
+            .selected_text(RichText::new(sort_display).size(12.2).color(theme::TEXT_PRIMARY))
+            .show_ui(ui, |ui| {
+                for &opt in sort_options {
+                    let lbl = sort_label(lang, opt);
+                    if ui.selectable_label(cur_sort == opt, lbl).clicked() && cur_sort != opt {
+                        app.search_filters.sort = opt;
+                        app.schedule_search_or_filter_refresh(ctx.clone());
+                    }
+                }
+            });
+
+        let filter_lbl = if active_count > 0 {
+            if rtl {
+                ui_text(
+                    lang,
+                    &format!(
+                        "{} {} ({})",
+                        icons::SLIDERS_HORIZONTAL,
+                        t_raw(lang, "filter.button"),
+                        ltr_iso(&active_count.to_string())
+                    ),
+                )
+            } else {
+                format!(
+                    "{} {} ({active_count})",
+                    icons::SLIDERS_HORIZONTAL,
+                    t_raw(lang, "filter.button")
+                )
+            }
+        } else {
+            icon_label(lang, icons::SLIDERS_HORIZONTAL, t_raw(lang, "filter.button"))
+        };
+        let filter_btn = egui::Button::new(
+            RichText::new(filter_lbl)
+                .size(12.5)
+                .strong()
+                .color(if active_count > 0 || app.search_filter_modal_open {
+                    theme::on_accent()
+                } else {
+                    theme::TEXT_PRIMARY
+                }),
+        )
+        .fill(if active_count > 0 || app.search_filter_modal_open {
+            theme::accent()
+        } else {
+            theme::glass_elevated_fill()
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if active_count > 0 || app.search_filter_modal_open {
+                theme::accent_hover()
+            } else {
+                theme::glass_border_strong()
+            },
+        ))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .min_size(Vec2::new(76.0, 28.0));
+        let filter_resp = ui.add(filter_btn);
+        if filter_resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if filter_resp.clicked() {
+            app.search_filter_modal_open = !app.search_filter_modal_open;
+        }
+    });
+
+    if app.search_filters.has_narrowing_filters() {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let genres_copy = app.search_filters.genres.clone();
+            for g_key in genres_copy {
+                let g_lbl = ui_text(lang, &genre_label_raw(lang, &g_key));
+                if render_removable_chip(ui, &g_lbl, true) {
+                    app.search_filters.remove_genre(&g_key);
+                    app.schedule_search_or_filter_refresh(ctx.clone());
+                }
+            }
+            if let Some(yr_tok) = app.search_filters.year.display_token(lang) {
+                let yr_lbl = ui_text(
+                    lang,
+                    &format!("{}: {}", t_raw(lang, "filter.year"), ltr_iso(&yr_tok)),
+                );
+                if render_removable_chip(ui, &yr_lbl, false) {
+                    app.search_filters.year = YearFilter::Any;
+                    app.custom_year_input.clear();
+                    app.schedule_search_or_filter_refresh(ctx.clone());
+                }
+            }
+            if app.search_filters.supports_status()
+                && app.search_filters.status != MediaStatusFilter::Any
+            {
+                let st_lbl = status_filter_label(lang, app.search_filters.status);
+                if render_removable_chip(ui, &st_lbl, false) {
+                    app.search_filters.status = MediaStatusFilter::Any;
+                    app.schedule_search_or_filter_refresh(ctx.clone());
+                }
+            }
+            if app.search_filters.min_rating != MinRatingFilter::Any {
+                let r_lbl = ui_text(
+                    lang,
+                    &format!(
+                        "{} {}",
+                        t_raw(lang, "filter.rating"),
+                        ltr_iso(app.search_filters.min_rating.chip_label())
+                    ),
+                );
+                if render_removable_chip(ui, &r_lbl, false) {
+                    app.search_filters.min_rating = MinRatingFilter::Any;
+                    app.schedule_search_or_filter_refresh(ctx.clone());
+                }
+            }
+
+            let reset_btn = egui::Button::new(
+                RichText::new(icon_label(
+                    lang,
+                    icons::ARROW_COUNTER_CLOCKWISE,
+                    t_raw(lang, "filter.reset_all"),
+                ))
+                .size(11.5)
+                .color(theme::accent_hover()),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, theme::accent().linear_multiply(0.6)))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .min_size(Vec2::new(0.0, 26.0));
+            if ui.add(reset_btn).clicked() {
+                app.reset_all_search_filters(ctx.clone());
+            }
+        });
+    }
+}
+
+fn render_filter_dialog(app: &mut AniGuiApp, ctx: &egui::Context) {
+    if !app.search_filter_modal_open {
+        return;
+    }
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.search_filter_modal_open = false;
+        return;
+    }
+
+    let screen = ctx.input(|i| i.content_rect());
+    egui::Area::new(egui::Id::new("search_filter_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 8, 14, 175));
+            if resp.clicked() {
+                app.search_filter_modal_open = false;
+            }
+        });
+
+    let modal_w = (screen.width() - 36.0).clamp(300.0, 560.0);
+    let max_scroll_h = (screen.height() - 180.0).clamp(220.0, 480.0);
+    let mut close_now = false;
+    let mut apply_now = false;
+
+    egui::Area::new(egui::Id::new("search_filter_dialog"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            theme::modal_frame()
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    theme::header_row_dir(
+                        ui,
+                        rtl,
+                        |ui| {
+                            ui.label(
+                                RichText::new(t(lang, "filter.title"))
+                                    .size(17.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(icons::X).size(14.0).color(theme::TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                close_now = true;
+                            }
+                        },
+                    );
+                    ui.add_space(10.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("search_filter_modal_scroll")
+                        .max_height(max_scroll_h)
+                        .show(ui, |ui| {
+                            // 1. Genres
+                            ui.label(
+                                RichText::new(t(lang, "filter.genres"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            let avail_genres = genres_for_media_filter(app.search_filters.media_type);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for g in avail_genres {
+                                    let norm = normalize_genre_key(g.key);
+                                    let selected = app.search_filters.genres.contains(&norm);
+                                    let lbl = ui_text(
+                                        lang,
+                                        match lang {
+                                            AppLanguage::Arabic => g.label_ar,
+                                            AppLanguage::English => g.label_en,
+                                        },
+                                    );
+                                    let btn = egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected {
+                                                theme::on_accent()
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }),
+                                    )
+                                    .fill(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::glass_card_fill()
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            theme::accent_hover()
+                                        } else {
+                                            theme::glass_border_subtle()
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                    .min_size(Vec2::new(0.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        app.search_filters.toggle_genre(&norm);
+                                        app.schedule_search_or_filter_refresh(ctx.clone());
+                                    }
+                                }
+                            });
+
+                            ui.add_space(14.0);
+
+                            // 2. Release Year
+                            ui.label(
+                                RichText::new(t(lang, "filter.year"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                let presets = [
+                                    (YearFilter::Any, t(lang, "filter.year_any")),
+                                    (YearFilter::Exact(2026), "2026".to_string()),
+                                    (YearFilter::Exact(2025), "2025".to_string()),
+                                    (YearFilter::Range(2020, 2024), "2020–2024".to_string()),
+                                    (YearFilter::Before(2010), t(lang, "filter.year_before_2010")),
+                                ];
+                                for (yr_val, lbl) in presets {
+                                    let selected = app.search_filters.year == yr_val;
+                                    let btn = egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected {
+                                                theme::on_accent()
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }),
+                                    )
+                                    .fill(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::glass_card_fill()
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            theme::accent_hover()
+                                        } else {
+                                            theme::glass_border_subtle()
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                    .min_size(Vec2::new(0.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        app.search_filters.year = yr_val;
+                                        if let YearFilter::Exact(y) = yr_val {
+                                            app.custom_year_input = y.to_string();
+                                        } else {
+                                            app.custom_year_input.clear();
+                                        }
+                                        app.schedule_search_or_filter_refresh(ctx.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let te = ui.add_sized(
+                                    [150.0, 28.0],
+                                    egui::TextEdit::singleline(&mut app.custom_year_input)
+                                        .hint_text(t(lang, "filter.year_custom_hint")),
+                                );
+                                if te.changed() {
+                                    app.custom_year_input
+                                        .retain(|c| c.is_ascii_digit());
+                                    if app.custom_year_input.len() > 4 {
+                                        app.custom_year_input.truncate(4);
+                                    }
+                                    if app.custom_year_input.is_empty() {
+                                        app.search_filters.year = YearFilter::Any;
+                                        app.schedule_search_or_filter_refresh(ctx.clone());
+                                    } else if app.custom_year_input.len() == 4 {
+                                        if let Ok(y) = app.custom_year_input.parse::<u32>() {
+                                            if (1950..=2030).contains(&y) {
+                                                app.search_filters.year = YearFilter::Exact(y);
+                                                app.schedule_search_or_filter_refresh(ctx.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            // 3. Status (Anime & Series only)
+                            if app.search_filters.supports_status() {
+                                ui.add_space(14.0);
+                                ui.label(
+                                    RichText::new(t(lang, "filter.status"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    for st in [
+                                        MediaStatusFilter::Any,
+                                        MediaStatusFilter::Ongoing,
+                                        MediaStatusFilter::Completed,
+                                    ] {
+                                        let selected = app.search_filters.status == st;
+                                        let btn = egui::Button::new(
+                                            RichText::new(status_filter_label(lang, st))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(if selected {
+                                                    theme::on_accent()
+                                                } else {
+                                                    theme::TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .fill(if selected {
+                                            theme::accent()
+                                        } else {
+                                            theme::glass_card_fill()
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if selected {
+                                                theme::accent_hover()
+                                            } else {
+                                                theme::glass_border_subtle()
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                        .min_size(Vec2::new(0.0, 28.0));
+                                        if ui.add(btn).clicked() {
+                                            app.search_filters.status = st;
+                                            app.schedule_search_or_filter_refresh(ctx.clone());
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(14.0);
+
+                            // 4. Minimum Rating
+                            ui.label(
+                                RichText::new(t(lang, "filter.rating"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for r in [
+                                    MinRatingFilter::Any,
+                                    MinRatingFilter::SevenPlus,
+                                    MinRatingFilter::EightPlus,
+                                ] {
+                                    let selected = app.search_filters.min_rating == r;
+                                    let lbl = match r {
+                                        MinRatingFilter::Any => t(lang, "filter.year_any"),
+                                        _ => r.chip_label().to_string(),
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if selected {
+                                                theme::on_accent()
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }),
+                                    )
+                                    .fill(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::glass_card_fill()
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            theme::accent_hover()
+                                        } else {
+                                            theme::glass_border_subtle()
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                    .min_size(Vec2::new(56.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        app.search_filters.min_rating = r;
+                                        app.schedule_search_or_filter_refresh(ctx.clone());
+                                    }
+                                }
+                            });
+                        });
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    theme::header_row_dir(
+                        ui,
+                        rtl,
+                        |ui| {
+                            if ui
+                                .add(theme::secondary_button(t(lang, "filter.reset_all")))
+                                .clicked()
+                            {
+                                app.reset_all_search_filters(ctx.clone());
+                            }
+                        },
+                        |ui| {
+                            if ui
+                                .add(theme::primary_button(t(lang, "filter.apply")))
+                                .clicked()
+                            {
+                                apply_now = true;
+                            }
+                        },
+                    );
+                });
+        });
+
+    if close_now {
+        app.search_filter_modal_open = false;
+    } else if apply_now {
+        app.search_filter_modal_open = false;
+        app.run_search_or_discover_now(ctx.clone(), false);
     }
 }
 
@@ -169,7 +812,7 @@ fn render_discovery_card_in_rect(
 ) {
     let lang = app.lang();
     let glass = theme::is_liquid_glass();
-    let corner_val: u8 = if glass { 12 } else { 8 };
+    let corner_val: u8 = theme::RADIUS_MD;
     let card_radius = CornerRadius::same(corner_val);
     let was_hovered = params.hovered_override.unwrap_or(false);
     let focus = if was_hovered {
@@ -590,12 +1233,29 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     let query_trimmed = app.search_query.trim().to_string();
-    let show_discovery = query_trimmed.is_empty() && app.search_results.is_empty();
+    let use_filtered_grid =
+        !query_trimmed.is_empty() || app.search_filters.has_active_discover_mode();
 
-    if show_discovery {
-        let kind = app.discover_kind;
-        let has_feed = app.discovery_feeds.contains_key(&kind);
-        let is_loading = app.discovery_loading_kinds.contains(&kind);
+    if !use_filtered_grid {
+        let kind = match app.search_filters.media_type {
+            MediaFilter::All => app.discover_kind,
+            MediaFilter::Anime => MediaKind::Anime,
+            MediaFilter::Movie => MediaKind::Movie,
+            MediaFilter::Series => MediaKind::Series,
+        };
+        let is_all_mode = app.search_filters.media_type == MediaFilter::All;
+        let has_feed = if is_all_mode {
+            app.discovery_feeds.contains_key(&MediaKind::Anime)
+                || app.discovery_feeds.contains_key(&MediaKind::Movie)
+                || app.discovery_feeds.contains_key(&MediaKind::Series)
+        } else {
+            app.discovery_feeds.contains_key(&kind)
+        };
+        let is_loading = if is_all_mode {
+            !app.discovery_loading_kinds.is_empty()
+        } else {
+            app.discovery_loading_kinds.contains(&kind)
+        };
         let feed_err = app.discovery_errors.get(&kind).cloned();
 
         if !has_feed && !is_loading && feed_err.is_none() {
@@ -632,34 +1292,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             },
         );
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for k in [MediaKind::Anime, MediaKind::Movie, MediaKind::Series] {
-                let selected = app.discover_kind == k;
-                let btn = egui::Button::new(
-                    RichText::new(media_kind_label(lang, k))
-                        .size(13.0)
-                        .strong()
-                        .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
-                )
-                .fill(if selected { theme::accent() } else { theme::glass_card_fill() })
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected { theme::accent_hover() } else { theme::glass_border_subtle() },
-                ))
-                .corner_radius(CornerRadius::same(16))
-                .min_size(Vec2::new(82.0, 30.0));
-                if ui.add(btn).clicked() && !selected {
-                    app.discover_kind = k;
-                    app.media_filter = match k {
-                        MediaKind::Anime => MediaFilter::Anime,
-                        MediaKind::Movie => MediaFilter::Movie,
-                        MediaKind::Series => MediaFilter::Series,
-                    };
-                    app.discovery_expanded_category = None;
-                    app.ensure_discovery_loaded(ctx.clone(), false);
-                }
-            }
-        });
+        render_filter_toolbar(app, ui, ctx);
         ui.add_space(12.0);
 
         if is_loading && !has_feed {
@@ -672,6 +1305,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     );
                 });
             });
+            render_filter_dialog(app, ctx);
             return;
         }
 
@@ -679,7 +1313,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             if !has_feed {
                 egui::Frame::NONE
                     .fill(theme::BG_SURFACE)
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                     .inner_margin(Margin::same(14))
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                     .show(ui, |ui| {
@@ -693,13 +1327,28 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             }
                         });
                     });
+                render_filter_dialog(app, ctx);
                 return;
             }
         }
 
-        if let Some(feed) = app.discovery_feeds.get(&kind).cloned() {
+        let feed_opt = if is_all_mode {
+            let combined = combined_all_discovery_feed(app);
+            if combined.latest_releases.is_empty()
+                && combined.trending.is_empty()
+                && combined.top_rated.is_empty()
+            {
+                None
+            } else {
+                Some(combined)
+            }
+        } else {
+            app.discovery_feeds.get(&kind).cloned()
+        };
+
+        if let Some(feed) = feed_opt {
             egui::ScrollArea::vertical()
-                .id_salt(("search_discovery_vscroll", kind))
+                .id_salt(("search_discovery_vscroll", app.search_filters.media_type))
                 .show(ui, |ui| {
                     render_discovery_row(
                         app,
@@ -728,38 +1377,64 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(18.0);
                 });
         }
+        render_filter_dialog(app, ctx);
         return;
     }
 
-    let filtered_results: Vec<AnimeSearchResult> = app
-        .search_results
-        .iter()
-        .filter(|item| app.media_filter.matches(item.inferred_media_kind()))
-        .cloned()
-        .collect();
+    if app.search_opened_from_details
+        && !app.search_filter_modal_open
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        if app.navigate_back(ctx.clone()) {
+            return;
+        }
+    }
 
-    let is_debouncing = app
-        .last_autocomplete_edit
-        .as_ref()
-        .is_some_and(|(q, _)| q.trim() == query_trimmed && query_trimmed != app.search_completed_query);
-    let is_searching = !query_trimmed.is_empty()
-        && (app.search_in_flight
-            || is_debouncing
-            || (app.search_completed_query != query_trimmed && app.search_results.is_empty()));
+    let filtered_results = app.search_results.clone();
 
+    let is_debouncing = app.pending_filter_debounce.is_some()
+        || app
+            .last_autocomplete_edit
+            .as_ref()
+            .is_some_and(|(q, _)| q.trim() == query_trimmed && query_trimmed != app.search_completed_query);
+    let is_searching = app.search_in_flight
+        || is_debouncing
+        || (!query_trimmed.is_empty()
+            && app.search_completed_query != query_trimmed
+            && app.raw_search_results.is_empty());
+
+    let base_title_raw = if query_trimmed.is_empty() {
+        t_raw(lang, "filter.discover_results")
+    } else {
+        t_raw(lang, "search.results_matching")
+    };
     let header_title = if is_searching {
         t(lang, "search.searching")
     } else {
         ui_text(
             lang,
-            &format!("{} ({})", t_raw(lang, "search.results_matching"), filtered_results.len()),
+            &format!("{base_title_raw} ({})", filtered_results.len()),
         )
     };
 
+    let mut back_clicked = false;
     theme::header_row_dir(
         ui,
         rtl,
         |ui| {
+            if app.search_opened_from_details {
+                if ui
+                    .add(theme::secondary_button(icon_label(
+                        lang,
+                        if rtl { icons::ARROW_RIGHT } else { icons::ARROW_LEFT },
+                        t_raw(lang, "common.back"),
+                    )))
+                    .clicked()
+                {
+                    back_clicked = true;
+                }
+            }
             theme::section_title_dir(
                 ui,
                 rtl,
@@ -777,31 +1452,12 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         },
     );
+    if back_clicked {
+        app.navigate_back(ctx.clone());
+        return;
+    }
     ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        for f in MediaFilter::all() {
-            let selected = app.media_filter == *f;
-            let btn = egui::Button::new(
-                RichText::new(media_filter_label(lang, *f))
-                    .size(12.5)
-                    .strong()
-                    .color(if selected { theme::on_accent() } else { theme::TEXT_SECONDARY }),
-            )
-            .fill(if selected { theme::accent() } else { theme::glass_card_fill() })
-            .stroke(Stroke::new(
-                1.0,
-                if selected { theme::accent_hover() } else { theme::glass_border_subtle() },
-            ))
-            .corner_radius(CornerRadius::same(16))
-            .min_size(Vec2::new(72.0, 28.0));
-            if ui.add(btn).clicked() && !selected {
-                app.media_filter = *f;
-                if !query_trimmed.is_empty() {
-                    app.trigger_search(ctx.clone());
-                }
-            }
-        }
-    });
+    render_filter_toolbar(app, ui, ctx);
     ui.add_space(10.0);
 
     if is_searching {
@@ -869,37 +1525,71 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     Sense::hover(),
                                 );
                                 ui.painter()
-                                    .rect_filled(p_rect, CornerRadius::same(8), sk_bg);
+                                    .rect_filled(p_rect, CornerRadius::same(theme::RADIUS_MD), sk_bg);
                                 ui.add_space(8.0);
                                 let (t_rect, _) = ui.allocate_exact_size(
                                     Vec2::new(card_w * 0.85, 13.0),
                                     Sense::hover(),
                                 );
                                 ui.painter()
-                                    .rect_filled(t_rect, CornerRadius::same(4), sk_bar);
+                                    .rect_filled(t_rect, CornerRadius::same(theme::RADIUS_XS), sk_bar);
                                 ui.add_space(5.0);
                                 let (m_rect, _) = ui.allocate_exact_size(
                                     Vec2::new(card_w * 0.55, 10.0),
                                     Sense::hover(),
                                 );
                                 ui.painter()
-                                    .rect_filled(m_rect, CornerRadius::same(4), sk_bg);
+                                    .rect_filled(m_rect, CornerRadius::same(theme::RADIUS_XS), sk_bg);
                             });
                         });
                 }
             });
             ui.add_space(12.0);
         }
+        render_filter_dialog(app, ctx);
         return;
     }
 
     if filtered_results.is_empty() {
-        theme::surface_card().show(ui, |ui| {
-            ui.label(
-                RichText::new(t(lang, "search.no_results"))
-                    .color(theme::TEXT_SECONDARY),
-            );
-        });
+        theme::surface_card()
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(t(lang, "filter.no_results"))
+                            .size(15.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(t(lang, "search.no_results"))
+                            .size(12.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if !query_trimmed.is_empty() && app.search_filters.has_narrowing_filters() {
+                        ui.add_space(10.0);
+                        if ui
+                            .add(theme::primary_button(t(
+                                lang,
+                                "filter.clear_search_title_only",
+                            )))
+                            .clicked()
+                        {
+                            app.clear_filters_search_title_only(ctx.clone());
+                        }
+                    } else if app.search_filters.has_active_discover_mode() {
+                        ui.add_space(10.0);
+                        if ui
+                            .add(theme::secondary_button(t(lang, "filter.reset_all")))
+                            .clicked()
+                        {
+                            app.reset_all_search_filters(ctx.clone());
+                        }
+                    }
+                });
+            });
+        render_filter_dialog(app, ctx);
         return;
     }
 
@@ -1022,6 +1712,30 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 });
                 ui.add_space(12.0);
             }
+
+            if query_trimmed.is_empty() && (app.search_has_more || app.search_loading_more) {
+                ui.add_space(6.0);
+                if app.search_loading_more {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(t(lang, "common.loading"))
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                } else if ui
+                    .add(theme::primary_button(icon_label(
+                        lang,
+                        icons::PLUS,
+                        t_raw(lang, "search.load_more"),
+                    )))
+                    .clicked()
+                {
+                    app.load_more_filtered_discover(ctx.clone());
+                }
+            }
             ui.add_space(18.0);
         });
+    render_filter_dialog(app, ctx);
 }

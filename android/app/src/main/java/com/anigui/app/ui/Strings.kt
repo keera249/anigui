@@ -72,6 +72,27 @@ interface AppStrings {
     val openDetails: String
     val searchResults: String
     val noResults: String
+    val filterBtn: String
+    val filtersTitle: String
+    val genresLabel: String
+    val sortLabel: String
+    val sortPopular: String
+    val sortTopRated: String
+    val sortNewest: String
+    val sortRelevance: String
+    val releaseYearLabel: String
+    val yearAny: String
+    val yearBefore2010: String
+    val customYearHint: String
+    val statusLabel: String
+    val statusOngoing: String
+    val statusCompleted: String
+    val minRatingLabel: String
+    val resetFilters: String
+    val applyFilters: String
+    val clearFiltersSearchTitleOnly: String
+    val noResultsFound: String
+    val discoverResults: String
     // Details
     val matchScore: String
     val episodes: String
@@ -276,8 +297,13 @@ interface AppStrings {
     val chooseThemeDesc: String
     val liquidGlassTitle: String
     val liquidGlassHint: String
-    val syncAppIcon: String
-    val syncAppIconHint: String
+    val settingsPrivacy: String
+    val privacyFriendsTitle: String
+    val privacyFriendsHint: String
+    val privacyVisible: String
+    val privacyHidden: String
+    val privacyShowAll: String
+    val privacyHideAll: String
     val themeCrimson: String
     val themeCyan: String
     val themePurple: String
@@ -308,6 +334,12 @@ interface AppStrings {
     val removeFriendConfirmTitle: String
     val removeFriendConfirmBody: String
     val noFriendsYet: String
+    val viewLibrary: String
+    val backToFriends: String
+    val loadingFriendLibrary: String
+    val friendEmptyList: String
+    val friendNoLists: String
+    val friendNoCollections: String
     val shareWithFriends: String
     val shareSelectFriends: String
     val shareNoteHint: String
@@ -327,6 +359,94 @@ interface AppStrings {
     val deactivateBroadcast: String
     val activeBroadcastLabel: String
     val noActiveBroadcast: String
+    // Watch Party (المشاهدة المشتركة)
+    val watchParty: String
+    val watchPartyStart: String
+    val watchPartyStartAndInvite: String
+    val watchPartyCodeAutoHint: String
+    val watchPartyOrJoinByCode: String
+    val watchPartyLive: String
+    val watchPartyRoomCode: String
+    val watchPartyCopyCode: String
+    val watchPartyCodeCopied: String
+    val watchPartyAllowGuestsControl: String
+    val watchPartyWaitForMe: String
+    val watchPartyHostControlsOnly: String
+    val watchPartyInviteFriends: String
+    val watchPartySendInvites: String
+    val watchPartyMembers: String
+    val watchPartyHostBadge: String
+    val watchPartyLeaveRoom: String
+    val watchPartyEndRoom: String
+    val watchPartyInvitesTitle: String
+    val watchPartyInvitesYouToWatch: String
+    val watchPartyJoinNow: String
+    val watchPartyIgnore: String
+    val watchPartyJoinByCodeHint: String
+    val watchPartyJoinByCodeBtn: String
+    val watchPartyNeedOnlineStream: String
+    val watchPartyNoFriendsHint: String
+    val watchPartyEnded: String
+    val watchPartyPingSent: String
+    val listWatching: String
+    val listCompleted: String
+    val listPlanToWatch: String
+    val colFavorites: String
+    val colBestAnimation: String
+    val colPeakAction: String
+    // Notifications
+    val notificationsTitle: String
+    val notifyNewEpisodesTitle: String
+    val notifyNewEpisodesHint: String
+    val notifyAppUpdatesTitle: String
+    val notifyAppUpdatesHint: String
+    val notifySocialTitle: String
+    val notifySocialHint: String
+    val notifNewEpisodeBody: String
+    val notifNewEpisodesSummaryTitle: String
+    val notifAppUpdateTitle: String
+    val notifAppUpdateBodyFallback: String
+    val notifChannelNewEpisodesName: String
+    val notifChannelNewEpisodesDesc: String
+    val notifChannelAppUpdatesName: String
+    val notifChannelAppUpdatesDesc: String
+    val notifChannelSocialName: String
+    val notifChannelSocialDesc: String
+    val notifSocialFriendReqTitle: String
+    val notifSocialFriendReqBody: String
+    val notifSocialFriendAcceptedTitle: String
+    val notifSocialFriendAcceptedBody: String
+    val notifSocialRecommendTitle: String
+    val notifSocialWatchInviteTitle: String
+    val notifSocialWatchInviteBody: String
+    val notifSocialKindAnime: String
+    val notifSocialKindMovie: String
+    val notifSocialKindSeries: String
+    val socialBannerView: String
+    val socialBannerOpen: String
+    // Redesigned Settings Groups
+    val settingsAccount: String
+    val settingsAppearance: String
+    val settingsStorageApp: String
+    val settingsEditAvatar: String
+    val settingsThemeColor: String
+    val settingsPlayback: String
+    val settingsAdvanced: String
+    val settingsAdminTools: String
+
+    fun localizeListName(id: String, fallbackName: String): String = when (id) {
+        "watching" -> listWatching
+        "completed" -> listCompleted
+        "plan_to_watch" -> listPlanToWatch
+        else -> fallbackName
+    }
+
+    fun localizeCollectionName(id: String, fallbackName: String): String = when {
+        id == "favorites" && (fallbackName.isBlank() || fallbackName.equals("Favorites", ignoreCase = true) || fallbackName == "favorites") -> colFavorites
+        id == "best_animation" && (fallbackName.isBlank() || fallbackName.equals("Best Animation", ignoreCase = true) || fallbackName == "best_animation") -> colBestAnimation
+        id == "peak_action" && (fallbackName.isBlank() || fallbackName.equals("Peak Action", ignoreCase = true) || fallbackName == "peak_action") -> colPeakAction
+        else -> fallbackName
+    }
 }
 
 object EnglishStrings : AppStrings {
@@ -393,6 +513,27 @@ object EnglishStrings : AppStrings {
     override val openDetails = "Open Details"
     override val searchResults = "Search Results"
     override val noResults = "No matching titles found."
+    override val filterBtn = "Filter"
+    override val filtersTitle = "Search Filters"
+    override val genresLabel = "Genres"
+    override val sortLabel = "Sort by"
+    override val sortPopular = "Most Popular"
+    override val sortTopRated = "Top Rated"
+    override val sortNewest = "Newest"
+    override val sortRelevance = "Relevance"
+    override val releaseYearLabel = "Release Year"
+    override val yearAny = "All"
+    override val yearBefore2010 = "Before 2010"
+    override val customYearHint = "Custom year (e.g. 2018)"
+    override val statusLabel = "Status"
+    override val statusOngoing = "Ongoing"
+    override val statusCompleted = "Completed"
+    override val minRatingLabel = "Minimum Rating"
+    override val resetFilters = "Reset All"
+    override val applyFilters = "Apply"
+    override val clearFiltersSearchTitleOnly = "Clear filters & search by title only"
+    override val noResultsFound = "No results found"
+    override val discoverResults = "Filtered Discover"
     override val matchScore = "% Match"
     override val episodes = "Episodes"
     override val episodeShort = "Ep"
@@ -586,8 +727,13 @@ object EnglishStrings : AppStrings {
     override val chooseThemeDesc = "Choose your accent color & dynamic E-MA logo."
     override val liquidGlassTitle = "Liquid Glass UI"
     override val liquidGlassHint = "Translucent layered glass surfaces tinted by your active color theme."
-    override val syncAppIcon = "Sync App Icon with Theme"
-    override val syncAppIconHint = "Automatically change the home screen app icon to match this theme."
+    override val settingsPrivacy = "Privacy"
+    override val privacyFriendsTitle = "Friend Library Visibility"
+    override val privacyFriendsHint = "Choose which lists and collections appear to your friends."
+    override val privacyVisible = "Visible"
+    override val privacyHidden = "Private"
+    override val privacyShowAll = "Show All"
+    override val privacyHideAll = "Hide All"
     override val themeCrimson = "Crimson"
     override val themeCyan = "Cyan"
     override val themePurple = "Phantom Purple"
@@ -617,6 +763,12 @@ object EnglishStrings : AppStrings {
     override val removeFriendConfirmTitle = "Remove Friend?"
     override val removeFriendConfirmBody = "They will no longer be able to send you recommendations."
     override val noFriendsYet = "No friends added yet."
+    override val viewLibrary = "Lists & Collections"
+    override val backToFriends = "Back to Friends"
+    override val loadingFriendLibrary = "Loading friend's lists & collections..."
+    override val friendEmptyList = "This list is empty."
+    override val friendNoLists = "No lists shared with friends."
+    override val friendNoCollections = "No collections yet."
     override val shareWithFriends = "Recommend to Friends"
     override val shareSelectFriends = "Select one or more friends"
     override val shareNoteHint = "Optional note (max 80 chars)..."
@@ -635,6 +787,77 @@ object EnglishStrings : AppStrings {
     override val deactivateBroadcast = "Deactivate Current"
     override val activeBroadcastLabel = "Active Broadcast"
     override val noActiveBroadcast = "No active broadcast right now."
+    override val watchParty = "مشاهدة مشتركة"
+    override val watchPartyStart = "Start Watch Party"
+    override val watchPartyStartAndInvite = "Start & Send Invites"
+    override val watchPartyCodeAutoHint = "A shareable room code will be generated automatically when playback starts."
+    override val watchPartyOrJoinByCode = "Or join a room by code"
+    override val watchPartyLive = "Watch Party Live"
+    override val watchPartyRoomCode = "Room Code"
+    override val watchPartyCopyCode = "Copy Code"
+    override val watchPartyCodeCopied = "Room code copied"
+    override val watchPartyAllowGuestsControl = "السماح للأصدقاء بالتحكم"
+    override val watchPartyWaitForMe = "انتظروني"
+    override val watchPartyHostControlsOnly = "Synced to host playback"
+    override val watchPartyInviteFriends = "Invite Friends (up to 10)"
+    override val watchPartySendInvites = "Send Invite"
+    override val watchPartyMembers = "Connected"
+    override val watchPartyHostBadge = "Host"
+    override val watchPartyLeaveRoom = "Leave Room"
+    override val watchPartyEndRoom = "End Watch Party"
+    override val watchPartyInvitesTitle = "Watch Party Invites"
+    override val watchPartyInvitesYouToWatch = "يدعوك لمشاهدة"
+    override val watchPartyJoinNow = "انضمام الآن"
+    override val watchPartyIgnore = "تجاهل"
+    override val watchPartyJoinByCodeHint = "Enter room code (e.g. A7K9P2)"
+    override val watchPartyJoinByCodeBtn = "Join"
+    override val watchPartyNeedOnlineStream = "Watch Party requires an online stream."
+    override val watchPartyNoFriendsHint = "Add accepted friends first, or share the room code above."
+    override val watchPartyEnded = "Watch Party ended."
+    override val watchPartyPingSent = "Sent «انتظروني» alert to host."
+    override val listWatching = "Watching"
+    override val listCompleted = "Completed"
+    override val listPlanToWatch = "Plan to Watch"
+    override val colFavorites = "Favorites"
+    override val colBestAnimation = "Best Animation"
+    override val colPeakAction = "Peak Action"
+    override val notificationsTitle = "Notifications"
+    override val notifyNewEpisodesTitle = "New Episode Alerts"
+    override val notifyNewEpisodesHint = "Notify when a new episode appears in your personal Latest Episodes"
+    override val notifyAppUpdatesTitle = "App Update Alerts"
+    override val notifyAppUpdatesHint = "Notify when a new version of E-MA is released"
+    override val notifySocialTitle = "Friends & Social Alerts"
+    override val notifySocialHint = "Notify for friend requests, recommendations, and Watch Party invites"
+    override val notifNewEpisodeBody = "Episode %s is now available"
+    override val notifNewEpisodesSummaryTitle = "%d new episodes available"
+    override val notifAppUpdateTitle = "E-MA Update Available (v%s)"
+    override val notifAppUpdateBodyFallback = "Tap to download and install the latest version."
+    override val notifChannelNewEpisodesName = "New Episodes"
+    override val notifChannelNewEpisodesDesc = "Alerts for new episodes in your personal Latest Episodes list"
+    override val notifChannelAppUpdatesName = "App Updates"
+    override val notifChannelAppUpdatesDesc = "Alerts when a new E-MA APK release is available"
+    override val notifChannelSocialName = "Friends & Social"
+    override val notifChannelSocialDesc = "Friend requests, recommendations, and Watch Party invites"
+    override val notifSocialFriendReqTitle = "New Friend Request"
+    override val notifSocialFriendReqBody = "%s sent you a friend request"
+    override val notifSocialFriendAcceptedTitle = "Friend Request Accepted"
+    override val notifSocialFriendAcceptedBody = "%s accepted your friend request"
+    override val notifSocialRecommendTitle = "%1\$s recommended %2\$s"
+    override val notifSocialWatchInviteTitle = "Watch Party Invite"
+    override val notifSocialWatchInviteBody = "%1\$s invited you to watch %2\$s"
+    override val notifSocialKindAnime = "an anime"
+    override val notifSocialKindMovie = "a movie"
+    override val notifSocialKindSeries = "a series"
+    override val socialBannerView = "View"
+    override val socialBannerOpen = "Open"
+    override val settingsAccount = "Account"
+    override val settingsAppearance = "Appearance"
+    override val settingsStorageApp = "Storage & Updates"
+    override val settingsEditAvatar = "Profile Picture"
+    override val settingsThemeColor = "Theme"
+    override val settingsPlayback = "Playback"
+    override val settingsAdvanced = "Advanced"
+    override val settingsAdminTools = "Admin Tools"
 }
 
 object ArabicStrings : AppStrings {
@@ -701,6 +924,27 @@ object ArabicStrings : AppStrings {
     override val openDetails = "فتح التفاصيل"
     override val searchResults = "نتائج البحث"
     override val noResults = "لم يتم العثور على نتائج."
+    override val filterBtn = "فلتر"
+    override val filtersTitle = "فلاتر البحث والاستكشاف"
+    override val genresLabel = "التصنيفات"
+    override val sortLabel = "الترتيب"
+    override val sortPopular = "الأكثر شعبية"
+    override val sortTopRated = "الأعلى تقييماً"
+    override val sortNewest = "الأحدث"
+    override val sortRelevance = "الأقرب للاسم"
+    override val releaseYearLabel = "سنة الإصدار"
+    override val yearAny = "الكل"
+    override val yearBefore2010 = "قبل 2010"
+    override val customYearHint = "سنة مخصصة (مثل 2018)"
+    override val statusLabel = "الحالة"
+    override val statusOngoing = "مستمر"
+    override val statusCompleted = "مكتمل"
+    override val minRatingLabel = "التقييم"
+    override val resetFilters = "إعادة ضبط"
+    override val applyFilters = "تطبيق"
+    override val clearFiltersSearchTitleOnly = "مسح الفلاتر والبحث بالاسم فقط"
+    override val noResultsFound = "لا توجد نتائج"
+    override val discoverResults = "نتائج الاستكشاف"
     override val matchScore = "% تقييم"
     override val episodes = "الحلقات"
     override val episodeShort = "حلقة"
@@ -894,8 +1138,13 @@ object ArabicStrings : AppStrings {
     override val chooseThemeDesc = "اختر لون التطبيق وشعار E-MA الديناميكي."
     override val liquidGlassTitle = "واجهة الزجاج السائل"
     override val liquidGlassHint = "أسطح زجاجية شفافة متعددة الطبقات تتلون تلقائياً حسب الثيم المختار."
-    override val syncAppIcon = "مزامنة أيقونة التطبيق مع الثيم"
-    override val syncAppIconHint = "تحديث أيقونة التطبيق على الشاشة الرئيسية تلقائياً حسب الثيم المختار."
+    override val settingsPrivacy = "الخصوصية"
+    override val privacyFriendsTitle = "ظهور المكتبة للأصدقاء"
+    override val privacyFriendsHint = "اختر القوائم والمجموعات التي تظهر لأصدقائك."
+    override val privacyVisible = "ظاهرة"
+    override val privacyHidden = "خاصة"
+    override val privacyShowAll = "إظهار الكل"
+    override val privacyHideAll = "إخفاء الكل"
     override val themeCrimson = "أحمر قرمزي"
     override val themeCyan = "سماوي"
     override val themePurple = "بنفسجي"
@@ -925,6 +1174,12 @@ object ArabicStrings : AppStrings {
     override val removeFriendConfirmTitle = "إزالة الصديق؟"
     override val removeFriendConfirmBody = "لن يتمكن من إرسال ترشيحات جديدة لك بعد الآن."
     override val noFriendsYet = "لا يوجد أصدقاء بعد."
+    override val viewLibrary = "القوائم والمجموعات"
+    override val backToFriends = "العودة للأصدقاء"
+    override val loadingFriendLibrary = "جاري تحميل قوائم ومجموعات الصديق..."
+    override val friendEmptyList = "هذه القائمة فارغة."
+    override val friendNoLists = "لا توجد قوائم مشاركة مع الأصدقاء."
+    override val friendNoCollections = "لا توجد مجموعات بعد."
     override val shareWithFriends = "ترشيح للأصدقاء"
     override val shareSelectFriends = "اختر صديقاً أو أكثر"
     override val shareNoteHint = "ملاحظة اختيارية (بحد أقصى 80 حرفاً)..."
@@ -943,6 +1198,77 @@ object ArabicStrings : AppStrings {
     override val deactivateBroadcast = "إيقاف الإعلان الحالي"
     override val activeBroadcastLabel = "الإعلان النشط"
     override val noActiveBroadcast = "لا يوجد إعلان نشط حالياً."
+    override val watchParty = "مشاهدة مشتركة"
+    override val watchPartyStart = "بدء مشاهدة مشتركة"
+    override val watchPartyStartAndInvite = "ابدأ وأرسل الدعوات"
+    override val watchPartyCodeAutoHint = "سيتم إنشاء رمز غرفة قابل للمشاركة تلقائياً عند بدء التشغيل."
+    override val watchPartyOrJoinByCode = "أو الانضمام لغرفة بالرمز"
+    override val watchPartyLive = "مشاهدة مشتركة نشطة"
+    override val watchPartyRoomCode = "رمز الغرفة"
+    override val watchPartyCopyCode = "نسخ الرمز"
+    override val watchPartyCodeCopied = "تم نسخ رمز الغرفة"
+    override val watchPartyAllowGuestsControl = "السماح للأصدقاء بالتحكم"
+    override val watchPartyWaitForMe = "انتظروني"
+    override val watchPartyHostControlsOnly = "متزامن مع تحكم المضيف"
+    override val watchPartyInviteFriends = "دعوة الأصدقاء (حتى 10)"
+    override val watchPartySendInvites = "إرسال الدعوة"
+    override val watchPartyMembers = "المتصلون"
+    override val watchPartyHostBadge = "المضيف"
+    override val watchPartyLeaveRoom = "مغادرة الغرفة"
+    override val watchPartyEndRoom = "إنهاء الغرفة"
+    override val watchPartyInvitesTitle = "دعوات المشاهدة المشتركة"
+    override val watchPartyInvitesYouToWatch = "يدعوك لمشاهدة"
+    override val watchPartyJoinNow = "انضمام الآن"
+    override val watchPartyIgnore = "تجاهل"
+    override val watchPartyJoinByCodeHint = "أدخل رمز الغرفة (مثال: A7K9P2)"
+    override val watchPartyJoinByCodeBtn = "انضمام"
+    override val watchPartyNeedOnlineStream = "المشاهدة المشتركة تتطلب بثاً عبر الإنترنت."
+    override val watchPartyNoFriendsHint = "أضف أصدقاء أولاً، أو شارك رمز الغرفة أعلاه."
+    override val watchPartyEnded = "انتهت جلسة المشاهدة المشتركة."
+    override val watchPartyPingSent = "تم إرسال تنبيه «انتظروني» للمضيف."
+    override val listWatching = "أشاهدها"
+    override val listCompleted = "شاهدتها"
+    override val listPlanToWatch = "سأشاهدها"
+    override val colFavorites = "المفضلة"
+    override val colBestAnimation = "أفضل أنيميشن"
+    override val colPeakAction = "أقوى أكشن"
+    override val notificationsTitle = "الإشعارات"
+    override val notifyNewEpisodesTitle = "تنبيهات الحلقات الجديدة"
+    override val notifyNewEpisodesHint = "إرسال إشعار عند توفر حلقة جديدة في أحدث حلقاتك الخاصة"
+    override val notifyAppUpdatesTitle = "تنبيهات تحديث التطبيق"
+    override val notifyAppUpdatesHint = "إرسال إشعار عند توفر إصدار جديد من E-MA"
+    override val notifySocialTitle = "تنبيهات الأصدقاء والنشاط الاجتماعي"
+    override val notifySocialHint = "إرسال إشعار عند وصول طلب صداقة أو اقتراح أو دعوة مشاهدة مشتركة"
+    override val notifNewEpisodeBody = "الحلقة %s متوفرة الآن"
+    override val notifNewEpisodesSummaryTitle = "%d حلقات جديدة متوفرة"
+    override val notifAppUpdateTitle = "تحديث جديد لـ E-MA (v%s)"
+    override val notifAppUpdateBodyFallback = "اضغط لتنزيل وتثبيت أحدث إصدار."
+    override val notifChannelNewEpisodesName = "الحلقات الجديدة"
+    override val notifChannelNewEpisodesDesc = "تنبيهات الحلقات الجديدة في قائمة أحدث حلقاتك"
+    override val notifChannelAppUpdatesName = "تحديثات التطبيق"
+    override val notifChannelAppUpdatesDesc = "تنبيهات توفر إصدار جديد لتطبيق E-MA"
+    override val notifChannelSocialName = "الأصدقاء والنشاط الاجتماعي"
+    override val notifChannelSocialDesc = "طلبات الصداقة، الاقتراحات، ودعوات المشاهدة المشتركة"
+    override val notifSocialFriendReqTitle = "طلب صداقة جديد"
+    override val notifSocialFriendReqBody = "أرسل لك %s طلب صداقة"
+    override val notifSocialFriendAcceptedTitle = "تم قبول طلب الصداقة"
+    override val notifSocialFriendAcceptedBody = "قبل %s طلب الصداقة الخاص بك"
+    override val notifSocialRecommendTitle = "اقترح لك %1\$s %2\$s"
+    override val notifSocialWatchInviteTitle = "دعوة مشاهدة مشتركة"
+    override val notifSocialWatchInviteBody = "يدعوك %1\$s لمشاهدة %2\$s"
+    override val notifSocialKindAnime = "أنمي"
+    override val notifSocialKindMovie = "فيلماً"
+    override val notifSocialKindSeries = "مسلسلاً"
+    override val socialBannerView = "عرض"
+    override val socialBannerOpen = "فتح"
+    override val settingsAccount = "الحساب"
+    override val settingsAppearance = "المظهر"
+    override val settingsStorageApp = "التخزين والتحديثات"
+    override val settingsEditAvatar = "صورة الملف الشخصي"
+    override val settingsThemeColor = "السمة"
+    override val settingsPlayback = "التشغيل"
+    override val settingsAdvanced = "إعدادات متقدمة"
+    override val settingsAdminTools = "أدوات المشرف"
 }
 
 fun stringsFor(lang: AppLanguage): AppStrings =

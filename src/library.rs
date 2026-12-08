@@ -10,6 +10,10 @@ pub const LIST_WATCHING: &str = "watching";
 pub const LIST_COMPLETED: &str = "completed";
 pub const LIST_PLAN_TO_WATCH: &str = "plan_to_watch";
 
+fn default_visible_to_friends() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusList {
     pub id: String,
@@ -19,7 +23,11 @@ pub struct StatusList {
     #[serde(default)]
     pub updated_at: u64,
     #[serde(default)]
-    pub item_updated_at: HashMap<String, u64>,
+    pub item_updated_at: BTreeMap<String, u64>,
+    #[serde(default = "default_visible_to_friends")]
+    pub visible_to_friends: bool,
+    #[serde(default)]
+    pub privacy_updated_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,24 +38,28 @@ pub struct AnimeCollection {
     #[serde(default)]
     pub updated_at: u64,
     #[serde(default)]
-    pub item_updated_at: HashMap<String, u64>,
+    pub item_updated_at: BTreeMap<String, u64>,
+    #[serde(default = "default_visible_to_friends")]
+    pub visible_to_friends: bool,
+    #[serde(default)]
+    pub privacy_updated_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryState {
     pub version: u32,
     pub status_lists: Vec<StatusList>,
     pub collections: Vec<AnimeCollection>,
     #[serde(default)]
-    pub catalog: HashMap<String, AnimeSearchResult>,
+    pub catalog: BTreeMap<String, AnimeSearchResult>,
     #[serde(default)]
-    pub status_tombstones: HashMap<String, u64>,
+    pub status_tombstones: BTreeMap<String, u64>,
     #[serde(default)]
-    pub deleted_list_ids: HashMap<String, u64>,
+    pub deleted_list_ids: BTreeMap<String, u64>,
     #[serde(default)]
-    pub collection_removals: HashMap<String, HashMap<String, u64>>,
+    pub collection_removals: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
-    pub deleted_collection_ids: HashMap<String, u64>,
+    pub deleted_collection_ids: BTreeMap<String, u64>,
 }
 
 impl Default for LibraryState {
@@ -56,11 +68,11 @@ impl Default for LibraryState {
             version: 1,
             status_lists: default_status_lists(),
             collections: default_collections(),
-            catalog: HashMap::new(),
-            status_tombstones: HashMap::new(),
-            deleted_list_ids: HashMap::new(),
-            collection_removals: HashMap::new(),
-            deleted_collection_ids: HashMap::new(),
+            catalog: BTreeMap::new(),
+            status_tombstones: BTreeMap::new(),
+            deleted_list_ids: BTreeMap::new(),
+            collection_removals: BTreeMap::new(),
+            deleted_collection_ids: BTreeMap::new(),
         }
     }
 }
@@ -73,7 +85,9 @@ pub fn default_status_lists() -> Vec<StatusList> {
             is_default: true,
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
         StatusList {
             id: LIST_COMPLETED.to_string(),
@@ -81,7 +95,9 @@ pub fn default_status_lists() -> Vec<StatusList> {
             is_default: true,
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
         StatusList {
             id: LIST_PLAN_TO_WATCH.to_string(),
@@ -89,7 +105,9 @@ pub fn default_status_lists() -> Vec<StatusList> {
             is_default: true,
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
     ]
 }
@@ -101,21 +119,27 @@ pub fn default_collections() -> Vec<AnimeCollection> {
             name: "Favorites".to_string(),
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
         AnimeCollection {
             id: "best_animation".to_string(),
             name: "Best Animation".to_string(),
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
         AnimeCollection {
             id: "peak_action".to_string(),
             name: "Peak Action".to_string(),
             items: Vec::new(),
             updated_at: 0,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         },
     ]
 }
@@ -192,6 +216,11 @@ impl LibraryState {
                 self.status_lists.push(def);
             }
         }
+        self.dedupe_invariants_only();
+    }
+
+    /// Deduplicates items within status lists and collections without re-inserting missing default lists.
+    pub fn dedupe_invariants_only(&mut self) {
         let mut seen = HashSet::new();
         for list in &mut self.status_lists {
             list.items.retain(|id| seen.insert(id.clone()));
@@ -207,60 +236,61 @@ impl LibraryState {
         if al.is_empty() {
             return;
         }
+        let clean = anime.normalized_for_sync();
         match self.catalog.get_mut(&al) {
             Some(existing) => {
-                if !anime.miruro_id.is_empty() {
-                    existing.miruro_id = anime.miruro_id.clone();
-                    existing.anime_id = anime.anime_id.clone();
+                if !clean.miruro_id.is_empty() {
+                    existing.miruro_id = clean.miruro_id.clone();
+                    existing.anime_id = clean.anime_id.clone();
                 }
-                if !anime.mal_id.is_empty() {
-                    existing.mal_id = anime.mal_id.clone();
+                if !clean.mal_id.is_empty() {
+                    existing.mal_id = clean.mal_id.clone();
                 }
-                if !anime.title.is_empty() {
-                    existing.title = anime.title.clone();
+                if !clean.title.trim().is_empty() {
+                    existing.title = clean.title.clone();
                 }
-                if anime.english_title.is_some() {
-                    existing.english_title = anime.english_title.clone();
+                if let Some(v) = clean.english_title {
+                    existing.english_title = Some(v);
                 }
-                if anime.romaji_title.is_some() {
-                    existing.romaji_title = anime.romaji_title.clone();
+                if let Some(v) = clean.romaji_title {
+                    existing.romaji_title = Some(v);
                 }
-                if anime.format.is_some() {
-                    existing.format = anime.format.clone();
+                if let Some(v) = clean.format {
+                    existing.format = Some(v);
                 }
-                if anime.cover_url.is_some() {
-                    existing.cover_url = anime.cover_url.clone();
+                if let Some(v) = clean.cover_url {
+                    existing.cover_url = Some(v);
                 }
-                if anime.banner_url.is_some() {
-                    existing.banner_url = anime.banner_url.clone();
+                if let Some(v) = clean.banner_url {
+                    existing.banner_url = Some(v);
                 }
-                if anime.score.is_some() {
-                    existing.score = anime.score;
+                if clean.score.is_some() {
+                    existing.score = clean.score;
                 }
-                if anime.total_episodes.is_some() {
-                    existing.total_episodes = anime.total_episodes;
+                if clean.total_episodes.is_some() {
+                    existing.total_episodes = clean.total_episodes;
                 }
-                if anime.season_year.is_some() {
-                    existing.season_year = anime.season_year;
+                if clean.season_year.is_some() {
+                    existing.season_year = clean.season_year;
                 }
-                if !anime.genres.is_empty() {
-                    existing.genres = anime.genres.clone();
+                if !clean.genres.is_empty() {
+                    existing.genres = clean.genres.clone();
                 }
-                if anime.description.is_some() {
-                    existing.description = anime.description.clone();
+                if let Some(v) = clean.description {
+                    existing.description = Some(v);
                 }
-                if anime.media_kind != crate::models::MediaKind::Anime {
-                    existing.media_kind = anime.media_kind;
+                if clean.media_kind != crate::models::MediaKind::Anime {
+                    existing.media_kind = clean.media_kind;
                 }
-                if anime.imdb_id.is_some() {
-                    existing.imdb_id = anime.imdb_id.clone();
+                if let Some(v) = clean.imdb_id {
+                    existing.imdb_id = Some(v);
                 }
-                if anime.tmdb_id.is_some() {
-                    existing.tmdb_id = anime.tmdb_id.clone();
+                if let Some(v) = clean.tmdb_id {
+                    existing.tmdb_id = Some(v);
                 }
             }
             None => {
-                let mut stored = anime.clone();
+                let mut stored = clean;
                 stored.anilist_id = al.clone();
                 self.catalog.insert(al, stored);
             }
@@ -307,11 +337,15 @@ impl LibraryState {
         if al.is_empty() {
             return;
         }
-        let now = unix_now().max(1);
+        let mut prev_ts = 0u64;
         for list in &mut self.status_lists {
+            if let Some(ts) = list.item_updated_at.remove(&al) {
+                prev_ts = prev_ts.max(ts);
+            }
+            prev_ts = prev_ts.max(list.updated_at);
             list.items.retain(|id| id != &al);
-            list.item_updated_at.remove(&al);
         }
+        let now = unix_now().max(prev_ts.saturating_add(1)).max(1);
         self.status_tombstones.insert(al, now);
     }
 
@@ -337,7 +371,9 @@ impl LibraryState {
             is_default: false,
             items: Vec::new(),
             updated_at: now,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         });
         Ok(id)
     }
@@ -495,11 +531,12 @@ impl LibraryState {
         let now = unix_now().max(1);
         if let Some(pos) = col.items.iter().position(|id| id == &al) {
             col.items.remove(pos);
-            col.item_updated_at.remove(&al);
+            let prev_ts = col.item_updated_at.remove(&al).unwrap_or(0);
+            let tomb_ts = now.max(prev_ts.saturating_add(1));
             self.collection_removals
                 .entry(collection_id.to_string())
                 .or_default()
-                .insert(al, now);
+                .insert(al, tomb_ts);
             Ok(false)
         } else {
             col.items.insert(0, al.clone());
@@ -532,7 +569,9 @@ impl LibraryState {
             name: clean.to_string(),
             items: Vec::new(),
             updated_at: now,
-            item_updated_at: HashMap::new(),
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 0,
         });
         Ok(id)
     }
@@ -561,18 +600,71 @@ impl LibraryState {
         let Some(pos) = self.collections.iter().position(|c| c.id == collection_id) else {
             bail!("Collection not found");
         };
-        self.collections.remove(pos);
+        let removed = self.collections.remove(pos);
+        let prev_ts = removed
+            .updated_at
+            .max(removed.item_updated_at.values().copied().max().unwrap_or(0));
         self.collection_removals.remove(collection_id);
-        self.deleted_collection_ids
-            .insert(collection_id.to_string(), unix_now().max(1));
+        self.deleted_collection_ids.insert(
+            collection_id.to_string(),
+            unix_now().max(prev_ts.saturating_add(1)).max(1),
+        );
         Ok(())
     }
 
+    pub fn set_status_list_visible_to_friends(&mut self, list_id: &str, visible: bool) -> bool {
+        let Some(list) = self.status_lists.iter_mut().find(|l| l.id == list_id) else {
+            return false;
+        };
+        if list.visible_to_friends == visible {
+            return false;
+        }
+        list.visible_to_friends = visible;
+        list.privacy_updated_at = unix_now().max(list.privacy_updated_at.saturating_add(1)).max(1);
+        true
+    }
+
+    pub fn set_collection_visible_to_friends(&mut self, col_id: &str, visible: bool) -> bool {
+        let Some(col) = self.collections.iter_mut().find(|c| c.id == col_id) else {
+            return false;
+        };
+        if col.visible_to_friends == visible {
+            return false;
+        }
+        col.visible_to_friends = visible;
+        col.privacy_updated_at = unix_now().max(col.privacy_updated_at.saturating_add(1)).max(1);
+        true
+    }
+
+    pub fn set_all_visible_to_friends(&mut self, visible: bool) -> bool {
+        let now = unix_now().max(1);
+        let mut changed = false;
+        for list in &mut self.status_lists {
+            if list.visible_to_friends != visible {
+                list.visible_to_friends = visible;
+                list.privacy_updated_at = now.max(list.privacy_updated_at.saturating_add(1)).max(1);
+                changed = true;
+            }
+        }
+        for col in &mut self.collections {
+            if col.visible_to_friends != visible {
+                col.visible_to_friends = visible;
+                col.privacy_updated_at = now.max(col.privacy_updated_at.saturating_add(1)).max(1);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn has_any_meaningful_data(&self) -> bool {
-        self.status_lists.iter().any(|l| !l.items.is_empty() || !l.is_default)
+        self.status_lists
+            .iter()
+            .any(|l| !l.items.is_empty() || !l.is_default || !l.visible_to_friends || l.privacy_updated_at > 0)
             || self.collections.iter().any(|c| {
                 !c.items.is_empty()
                     || !matches!(c.id.as_str(), "favorites" | "best_animation" | "peak_action")
+                    || !c.visible_to_friends
+                    || c.privacy_updated_at > 0
             })
             || !self.catalog.is_empty()
             || !self.status_tombstones.is_empty()
@@ -630,7 +722,7 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
             let del_ts = merged.deleted_list_ids.get(&l.id).copied().unwrap_or(0);
             let max_item_ts = l.item_updated_at.values().copied().max().unwrap_or(0);
             let alive_ts = l.updated_at.max(max_item_ts);
-            if !l.is_default && del_ts > alive_ts {
+            if !l.is_default && del_ts > 0 && del_ts >= alive_ts {
                 continue;
             }
             match list_defs.get_mut(&l.id) {
@@ -638,6 +730,10 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
                     if l.updated_at >= existing.updated_at {
                         existing.name = l.name.clone();
                         existing.updated_at = l.updated_at;
+                    }
+                    if l.privacy_updated_at >= existing.privacy_updated_at {
+                        existing.visible_to_friends = l.visible_to_friends;
+                        existing.privacy_updated_at = l.privacy_updated_at;
                     }
                 }
                 None => {
@@ -651,7 +747,9 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
                                 is_default: l.is_default,
                                 items: Vec::new(),
                                 updated_at: l.updated_at,
-                                item_updated_at: HashMap::new(),
+                                item_updated_at: BTreeMap::new(),
+                                visible_to_friends: l.visible_to_friends,
+                                privacy_updated_at: l.privacy_updated_at,
                             },
                         ),
                     );
@@ -699,7 +797,7 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
     let mut items_by_list: HashMap<String, Vec<(u64, usize, String)>> = HashMap::new();
     for (al, (ts, _, list_id, pos)) in best_status {
         let tomb_ts = merged.status_tombstones.get(&al).copied().unwrap_or(0);
-        if tomb_ts > ts {
+        if tomb_ts > 0 && tomb_ts >= ts {
             continue;
         }
         merged.status_tombstones.remove(&al);
@@ -746,13 +844,9 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
     for src in [&local.collections, &remote.collections] {
         for c in src {
             let del_ts = merged.deleted_collection_ids.get(&c.id).copied().unwrap_or(0);
-            let is_default_col = matches!(
-                c.id.as_str(),
-                "favorites" | "best_animation" | "peak_action"
-            );
             let max_item_ts = c.item_updated_at.values().copied().max().unwrap_or(0);
             let alive_ts = c.updated_at.max(max_item_ts);
-            if !is_default_col && del_ts > alive_ts {
+            if del_ts > 0 && del_ts >= alive_ts {
                 continue;
             }
             let entry = col_defs.entry(c.id.clone()).or_insert_with(|| {
@@ -765,7 +859,9 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
                         name: c.name.clone(),
                         items: Vec::new(),
                         updated_at: c.updated_at,
-                        item_updated_at: HashMap::new(),
+                        item_updated_at: BTreeMap::new(),
+                        visible_to_friends: c.visible_to_friends,
+                        privacy_updated_at: c.privacy_updated_at,
                     },
                     Vec::new(),
                 )
@@ -773,6 +869,10 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
             if c.updated_at >= entry.1.updated_at {
                 entry.1.name = c.name.clone();
                 entry.1.updated_at = c.updated_at;
+            }
+            if c.privacy_updated_at >= entry.1.privacy_updated_at {
+                entry.1.visible_to_friends = c.visible_to_friends;
+                entry.1.privacy_updated_at = c.privacy_updated_at;
             }
             for (pos, raw_id) in c.items.iter().enumerate() {
                 let al = extract_anilist_id(raw_id).to_string();
@@ -803,7 +903,7 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
                     .and_then(|m| m.get(&al))
                     .copied()
                     .unwrap_or(0);
-                if rem_ts > ts {
+                if rem_ts > 0 && rem_ts >= ts {
                     continue;
                 }
                 if let Some(rems) = merged.collection_removals.get_mut(&cid) {
@@ -823,6 +923,15 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
         .collect();
     ordered_cols.sort_by_key(|(seq, _)| *seq);
     merged.collections = ordered_cols.into_iter().map(|(_, c)| c).collect();
+
+    let cutoff = unix_now().saturating_sub(2_592_000);
+    merged.status_tombstones.retain(|_, &mut ts| ts >= cutoff);
+    merged.deleted_list_ids.retain(|_, &mut ts| ts >= cutoff);
+    merged.deleted_collection_ids.retain(|_, &mut ts| ts >= cutoff);
+    for map in merged.collection_removals.values_mut() {
+        map.retain(|_, &mut ts| ts >= cutoff);
+    }
+    merged.collection_removals.retain(|_, m| !m.is_empty());
 
     merged.ensure_defaults_and_invariants();
     merged
@@ -967,5 +1076,125 @@ mod tests {
         local_removed.clear_status_list("300");
         let after_rm = merge_libraries(&local_removed, &remote);
         assert!(after_rm.status_list_for("300").is_none());
+    }
+
+    #[test]
+    fn deleted_default_collection_stays_deleted_across_merge() {
+        let mut local = LibraryState::default();
+        assert!(local.collections.iter().any(|c| c.id == "favorites"));
+        local.delete_collection("favorites").unwrap();
+        assert!(!local.collections.iter().any(|c| c.id == "favorites"));
+
+        let remote = LibraryState::default();
+        let merged = merge_libraries(&local, &remote);
+        assert!(
+            !merged.collections.iter().any(|c| c.id == "favorites"),
+            "Deleted default collection must stay deleted after merge"
+        );
+    }
+
+    #[test]
+    fn android_catalog_schema_and_blank_strings_do_not_overwrite_desktop_metadata() {
+        let android_json = serde_json::json!({
+            "anime_id": "167152::",
+            "anilist_id": "167152",
+            "miruro_id": "",
+            "mal_id": "",
+            "title": "Solo Leveling",
+            "english_title": "",
+            "romaji_title": "",
+            "format": "",
+            "cover_url": null,
+            "medium_cover_url": "https://example.com/med.jpg",
+            "banner_url": null,
+            "average_score": 87,
+            "episodes_count": 12,
+            "season_year": 2024,
+            "genres": ["Action"],
+            "description": "",
+            "media_kind": "Anime",
+            "imdb_id": null,
+            "tmdb_id": null
+        });
+        let parsed: AnimeSearchResult = serde_json::from_value(android_json).unwrap();
+        assert_eq!(parsed.score, Some(87));
+        assert_eq!(parsed.total_episodes, Some(12));
+
+        let mut desktop = LibraryState::default();
+        desktop.upsert_anime(&AnimeSearchResult {
+            anime_id: "167152:solo:52299".to_string(),
+            anilist_id: "167152".to_string(),
+            miruro_id: "solo".to_string(),
+            mal_id: "52299".to_string(),
+            title: "Solo Leveling".to_string(),
+            english_title: Some("Solo Leveling".to_string()),
+            romaji_title: Some("Ore dake Level Up na Ken".to_string()),
+            format: Some("TV".to_string()),
+            cover_url: Some("https://example.com/large.jpg".to_string()),
+            banner_url: None,
+            score: Some(87),
+            total_episodes: Some(12),
+            season_year: Some(2024),
+            genres: vec!["Action".to_string()],
+            description: Some("Hunters vs monsters".to_string()),
+            media_kind: crate::models::MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
+        });
+        desktop.upsert_anime(&parsed);
+        let kept = desktop.get_anime("167152").unwrap();
+        assert_eq!(kept.english_title.as_deref(), Some("Solo Leveling"));
+        assert_eq!(kept.romaji_title.as_deref(), Some("Ore dake Level Up na Ken"));
+        assert_eq!(kept.format.as_deref(), Some("TV"));
+        assert_eq!(kept.description.as_deref(), Some("Hunters vs monsters"));
+    }
+
+    #[test]
+    fn privacy_defaults_true_and_merges_independently_from_renames() {
+        let legacy_raw = r#"{
+            "version": 1,
+            "status_lists": [{"id": "watching", "name": "Watching", "is_default": true, "items": []}],
+            "collections": [{"id": "favorites", "name": "Favorites", "items": []}],
+            "catalog": {}
+        }"#;
+        let legacy: LibraryState = serde_json::from_str(legacy_raw).unwrap();
+        assert!(legacy.status_lists[0].visible_to_friends);
+        assert_eq!(legacy.status_lists[0].privacy_updated_at, 0);
+        assert!(legacy.collections[0].visible_to_friends);
+        assert_eq!(legacy.collections[0].privacy_updated_at, 0);
+
+        let mut local = LibraryState::default();
+        let custom_id = local.create_custom_status_list("Rewatching").unwrap();
+        // Local renames collection at newer updated_at, while remote hides it with newer privacy_updated_at
+        local.rename_collection("favorites", "Top Favorites").unwrap();
+        assert!(local.set_status_list_visible_to_friends(&custom_id, false));
+        assert!(local.has_any_meaningful_data());
+
+        let mut remote = LibraryState::default();
+        remote.status_lists.push(StatusList {
+            id: custom_id.clone(),
+            name: "Rewatching".to_string(),
+            is_default: false,
+            items: Vec::new(),
+            updated_at: 1,
+            item_updated_at: BTreeMap::new(),
+            visible_to_friends: true,
+            privacy_updated_at: 1,
+        });
+        remote.collections[0].visible_to_friends = false;
+        remote.collections[0].privacy_updated_at = unix_now() + 500;
+        remote.collections[0].updated_at = 1;
+
+        let mut merged = merge_libraries(&local, &remote);
+        let merged_custom = merged.status_lists.iter().find(|l| l.id == custom_id).unwrap();
+        assert!(!merged_custom.visible_to_friends);
+
+        let merged_fav = merged.collections.iter().find(|c| c.id == "favorites").unwrap();
+        assert_eq!(merged_fav.name, "Top Favorites");
+        assert!(!merged_fav.visible_to_friends);
+
+        assert!(merged.set_all_visible_to_friends(false));
+        assert!(merged.status_lists.iter().all(|l| !l.visible_to_friends));
+        assert!(merged.collections.iter().all(|c| !c.visible_to_friends));
     }
 }

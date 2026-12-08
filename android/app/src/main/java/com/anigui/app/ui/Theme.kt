@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -71,14 +72,16 @@ val LocalLiquidGlassEnabled = compositionLocalOf { true }
 val LocalFloatingNavBottomPadding = compositionLocalOf { 104.dp }
 
 object AniRadii {
-    val Card = 14.dp
-    val Poster = 10.dp
-    val Tile = 10.dp
-    val Pill = 16.dp
-    val Badge = 6.dp
-    val Modal = 18.dp
-    val NavDock = 30.dp
+    val Card = 10.dp
+    val Poster = 8.dp
+    val Tile = 8.dp
+    val Pill = 8.dp
+    val Badge = 4.dp
+    val Modal = 12.dp
+    val NavDock = 14.dp
 }
+
+val AniButtonShape = RoundedCornerShape(AniRadii.Tile)
 
 enum class GlassTier {
     Card,
@@ -192,11 +195,20 @@ fun AniGuiTheme(
             onError = appTheme.onAccent
         )
     }
+    val shapes = remember {
+        Shapes(
+            extraSmall = RoundedCornerShape(AniRadii.Badge),
+            small = RoundedCornerShape(AniRadii.Tile),
+            medium = RoundedCornerShape(AniRadii.Card),
+            large = RoundedCornerShape(AniRadii.Modal),
+            extraLarge = RoundedCornerShape(AniRadii.Modal)
+        )
+    }
     CompositionLocalProvider(
         LocalAppTheme provides appTheme,
         LocalLiquidGlassEnabled provides liquidGlassEnabled
     ) {
-        MaterialTheme(colorScheme = colors, typography = typography, content = content)
+        MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes, content = content)
     }
 }
 
@@ -448,8 +460,8 @@ fun EmaBrandLogo(
         contentScale = ContentScale.Crop,
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(9.dp))
-            .border(1.dp, theme.primaryAccent.copy(alpha = 0.48f), RoundedCornerShape(9.dp))
+            .clip(RoundedCornerShape(AniRadii.Tile))
+            .border(1.dp, theme.primaryAccent.copy(alpha = 0.48f), RoundedCornerShape(AniRadii.Tile))
     )
 }
 

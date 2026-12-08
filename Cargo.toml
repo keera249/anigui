@@ -1,6 +1,6 @@
 [package]
 name = "ani-gui"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Native Linux Desktop GUI copy of custom edited ani-cli + ani-sub-ar"
 license = "GPL-3.0-or-later"

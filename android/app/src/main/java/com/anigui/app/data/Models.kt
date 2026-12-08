@@ -132,14 +132,76 @@ data class RecommendationItem(
     }
 }
 
+data class WatchInviteItem(
+    val id: Long,
+    val roomId: String,
+    val senderId: String,
+    val senderName: String,
+    val senderAvatar: String? = null,
+    val mediaId: String,
+    val mediaType: String,
+    val title: String,
+    val episodeLabel: String = "",
+    val episodeNumber: Int? = null,
+    val sourceId: String = "",
+    val posterUrl: String? = null,
+    val createdAt: Long = 0L,
+    val expiresAt: Long = 0L
+) {
+    companion object {
+        fun fromJson(o: JSONObject): WatchInviteItem = WatchInviteItem(
+            id = o.optLong("id", 0L),
+            roomId = o.optString("room_id", ""),
+            senderId = o.optString("sender_id", ""),
+            senderName = o.optString("sender_name", o.optString("sender_id", "")),
+            senderAvatar = if (o.isNull("sender_avatar")) null else o.optString("sender_avatar").ifBlank { null },
+            mediaId = o.optString("media_id", ""),
+            mediaType = o.optString("media_type", "anime"),
+            title = o.optString("title", ""),
+            episodeLabel = if (o.isNull("episode_label")) "" else o.optString("episode_label", ""),
+            episodeNumber = if (o.isNull("episode_number")) null else o.optInt("episode_number", 0).takeIf { it > 0 },
+            sourceId = if (o.isNull("source_id")) "" else o.optString("source_id", ""),
+            posterUrl = if (o.isNull("poster_url")) null else o.optString("poster_url").ifBlank { null },
+            createdAt = o.optLong("created_at", 0L),
+            expiresAt = o.optLong("expires_at", 0L)
+        )
+    }
+}
+
 data class SocialInboxPayload(
     val recommendations: List<RecommendationItem> = emptyList(),
+    val watchInvites: List<WatchInviteItem> = emptyList(),
     val friends: List<FriendUser> = emptyList(),
     val incomingRequests: List<FriendRequestItem> = emptyList(),
     val outgoingRequests: List<FriendRequestItem> = emptyList(),
     val unreadRecommendationsCount: Int = 0,
-    val pendingFriendRequestsCount: Int = 0
+    val pendingFriendRequestsCount: Int = 0,
+    val pendingWatchInvitesCount: Int = 0
 )
+
+data class FriendLibraryPayload(
+    val friend: FriendUser,
+    val updatedAt: Long = 0L,
+    val library: LibraryState = LibraryState(collections = emptyList())
+) {
+    companion object {
+        fun fromJson(o: JSONObject): FriendLibraryPayload {
+            val friendObj = o.optJSONObject("friend")
+            val friend = if (friendObj != null) FriendUser.fromJson(friendObj) else FriendUser("", "")
+            val libObj = o.optJSONObject("library")
+            val lib = if (libObj != null) {
+                LibraryState.fromJsonString(libObj.toString(), ensureDefaults = false)
+            } else {
+                LibraryState(statusLists = emptyList(), collections = emptyList())
+            }
+            return FriendLibraryPayload(
+                friend = friend,
+                updatedAt = o.optLong("updated_at", 0L),
+                library = lib
+            )
+        }
+    }
+}
 
 data class BroadcastMessage(
     val id: Long,
@@ -164,6 +226,7 @@ data class BroadcastMessage(
 data class StartupSocialMeta(
     val unreadRecommendationsCount: Int = 0,
     val pendingFriendRequestsCount: Int = 0,
+    val pendingWatchInvitesCount: Int = 0,
     val activeBroadcast: BroadcastMessage? = null
 ) {
     companion object {
@@ -173,6 +236,7 @@ data class StartupSocialMeta(
             return StartupSocialMeta(
                 unreadRecommendationsCount = o.optInt("unread_recommendations_count", 0).coerceAtLeast(0),
                 pendingFriendRequestsCount = o.optInt("pending_friend_requests_count", 0).coerceAtLeast(0),
+                pendingWatchInvitesCount = o.optInt("pending_watch_invites_count", 0).coerceAtLeast(0),
                 activeBroadcast = bObj?.let { BroadcastMessage.fromJson(it) }?.takeIf { it.id > 0L && it.title.isNotBlank() }
             )
         }
@@ -268,7 +332,10 @@ data class AppSettings(
     val subBold: Boolean = true,
     val subBottomMarginDp: Float = 20f,
     val customDownloadDir: String = "",
-    val downloadsViewMode: DownloadsViewMode = DownloadsViewMode.Grid
+    val downloadsViewMode: DownloadsViewMode = DownloadsViewMode.Grid,
+    val notifyNewEpisodes: Boolean = true,
+    val notifyAppUpdates: Boolean = true,
+    val notifySocial: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("miruro_base", miruroBase)
@@ -288,6 +355,9 @@ data class AppSettings(
         put("sub_bottom_margin_dp", subBottomMarginDp.toDouble())
         put("download_dir", customDownloadDir)
         put("downloads_view_mode", downloadsViewMode.wire)
+        put("notify_new_episodes", notifyNewEpisodes)
+        put("notify_app_updates", notifyAppUpdates)
+        put("notify_social", notifySocial)
     }
 
     companion object {
@@ -308,7 +378,10 @@ data class AppSettings(
             subBold = o.optBoolean("sub_bold", true),
             subBottomMarginDp = o.optDouble("sub_bottom_margin_dp", 20.0).toFloat().coerceIn(8f, 96f),
             customDownloadDir = o.optString("download_dir", "").trim(),
-            downloadsViewMode = DownloadsViewMode.fromWire(o.optString("downloads_view_mode", "grid"))
+            downloadsViewMode = DownloadsViewMode.fromWire(o.optString("downloads_view_mode", "grid")),
+            notifyNewEpisodes = o.optBoolean("notify_new_episodes", true),
+            notifyAppUpdates = o.optBoolean("notify_app_updates", true),
+            notifySocial = o.optBoolean("notify_social", true)
         )
     }
 }
@@ -383,17 +456,19 @@ data class ProfileSyncBundle(
     val aniHsts: String? = null,
     val cwHiddenJson: String? = null,
     val resumeFiles: Map<String, String> = emptyMap(),
-    val resumeTombstones: Map<String, Long> = emptyMap()
+    val resumeTombstones: Map<String, Long> = emptyMap(),
+    val deletedContinueWatching: Map<String, Long> = emptyMap(),
+    val historyTombstones: Map<String, Long> = emptyMap()
 ) {
     fun hasAnyData(): Boolean {
         if (!aniHsts.isNullOrBlank()) return true
-        if (resumeFiles.isNotEmpty() || resumeTombstones.isNotEmpty()) return true
+        if (resumeFiles.isNotEmpty() || resumeTombstones.isNotEmpty() || deletedContinueWatching.isNotEmpty() || historyTombstones.isNotEmpty()) return true
         if (!cwHiddenJson.isNullOrBlank() && cwHiddenJson.trim() != "{}") return true
         if (!libraryJson.isNullOrBlank()) {
             val lib = LibraryState.fromJsonString(libraryJson)
             if (lib.catalog.isNotEmpty() ||
-                lib.statusLists.any { it.items.isNotEmpty() || !it.isDefault } ||
-                lib.collections.any { it.items.isNotEmpty() || it.id !in DEFAULT_COLLECTION_IDS } ||
+                lib.statusLists.any { it.items.isNotEmpty() || !it.isDefault || !it.visibleToFriends || it.privacyUpdatedAt > 0L } ||
+                lib.collections.any { it.items.isNotEmpty() || it.id !in DEFAULT_COLLECTION_IDS || !it.visibleToFriends || it.privacyUpdatedAt > 0L } ||
                 lib.statusTombstones.isNotEmpty() ||
                 lib.deletedListIds.isNotEmpty() ||
                 lib.deletedCollectionIds.isNotEmpty() ||
@@ -417,6 +492,12 @@ data class ProfileSyncBundle(
         val rt = JSONObject()
         resumeTombstones.forEach { (k, v) -> rt.put(k, v) }
         put("resume_tombstones", rt)
+        val dcw = JSONObject()
+        deletedContinueWatching.forEach { (k, v) -> dcw.put(k, v) }
+        put("deleted_continue_watching", dcw)
+        val ht = JSONObject()
+        historyTombstones.forEach { (k, v) -> ht.put(k, v) }
+        put("history_tombstones", ht)
     }
 
     companion object {
@@ -429,6 +510,14 @@ data class ProfileSyncBundle(
             o.optJSONObject("resume_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> rt[k] = obj.optLong(k, 0L) }
             }
+            val dcw = mutableMapOf<String, Long>()
+            o.optJSONObject("deleted_continue_watching")?.let { obj ->
+                obj.keys().forEach { k -> dcw[k] = obj.optLong(k, 0L) }
+            }
+            val ht = mutableMapOf<String, Long>()
+            o.optJSONObject("history_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> ht[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncBundle(
                 profileId = o.optString("profile_id", ""),
                 schemaVersion = o.optInt("schema_version", 1),
@@ -438,7 +527,9 @@ data class ProfileSyncBundle(
                 aniHsts = if (o.isNull("ani_hsts")) null else o.optString("ani_hsts"),
                 cwHiddenJson = if (o.isNull("cw_hidden_json")) null else o.optString("cw_hidden_json"),
                 resumeFiles = rf,
-                resumeTombstones = rt
+                resumeTombstones = rt,
+                deletedContinueWatching = dcw,
+                historyTombstones = ht
             )
         }
     }
@@ -447,12 +538,16 @@ data class ProfileSyncBundle(
 data class ProfileSyncSnapshot(
     val rev: Long = 0L,
     val knownResumeFiles: Map<String, Long> = emptyMap(),
-    val resumeTombstones: Map<String, Long> = emptyMap()
+    val resumeTombstones: Map<String, Long> = emptyMap(),
+    val deletedContinueWatching: Map<String, Long> = emptyMap(),
+    val historyTombstones: Map<String, Long> = emptyMap()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("rev", rev)
         put("known_resume_files", JSONObject().apply { knownResumeFiles.forEach { (k, v) -> put(k, v) } })
         put("resume_tombstones", JSONObject().apply { resumeTombstones.forEach { (k, v) -> put(k, v) } })
+        put("deleted_continue_watching", JSONObject().apply { deletedContinueWatching.forEach { (k, v) -> put(k, v) } })
+        put("history_tombstones", JSONObject().apply { historyTombstones.forEach { (k, v) -> put(k, v) } })
     }
 
     companion object {
@@ -465,10 +560,20 @@ data class ProfileSyncSnapshot(
             o.optJSONObject("resume_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> rt[k] = obj.optLong(k, 0L) }
             }
+            val dcw = mutableMapOf<String, Long>()
+            o.optJSONObject("deleted_continue_watching")?.let { obj ->
+                obj.keys().forEach { k -> dcw[k] = obj.optLong(k, 0L) }
+            }
+            val ht = mutableMapOf<String, Long>()
+            o.optJSONObject("history_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> ht[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncSnapshot(
                 rev = o.optLong("rev", 0L),
                 knownResumeFiles = kr,
-                resumeTombstones = rt
+                resumeTombstones = rt,
+                deletedContinueWatching = dcw,
+                historyTombstones = ht
             )
         }
     }
@@ -493,7 +598,9 @@ data class AnimeSearchResult(
     val description: String = "",
     val mediaKind: MediaKind = MediaKind.Anime,
     val imdbId: String? = null,
-    val tmdbId: String? = null
+    val tmdbId: String? = null,
+    val mediaStatus: String = "",
+    val popularity: Int? = null
 ) {
     fun inferredMediaKind(): MediaKind = when {
         mediaKind != MediaKind.Anime -> mediaKind
@@ -533,7 +640,9 @@ data class AnimeSearchResult(
         description = description.ifBlank { other.description },
         mediaKind = if (mediaKind != MediaKind.Anime) mediaKind else other.mediaKind,
         imdbId = imdbId?.ifBlank { null } ?: other.imdbId?.ifBlank { null },
-        tmdbId = tmdbId?.ifBlank { null } ?: other.tmdbId?.ifBlank { null }
+        tmdbId = tmdbId?.ifBlank { null } ?: other.tmdbId?.ifBlank { null },
+        mediaStatus = mediaStatus.ifBlank { other.mediaStatus },
+        popularity = popularity ?: other.popularity
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -542,20 +651,20 @@ data class AnimeSearchResult(
         put("miruro_id", miruroId)
         put("mal_id", malId)
         put("title", title)
-        put("english_title", englishTitle)
-        put("romaji_title", romajiTitle)
-        put("format", format)
-        put("cover_url", coverUrl ?: JSONObject.NULL)
-        put("medium_cover_url", mediumCoverUrl ?: JSONObject.NULL)
-        put("banner_url", bannerUrl ?: JSONObject.NULL)
-        put("average_score", averageScore ?: JSONObject.NULL)
-        put("episodes_count", episodesCount ?: JSONObject.NULL)
+        put("english_title", englishTitle.trim().ifBlank { null } ?: JSONObject.NULL)
+        put("romaji_title", romajiTitle.trim().ifBlank { null } ?: JSONObject.NULL)
+        put("format", format.trim().ifBlank { null } ?: JSONObject.NULL)
+        put("cover_url", coverUrl?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+        put("medium_cover_url", mediumCoverUrl?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+        put("banner_url", bannerUrl?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+        put("score", averageScore ?: JSONObject.NULL)
+        put("total_episodes", episodesCount ?: JSONObject.NULL)
         put("season_year", seasonYear ?: JSONObject.NULL)
         put("genres", JSONArray(genres))
-        put("description", description)
+        put("description", description.trim().ifBlank { null } ?: JSONObject.NULL)
         put("media_kind", mediaKind.wire)
-        put("imdb_id", imdbId ?: JSONObject.NULL)
-        put("tmdb_id", tmdbId ?: JSONObject.NULL)
+        put("imdb_id", imdbId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+        put("tmdb_id", tmdbId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
     }
 
     companion object {
@@ -581,23 +690,33 @@ data class AnimeSearchResult(
                 else if (resolvedAl.startsWith("tv_")) MediaKind.Series
                 else MediaKind.Anime
             }
+            val parsedScore = when {
+                o.has("score") && !o.isNull("score") -> o.optInt("score")
+                o.has("average_score") && !o.isNull("average_score") -> o.optInt("average_score")
+                else -> null
+            }
+            val parsedEpisodes = when {
+                o.has("total_episodes") && !o.isNull("total_episodes") -> o.optInt("total_episodes")
+                o.has("episodes_count") && !o.isNull("episodes_count") -> o.optInt("episodes_count")
+                else -> null
+            }
             return AnimeSearchResult(
                 animeId = rawId,
                 anilistId = resolvedAl,
                 miruroId = mId.ifBlank { extractMiruroShowId(rawId) },
                 malId = mal.ifBlank { extractMalId(rawId) },
                 title = o.optString("title", ""),
-                englishTitle = o.optString("english_title", ""),
-                romajiTitle = o.optString("romaji_title", ""),
-                format = o.optString("format", ""),
+                englishTitle = if (o.isNull("english_title")) "" else o.optString("english_title", ""),
+                romajiTitle = if (o.isNull("romaji_title")) "" else o.optString("romaji_title", ""),
+                format = if (o.isNull("format")) "" else o.optString("format", ""),
                 coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
                 mediumCoverUrl = if (o.isNull("medium_cover_url")) null else o.optString("medium_cover_url").ifBlank { null },
                 bannerUrl = if (o.isNull("banner_url")) null else o.optString("banner_url").ifBlank { null },
-                averageScore = if (o.isNull("average_score")) null else o.optInt("average_score"),
-                episodesCount = if (o.isNull("episodes_count")) null else o.optInt("episodes_count"),
+                averageScore = parsedScore,
+                episodesCount = parsedEpisodes,
                 seasonYear = if (o.isNull("season_year")) null else o.optInt("season_year"),
                 genres = genres,
-                description = o.optString("description", ""),
+                description = if (o.isNull("description")) "" else o.optString("description", ""),
                 mediaKind = parsedKind,
                 imdbId = if (o.isNull("imdb_id")) null else o.optString("imdb_id").ifBlank { null },
                 tmdbId = if (o.isNull("tmdb_id")) null else o.optString("tmdb_id").ifBlank { null }
@@ -681,18 +800,27 @@ data class WatchHistoryEntry(
 
 data class HiddenCwEntry(
     val epNo: String,
-    val historyTimestamp: Long
+    val historyTimestamp: Long,
+    val hiddenAt: Long = 0L
 ) {
+    fun effectiveHiddenAt(): Long = maxOf(hiddenAt, historyTimestamp)
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("ep_no", epNo)
         put("history_timestamp", historyTimestamp)
+        put("hidden_at", effectiveHiddenAt())
     }
 
     companion object {
-        fun fromJson(o: JSONObject): HiddenCwEntry = HiddenCwEntry(
-            epNo = o.optString("ep_no", ""),
-            historyTimestamp = o.optLong("history_timestamp", 0L)
-        )
+        fun fromJson(o: JSONObject): HiddenCwEntry {
+            val histTs = o.optLong("history_timestamp", 0L)
+            val hidAt = o.optLong("hidden_at", 0L)
+            return HiddenCwEntry(
+                epNo = o.optString("ep_no", ""),
+                historyTimestamp = histTs,
+                hiddenAt = hidAt
+            )
+        }
     }
 }
 
@@ -705,7 +833,9 @@ data class StatusList(
     val isDefault: Boolean = false,
     val items: List<String> = emptyList(),
     val updatedAt: Long = 0L,
-    val itemUpdatedAt: Map<String, Long> = emptyMap()
+    val itemUpdatedAt: Map<String, Long> = emptyMap(),
+    val visibleToFriends: Boolean = true,
+    val privacyUpdatedAt: Long = 0L
 ) {
     fun isDroppedList(): Boolean {
         val idL = id.trim().lowercase()
@@ -720,7 +850,9 @@ data class StatusList(
         put("is_default", isDefault)
         put("items", JSONArray(items))
         put("updated_at", updatedAt)
-        put("item_updated_at", JSONObject().apply { itemUpdatedAt.forEach { (k, v) -> put(k, v) } })
+        put("item_updated_at", JSONObject().apply { itemUpdatedAt.toSortedMap().forEach { (k, v) -> put(k, v) } })
+        put("visible_to_friends", visibleToFriends)
+        put("privacy_updated_at", privacyUpdatedAt)
     }
 
     companion object {
@@ -743,7 +875,9 @@ data class StatusList(
                 isDefault = o.optBoolean("is_default", id in DEFAULT_STATUS_LIST_IDS),
                 items = items,
                 updatedAt = o.optLong("updated_at", 0L),
-                itemUpdatedAt = iua
+                itemUpdatedAt = iua,
+                visibleToFriends = o.optBoolean("visible_to_friends", true),
+                privacyUpdatedAt = o.optLong("privacy_updated_at", 0L)
             )
         }
     }
@@ -754,14 +888,18 @@ data class AnimeCollection(
     val name: String,
     val items: List<String> = emptyList(),
     val updatedAt: Long = 0L,
-    val itemUpdatedAt: Map<String, Long> = emptyMap()
+    val itemUpdatedAt: Map<String, Long> = emptyMap(),
+    val visibleToFriends: Boolean = true,
+    val privacyUpdatedAt: Long = 0L
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("items", JSONArray(items))
         put("updated_at", updatedAt)
-        put("item_updated_at", JSONObject().apply { itemUpdatedAt.forEach { (k, v) -> put(k, v) } })
+        put("item_updated_at", JSONObject().apply { itemUpdatedAt.toSortedMap().forEach { (k, v) -> put(k, v) } })
+        put("visible_to_friends", visibleToFriends)
+        put("privacy_updated_at", privacyUpdatedAt)
     }
 
     companion object {
@@ -783,7 +921,9 @@ data class AnimeCollection(
                 name = o.optString("name", id),
                 items = items,
                 updatedAt = o.optLong("updated_at", 0L),
-                itemUpdatedAt = iua
+                itemUpdatedAt = iua,
+                visibleToFriends = o.optBoolean("visible_to_friends", true),
+                privacyUpdatedAt = o.optLong("privacy_updated_at", 0L)
             )
         }
     }
@@ -862,23 +1002,23 @@ data class LibraryState(
         o.put("version", version)
         o.put("status_lists", JSONArray().apply { statusLists.forEach { put(it.toJson()) } })
         o.put("collections", JSONArray().apply { collections.forEach { put(it.toJson()) } })
-        o.put("catalog", JSONObject().apply { catalog.forEach { (k, v) -> put(k, v.toJson()) } })
-        o.put("status_tombstones", JSONObject().apply { statusTombstones.forEach { (k, v) -> put(k, v) } })
-        o.put("deleted_list_ids", JSONObject().apply { deletedListIds.forEach { (k, v) -> put(k, v) } })
+        o.put("catalog", JSONObject().apply { catalog.toSortedMap().forEach { (k, v) -> put(k, v.toJson()) } })
+        o.put("status_tombstones", JSONObject().apply { statusTombstones.toSortedMap().forEach { (k, v) -> put(k, v) } })
+        o.put("deleted_list_ids", JSONObject().apply { deletedListIds.toSortedMap().forEach { (k, v) -> put(k, v) } })
         o.put("collection_removals", JSONObject().apply {
-            collectionRemovals.forEach { (cid, map) ->
-                put(cid, JSONObject().apply { map.forEach { (k, v) -> put(k, v) } })
+            collectionRemovals.toSortedMap().forEach { (cid, map) ->
+                put(cid, JSONObject().apply { map.toSortedMap().forEach { (k, v) -> put(k, v) } })
             }
         })
-        o.put("deleted_collection_ids", JSONObject().apply { deletedCollectionIds.forEach { (k, v) -> put(k, v) } })
+        o.put("deleted_collection_ids", JSONObject().apply { deletedCollectionIds.toSortedMap().forEach { (k, v) -> put(k, v) } })
         return o.toString(2)
     }
 
     companion object {
         fun defaultStatusLists(): List<StatusList> = listOf(
-            StatusList("watching", "Watching (أشاهدها)", isDefault = true),
-            StatusList("completed", "Completed (شاهدتها)", isDefault = true),
-            StatusList("plan_to_watch", "Plan to Watch (سأشاهدها)", isDefault = true)
+            StatusList("watching", "Watching", isDefault = true),
+            StatusList("completed", "Completed", isDefault = true),
+            StatusList("plan_to_watch", "Plan to Watch", isDefault = true)
         )
 
         fun defaultCollections(): List<AnimeCollection> = listOf(
@@ -887,8 +1027,8 @@ data class LibraryState(
             AnimeCollection("peak_action", "Peak Action")
         )
 
-        fun fromJsonString(raw: String?): LibraryState {
-            if (raw.isNullOrBlank()) return LibraryState()
+        fun fromJsonString(raw: String?, ensureDefaults: Boolean = true): LibraryState {
+            if (raw.isNullOrBlank()) return if (ensureDefaults) LibraryState() else LibraryState(statusLists = emptyList(), collections = emptyList())
             return try {
                 val o = JSONObject(raw)
                 val sls = mutableListOf<StatusList>()
@@ -923,7 +1063,7 @@ data class LibraryState(
                 o.optJSONObject("deleted_collection_ids")?.let { obj ->
                     obj.keys().forEach { k -> dc[k] = obj.optLong(k, 0L) }
                 }
-                LibraryState(
+                val parsed = LibraryState(
                     version = o.optInt("version", 1),
                     statusLists = sls,
                     collections = cols,
@@ -932,9 +1072,10 @@ data class LibraryState(
                     deletedListIds = dl,
                     collectionRemovals = cr,
                     deletedCollectionIds = dc
-                ).ensureDefaults()
+                )
+                if (ensureDefaults) parsed.ensureDefaults() else parsed
             } catch (_: Exception) {
-                LibraryState()
+                if (ensureDefaults) LibraryState() else LibraryState(statusLists = emptyList(), collections = emptyList())
             }
         }
     }
@@ -1149,6 +1290,7 @@ data class PlaybackSession(
     val skipSegments: List<SkipSegment> = emptyList(),
     val isOffline: Boolean = false,
     val initialSeekMs: Long = 0L,
+    val initialPlayWhenReady: Boolean = true,
     val subDelayMs: Long = 0L,
     val captionsVisible: Boolean = true,
     val playbackSpeed: Float = 1.0f,

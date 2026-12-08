@@ -20,3 +20,5 @@ android/*.keystore
 android/*.apk
 android/.idea/
 android/*.iml
+.wrangler/
+server/.wrangler/

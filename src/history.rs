@@ -13,6 +13,14 @@ const AUTO_HIDE_MIN_AGE_SECS: u64 = 15;
 pub struct HiddenCwEntry {
     pub ep_no: String,
     pub history_timestamp: u64,
+    #[serde(default)]
+    pub hidden_at: u64,
+}
+
+impl HiddenCwEntry {
+    pub fn effective_hidden_at(&self) -> u64 {
+        self.hidden_at.max(self.history_timestamp)
+    }
 }
 
 pub fn state_home_dir() -> PathBuf {
@@ -267,7 +275,13 @@ pub fn prune_old_state_at(histfile: &Path, rdir: &Path, watch_later: &Path) -> R
     if let Ok(meta) = histfile.metadata() {
         if meta.len() == 0 {
             if hidden_path.exists() {
-                let _ = save_cw_hidden_to(&hidden_path, &HashMap::new());
+                let cutoff = unix_now().saturating_sub(THIRTY_DAYS_SECS);
+                let mut hidden = load_cw_hidden_from(&hidden_path);
+                let before = hidden.len();
+                hidden.retain(|_, entry| entry.effective_hidden_at() >= cutoff);
+                if hidden.len() != before {
+                    let _ = save_cw_hidden_to(&hidden_path, &hidden);
+                }
             }
             return Ok(());
         }
@@ -339,13 +353,55 @@ pub fn prune_old_state_at(histfile: &Path, rdir: &Path, watch_later: &Path) -> R
     if hidden_path.exists() {
         let mut hidden = load_cw_hidden_from(&hidden_path);
         let before = hidden.len();
-        hidden.retain(|id, _| kept_ids.contains(id));
+        hidden.retain(|id, entry| kept_ids.contains(id) || entry.effective_hidden_at() >= cutoff);
         if hidden.len() != before {
             let _ = save_cw_hidden_to(&hidden_path, &hidden);
         }
     }
 
     Ok(())
+}
+
+pub fn resume_filenames_for_anime(rdir: &Path, al_clean: &str) -> Vec<String> {
+    let prefix = format!("al_{al_clean}_ep_");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(rdir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) && name.ends_with(".conf") {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn latest_resume_saved_at_for_anime(rdir: &Path, al_clean: &str) -> u64 {
+    let prefix = format!("al_{al_clean}_ep_");
+    let mut max_ts = 0u64;
+    if let Ok(entries) = std::fs::read_dir(rdir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) && name.ends_with(".conf") {
+                    let parsed = std::fs::read_to_string(&path)
+                        .ok()
+                        .map(|t| parse_resume_saved_at(&t))
+                        .unwrap_or(0);
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    max_ts = max_ts.max(parsed).max(mtime);
+                }
+            }
+        }
+    }
+    max_ts
 }
 
 fn remove_resume_files_for_anime(rdir: &Path, al_clean: &str) {
@@ -412,11 +468,23 @@ pub fn update_history_at(
     ep_no: &str,
     anime_title: &str,
 ) -> Result<()> {
+    let _guard = crate::accounts::profile_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = histfile.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let al = extract_anilist_id(anime_id);
-    let now = unix_now();
+    let hidden_path = cw_hidden_path_for(histfile);
+    let prev_hidden_ts = if hidden_path.exists() {
+        load_cw_hidden_from(&hidden_path)
+            .get(al)
+            .map(HiddenCwEntry::effective_hidden_at)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let now = unix_now().max(prev_hidden_ts.saturating_add(1));
     let clean_title = anime_title.replace(['\n', '\r', '\t'], " ");
 
     let existing = std::fs::read_to_string(histfile).unwrap_or_default();
@@ -450,12 +518,14 @@ pub fn update_history_at(
     std::fs::rename(&tmp, histfile)?;
 
     // Playing any episode makes the anime active in Continue Watching again.
-    let hidden_path = cw_hidden_path_for(histfile);
     if hidden_path.exists() {
         let mut hidden = load_cw_hidden_from(&hidden_path);
         if hidden.remove(al).is_some() {
             let _ = save_cw_hidden_to(&hidden_path, &hidden);
         }
+    }
+    if let Some(root) = histfile.parent() {
+        crate::accounts::clear_cw_deletion_tombstone_in_locked(root, al, now);
     }
     Ok(())
 }
@@ -476,7 +546,8 @@ pub fn save_cw_hidden_to(path: &Path, map: &HashMap<String, HiddenCwEntry>) -> R
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(map)?;
+    let sorted: std::collections::BTreeMap<&String, &HiddenCwEntry> = map.iter().collect();
+    let body = serde_json::to_string_pretty(&sorted)?;
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -510,17 +581,41 @@ pub fn hide_cw_entry_at(
 ) -> Result<()> {
     let al = extract_anilist_id(anilist_id).to_string();
     if !al.is_empty() {
+        let _guard = crate::accounts::profile_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let max_resume_ts = latest_resume_saved_at_for_anime(rdir, &al);
+        let deleted_at = unix_now().max(history_timestamp).max(max_resume_ts).max(1);
+        let deleted_confs = if clear_resume {
+            resume_filenames_for_anime(rdir, &al)
+        } else {
+            Vec::new()
+        };
         let mut hidden = load_cw_hidden_from(hidden_path);
+        let prev_eff = hidden
+            .get(&al)
+            .map(HiddenCwEntry::effective_hidden_at)
+            .unwrap_or(0);
+        let eff_ts = deleted_at.max(prev_eff);
         hidden.insert(
             al.clone(),
             HiddenCwEntry {
                 ep_no: ep_no.to_string(),
-                history_timestamp,
+                history_timestamp: eff_ts,
+                hidden_at: eff_ts,
             },
         );
         save_cw_hidden_to(hidden_path, &hidden)?;
         if clear_resume {
             remove_resume_files_for_anime(rdir, &al);
+        }
+        if let Some(root) = hidden_path.parent() {
+            crate::accounts::record_cw_deletion_tombstones_in_locked(
+                root,
+                &al,
+                &deleted_confs,
+                eff_ts,
+            );
         }
     }
     Ok(())
@@ -537,35 +632,56 @@ pub fn hide_all_cw_entries_at(
     rdir: &Path,
     entries: &[HistoryEntry],
 ) -> Result<()> {
+    let _guard = crate::accounts::profile_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut hidden = load_cw_hidden_from(hidden_path);
+    let now = unix_now().max(1);
+    let mut tombstone_batch: Vec<(String, Vec<String>, u64)> = Vec::new();
     for entry in entries {
         let al = extract_anilist_id(&entry.anilist_id).to_string();
         if !al.is_empty() {
+            let max_resume_ts = latest_resume_saved_at_for_anime(rdir, &al);
+            let prev_eff = hidden
+                .get(&al)
+                .map(HiddenCwEntry::effective_hidden_at)
+                .unwrap_or(0);
+            let eff_ts = now.max(entry.timestamp).max(max_resume_ts).max(prev_eff);
+            let deleted_confs = resume_filenames_for_anime(rdir, &al);
             hidden.insert(
                 al.clone(),
                 HiddenCwEntry {
                     ep_no: entry.ep_no.clone(),
-                    history_timestamp: entry.timestamp,
+                    history_timestamp: eff_ts,
+                    hidden_at: eff_ts,
                 },
             );
             remove_resume_files_for_anime(rdir, &al);
+            tombstone_batch.push((al, deleted_confs, eff_ts));
         }
     }
-    save_cw_hidden_to(hidden_path, &hidden)
+    save_cw_hidden_to(hidden_path, &hidden)?;
+    if let Some(root) = hidden_path.parent() {
+        for (al, confs, ts) in tombstone_batch {
+            crate::accounts::record_cw_deletion_tombstones_in_locked(root, &al, &confs, ts);
+        }
+    }
+    Ok(())
 }
 
 pub fn is_entry_hidden_from_cw(
     entry: &HistoryEntry,
     hidden: &HashMap<String, HiddenCwEntry>,
 ) -> bool {
-    if entry.resume.is_some() {
-        return false;
-    }
     let al = extract_anilist_id(&entry.anilist_id);
     let Some(h) = hidden.get(al) else {
         return false;
     };
-    entry.timestamp <= h.history_timestamp
+    let cut = h.effective_hidden_at();
+    if let Some(ref resume) = entry.resume {
+        return resume.saved_at <= cut;
+    }
+    entry.timestamp <= cut
 }
 
 pub fn should_auto_hide_finished_entry(
@@ -623,7 +739,19 @@ pub fn remove_history_entry_at(histfile: &Path, rdir: &Path, anilist_id: &str) -
 
 /// Replicates `-D / --delete` from edited `ani-cli` (lines 697–700).
 pub fn clear_all_history() -> Result<()> {
+    let _guard = crate::accounts::profile_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let hf = hist_file_path();
+    let existing_entries = parse_history_entries_raw(&std::fs::read_to_string(&hf).unwrap_or_default());
+    let mut al_ids: Vec<String> = Vec::new();
+    let mut max_ts = unix_now().max(1);
+    for e in existing_entries {
+        max_ts = max_ts.max(e.timestamp);
+        if !e.anilist_id.is_empty() {
+            al_ids.push(e.anilist_id);
+        }
+    }
     if let Some(parent) = hf.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -633,6 +761,7 @@ pub fn clear_all_history() -> Result<()> {
         let _ = std::fs::remove_file(&hidden_path);
     }
     let rdir = resume_dir();
+    let mut conf_names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&rdir) {
         for entry in entries.flatten() {
             if entry
@@ -640,9 +769,23 @@ pub fn clear_all_history() -> Result<()> {
                 .extension()
                 .is_some_and(|ext| ext == "conf")
             {
+                if let Some(name) = entry.file_name().to_str() {
+                    conf_names.push(name.to_string());
+                }
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    max_ts = max_ts.max(parse_resume_saved_at(&text));
+                }
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+    if let Some(root) = hf.parent() {
+        crate::accounts::record_history_clear_tombstones_in_locked(
+            root,
+            &al_ids,
+            &conf_names,
+            max_ts,
+        );
     }
     Ok(())
 }

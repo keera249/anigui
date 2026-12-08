@@ -46,7 +46,7 @@ fn initials_for(name: &str) -> String {
     }
 }
 
-fn filter_pin_digits(input: &mut String) {
+pub(crate) fn filter_pin_digits(input: &mut String) {
     let filtered: String = normalize_pin_digits(input)
         .chars()
         .filter(|c| c.is_ascii_digit())
@@ -167,7 +167,7 @@ pub fn draw_avatar_from_value(
     );
 }
 
-fn draw_preset_avatar_picker(
+pub(crate) fn draw_preset_avatar_picker(
     ui: &mut egui::Ui,
     cache: &mut HashMap<String, TextureHandle>,
     current_avatar: Option<&str>,
@@ -633,7 +633,7 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             let user_resp = egui::Frame::NONE
                 .fill(field_bg)
                 .stroke(Stroke::new(1.0, theme::glass_border_strong()))
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.add_sized(
@@ -677,7 +677,7 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                 let pass_resp = egui::Frame::NONE
                     .fill(field_bg)
                     .stroke(Stroke::new(1.0, theme::glass_border_strong()))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.add_sized(
@@ -709,7 +709,7 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
                 if ui
                     .add_sized(
                         [toggle_w, 38.0],
-                        theme::secondary_button(eye_icon).corner_radius(CornerRadius::same(10)),
+                        theme::secondary_button(eye_icon).corner_radius(CornerRadius::same(theme::RADIUS_MD)),
                     )
                     .on_hover_text(eye_tip)
                     .clicked()
@@ -747,12 +747,12 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
 
             ui.add_space(16.0);
 
-            let can_submit = !app.sync_in_flight
+            let can_submit = !app.account_sync_in_flight
                 && !app.login_username_input.trim().is_empty()
                 && !app.login_password_input.trim().is_empty();
             let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter)) && can_submit;
 
-            let sign_in_label = if app.sync_in_flight {
+            let sign_in_label = if app.account_sync_in_flight {
                 t(lang, "accounts.signing_in")
             } else {
                 icon_label(lang, icons::SIGN_IN, t_raw(lang, "accounts.sign_in"))
@@ -760,10 +760,10 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             let sign_in_btn = ui.add_enabled(
                 can_submit,
                 theme::primary_button(sign_in_label)
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                     .min_size(Vec2::new(card_w, 42.0)),
             );
-            if app.sync_in_flight {
+            if app.account_sync_in_flight {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
@@ -774,7 +774,7 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
             }
         });
     if glass_on {
-        theme::paint_glass_sheen(ui.painter(), card_resp.response.rect, 14.0, false);
+        theme::paint_glass_sheen(ui.painter(), card_resp.response.rect, theme::RADIUS_LG as f32, false);
     }
 }
 
@@ -951,7 +951,7 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
             }
 
             ui.add_space(6.0);
-            let can_submit = !app.sync_in_flight
+            let can_submit = !app.account_sync_in_flight
                 && is_valid_pin(&app.profile_current_pin_input)
                 && is_valid_pin(&app.profile_new_pin_input)
                 && is_valid_pin(&app.profile_confirm_pin_input);

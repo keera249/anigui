@@ -109,6 +109,7 @@ class Store(private val context: Context) {
     private val downloadsManifestFile = File(rootDir, "downloads.json")
     private val sessionFile = File(rootDir, "session.dat")
     private val broadcastStateFile = File(rootDir, "broadcast-state.json")
+    private val updateNotificationStateFile = File(rootDir, "notified-update.json")
 
     fun profileDir(profileId: String): File = File(profilesRoot, sanitizeId(profileId)).apply { mkdirs() }
     fun resumeDir(profileId: String): File = File(profileDir(profileId), "mpv/resume").apply { mkdirs() }
@@ -116,6 +117,8 @@ class Store(private val context: Context) {
     fun historyFile(profileId: String): File = File(profileDir(profileId), "ani-hsts")
     fun cwHiddenFile(profileId: String): File = File(profileDir(profileId), "cw-hidden.json")
     fun syncSnapshotFile(profileId: String): File = File(profileDir(profileId), "sync-snapshot.json")
+    fun notifiedEpisodesFile(profileId: String): File = File(profileDir(profileId), "notified-episodes.json")
+    fun notifiedSocialFile(profileId: String): File = File(profileDir(profileId), "notified-social.json")
 
     private fun sanitizeId(id: String): String =
         id.lowercase().replace(Regex("[^a-z0-9_-]"), "_").ifBlank { "user" }
@@ -148,8 +151,8 @@ class Store(private val context: Context) {
     fun loadSyncServerUrl(): String {
         if (!syncConfigFile.exists()) return DEFAULT_SYNC_SERVER_URL
         return try {
-            val u = JSONObject(syncConfigFile.readText(Charsets.UTF_8)).optString("server_url", "").trim()
-            u.trimEnd('/')
+            val u = JSONObject(syncConfigFile.readText(Charsets.UTF_8)).optString("server_url", "").trim().trimEnd('/')
+            if (u.isEmpty()) "" else if (u.startsWith("https://", ignoreCase = true)) u else ""
         } catch (_: Exception) {
             DEFAULT_SYNC_SERVER_URL
         }
@@ -339,28 +342,7 @@ class Store(private val context: Context) {
         return sb.toString().take(200) + ".conf"
     }
 
-    fun parseResumeConf(text: String): ResumeInfo? {
-        var pos = 0.0
-        var dur = 0.0
-        var savedAt = 0L
-        var posStr = ""
-        for (line in text.lineSequence()) {
-            val idx = line.indexOf('=')
-            if (idx <= 0) continue
-            val k = line.substring(0, idx).trim()
-            val v = line.substring(idx + 1).trim()
-            when (k) {
-                "pos" -> pos = v.toDoubleOrNull() ?: 0.0
-                "duration" -> dur = v.toDoubleOrNull() ?: 0.0
-                "saved_at" -> savedAt = v.toLongOrNull() ?: 0L
-                "pos_str" -> posStr = v
-            }
-        }
-        if (pos <= 0.0 && dur <= 0.0) return null
-        val safePos = if (pos.isFinite() && pos > 0.0) pos else 0.0
-        val cleanStr = sanitizeResumePosStr(posStr, safePos).orEmpty()
-        return ResumeInfo(safePos, dur.coerceAtLeast(0.0), savedAt, cleanStr)
-    }
+    fun parseResumeConf(text: String): ResumeInfo? = Store.parseResumeConf(text)
 
     fun formatResumeConf(posSecs: Double, durationSecs: Double, savedAt: Long = nowUnix()): String {
         val safePos = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
@@ -389,22 +371,46 @@ class Store(private val context: Context) {
     }
 
     fun saveResumePosition(profileId: String, anilistId: String, epNo: String, posSecs: Double, durationSecs: Double) {
-        val key = resumeKey(anilistId, epNo)
-        val file = File(resumeDir(profileId), key)
-        // Finished thresholds (>= 90% watched or <= 60s remaining on > 3m episodes)
-        val finished = (durationSecs > 0.0 && (posSecs / durationSecs) >= 0.90) ||
-            (durationSecs > 180.0 && (durationSecs - posSecs) <= 60.0)
-        if (finished) {
-            if (file.exists()) file.delete()
-            return
+        synchronized(SyncBackend.diskLock) {
+            val key = resumeKey(anilistId, epNo)
+            val file = File(resumeDir(profileId), key)
+            // Finished thresholds (>= 90% watched or <= 60s remaining on > 3m episodes)
+            val finished = (durationSecs > 0.0 && (posSecs / durationSecs) >= 0.90) ||
+                (durationSecs > 180.0 && (durationSecs - posSecs) <= 60.0)
+            if (finished) {
+                if (file.exists()) file.delete()
+                return
+            }
+            if (posSecs < 5.0) return
+            writeAtomic(file, formatResumeConf(posSecs, durationSecs))
         }
-        if (posSecs < 5.0) return
-        writeAtomic(file, formatResumeConf(posSecs, durationSecs))
     }
 
     fun deleteResumeFor(profileId: String, anilistId: String, epNo: String) {
-        val f = File(resumeDir(profileId), resumeKey(anilistId, epNo))
-        if (f.exists()) f.delete()
+        synchronized(SyncBackend.diskLock) {
+            val f = File(resumeDir(profileId), resumeKey(anilistId, epNo))
+            if (f.exists()) f.delete()
+        }
+    }
+
+    fun parseResumeFilenameAnimeId(filename: String): String? =
+        Store.parseResumeFilenameAnimeId(filename)
+
+    fun resumeFilesInfoForAnime(profileId: String, anilistId: String): Pair<List<String>, Long> {
+        val cleanAl = anilistId.removePrefix("al:").trim()
+        if (cleanAl.isBlank()) return emptyList<String>() to 0L
+        val prefix = "al_${cleanAl}_ep_"
+        val names = mutableListOf<String>()
+        var maxTs = 0L
+        resumeDir(profileId).listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith(prefix) && f.name.endsWith(".conf")) {
+                names.add(f.name)
+                val parsed = runCatching { parseResumeConf(f.readText(Charsets.UTF_8))?.savedAt ?: 0L }.getOrDefault(0L)
+                val mtime = f.lastModified() / 1000L
+                maxTs = maxOf(maxTs, parsed, mtime)
+            }
+        }
+        return names to maxTs
     }
 
     fun deleteAllResumeForAnime(profileId: String, anilistId: String) {
@@ -416,23 +422,8 @@ class Store(private val context: Context) {
         }
     }
 
-    fun parseHistoryLines(raw: String?): List<WatchHistoryEntry> {
-        if (raw.isNullOrBlank()) return emptyList()
-        val entries = mutableListOf<WatchHistoryEntry>()
-        for (line in raw.lineSequence()) {
-            if (line.isBlank()) continue
-            val parts = line.split('\t')
-            if (parts.size < 3) continue
-            val ep = parts[0].trim()
-            val alId = parts[1].trim().removePrefix("al:")
-            val title = parts[2].trim()
-            val ts = parts.getOrNull(3)?.trim()?.toLongOrNull() ?: nowUnix()
-            if (alId.isNotBlank() && ep.isNotBlank()) {
-                entries.add(WatchHistoryEntry(ep, alId, title, ts, null))
-            }
-        }
-        return entries.reversed()
-    }
+    fun parseHistoryLines(raw: String?): List<WatchHistoryEntry> =
+        Store.parseHistoryLines(raw)
 
     fun loadHistory(profileId: String): List<WatchHistoryEntry> {
         val entries = parseHistoryLines(loadHistoryRaw(profileId))
@@ -444,74 +435,142 @@ class Store(private val context: Context) {
     fun updateHistory(profileId: String, anilistId: String, epNo: String, title: String) {
         val cleanAl = anilistId.removePrefix("al:").trim()
         if (cleanAl.isBlank()) return
-        val cleanTitle = title.replace('\t', ' ').replace('\n', ' ').trim()
-        val existing = parseHistoryLines(loadHistoryRaw(profileId)).reversed()
-            .filterNot { it.anilistId == cleanAl }
-        val ts = nowUnix()
-        val lines = buildString {
-            existing.forEach { e ->
-                append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
+        synchronized(SyncBackend.diskLock) {
+            val cleanTitle = title.replace('\t', ' ').replace('\n', ' ').trim()
+            val existing = parseHistoryLines(loadHistoryRaw(profileId)).reversed()
+                .filterNot { it.anilistId == cleanAl }
+            val hidden = loadCwHidden(profileId)
+            val prevHiddenTs = hidden[cleanAl]?.effectiveHiddenAt() ?: 0L
+            val snap = loadSyncSnapshot(profileId)
+            val prevDcwTs = snap.deletedContinueWatching[cleanAl] ?: 0L
+            val prevHistTomb = snap.historyTombstones[cleanAl] ?: 0L
+            val ts = maxOf(nowUnix(), prevHiddenTs + 1L, prevDcwTs + 1L, prevHistTomb + 1L)
+            val lines = buildString {
+                existing.forEach { e ->
+                    append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
+                }
+                append("$epNo\tal:$cleanAl\t$cleanTitle\t$ts\n")
             }
-            append("$epNo\tal:$cleanAl\t$cleanTitle\t$ts\n")
-        }
-        saveHistoryRaw(profileId, lines)
-        val hidden = loadCwHidden(profileId)
-        if (hidden.remove(cleanAl) != null) {
-            saveCwHidden(profileId, hidden)
+            saveHistoryRaw(profileId, lines)
+            if (hidden.remove(cleanAl) != null) {
+                saveCwHidden(profileId, hidden)
+            }
+            if (snap.deletedContinueWatching.containsKey(cleanAl) || snap.historyTombstones.containsKey(cleanAl)) {
+                saveSyncSnapshot(
+                    profileId,
+                    snap.copy(
+                        deletedContinueWatching = snap.deletedContinueWatching - cleanAl,
+                        historyTombstones = snap.historyTombstones - cleanAl
+                    )
+                )
+            }
         }
     }
 
     fun hideFromContinueWatching(profileId: String, entry: WatchHistoryEntry) {
-        deleteAllResumeForAnime(profileId, entry.anilistId)
-        val hidden = loadCwHidden(profileId)
-        hidden[entry.anilistId] = HiddenCwEntry(entry.epNo, entry.timestamp)
-        saveCwHidden(profileId, hidden)
+        val cleanAl = entry.anilistId.removePrefix("al:").trim()
+        if (cleanAl.isBlank()) return
+        synchronized(SyncBackend.diskLock) {
+            val (confNames, maxResumeTs) = resumeFilesInfoForAnime(profileId, cleanAl)
+            val hidden = loadCwHidden(profileId)
+            val prevEff = hidden[cleanAl]?.effectiveHiddenAt() ?: 0L
+            val deletedAt = maxOf(nowUnix(), entry.timestamp, maxResumeTs, prevEff, 1L)
+            deleteAllResumeForAnime(profileId, cleanAl)
+            hidden[cleanAl] = HiddenCwEntry(entry.epNo, maxOf(entry.timestamp, deletedAt), hiddenAt = deletedAt)
+            saveCwHidden(profileId, hidden)
+
+            val snap = loadSyncSnapshot(profileId)
+            val nextKnown = snap.knownResumeFiles.toMutableMap()
+            val nextTombs = snap.resumeTombstones.toMutableMap()
+            for (name in confNames) {
+                nextKnown.remove(name)
+                nextTombs[name] = maxOf(nextTombs[name] ?: 0L, deletedAt)
+            }
+            val nextDcw = snap.deletedContinueWatching.toMutableMap()
+            nextDcw[cleanAl] = maxOf(nextDcw[cleanAl] ?: 0L, deletedAt)
+            saveSyncSnapshot(
+                profileId,
+                snap.copy(
+                    knownResumeFiles = nextKnown,
+                    resumeTombstones = nextTombs,
+                    deletedContinueWatching = nextDcw
+                )
+            )
+        }
     }
 
     fun clearAllContinueWatching(profileId: String) {
-        val entries = loadHistory(profileId)
-        val hidden = loadCwHidden(profileId)
-        for (e in entries) {
-            deleteAllResumeForAnime(profileId, e.anilistId)
-            hidden[e.anilistId] = HiddenCwEntry(e.epNo, e.timestamp)
+        synchronized(SyncBackend.diskLock) {
+            val entries = loadHistory(profileId)
+            val hidden = loadCwHidden(profileId)
+            val snap = loadSyncSnapshot(profileId)
+            val nextKnown = snap.knownResumeFiles.toMutableMap()
+            val nextTombs = snap.resumeTombstones.toMutableMap()
+            val nextDcw = snap.deletedContinueWatching.toMutableMap()
+            val now = nowUnix().coerceAtLeast(1L)
+            for (e in entries) {
+                val cleanAl = e.anilistId.removePrefix("al:").trim()
+                if (cleanAl.isBlank()) continue
+                val (confNames, maxResumeTs) = resumeFilesInfoForAnime(profileId, cleanAl)
+                val prevEff = hidden[cleanAl]?.effectiveHiddenAt() ?: 0L
+                val deletedAt = maxOf(now, e.timestamp, maxResumeTs, prevEff)
+                deleteAllResumeForAnime(profileId, cleanAl)
+                hidden[cleanAl] = HiddenCwEntry(e.epNo, maxOf(e.timestamp, deletedAt), hiddenAt = deletedAt)
+                for (name in confNames) {
+                    nextKnown.remove(name)
+                    nextTombs[name] = maxOf(nextTombs[name] ?: 0L, deletedAt)
+                }
+                nextDcw[cleanAl] = maxOf(nextDcw[cleanAl] ?: 0L, deletedAt)
+            }
+            saveCwHidden(profileId, hidden)
+            saveSyncSnapshot(
+                profileId,
+                snap.copy(
+                    knownResumeFiles = nextKnown,
+                    resumeTombstones = nextTombs,
+                    deletedContinueWatching = nextDcw
+                )
+            )
         }
-        saveCwHidden(profileId, hidden)
     }
 
     fun pruneOldState(profileId: String) {
-        val now = nowUnix()
-        val cutoff = now - THIRTY_DAYS_SECS
-        val rDir = resumeDir(profileId)
-        rDir.listFiles()?.forEach { f ->
-            if (f.isFile && (f.lastModified() / 1000L) < cutoff) {
-                f.delete()
+        synchronized(SyncBackend.diskLock) {
+            val now = nowUnix()
+            val cutoff = now - THIRTY_DAYS_SECS
+            val rDir = resumeDir(profileId)
+            rDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.lastModified() / 1000L) < cutoff) {
+                    f.delete()
+                }
             }
-        }
-        val hFile = historyFile(profileId)
-        if (!hFile.exists()) return
-        val raw = hFile.readText(Charsets.UTF_8)
-        if (raw.isBlank() || (hFile.lastModified() / 1000L) < cutoff) {
-            saveHistoryRaw(profileId, "")
-            saveCwHidden(profileId, emptyMap())
-            return
-        }
-        val kept = mutableListOf<WatchHistoryEntry>()
-        for (e in parseHistoryLines(raw).reversed()) {
-            if (e.timestamp < cutoff) {
-                deleteAllResumeForAnime(profileId, e.anilistId)
-            } else {
-                kept.add(e)
+            val hFile = historyFile(profileId)
+            if (!hFile.exists()) return
+            val raw = hFile.readText(Charsets.UTF_8)
+            if (raw.isBlank() || (hFile.lastModified() / 1000L) < cutoff) {
+                saveHistoryRaw(profileId, "")
+                val hidden = loadCwHidden(profileId).filterValues { it.effectiveHiddenAt() >= cutoff }
+                saveCwHidden(profileId, hidden)
+                return
             }
-        }
-        val keptIds = kept.map { it.anilistId }.toSet()
-        val out = buildString {
-            kept.forEach { e ->
-                append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
+            val kept = mutableListOf<WatchHistoryEntry>()
+            for (e in parseHistoryLines(raw).reversed()) {
+                if (e.timestamp < cutoff) {
+                    deleteAllResumeForAnime(profileId, e.anilistId)
+                } else {
+                    kept.add(e)
+                }
             }
+            val keptIds = kept.map { it.anilistId }.toSet()
+            val out = buildString {
+                kept.forEach { e ->
+                    append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
+                }
+            }
+            saveHistoryRaw(profileId, out)
+            val hidden = loadCwHidden(profileId).filter { (k, v) -> k in keptIds || v.effectiveHiddenAt() >= cutoff }
+            saveCwHidden(profileId, hidden)
         }
-        saveHistoryRaw(profileId, out)
-        val hidden = loadCwHidden(profileId).filterKeys { it in keptIds }
-        saveCwHidden(profileId, hidden)
     }
 
     // --- Sync Snapshot ---
@@ -565,6 +624,101 @@ class Store(private val context: Context) {
         if (id <= 0L) return
         runCatching {
             writeAtomic(broadcastStateFile, JSONObject().put("dismissed_id", id).toString(2))
+        }
+    }
+
+    // --- Notification Tracking Persistence ---
+    fun loadNotifiedEpisodes(profileId: String): NotifiedEpisodesState {
+        val f = notifiedEpisodesFile(profileId)
+        if (!f.exists()) return NotifiedEpisodesState()
+        return runCatching {
+            NotifiedEpisodesState.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        }.getOrDefault(NotifiedEpisodesState())
+    }
+
+    fun saveNotifiedEpisodes(profileId: String, state: NotifiedEpisodesState) {
+        runCatching {
+            writeAtomic(notifiedEpisodesFile(profileId), state.toJson().toString(2))
+        }
+    }
+
+    fun loadNotifiedSocial(profileId: String): NotifiedSocialState {
+        val f = notifiedSocialFile(profileId)
+        if (!f.exists()) return NotifiedSocialState()
+        return runCatching {
+            NotifiedSocialState.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        }.getOrDefault(NotifiedSocialState())
+    }
+
+    fun saveNotifiedSocial(profileId: String, state: NotifiedSocialState) {
+        runCatching {
+            writeAtomic(notifiedSocialFile(profileId), state.toJson().toString(2))
+        }
+    }
+
+    fun loadUpdateNotificationState(): UpdateNotificationState {
+        if (!updateNotificationStateFile.exists()) return UpdateNotificationState()
+        return runCatching {
+            UpdateNotificationState.fromJson(JSONObject(updateNotificationStateFile.readText(Charsets.UTF_8)))
+        }.getOrDefault(UpdateNotificationState())
+    }
+
+    fun saveUpdateNotificationState(state: UpdateNotificationState) {
+        runCatching {
+            writeAtomic(updateNotificationStateFile, state.toJson().toString(2))
+        }
+    }
+
+    companion object {
+        fun parseResumeConf(text: String): ResumeInfo? {
+            var pos = 0.0
+            var dur = 0.0
+            var savedAt = 0L
+            var posStr = ""
+            for (line in text.lineSequence()) {
+                val idx = line.indexOf('=')
+                if (idx <= 0) continue
+                val k = line.substring(0, idx).trim()
+                val v = line.substring(idx + 1).trim()
+                when (k) {
+                    "pos" -> pos = v.toDoubleOrNull() ?: 0.0
+                    "duration" -> dur = v.toDoubleOrNull() ?: 0.0
+                    "saved_at" -> savedAt = v.toLongOrNull() ?: 0L
+                    "pos_str" -> posStr = v
+                }
+            }
+            if (pos <= 0.0 && dur <= 0.0) return null
+            val safePos = if (pos.isFinite() && pos > 0.0) pos else 0.0
+            val cleanStr = sanitizeResumePosStr(posStr, safePos).orEmpty()
+            return ResumeInfo(safePos, dur.coerceAtLeast(0.0), savedAt, cleanStr)
+        }
+
+        fun parseResumeFilenameAnimeId(filename: String): String? {
+            if (!filename.endsWith(".conf")) return null
+            val stem = filename.removeSuffix(".conf")
+            if (!stem.startsWith("al_")) return null
+            val rest = stem.removePrefix("al_")
+            val idx = rest.indexOf("_ep_")
+            if (idx <= 0) return null
+            return rest.substring(0, idx).takeIf { it.isNotBlank() }
+        }
+
+        fun parseHistoryLines(raw: String?): List<WatchHistoryEntry> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val entries = mutableListOf<WatchHistoryEntry>()
+            for (line in raw.lineSequence()) {
+                if (line.isBlank()) continue
+                val parts = line.split('\t')
+                if (parts.size < 3) continue
+                val ep = parts[0].trim()
+                val alId = parts[1].trim().removePrefix("al:")
+                val title = parts[2].trim()
+                val ts = parts.getOrNull(3)?.trim()?.toLongOrNull() ?: nowUnix()
+                if (alId.isNotBlank() && ep.isNotBlank()) {
+                    entries.add(WatchHistoryEntry(ep, alId, title, ts, null))
+                }
+            }
+            return entries.reversed()
         }
     }
 }

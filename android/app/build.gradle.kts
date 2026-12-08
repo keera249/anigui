@@ -57,8 +57,8 @@ android {
         applicationId = "com.anigui.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 107
-        versionName = "2.0.0"
+        versionCode = 108
+        versionName = "2.1.0"
 
         buildConfigField("String", "SUBDL_API_KEY", quoteForBuildConfig(secretProp("SUBDL_API_KEY")))
         buildConfigField("String", "SUBSOURCE_API_KEY", quoteForBuildConfig(secretProp("SUBSOURCE_API_KEY")))

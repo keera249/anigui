@@ -11,6 +11,8 @@ import java.io.IOException
 
 object SyncBackend {
 
+    val diskLock = Any()
+
     data class LoginResult(
         val profile: PublicProfile,
         val state: ProfileSyncBundle?,
@@ -63,6 +65,32 @@ object SyncBackend {
         val base = requireHttpsBaseUrl(serverUrl)
         val txt = HttpClient.getText("$base/profiles", timeoutSec = 10, userAgent = HttpClient.SYNC_UA)
         val arr = JSONObject(txt).optJSONArray("profiles") ?: JSONArray()
+        val out = mutableListOf<PublicProfile>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { out.add(PublicProfile.fromJson(it)) }
+        }
+        return out
+    }
+
+    fun fetchAdminProfiles(serverUrl: String, adminId: String, adminPinHash: String): List<PublicProfile> {
+        val base = requireHttpsBaseUrl(serverUrl)
+        val payload = JSONObject()
+            .put("id", normalizeUsername(adminId))
+            .put("pin_hash", adminPinHash.trim().lowercase())
+            .toString()
+        val (code, body) = try {
+            HttpClient.postJson("$base/admin/profiles", payload, timeoutSec = 10, userAgent = HttpClient.SYNC_UA)
+        } catch (e: IOException) {
+            throw friendlyNetworkError(e)
+        }
+        if (code == 404) {
+            return fetchProfiles(serverUrl)
+        }
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code != 200 || json == null || !json.optBoolean("ok", false)) {
+            throw IOException(json?.optString("error")?.ifBlank { null } ?: "Profile refresh failed (HTTP $code)")
+        }
+        val arr = json.optJSONArray("profiles") ?: JSONArray()
         val out = mutableListOf<PublicProfile>()
         for (i in 0 until arr.length()) {
             arr.optJSONObject(i)?.let { out.add(PublicProfile.fromJson(it)) }
@@ -252,19 +280,28 @@ object SyncBackend {
         serverUrl: String,
         adminPinHash: String,
         accounts: List<AccountProfile>,
-        adminId: String = ADMIN_USER_ID
-    ) {
+        adminId: String = ADMIN_USER_ID,
+        deleteIds: List<String> = emptyList()
+    ): List<PublicProfile> {
         val base = requireHttpsBaseUrl(serverUrl)
+        val cleanDeletes = deleteIds.map { normalizeUsername(it) }.filter { it.isNotBlank() }
         val payload = JSONObject().apply {
             put("id", normalizeUsername(adminId))
             put("pin_hash", adminPinHash.trim().lowercase())
             put("admin_pin_hash", adminPinHash.trim().lowercase())
             put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson()) } })
+            put("delete_ids", JSONArray(cleanDeletes))
         }.toString()
         val (code, body) = HttpClient.postJson("$base/admin/accounts", payload, timeoutSec = 12, userAgent = HttpClient.SYNC_UA)
         val json = runCatching { JSONObject(body) }.getOrNull()
         if (code != 200 || json == null || !json.optBoolean("ok", false)) {
             throw IOException(json?.optString("error")?.ifBlank { null } ?: "Admin sync failed (HTTP $code)")
+        }
+        val arr = json.optJSONArray("profiles") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { add(PublicProfile.fromJson(it)) }
+            }
         }
     }
 
@@ -297,6 +334,10 @@ object SyncBackend {
             val arr = json.optJSONArray("recommendations")
             if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(RecommendationItem.fromJson(it)) }
         }
+        val watchInvites = buildList {
+            val arr = json.optJSONArray("watch_invites")
+            if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(WatchInviteItem.fromJson(it)) }
+        }
         val friends = buildList {
             val arr = json.optJSONArray("friends")
             if (arr != null) for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(FriendUser.fromJson(it)) }
@@ -311,12 +352,53 @@ object SyncBackend {
         }
         return SocialInboxPayload(
             recommendations = recs,
+            watchInvites = watchInvites,
             friends = friends,
             incomingRequests = incoming,
             outgoingRequests = outgoing,
             unreadRecommendationsCount = json.optInt("unread_recommendations_count", recs.count { !it.isRead }),
-            pendingFriendRequestsCount = json.optInt("pending_friend_requests_count", incoming.size)
+            pendingFriendRequestsCount = json.optInt("pending_friend_requests_count", incoming.size),
+            pendingWatchInvitesCount = json.optInt("pending_watch_invites_count", watchInvites.size)
         )
+    }
+
+    fun sendWatchPartyInvites(
+        serverUrl: String,
+        id: String,
+        pinHash: String,
+        roomId: String,
+        receiverIds: List<String>,
+        media: WatchPartyMedia
+    ): Pair<Int, Int> {
+        val cleanReceivers = receiverIds.map { normalizeUsername(it) }.filter { it.isNotBlank() }.distinct().take(MAX_WATCH_PARTY_INVITE_RECEIVERS)
+        val json = postAuthed(serverUrl, "/watchparty/invite", id, pinHash) {
+            put("room_id", roomId)
+            put("receiver_ids", JSONArray(cleanReceivers))
+            put("media_id", media.mediaId)
+            put("media_type", media.mediaType)
+            put("title", media.title)
+            put("episode_label", media.episodeLabel)
+            if (media.episodeNumber != null) put("episode_number", media.episodeNumber) else put("episode_number", JSONObject.NULL)
+            put("source_id", media.sourceId)
+            put("poster_url", media.posterUrl.ifBlank { JSONObject.NULL })
+        }
+        return json.optInt("sent_count", 0) to json.optInt("skipped_count", 0)
+    }
+
+    fun dismissWatchPartyInvite(
+        serverUrl: String,
+        id: String,
+        pinHash: String,
+        inviteId: Long? = null,
+        roomId: String? = null,
+        cleanupRoom: Boolean = false
+    ): Int {
+        val json = postAuthed(serverUrl, "/watchparty/dismiss", id, pinHash) {
+            if (inviteId != null && inviteId > 0L) put("invite_id", inviteId)
+            if (!roomId.isNullOrBlank()) put("room_id", roomId)
+            if (cleanupRoom) put("cleanup_room", true)
+        }
+        return json.optInt("pending_watch_invites_count", 0)
     }
 
     fun sendFriendRequest(serverUrl: String, id: String, pinHash: String, targetUsername: String): String {
@@ -337,6 +419,13 @@ object SyncBackend {
         postAuthed(serverUrl, "/friends/remove", id, pinHash) {
             put("friend_id", normalizeUsername(friendId))
         }
+    }
+
+    fun fetchFriendLibrary(serverUrl: String, id: String, pinHash: String, friendId: String): FriendLibraryPayload {
+        val json = postAuthed(serverUrl, "/friends/library", id, pinHash) {
+            put("friend_id", normalizeUsername(friendId))
+        }
+        return FriendLibraryPayload.fromJson(json)
     }
 
     fun sendRecommendations(
@@ -431,25 +520,52 @@ object SyncBackend {
         val lib = store.loadLibrary(profileId)
         val hsts = store.loadHistoryRaw(profileId)
         val hiddenMap = store.loadCwHidden(profileId)
-        val hiddenJson = JSONObject().apply { hiddenMap.forEach { (k, v) -> put(k, v.toJson()) } }.toString(2)
-        val diskResumes = store.loadAllResumeFiles(profileId)
-        val now = nowUnix()
+        val hiddenJson = JSONObject().apply { hiddenMap.toSortedMap().forEach { (k, v) -> put(k, v.toJson()) } }.toString(2)
+        val diskResumes = store.loadAllResumeFiles(profileId).toMutableMap()
+        val now = nowUnix().coerceAtLeast(1L)
+        val cutoff = now - THIRTY_DAYS_SECS
+
+        val deletedCw = snap.deletedContinueWatching.filterValues { it >= cutoff }.toMutableMap()
+        for ((k, v) in hiddenMap) {
+            val cleanAl = k.removePrefix("al:").trim()
+            val eff = v.effectiveHiddenAt()
+            if (cleanAl.isNotBlank() && eff >= cutoff && eff > 0L) {
+                deletedCw[cleanAl] = maxOf(deletedCw[cleanAl] ?: 0L, eff)
+            }
+        }
+        val histTombs = snap.historyTombstones.filterValues { it >= cutoff }.toMutableMap()
 
         // Detect locally deleted resume files against snapshot
-        val tombstones = snap.resumeTombstones.toMutableMap()
+        val tombstones = snap.resumeTombstones.filterValues { it >= cutoff }.toMutableMap()
         for ((name, knownTs) in snap.knownResumeFiles) {
             if (!diskResumes.containsKey(name)) {
                 val delTs = maxOf(now, knownTs + 1L)
                 tombstones[name] = maxOf(tombstones[name] ?: 0L, delTs)
             }
         }
-        // Clear tombstone if recreated with newer saved_at
+
+        // Enforce CW/history tombstones against any stale local .conf file
+        val staleKeys = mutableListOf<Pair<String, Long>>()
         for ((name, text) in diskResumes) {
             val fileTs = store.parseResumeConf(text)?.savedAt ?: 0L
-            val tombTs = tombstones[name] ?: 0L
-            if (tombTs > 0L && fileTs > tombTs) {
-                tombstones.remove(name)
+            val alId = store.parseResumeFilenameAnimeId(name)
+            val animeTomb = if (alId != null) {
+                maxOf(deletedCw[alId] ?: 0L, histTombs[alId] ?: 0L)
+            } else 0L
+            val fileTomb = tombstones[name] ?: 0L
+            val effectiveTomb = maxOf(fileTomb, animeTomb)
+            if (effectiveTomb > 0L && fileTs <= effectiveTomb) {
+                staleKeys.add(name to effectiveTomb)
+            } else if (fileTs > effectiveTomb) {
+                if (fileTomb > 0L) tombstones.remove(name)
+                if (alId != null && (deletedCw[alId] ?: 0L) in 1L until fileTs) {
+                    deletedCw.remove(alId)
+                }
             }
+        }
+        for ((staleKey, tombTs) in staleKeys) {
+            diskResumes.remove(staleKey)
+            tombstones[staleKey] = maxOf(tombstones[staleKey] ?: 0L, tombTs)
         }
 
         return ProfileSyncBundle(
@@ -461,7 +577,9 @@ object SyncBackend {
             aniHsts = hsts,
             cwHiddenJson = hiddenJson,
             resumeFiles = diskResumes,
-            resumeTombstones = tombstones
+            resumeTombstones = tombstones,
+            deletedContinueWatching = deletedCw,
+            historyTombstones = histTombs
         )
     }
 
@@ -472,9 +590,10 @@ object SyncBackend {
         if (bundle.aniHsts != null) {
             store.saveHistoryRaw(profileId, bundle.aniHsts)
         }
-        if (!bundle.cwHiddenJson.isNullOrBlank()) {
+        if (bundle.cwHiddenJson != null) {
             runCatching {
-                val obj = JSONObject(bundle.cwHiddenJson)
+                val raw = bundle.cwHiddenJson.trim().ifBlank { "{}" }
+                val obj = JSONObject(raw)
                 val map = mutableMapOf<String, HiddenCwEntry>()
                 obj.keys().forEach { k -> obj.optJSONObject(k)?.let { map[k] = HiddenCwEntry.fromJson(it) } }
                 store.saveCwHidden(profileId, map)
@@ -500,7 +619,9 @@ object SyncBackend {
             ProfileSyncSnapshot(
                 rev = newRev,
                 knownResumeFiles = knownTs,
-                resumeTombstones = bundle.resumeTombstones
+                resumeTombstones = bundle.resumeTombstones,
+                deletedContinueWatching = bundle.deletedContinueWatching,
+                historyTombstones = bundle.historyTombstones
             )
         )
     }
@@ -515,8 +636,7 @@ object SyncBackend {
         // 2. Max timestamps for tombstones & deletions
         val deletedLists = mergeMaxMap(local.deletedListIds, remote.deletedListIds)
         val deletedCols = mergeMaxMap(local.deletedCollectionIds, remote.deletedCollectionIds)
-            .filterKeys { it !in DEFAULT_COLLECTION_IDS }
-        val statusTombs = mergeMaxMap(local.statusTombstones, remote.statusTombstones)
+        val statusTombs = mergeMaxMap(local.statusTombstones, remote.statusTombstones).toMutableMap()
         val colRemovals = mutableMapOf<String, MutableMap<String, Long>>()
         (local.collectionRemovals.keys + remote.collectionRemovals.keys).forEach { cid ->
             colRemovals[cid] = mergeMaxMap(
@@ -546,11 +666,17 @@ object SyncBackend {
                 r?.itemUpdatedAt?.values?.maxOrNull() ?: 0L
             )
             val delTs = deletedLists[lid] ?: 0L
-            if (!isDef && delTs > maxUpdated) continue
+            if (!isDef && delTs > 0L && delTs >= maxUpdated) continue
             val name = when {
                 l != null && r != null -> if (r.updatedAt >= l.updatedAt) r.name else l.name
                 r != null -> r.name
                 else -> l!!.name
+            }
+            val privUpdatedAt = maxOf(l?.privacyUpdatedAt ?: 0L, r?.privacyUpdatedAt ?: 0L)
+            val visibleToFriends = when {
+                l != null && r != null -> if (r.privacyUpdatedAt >= l.privacyUpdatedAt) r.visibleToFriends else l.visibleToFriends
+                r != null -> r.visibleToFriends
+                else -> l!!.visibleToFriends
             }
             survivingLists[lid] = StatusList(
                 id = lid,
@@ -558,7 +684,9 @@ object SyncBackend {
                 isDefault = isDef,
                 items = emptyList(),
                 updatedAt = maxOf(l?.updatedAt ?: 0L, r?.updatedAt ?: 0L),
-                itemUpdatedAt = emptyMap()
+                itemUpdatedAt = emptyMap(),
+                visibleToFriends = visibleToFriends,
+                privacyUpdatedAt = privUpdatedAt
             )
         }
 
@@ -568,7 +696,7 @@ object SyncBackend {
         fun consider(sl: StatusList, isRemote: Boolean) {
             if (!survivingLists.containsKey(sl.id)) return
             for (alId in sl.items) {
-                val ts = sl.itemUpdatedAt[alId] ?: sl.updatedAt
+                val ts = sl.itemUpdatedAt[alId] ?: 0L
                 val cur = winners[alId]
                 if (cur == null || ts > cur.ts || (ts == cur.ts && isRemote)) {
                     winners[alId] = Winner(sl.id, ts, isRemote)
@@ -581,7 +709,8 @@ object SyncBackend {
         val perListItems = survivingLists.keys.associateWith { mutableListOf<Pair<String, Long>>() }
         for ((alId, w) in winners) {
             val tomb = statusTombs[alId] ?: 0L
-            if (tomb > w.ts) continue
+            if (tomb > 0L && tomb >= w.ts) continue
+            statusTombs.remove(alId)
             perListItems[w.listId]?.add(alId to w.ts)
         }
         val mergedStatusLists = survivingLists.values.map { sl ->
@@ -603,7 +732,6 @@ object SyncBackend {
         for (cid in allColIds) {
             val l = localColMap[cid]
             val r = remoteColMap[cid]
-            val isDef = cid in DEFAULT_COLLECTION_IDS
             val maxUpdated = maxOf(
                 l?.updatedAt ?: 0L,
                 r?.updatedAt ?: 0L,
@@ -611,7 +739,7 @@ object SyncBackend {
                 r?.itemUpdatedAt?.values?.maxOrNull() ?: 0L
             )
             val delTs = deletedCols[cid] ?: 0L
-            if (!isDef && delTs > maxUpdated) continue
+            if (delTs > 0L && delTs >= maxUpdated) continue
             val name = when {
                 l != null && r != null -> if (r.updatedAt >= l.updatedAt) r.name else l.name
                 r != null -> r.name
@@ -619,37 +747,57 @@ object SyncBackend {
             }
             val itemTs = mutableMapOf<String, Long>()
             l?.items?.forEach { alId ->
-                val ts = l.itemUpdatedAt[alId] ?: l.updatedAt
+                val ts = l.itemUpdatedAt[alId] ?: 0L
                 itemTs[alId] = maxOf(itemTs[alId] ?: 0L, ts)
             }
             r?.items?.forEach { alId ->
-                val ts = r.itemUpdatedAt[alId] ?: r.updatedAt
+                val ts = r.itemUpdatedAt[alId] ?: 0L
                 itemTs[alId] = maxOf(itemTs[alId] ?: 0L, ts)
             }
             val remMap = colRemovals[cid].orEmpty()
             val kept = itemTs.entries
-                .filter { (alId, ts) -> (remMap[alId] ?: 0L) <= ts }
+                .filter { (alId, ts) ->
+                    val remTs = remMap[alId] ?: 0L
+                    remTs == 0L || ts > remTs
+                }
                 .sortedByDescending { it.value }
+            val nextRemMap = remMap.toMutableMap()
+            kept.forEach { (alId, _) -> nextRemMap.remove(alId) }
+            if (nextRemMap.isEmpty()) colRemovals.remove(cid) else colRemovals[cid] = nextRemMap
+            val privUpdatedAt = maxOf(l?.privacyUpdatedAt ?: 0L, r?.privacyUpdatedAt ?: 0L)
+            val visibleToFriends = when {
+                l != null && r != null -> if (r.privacyUpdatedAt >= l.privacyUpdatedAt) r.visibleToFriends else l.visibleToFriends
+                r != null -> r.visibleToFriends
+                else -> l!!.visibleToFriends
+            }
             mergedCols.add(
                 AnimeCollection(
                     id = cid,
                     name = name,
                     items = kept.map { it.key },
                     updatedAt = maxOf(l?.updatedAt ?: 0L, r?.updatedAt ?: 0L),
-                    itemUpdatedAt = kept.associate { it.key to it.value }
+                    itemUpdatedAt = kept.associate { it.key to it.value },
+                    visibleToFriends = visibleToFriends,
+                    privacyUpdatedAt = privUpdatedAt
                 )
             )
         }
+
+        val cutoff = nowUnix() - THIRTY_DAYS_SECS
+        val prunedStatusTombs = statusTombs.filterValues { it >= cutoff }
+        val prunedDeletedLists = deletedLists.filterValues { it >= cutoff }
+        val prunedDeletedCols = deletedCols.filterValues { it >= cutoff }
+        val prunedColRemovals = colRemovals.mapValues { (_, m) -> m.filterValues { it >= cutoff } }.filterValues { it.isNotEmpty() }
 
         return LibraryState(
             version = 1,
             statusLists = mergedStatusLists,
             collections = mergedCols,
             catalog = catalog,
-            statusTombstones = statusTombs,
-            deletedListIds = deletedLists,
-            collectionRemovals = colRemovals,
-            deletedCollectionIds = deletedCols
+            statusTombstones = prunedStatusTombs,
+            deletedListIds = prunedDeletedLists,
+            collectionRemovals = prunedColRemovals,
+            deletedCollectionIds = prunedDeletedCols
         ).ensureDefaults()
     }
 
@@ -659,11 +807,21 @@ object SyncBackend {
         return out
     }
 
-    fun mergeBundles(store: Store, local: ProfileSyncBundle, remote: ProfileSyncBundle?): ProfileSyncBundle {
+    fun mergeBundles(store: Store, local: ProfileSyncBundle, remote: ProfileSyncBundle?): ProfileSyncBundle =
+        mergeBundles(local, remote)
+
+    fun mergeBundles(
+        local: ProfileSyncBundle,
+        remote: ProfileSyncBundle?,
+        nowSec: Long = nowUnix()
+    ): ProfileSyncBundle {
         if (remote == null) return local
         if (!local.hasAnyData() && remote.hasAnyData()) {
             return remote.copy(schemaVersion = PROFILE_SYNC_SCHEMA_V2)
         }
+
+        val now = nowSec.coerceAtLeast(1L)
+        val cutoff = now - THIRTY_DAYS_SECS
 
         // 1. Library
         val mergedLib = mergeLibraries(
@@ -671,24 +829,15 @@ object SyncBackend {
             LibraryState.fromJsonString(remote.libraryJson)
         )
 
-        // 2. ani_hsts
-        val hstsMap = mutableMapOf<String, WatchHistoryEntry>()
-        store.parseHistoryLines(local.aniHsts).forEach { e -> hstsMap[e.anilistId] = e }
-        store.parseHistoryLines(remote.aniHsts).forEach { r ->
-            val l = hstsMap[r.anilistId]
-            if (l == null || r.timestamp > l.timestamp ||
-                (r.timestamp == l.timestamp && (r.epNo.toDoubleOrNull() ?: 0.0) >= (l.epNo.toDoubleOrNull() ?: 0.0))
-            ) {
-                hstsMap[r.anilistId] = r
-            }
-        }
-        val mergedHsts = buildString {
-            hstsMap.values.sortedWith(compareBy<WatchHistoryEntry> { it.timestamp }.thenBy { it.anilistId }).forEach { e ->
-                append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
-            }
-        }
+        // 2. Merge deletion tombstones (continue watching + full history)
+        val mergedDeletedCw = mergeMaxMap(local.deletedContinueWatching, remote.deletedContinueWatching)
+            .filterValues { it >= cutoff }
+            .toMutableMap()
+        val mergedHistTombs = mergeMaxMap(local.historyTombstones, remote.historyTombstones)
+            .filterValues { it >= cutoff }
+            .toMutableMap()
 
-        // 3. cw_hidden_json
+        // 3. cw_hidden_json (highest effectiveHiddenAt wins) & fold into deletedContinueWatching
         val hidden = mutableMapOf<String, HiddenCwEntry>()
         fun parseHidden(raw: String?) {
             if (raw.isNullOrBlank()) return
@@ -696,28 +845,65 @@ object SyncBackend {
                 val obj = JSONObject(raw)
                 obj.keys().forEach { k ->
                     obj.optJSONObject(k)?.let { eObj ->
-                        val e = HiddenCwEntry.fromJson(eObj)
-                        val cur = hidden[k]
-                        if (cur == null || e.historyTimestamp >= cur.historyTimestamp) hidden[k] = e
+                        val cleanAl = k.removePrefix("al:").trim()
+                        if (cleanAl.isBlank()) return@let
+                        val parsed = HiddenCwEntry.fromJson(eObj)
+                        val eff = parsed.effectiveHiddenAt()
+                        if (eff <= 0L || eff < cutoff) return@let
+                        val normalized = parsed.copy(
+                            historyTimestamp = maxOf(parsed.historyTimestamp, eff),
+                            hiddenAt = eff
+                        )
+                        mergedDeletedCw[cleanAl] = maxOf(mergedDeletedCw[cleanAl] ?: 0L, eff)
+                        val cur = hidden[cleanAl]
+                        if (cur == null || eff >= cur.effectiveHiddenAt()) hidden[cleanAl] = normalized
                     }
                 }
             }
         }
         parseHidden(local.cwHiddenJson)
         parseHidden(remote.cwHiddenJson)
-        val mergedHiddenJson = JSONObject().apply { hidden.forEach { (k, v) -> put(k, v.toJson()) } }.toString(2)
 
-        // 4. resume_files + resume_tombstones
-        val mergedTombs = mergeMaxMap(local.resumeTombstones, remote.resumeTombstones)
+        // 4. ani_hsts (suppressed by newer historyTombstones)
+        val hstsMap = mutableMapOf<String, WatchHistoryEntry>()
+        fun considerHistory(entries: List<WatchHistoryEntry>, isRemote: Boolean) {
+            for (e in entries) {
+                val cleanAl = e.anilistId.removePrefix("al:").trim()
+                if (cleanAl.isBlank()) continue
+                val histTomb = mergedHistTombs[cleanAl] ?: 0L
+                if (histTomb > 0L && histTomb >= e.timestamp) continue
+                val cur = hstsMap[cleanAl]
+                val takeNew = cur == null || e.timestamp > cur.timestamp ||
+                    (e.timestamp == cur.timestamp && (isRemote || (e.epNo.toDoubleOrNull() ?: 0.0) >= (cur.epNo.toDoubleOrNull() ?: 0.0)))
+                if (takeNew) {
+                    hstsMap[cleanAl] = e.copy(anilistId = cleanAl)
+                }
+            }
+        }
+        considerHistory(Store.parseHistoryLines(local.aniHsts), false)
+        considerHistory(Store.parseHistoryLines(remote.aniHsts), true)
+        hstsMap.forEach { (alId, entry) ->
+            val tomb = mergedHistTombs[alId] ?: 0L
+            if (tomb in 1L until entry.timestamp) mergedHistTombs.remove(alId)
+        }
+        val mergedHsts = buildString {
+            hstsMap.values.sortedWith(compareBy<WatchHistoryEntry> { it.timestamp }.thenBy { it.anilistId }).forEach { e ->
+                append("${e.epNo}\tal:${e.anilistId}\t${e.title}\t${e.timestamp}\n")
+            }
+        }
+
+        // 5. resume_files + resume_tombstones + CW/history tombstones
+        val mergedTombs = mutableMapOf<String, Long>()
         val mergedResumes = linkedMapOf<String, String>()
-        val allResumeKeys = (local.resumeFiles.keys + remote.resumeFiles.keys)
+        val maxSurvivingResumeTsByAnime = mutableMapOf<String, Long>()
+        val allResumeKeys = (local.resumeFiles.keys + remote.resumeFiles.keys + local.resumeTombstones.keys + remote.resumeTombstones.keys)
             .filter { !it.contains('/') && !it.contains('\\') && it.endsWith(".conf") }
         for (key in allResumeKeys) {
             val lText = local.resumeFiles[key]
             val rText = remote.resumeFiles[key]
-            val lInfo = lText?.let { store.parseResumeConf(it) }
-            val rInfo = rText?.let { store.parseResumeConf(it) }
-            val (winText, winTs) = when {
+            val lInfo = lText?.let { Store.parseResumeConf(it) }
+            val rInfo = rText?.let { Store.parseResumeConf(it) }
+            val best: Pair<String, Long>? = when {
                 lText != null && rText != null -> {
                     val lt = lInfo?.savedAt ?: 0L
                     val rt = rInfo?.savedAt ?: 0L
@@ -729,33 +915,153 @@ object SyncBackend {
                     }
                 }
                 rText != null -> rText to (rInfo?.savedAt ?: 0L)
-                else -> lText!! to (lInfo?.savedAt ?: 0L)
+                lText != null -> lText to (lInfo?.savedAt ?: 0L)
+                else -> null
             }
-            val tombTs = mergedTombs[key] ?: 0L
-            if (tombTs > winTs) continue
-            mergedResumes[key] = winText
+            val fileTomb = maxOf(local.resumeTombstones[key] ?: 0L, remote.resumeTombstones[key] ?: 0L)
+            val alId = Store.parseResumeFilenameAnimeId(key)
+            val animeTomb = if (alId != null) maxOf(mergedDeletedCw[alId] ?: 0L, mergedHistTombs[alId] ?: 0L) else 0L
+            val effectiveTomb = maxOf(fileTomb, animeTomb)
+
+            if (best != null && (effectiveTomb == 0L || best.second > effectiveTomb)) {
+                mergedResumes[key] = best.first
+                if (alId != null) {
+                    maxSurvivingResumeTsByAnime[alId] = maxOf(maxSurvivingResumeTsByAnime[alId] ?: 0L, best.second)
+                }
+            } else if (effectiveTomb >= cutoff && effectiveTomb > 0L) {
+                mergedTombs[key] = effectiveTomb
+            }
         }
+
+        // 6. Reconcile cw_hidden & deletedContinueWatching against newer re-watch activity
+        val unhiddenIds = mutableListOf<String>()
+        for ((alId, delTs) in mergedDeletedCw) {
+            val histTs = hstsMap[alId]?.timestamp ?: 0L
+            val resTs = maxSurvivingResumeTsByAnime[alId] ?: 0L
+            if (histTs > delTs || resTs > delTs) {
+                unhiddenIds.add(alId)
+            } else if (!hidden.containsKey(alId)) {
+                val h = hstsMap[alId]
+                if (h != null) {
+                    hidden[alId] = HiddenCwEntry(h.epNo, delTs, hiddenAt = delTs)
+                }
+            }
+        }
+        for (alId in unhiddenIds) {
+            mergedDeletedCw.remove(alId)
+            hidden.remove(alId)
+        }
+        val mergedHiddenJson = JSONObject().apply { hidden.toSortedMap().forEach { (k, v) -> put(k, v.toJson()) } }.toString(2)
 
         return ProfileSyncBundle(
             profileId = local.profileId,
             schemaVersion = PROFILE_SYNC_SCHEMA_V2,
             rev = remote.rev,
-            updatedAt = maxOf(local.updatedAt, remote.updatedAt, nowUnix()),
+            updatedAt = maxOf(local.updatedAt, remote.updatedAt, now),
             libraryJson = mergedLib.toJsonString(),
             aniHsts = mergedHsts,
             cwHiddenJson = mergedHiddenJson,
             resumeFiles = mergedResumes,
-            resumeTombstones = mergedTombs
+            resumeTombstones = mergedTombs,
+            deletedContinueWatching = mergedDeletedCw,
+            historyTombstones = mergedHistTombs
         )
     }
 
-    private fun bundlesEqual(a: ProfileSyncBundle, b: ProfileSyncBundle?): Boolean {
+    private fun normalizeLibraryForCompare(raw: String?): LibraryState {
+        val lib = LibraryState.fromJsonString(raw)
+        val normCatalog = lib.catalog.mapValues { (_, v) ->
+            v.copy(
+                englishTitle = v.englishTitle.trim(),
+                romajiTitle = v.romajiTitle.trim(),
+                format = v.format.trim(),
+                coverUrl = v.coverUrl?.trim()?.ifBlank { null },
+                mediumCoverUrl = null,
+                bannerUrl = v.bannerUrl?.trim()?.ifBlank { null },
+                description = v.description.trim(),
+                imdbId = v.imdbId?.trim()?.ifBlank { null },
+                tmdbId = v.tmdbId?.trim()?.ifBlank { null }
+            )
+        }
+        return lib.copy(catalog = normCatalog)
+    }
+
+    private fun parseCwHiddenMap(raw: String?): Map<String, HiddenCwEntry> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val out = sortedMapOf<String, HiddenCwEntry>()
+            obj.keys().forEach { k ->
+                obj.optJSONObject(k)?.let { eObj ->
+                    val clean = k.removePrefix("al:").trim()
+                    if (clean.isNotBlank()) {
+                        val parsed = HiddenCwEntry.fromJson(eObj)
+                        val eff = parsed.effectiveHiddenAt()
+                        out[clean] = parsed.copy(
+                            historyTimestamp = maxOf(parsed.historyTimestamp, eff),
+                            hiddenAt = eff
+                        )
+                    }
+                }
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    fun bundlesEqual(a: ProfileSyncBundle, b: ProfileSyncBundle?): Boolean {
         if (b == null) return false
-        return a.libraryJson == b.libraryJson &&
-            (a.aniHsts ?: "") == (b.aniHsts ?: "") &&
-            (a.cwHiddenJson ?: "{}") == (b.cwHiddenJson ?: "{}") &&
+        return normalizeLibraryForCompare(a.libraryJson) == normalizeLibraryForCompare(b.libraryJson) &&
+            (a.aniHsts ?: "").trim() == (b.aniHsts ?: "").trim() &&
+            parseCwHiddenMap(a.cwHiddenJson) == parseCwHiddenMap(b.cwHiddenJson) &&
             a.resumeFiles == b.resumeFiles &&
-            a.resumeTombstones == b.resumeTombstones
+            a.resumeTombstones == b.resumeTombstones &&
+            a.deletedContinueWatching == b.deletedContinueWatching &&
+            a.historyTombstones == b.historyTombstones
+    }
+
+    private fun hasNewerMapEntry(existing: Map<String, Long>, incoming: Map<String, Long>): Boolean =
+        incoming.any { (k, ts) -> ts > (existing[k] ?: 0L) }
+
+    private fun extractLibraryTombstonesMap(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val lib = LibraryState.fromJsonString(raw)
+        val out = mutableMapOf<String, Long>()
+        lib.statusTombstones.forEach { (k, v) -> if (v > 0L) out["st:$k"] = v }
+        lib.deletedListIds.forEach { (k, v) -> if (v > 0L) out["dl:$k"] = v }
+        lib.deletedCollectionIds.forEach { (k, v) -> if (v > 0L) out["dc:$k"] = v }
+        lib.collectionRemovals.forEach { (cid, map) ->
+            map.forEach { (al, v) -> if (v > 0L) out["cr:$cid:$al"] = v }
+        }
+        lib.statusLists.forEach { sl ->
+            if (sl.privacyUpdatedAt > 0L && sl.id.isNotBlank()) out["pv:l:${sl.id}"] = sl.privacyUpdatedAt
+        }
+        lib.collections.forEach { col ->
+            if (col.privacyUpdatedAt > 0L && col.id.isNotBlank()) out["pv:c:${col.id}"] = col.privacyUpdatedAt
+        }
+        return out
+    }
+
+    fun hasNewerTombstones(local: ProfileSyncBundle, remote: ProfileSyncBundle?): Boolean {
+        val localHiddenTs = parseCwHiddenMap(local.cwHiddenJson)
+            .mapValues { it.value.effectiveHiddenAt() }
+            .filterValues { it > 0L }
+        val localLibTombs = extractLibraryTombstonesMap(local.libraryJson)
+        if (remote == null) {
+            return local.deletedContinueWatching.isNotEmpty() ||
+                local.historyTombstones.isNotEmpty() ||
+                local.resumeTombstones.isNotEmpty() ||
+                localHiddenTs.isNotEmpty() ||
+                localLibTombs.isNotEmpty()
+        }
+        val remoteHiddenTs = parseCwHiddenMap(remote.cwHiddenJson)
+            .mapValues { it.value.effectiveHiddenAt() }
+            .filterValues { it > 0L }
+        val remoteLibTombs = extractLibraryTombstonesMap(remote.libraryJson)
+        return hasNewerMapEntry(remote.deletedContinueWatching, local.deletedContinueWatching) ||
+            hasNewerMapEntry(remote.historyTombstones, local.historyTombstones) ||
+            hasNewerMapEntry(remote.resumeTombstones, local.resumeTombstones) ||
+            hasNewerMapEntry(remoteHiddenTs, localHiddenTs) ||
+            hasNewerMapEntry(remoteLibTombs, localLibTombs)
     }
 
     fun syncProfileBidirectional(
@@ -765,7 +1071,8 @@ object SyncBackend {
         pinHash: String,
         initialRemote: ProfileSyncBundle? = null,
         timeoutSec: Long = 12,
-        force: Boolean = true
+        force: Boolean = true,
+        getMutationGen: () -> Long = { 0L }
     ): SyncResult {
         val base = requireHttpsBaseUrl(serverUrl)
         if (base.isBlank()) return SyncResult(null, store.loadSyncSnapshot(profileId).rev, false)
@@ -780,8 +1087,15 @@ object SyncBackend {
             remoteMeta = fetched.meta
         }
 
-        repeat(3) {
-            val local = buildLocalBundle(store, profileId)
+        var effectiveForce = force
+        repeat(4) {
+            val (local, genBefore) = synchronized(diskLock) {
+                val gen = getMutationGen()
+                buildLocalBundle(store, profileId) to gen
+            }
+            if (hasNewerTombstones(local, remoteState)) {
+                effectiveForce = true
+            }
             val merged = mergeBundles(store, local, remoteState)
             val needsPush = when {
                 remoteState == null -> merged.hasAnyData()
@@ -790,24 +1104,69 @@ object SyncBackend {
             }
             if (!needsPush) {
                 val rev = remoteState?.rev ?: local.rev
-                applyBundleToDisk(store, profileId, merged, rev)
+                val pulledChanges = !bundlesEqual(local, merged)
+                val mutatedMidflight = synchronized(diskLock) {
+                    if (getMutationGen() != genBefore) {
+                        true
+                    } else {
+                        if (pulledChanges) {
+                            applyBundleToDisk(store, profileId, merged, rev)
+                        } else {
+                            val snap = store.loadSyncSnapshot(profileId)
+                            if (snap.rev != rev) {
+                                store.saveSyncSnapshot(profileId, snap.copy(rev = rev))
+                            }
+                        }
+                        false
+                    }
+                }
+                if (mutatedMidflight) {
+                    effectiveForce = true
+                    return@repeat
+                }
                 return SyncResult(remoteProfile, rev, false, meta = remoteMeta)
             }
             val baseRev = remoteState?.rev ?: 0L
-            when (val res = putStateRemote(base, profileId, pinHash, merged, baseRev, timeoutSec, force = force)) {
+            when (val res = putStateRemote(base, profileId, pinHash, merged, baseRev, timeoutSec, force = effectiveForce)) {
                 is PutStateResponse.Ok -> {
-                    applyBundleToDisk(store, profileId, merged, res.rev)
+                    val mutatedMidflight = synchronized(diskLock) {
+                        if (getMutationGen() != genBefore) {
+                            true
+                        } else if (!res.throttled) {
+                            applyBundleToDisk(store, profileId, merged, res.rev)
+                            false
+                        } else {
+                            val snap = store.loadSyncSnapshot(profileId)
+                            store.saveSyncSnapshot(
+                                profileId,
+                                snap.copy(
+                                    resumeTombstones = merged.resumeTombstones,
+                                    deletedContinueWatching = merged.deletedContinueWatching,
+                                    historyTombstones = merged.historyTombstones
+                                )
+                            )
+                            false
+                        }
+                    }
+                    if (mutatedMidflight) {
+                        remoteState = fetchStateRemote(base, profileId, pinHash, timeoutSec).state
+                        effectiveForce = true
+                        return@repeat
+                    }
                     return SyncResult(remoteProfile, res.rev, pushed = !res.throttled, throttled = res.throttled, meta = remoteMeta)
                 }
                 is PutStateResponse.Conflict -> {
                     remoteState = res.remoteState ?: fetchStateRemote(base, profileId, pinHash, timeoutSec).state
+                    effectiveForce = true
                 }
             }
         }
-        val finalLocal = buildLocalBundle(store, profileId)
-        val finalMerged = mergeBundles(store, finalLocal, remoteState)
-        val rev = remoteState?.rev ?: finalLocal.rev
-        applyBundleToDisk(store, profileId, finalMerged, rev)
-        return SyncResult(remoteProfile, rev, false, meta = remoteMeta)
+        val finalRev = remoteState?.rev ?: store.loadSyncSnapshot(profileId).rev
+        synchronized(diskLock) {
+            val finalLocal = buildLocalBundle(store, profileId)
+            val finalMerged = mergeBundles(store, finalLocal, remoteState)
+            applyBundleToDisk(store, profileId, finalMerged, finalRev)
+        }
+        return SyncResult(remoteProfile, finalRev, false, meta = remoteMeta)
     }
 }

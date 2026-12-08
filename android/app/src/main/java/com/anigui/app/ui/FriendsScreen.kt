@@ -10,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,13 +26,20 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -39,9 +47,12 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,10 +80,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.FriendUser
+import com.anigui.app.data.MAX_WATCH_PARTY_INVITE_RECEIVERS
 import com.anigui.app.data.RecommendationItem
+import com.anigui.app.data.WatchInviteItem
 import com.anigui.app.state.UiState
+import com.anigui.app.state.WatchPartyLaunchTarget
 
 @Composable
 fun FriendsScreen(
@@ -84,12 +100,35 @@ fun FriendsScreen(
     onDeleteRecommendation: (Long) -> Unit,
     onSendFriendRequest: (String, () -> Unit) -> Unit,
     onRespondRequest: (Long, Boolean) -> Unit,
-    onRemoveFriend: (String) -> Unit
+    onRemoveFriend: (String) -> Unit,
+    onJoinWatchInvite: (WatchInviteItem) -> Unit = {},
+    onDismissWatchInvite: (WatchInviteItem) -> Unit = {},
+    onJoinWatchCode: (String) -> Unit = {},
+    onSelectSubTab: (Int) -> Unit = {},
+    onOpenFriendLibrary: (FriendUser) -> Unit = {},
+    onCloseFriendLibrary: () -> Unit = {},
+    onRefreshFriendLibrary: () -> Unit = {},
+    onOpenFriendAnimeDetails: (AnimeSearchResult) -> Unit = {},
+    onMoveFriendAnimeToMyList: (AnimeSearchResult, String?) -> Unit = { _, _ -> }
 ) {
+    val viewingFriend = ui.viewingFriend
+    if (viewingFriend != null) {
+        FriendLibraryView(
+            friend = viewingFriend,
+            ui = ui,
+            onBack = onCloseFriendLibrary,
+            onRefresh = onRefreshFriendLibrary,
+            onOpenDetails = onOpenFriendAnimeDetails,
+            onMoveToMyList = onMoveFriendAnimeToMyList
+        )
+        return
+    }
+
     val s = LocalStrings.current
     val glassOn = LocalLiquidGlassEnabled.current
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Inbox, 1 = Friends
+    val activeTab = ui.friendsSubTab
     var addUsername by remember { mutableStateOf("") }
+    var joinRoomCode by remember { mutableStateOf("") }
     var confirmRemoveFriend by remember { mutableStateOf<FriendUser?>(null) }
 
     confirmRemoveFriend?.let { friend ->
@@ -100,6 +139,7 @@ fun FriendsScreen(
             text = { Text("${friend.name}: ${s.removeFriendConfirmBody}", color = AniColors.TextSecondary, fontSize = 13.sp) },
             confirmButton = {
                 Button(
+                    shape = AniButtonShape,
                     onClick = {
                         confirmRemoveFriend = null
                         onRemoveFriend(friend.id)
@@ -139,6 +179,7 @@ fun FriendsScreen(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (activeTab == 0 && ui.unreadRecommendationsCount > 0) {
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = onMarkAllRead,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
@@ -185,9 +226,9 @@ fun FriendsScreen(
             FriendsSubTabChip(
                 label = s.inboxTab,
                 icon = Icons.Rounded.Inbox,
-                badgeCount = ui.unreadRecommendationsCount,
+                badgeCount = ui.unreadRecommendationsCount + ui.pendingWatchInvitesCount,
                 selected = activeTab == 0,
-                onClick = { activeTab = 0 },
+                onClick = { onSelectSubTab(0) },
                 modifier = Modifier.weight(1f)
             )
             FriendsSubTabChip(
@@ -195,14 +236,73 @@ fun FriendsScreen(
                 icon = Icons.Rounded.Group,
                 badgeCount = ui.pendingFriendRequestsCount,
                 selected = activeTab == 1,
-                onClick = { activeTab = 1 },
+                onClick = { onSelectSubTab(1) },
                 modifier = Modifier.weight(1f)
             )
         }
 
         if (activeTab == 0) {
             // INBOX TAB
-            if (ui.recommendations.isEmpty() && !ui.socialLoading) {
+            // Compact Watch Party Join-by-Code Fallback Bar
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassSurface(
+                        tier = GlassTier.Card,
+                        shape = RoundedCornerShape(AniRadii.Card),
+                        solidFill = AniColors.BgSurface,
+                        solidBorder = AniColors.BorderSubtle
+                    )
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.LiveTv, null, tint = AniColors.AccentHover, modifier = Modifier.size(17.dp))
+                    Text(s.watchParty, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = joinRoomCode,
+                        onValueChange = { joinRoomCode = it.uppercase().take(12) },
+                        placeholder = { Text(s.watchPartyJoinByCodeHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = {
+                            val code = joinRoomCode.trim()
+                            if (code.isNotEmpty()) {
+                                joinRoomCode = ""
+                                onJoinWatchCode(code)
+                            }
+                        },
+                        enabled = !ui.watchPartyBusy && joinRoomCode.trim().length >= 4,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
+                        modifier = Modifier.height(50.dp)
+                    ) {
+                        Text(s.watchPartyJoinByCodeBtn, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                }
+            }
+
+            // Active Watch Party Invites
+            if (ui.watchInvites.isNotEmpty()) {
+                for (inv in ui.watchInvites) {
+                    WatchPartyInviteCard(
+                        invite = inv,
+                        busy = ui.watchPartyBusy,
+                        onJoin = { onJoinWatchInvite(inv) },
+                        onDismiss = { onDismissWatchInvite(inv) }
+                    )
+                }
+            }
+
+            if (ui.recommendations.isEmpty() && ui.watchInvites.isEmpty() && !ui.socialLoading) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -259,6 +359,7 @@ fun FriendsScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Button(
+                        shape = AniButtonShape,
                         onClick = {
                             onSendFriendRequest(addUsername) { addUsername = "" }
                         },
@@ -394,6 +495,7 @@ fun FriendsScreen(
                                     solidFill = AniColors.BgElevated,
                                     solidBorder = AniColors.BorderSubtle
                                 )
+                                .clickable { onOpenFriendLibrary(f) }
                                 .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -402,6 +504,16 @@ fun FriendsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(f.name, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("@${f.id}", color = AniColors.TextMuted, fontSize = 11.5.sp)
+                            }
+                            OutlinedButton(
+                                shape = AniButtonShape,
+                                onClick = { onOpenFriendLibrary(f) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(Icons.Rounded.Bookmark, null, tint = AniColors.AccentHover, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(s.viewLibrary, color = AniColors.TextPrimary, fontSize = 11.sp, maxLines = 1)
                             }
                             IconButton(
                                 onClick = { confirmRemoveFriend = f },
@@ -416,6 +528,401 @@ fun FriendsScreen(
         }
 
         Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+    }
+}
+
+@Composable
+private fun FriendLibraryView(
+    friend: FriendUser,
+    ui: UiState,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenDetails: (AnimeSearchResult) -> Unit,
+    onMoveToMyList: (AnimeSearchResult, String?) -> Unit
+) {
+    val s = LocalStrings.current
+    var mode by remember(friend.id) { mutableIntStateOf(0) } // 0 = Lists, 1 = Collections
+    val friendLib = ui.viewingFriendLibrary
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .screenCanvasBackground()
+            .padding(start = 14.dp, top = 14.dp, end = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Header Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(36.dp)
+                    .liquidGlassSurface(
+                        tier = GlassTier.Chip,
+                        shape = CircleShape,
+                        solidFill = AniColors.BgElevated,
+                        solidBorder = AniColors.BorderSubtle
+                    )
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, s.backToFriends, tint = AniColors.TextPrimary, modifier = Modifier.size(19.dp))
+            }
+            AvatarCircle(avatar = friend.avatar, name = friend.name, isAdmin = false, size = 38.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    friend.name,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 17.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text("@${friend.id}", color = AniColors.TextMuted, fontSize = 12.sp, maxLines = 1)
+            }
+            IconButton(
+                onClick = onRefresh,
+                enabled = !ui.friendLibraryLoading,
+                modifier = Modifier
+                    .size(36.dp)
+                    .liquidGlassSurface(
+                        tier = GlassTier.Chip,
+                        shape = CircleShape,
+                        solidFill = AniColors.BgElevated,
+                        solidBorder = AniColors.BorderSubtle
+                    )
+            ) {
+                if (ui.friendLibraryLoading) {
+                    CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                } else {
+                    Icon(Icons.Rounded.Refresh, s.refresh, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        if (ui.friendLibraryLoading && friendLib == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 3.dp)
+                    Text(s.loadingFriendLibrary, color = AniColors.TextSecondary, fontSize = 13.sp)
+                }
+            }
+            return
+        }
+
+        if (ui.friendLibraryError != null && friendLib == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
+                        )
+                        .padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(ui.friendLibraryError, color = AniColors.ErrorText, fontSize = 13.sp)
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = onRefresh,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(s.retry, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            return
+        }
+
+        if (friendLib == null) return
+
+        val totalListItems = friendLib.statusLists.sumOf { it.items.size }
+        val totalColItems = friendLib.collections.sumOf { it.items.size }
+
+        // Segmented Lists / Collections Switcher
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlassSurface(
+                    tier = GlassTier.Elevated,
+                    shape = RoundedCornerShape(AniRadii.Pill),
+                    solidFill = AniColors.BgSurface,
+                    solidBorder = AniColors.BorderSubtle
+                )
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FriendsSubTabChip(
+                label = "${s.lists} ($totalListItems)",
+                icon = Icons.AutoMirrored.Filled.List,
+                badgeCount = 0,
+                selected = mode == 0,
+                onClick = { mode = 0 },
+                modifier = Modifier.weight(1f)
+            )
+            FriendsSubTabChip(
+                label = "${s.collections} ($totalColItems)",
+                icon = Icons.Rounded.Bookmark,
+                badgeCount = 0,
+                selected = mode == 1,
+                onClick = { mode = 1 },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        var selectedListId by remember(friendLib) {
+            mutableStateOf(
+                friendLib.statusLists.firstOrNull { it.items.isNotEmpty() }?.id
+                    ?: friendLib.statusLists.firstOrNull()?.id.orEmpty()
+            )
+        }
+        var selectedColId by remember(friendLib) {
+            mutableStateOf(
+                friendLib.collections.firstOrNull { it.items.isNotEmpty() }?.id
+                    ?: friendLib.collections.firstOrNull()?.id.orEmpty()
+            )
+        }
+
+        val itemsList: List<String>
+        if (mode == 0) {
+            val lists = friendLib.statusLists
+            if (lists.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = LocalFloatingNavBottomPadding.current),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(s.friendNoLists, color = AniColors.TextSecondary, fontSize = 14.sp)
+                }
+                return
+            }
+            val activeList = lists.firstOrNull { it.id == selectedListId } ?: lists.firstOrNull()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (sl in lists) {
+                    val active = sl.id == activeList?.id
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (active) {
+                                    Modifier
+                                        .clip(RoundedCornerShape(AniRadii.Pill))
+                                        .background(AniColors.Accent)
+                                        .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Pill))
+                                } else {
+                                    Modifier.liquidGlassSurface(
+                                        tier = GlassTier.Chip,
+                                        shape = RoundedCornerShape(AniRadii.Pill),
+                                        solidFill = AniColors.BgElevated,
+                                        solidBorder = AniColors.BorderSubtle
+                                    )
+                                }
+                            )
+                            .clickable { selectedListId = sl.id }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            "${s.localizeListName(sl.id, sl.name)} (${sl.items.size})",
+                            color = if (active) AniColors.OnAccent else Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+            }
+            itemsList = activeList?.items.orEmpty()
+        } else {
+            val cols = friendLib.collections
+            if (cols.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = LocalFloatingNavBottomPadding.current),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(s.friendNoCollections, color = AniColors.TextSecondary, fontSize = 14.sp)
+                }
+                return
+            }
+            val activeCol = cols.firstOrNull { it.id == selectedColId } ?: cols.firstOrNull()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (col in cols) {
+                    val active = col.id == activeCol?.id
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (active) {
+                                    Modifier
+                                        .clip(RoundedCornerShape(AniRadii.Pill))
+                                        .background(AniColors.BadgeArabic.copy(alpha = 0.25f))
+                                        .border(1.dp, AniColors.BadgeArabic, RoundedCornerShape(AniRadii.Pill))
+                                } else {
+                                    Modifier.liquidGlassSurface(
+                                        tier = GlassTier.Chip,
+                                        shape = RoundedCornerShape(AniRadii.Pill),
+                                        solidFill = AniColors.BgElevated,
+                                        solidBorder = AniColors.BorderSubtle
+                                    )
+                                }
+                            )
+                            .clickable { selectedColId = col.id }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            "${s.localizeCollectionName(col.id, col.name)} (${col.items.size})",
+                            color = if (active) AniColors.BadgeArabic else AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+            }
+            itemsList = activeCol?.items.orEmpty()
+        }
+
+        if (itemsList.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(s.friendEmptyList, color = AniColors.TextSecondary, fontSize = 14.sp)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 148.dp),
+                contentPadding = PaddingValues(top = 2.dp, bottom = LocalFloatingNavBottomPadding.current),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(itemsList, key = { "${mode}_${it}" }) { alId ->
+                    val anime = friendLib.catalog[alId]
+                        ?: ui.library.catalog[alId]
+                        ?: AnimeSearchResult("$alId::", alId, title = "Anime #$alId")
+                    val topBadge = if (mode == 0) {
+                        anime.averageScore?.let { "$it%" }
+                    } else {
+                        friendLib.statusListFor(alId)?.let { s.localizeListName(it.id, it.name) }
+                    }
+                    val topBadgeIcon = if (mode == 0 && anime.averageScore != null) Icons.Rounded.Star else null
+                    val myList = ui.library.statusListFor(alId)
+                    var moveMenu by remember(alId) { mutableStateOf(false) }
+
+                    Column(
+                        modifier = Modifier
+                            .liquidGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(AniRadii.Card),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PosterCard(
+                            coverUrl = anime.thumbnailUrl(),
+                            title = anime.title,
+                            topBadge = topBadge,
+                            topBadgeIcon = topBadgeIcon,
+                            onClick = { onOpenDetails(anime) }
+                        )
+                        Text(
+                            anime.title,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            minLines = 2,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box {
+                            OutlinedButton(
+                                shape = AniButtonShape,
+                                onClick = { moveMenu = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    null,
+                                    tint = if (myList != null) AniColors.AccentHover else AniColors.TextSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    myList?.let { s.localizeListName(it.id, it.name) } ?: s.addToList,
+                                    color = AniColors.TextPrimary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = moveMenu,
+                                onDismissRequest = { moveMenu = false },
+                                modifier = Modifier.background(AniColors.BgElevated)
+                            ) {
+                                ui.library.statusLists.forEach { target ->
+                                    if (myList?.id != target.id) {
+                                        DropdownMenuItem(
+                                            text = { Text(s.localizeListName(target.id, target.name), color = AniColors.TextPrimary) },
+                                            onClick = {
+                                                moveMenu = false
+                                                onMoveToMyList(anime, target.id)
+                                            }
+                                        )
+                                    }
+                                }
+                                if (myList != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(s.removeFromLists, color = AniColors.ErrorText) },
+                                        onClick = {
+                                            moveMenu = false
+                                            onMoveToMyList(anime, null)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -471,6 +978,107 @@ private fun FriendsSubTabChip(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchPartyInviteCard(
+    invite: WatchInviteItem,
+    busy: Boolean,
+    onJoin: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val s = LocalStrings.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                accentBorder = AniColors.Accent.copy(alpha = 0.72f),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.Accent
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AvatarCircle(avatar = invite.senderAvatar, name = invite.senderName, isAdmin = false, size = 30.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "«${invite.senderName} ${s.watchPartyInvitesYouToWatch} ${invite.title}»",
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            StatusPill(s.watchParty, AniColors.Accent, textColor = AniColors.OnAccent, solid = true)
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (!invite.posterUrl.isNullOrBlank()) {
+                PosterCard(
+                    coverUrl = invite.posterUrl,
+                    title = invite.title,
+                    compact = true,
+                    modifier = Modifier.width(54.dp),
+                    onClick = onJoin
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    invite.title,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusPill(invite.mediaType.uppercase(), AniColors.Accent)
+                    if (invite.episodeLabel.isNotBlank()) {
+                        StatusPill("${s.episodeShort} ${invite.episodeLabel}", AniColors.BadgeArabic)
+                    }
+                    StatusPill(invite.roomId, AniColors.TextSecondary)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                shape = AniButtonShape,
+                onClick = onJoin,
+                enabled = !busy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AniColors.Accent,
+                    contentColor = AniColors.OnAccent
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f).height(38.dp)
+            ) {
+                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(s.watchPartyJoinNow, fontWeight = FontWeight.ExtraBold, fontSize = 12.5.sp)
+            }
+            OutlinedButton(
+                shape = AniButtonShape,
+                onClick = onDismiss,
+                enabled = !busy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.weight(0.75f).height(38.dp)
+            ) {
+                Text(s.watchPartyIgnore, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
             }
         }
     }
@@ -568,6 +1176,7 @@ private fun RecommendationCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
+                shape = AniButtonShape,
                 onClick = onOpenDetails,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AniColors.Accent,
@@ -582,6 +1191,7 @@ private fun RecommendationCard(
             }
             Box(modifier = Modifier.weight(1f)) {
                 OutlinedButton(
+                    shape = AniButtonShape,
                     onClick = { showListMenu = true },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier.fillMaxWidth().height(36.dp)
@@ -596,7 +1206,7 @@ private fun RecommendationCard(
                 ) {
                     for (sl in ui.library.statusLists) {
                         DropdownMenuItem(
-                            text = { Text(sl.name, fontSize = 13.sp) },
+                            text = { Text(s.localizeListName(sl.id, sl.name), fontSize = 13.sp) },
                             onClick = {
                                 showListMenu = false
                                 onAddToList(sl.id)
@@ -649,7 +1259,7 @@ fun ShareRecommendationBottomSheet(
             exit = slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(150))
         ) {
             val item = anime ?: return@AnimatedVisibility
-            val sheetShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+            val sheetShape = RoundedCornerShape(topStart = AniRadii.Modal, topEnd = AniRadii.Modal)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -699,7 +1309,7 @@ fun ShareRecommendationBottomSheet(
                     if (friends.isEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(s.noAcceptedFriendsToShare, color = AniColors.TextSecondary, fontSize = 13.sp)
-                            OutlinedButton(onClick = onOpenFriends, modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onOpenFriends, modifier = Modifier.fillMaxWidth(), shape = AniButtonShape) {
                                 Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(s.friendsAndInbox, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
@@ -769,6 +1379,7 @@ fun ShareRecommendationBottomSheet(
                         )
 
                         Button(
+                            shape = AniButtonShape,
                             onClick = { onSend(item, selectedIds.toList(), note) },
                             enabled = !sending && selectedIds.isNotEmpty(),
                             colors = ButtonDefaults.buttonColors(
@@ -787,6 +1398,263 @@ fun ShareRecommendationBottomSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun WatchPartyLaunchBottomSheet(
+    target: WatchPartyLaunchTarget?,
+    friends: List<FriendUser>,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onOpenFriends: () -> Unit,
+    onConfirmLaunch: (List<String>) -> Unit,
+    onJoinByCode: (String) -> Unit
+) {
+    val s = LocalStrings.current
+    val glassOn = LocalLiquidGlassEnabled.current
+    val theme = LocalAppTheme.current
+    var selectedIds by remember(target?.anime?.anilistId, target?.episode) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    var joinCode by remember(target?.anime?.anilistId, target?.episode) {
+        mutableStateOf("")
+    }
+
+    if (target != null) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = true,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = if (glassOn) 0.56f else 0.46f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+            )
+        }
+
+        AnimatedVisibility(
+            visible = true,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(150))
+        ) {
+            val item = target
+            val sheetShape = RoundedCornerShape(topStart = AniRadii.Modal, topEnd = AniRadii.Modal)
+            val targetSubtitle = when {
+                item.anime.isMovieDisplay() -> item.anime.title
+                item.anime.isSeries() -> "${item.anime.title} · ${item.episode}"
+                else -> "${item.anime.title} · ${s.episodeShort} ${item.episode}"
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                if (glassOn) {
+                    FrostedChromeBackdrop(
+                        shape = sheetShape,
+                        modifier = Modifier.matchParentSize()
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassSurface(
+                            tier = GlassTier.Modal,
+                            shape = sheetShape,
+                            accentBorder = theme.primaryAccent.copy(alpha = 0.42f),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderStrong
+                        )
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(20.dp))
+                            Text(s.watchParty, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.Close, s.close, tint = AniColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    Text(
+                        targetSubtitle,
+                        color = AniColors.AccentHover,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassSurface(
+                                tier = GlassTier.Elevated,
+                                shape = RoundedCornerShape(AniRadii.Tile),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Info, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
+                        Text(
+                            s.watchPartyCodeAutoHint,
+                            color = AniColors.TextSecondary,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    HorizontalDivider(color = AniColors.BorderSubtle)
+
+                    Text(s.watchPartyInviteFriends, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    if (friends.isEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(s.watchPartyNoFriendsHint, color = AniColors.TextSecondary, fontSize = 12.sp)
+                            OutlinedButton(onClick = onOpenFriends, modifier = Modifier.fillMaxWidth(), shape = AniButtonShape) {
+                                Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(s.friendsAndInbox, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 190.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            for (f in friends) {
+                                val selected = f.id in selectedIds
+                                val canAddMore = selected || selectedIds.size < MAX_WATCH_PARTY_INVITE_RECEIVERS
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .liquidGlassSurface(
+                                            tier = GlassTier.Elevated,
+                                            shape = RoundedCornerShape(AniRadii.Tile),
+                                            accentBorder = if (selected) AniColors.Accent else null,
+                                            solidFill = if (selected) AniColors.AccentSubtle else AniColors.BgElevated,
+                                            solidBorder = if (selected) AniColors.Accent else AniColors.BorderSubtle
+                                        )
+                                        .clickable(enabled = canAddMore) {
+                                            selectedIds = if (selected) selectedIds - f.id else selectedIds + f.id
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    AvatarCircle(avatar = f.avatar, name = f.name, isAdmin = false, size = 34.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(f.name, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                                        Text("@${f.id}", color = AniColors.TextMuted, fontSize = 11.sp)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(if (selected) AniColors.Accent else Color.Transparent)
+                                            .border(1.5.dp, if (selected) AniColors.Accent else AniColors.BorderStrong, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (selected) {
+                                            Icon(Icons.Rounded.Check, null, tint = AniColors.OnAccent, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = { onConfirmLaunch(selectedIds.toList()) },
+                        enabled = !busy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(
+                                if (selectedIds.isEmpty()) Icons.Rounded.PlayArrow else Icons.AutoMirrored.Rounded.Send,
+                                null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (selectedIds.isEmpty()) s.watchPartyStart else "${s.watchPartyStartAndInvite} (${selectedIds.size})",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = AniColors.BorderSubtle)
+                    Text(s.watchPartyOrJoinByCode, color = AniColors.TextSecondary, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = joinCode,
+                            onValueChange = { joinCode = it.uppercase().take(12) },
+                            placeholder = { Text(s.watchPartyJoinByCodeHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            colors = aniTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            shape = AniButtonShape,
+                            onClick = {
+                                val code = joinCode.trim()
+                                onDismiss()
+                                onJoinByCode(code)
+                            },
+                            enabled = !busy && joinCode.trim().length >= 4
+                        ) {
+                            Text(s.watchPartyJoinByCodeBtn, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
             }
         }
     }

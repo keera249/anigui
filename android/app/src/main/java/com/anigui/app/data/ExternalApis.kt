@@ -86,7 +86,9 @@ object ExternalApis {
             episodesCount = if (m.isNull("episodes")) null else m.optInt("episodes"),
             seasonYear = if (m.isNull("seasonYear")) null else m.optInt("seasonYear"),
             genres = genres,
-            description = stripHtmlDescription(m.optString("description", ""))
+            description = stripHtmlDescription(m.optString("description", "")),
+            mediaStatus = m.optString("status", "").takeIf { it != "null" }.orEmpty(),
+            popularity = if (m.isNull("popularity")) null else m.optInt("popularity")
         )
     }
 
@@ -105,7 +107,10 @@ object ExternalApis {
                   format
                   episodes
                   seasonYear
+                  startDate { year }
                   genres
+                  status
+                  popularity
                   description(asHtml: false)
                 }
               }
@@ -137,6 +142,8 @@ object ExternalApis {
             episodes
             seasonYear
             genres
+            status
+            popularity
             description(asHtml: false)
         """.trimIndent()
         val query = """
@@ -189,12 +196,132 @@ object ExternalApis {
                   episodes
                   seasonYear
                   genres
+                  status
+                  popularity
                   description(asHtml: false)
                 }
               }
             }
         """.trimIndent()
         val vars = JSONObject().put("page", page).put("perPage", clamped)
+        val data = postAnilist(query, vars, 15) ?: return emptyList<AnimeSearchResult>() to false
+        val pageObj = data.optJSONObject("Page") ?: return emptyList<AnimeSearchResult>() to false
+        val hasNext = pageObj.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false
+        val arr = pageObj.optJSONArray("media") ?: JSONArray()
+        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+        return items to hasNext
+    }
+
+    fun fetchFilteredDiscover(
+        filters: SearchFilters,
+        page: Int,
+        perPage: Int = 30
+    ): Pair<List<AnimeSearchResult>, Boolean> {
+        val anilistGenres = mutableListOf<String>()
+        for (key in filters.genres) {
+            if (key == "animation") continue
+            val mapped = GenreCatalog.anilistGenreFor(key) ?: return emptyList<AnimeSearchResult>() to false
+            if (mapped !in anilistGenres) anilistGenres.add(mapped)
+        }
+
+        val varDecls = mutableListOf(
+            "${'$'}page: Int",
+            "${'$'}perPage: Int",
+            "${'$'}sort: [MediaSort]"
+        )
+        val mediaArgs = mutableListOf(
+            "type: ANIME",
+            "isAdult: false",
+            "sort: ${'$'}sort"
+        )
+        val vars = JSONObject()
+            .put("page", page.coerceAtLeast(1))
+            .put("perPage", perPage.coerceIn(1, 50))
+        val sortArr = when (filters.effectiveSort(hasQuery = false)) {
+            SearchSort.TopRated -> listOf("SCORE_DESC", "POPULARITY_DESC")
+            SearchSort.Newest -> listOf("START_DATE_DESC", "POPULARITY_DESC")
+            SearchSort.MostPopular, SearchSort.Relevance -> listOf("POPULARITY_DESC")
+        }
+        vars.put("sort", JSONArray(sortArr))
+
+        if (anilistGenres.isNotEmpty()) {
+            varDecls.add("${'$'}genres: [String]")
+            mediaArgs.add("genre_in: ${'$'}genres")
+            vars.put("genres", JSONArray(anilistGenres))
+        }
+
+        if (filters.supportsStatus()) {
+            when (filters.status) {
+                MediaStatusFilter.Ongoing -> {
+                    varDecls.add("${'$'}status: MediaStatus")
+                    mediaArgs.add("status: ${'$'}status")
+                    vars.put("status", "RELEASING")
+                }
+                MediaStatusFilter.Completed -> {
+                    varDecls.add("${'$'}status: MediaStatus")
+                    mediaArgs.add("status: ${'$'}status")
+                    vars.put("status", "FINISHED")
+                }
+                MediaStatusFilter.Any -> Unit
+            }
+        }
+
+        filters.minRating.anilistGreater?.let { gt ->
+            varDecls.add("${'$'}minScore: Int")
+            mediaArgs.add("averageScore_greater: ${'$'}minScore")
+            vars.put("minScore", gt)
+        }
+
+        when (val yf = filters.year) {
+            YearFilter.Any -> Unit
+            is YearFilter.Exact -> {
+                varDecls.add("${'$'}startGreater: FuzzyDateInt")
+                varDecls.add("${'$'}startLesser: FuzzyDateInt")
+                mediaArgs.add("startDate_greater: ${'$'}startGreater")
+                mediaArgs.add("startDate_lesser: ${'$'}startLesser")
+                vars.put("startGreater", yf.year * 10000)
+                vars.put("startLesser", (yf.year + 1) * 10000)
+            }
+            is YearFilter.Range -> {
+                val lo = minOf(yf.start, yf.end)
+                val hi = maxOf(yf.start, yf.end)
+                varDecls.add("${'$'}startGreater: FuzzyDateInt")
+                varDecls.add("${'$'}startLesser: FuzzyDateInt")
+                mediaArgs.add("startDate_greater: ${'$'}startGreater")
+                mediaArgs.add("startDate_lesser: ${'$'}startLesser")
+                vars.put("startGreater", lo * 10000)
+                vars.put("startLesser", (hi + 1) * 10000)
+            }
+            is YearFilter.Before -> {
+                varDecls.add("${'$'}startLesser: FuzzyDateInt")
+                mediaArgs.add("startDate_lesser: ${'$'}startLesser")
+                vars.put("startLesser", yf.cutoff * 10000)
+            }
+        }
+
+        val query = """
+            query (${varDecls.joinToString(", ")}) {
+              Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                pageInfo { hasNextPage }
+                media(${mediaArgs.joinToString(", ")}) {
+                  id
+                  title { english romaji }
+                  coverImage { extraLarge large medium }
+                  bannerImage
+                  averageScore
+                  format
+                  episodes
+                  seasonYear
+                  startDate { year }
+                  genres
+                  status
+                  popularity
+                  description(asHtml: false)
+                }
+              }
+            }
+        """.trimIndent()
+
         val data = postAnilist(query, vars, 15) ?: return emptyList<AnimeSearchResult>() to false
         val pageObj = data.optJSONObject("Page") ?: return emptyList<AnimeSearchResult>() to false
         val hasNext = pageObj.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false

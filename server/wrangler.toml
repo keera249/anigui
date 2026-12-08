@@ -15,9 +15,12 @@ database_id = "<YOUR_D1_DATABASE_ID>"
 # Worker variables (comma-separated, case-insensitive admin usernames):
 [vars]
 ADMIN_USERNAMES = "keera"
+# Optional: set CORS_ORIGIN = "https://your-web-client.example" if a browser origin needs CORS access.
+# Optional: set ALLOW_PUBLIC_PROFILES = "true" only if legacy clients without POST /admin/profiles need GET /profiles.
 
-# Run D1 migration before deploying:
+# Run D1 migrations before deploying:
 #   wrangler d1 execute ani-gui-sync --remote --file=migrations/001_friends_recs_broadcasts.sql
+#   wrangler d1 execute ani-gui-sync --remote --file=migrations/002_watch_invites.sql
 
 # Optional legacy KV fallback binding (uncomment if using KV instead of D1):
 # [[kv_namespaces]]

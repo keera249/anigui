@@ -151,9 +151,9 @@ pub struct AnimeSearchResult {
     pub cover_url: Option<String>,
     #[serde(default)]
     pub banner_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "average_score")]
     pub score: Option<u8>,
-    #[serde(default)]
+    #[serde(default, alias = "episodes_count")]
     pub total_episodes: Option<u32>,
     #[serde(default)]
     pub season_year: Option<u32>,
@@ -169,7 +169,27 @@ pub struct AnimeSearchResult {
     pub tmdb_id: Option<String>,
 }
 
+fn non_empty_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
 impl AnimeSearchResult {
+    pub fn normalized_for_sync(&self) -> Self {
+        let mut out = self.clone();
+        out.english_title = non_empty_opt(&out.english_title);
+        out.romaji_title = non_empty_opt(&out.romaji_title);
+        out.format = non_empty_opt(&out.format);
+        out.cover_url = non_empty_opt(&out.cover_url);
+        out.banner_url = non_empty_opt(&out.banner_url);
+        out.description = non_empty_opt(&out.description);
+        out.imdb_id = non_empty_opt(&out.imdb_id);
+        out.tmdb_id = non_empty_opt(&out.tmdb_id);
+        out
+    }
+
     pub fn inferred_media_kind(&self) -> MediaKind {
         if self.media_kind != MediaKind::Anime {
             return self.media_kind;
@@ -490,6 +510,8 @@ pub struct AppSettings {
     pub liquid_glass: bool,
     #[serde(default)]
     pub downloads_view_mode: DownloadsViewMode,
+    #[serde(default = "default_true")]
+    pub notify_social: bool,
 }
 
 pub fn legacy_plain_download_dir() -> Option<String> {
@@ -565,6 +587,7 @@ impl Default for AppSettings {
             theme: AppTheme::default(),
             liquid_glass: true,
             downloads_view_mode: DownloadsViewMode::Grid,
+            notify_social: true,
         }
     }
 }

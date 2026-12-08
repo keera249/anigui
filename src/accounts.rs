@@ -1,8 +1,9 @@
 use crate::history::{
-    HiddenCwEntry, format_history_entries_raw, parse_history_entries_raw, parse_resume_pos,
-    parse_resume_saved_at,
+    HiddenCwEntry, format_history_entries_raw, parse_history_entries_raw, parse_resume_filename_key,
+    parse_resume_pos, parse_resume_saved_at,
 };
 use crate::library::{LibraryState, merge_libraries};
+use crate::miruro::extract_anilist_id;
 use crate::models::HistoryEntry;
 use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -11,8 +12,25 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SYNC_TOMBSTONE_MAX_AGE_SECS: u64 = 2_592_000;
+static LOCAL_MUTATION_GEN: AtomicU64 = AtomicU64::new(1);
+static PROFILE_DISK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn profile_disk_lock() -> &'static Mutex<()> {
+    PROFILE_DISK_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn bump_local_mutation_gen() -> u64 {
+    LOCAL_MUTATION_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn current_local_mutation_gen() -> u64 {
+    LOCAL_MUTATION_GEN.load(Ordering::SeqCst)
+}
 
 pub const ADMIN_USER_ID: &str = "keera";
 pub const ADMIN_USER_NAME: &str = "Keera";
@@ -656,12 +674,137 @@ impl ProfileSyncMeta {
     }
 }
 
-pub fn touch_profile_local_update(profile_id: &str) -> u64 {
+pub fn touch_profile_local_update_locked(profile_id: &str) -> u64 {
+    bump_local_mutation_gen();
     let now = unix_now();
     let mut meta = ProfileSyncMeta::load_for(profile_id);
     meta.local_updated_at = now.max(meta.local_updated_at);
     let _ = meta.save_for(profile_id);
     now
+}
+
+pub fn touch_profile_local_update(profile_id: &str) -> u64 {
+    let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+    touch_profile_local_update_locked(profile_id)
+}
+
+pub fn record_cw_deletion_tombstones_in_locked(
+    root: &Path,
+    anilist_id: &str,
+    deleted_resume_files: &[String],
+    deleted_at: u64,
+) {
+    let al = extract_anilist_id(anilist_id).to_string();
+    if al.is_empty() && deleted_resume_files.is_empty() {
+        return;
+    }
+    bump_local_mutation_gen();
+    let ts = deleted_at.max(unix_now()).max(1);
+    let snap_path = root.join("sync-snapshot.json");
+    let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+    if !al.is_empty() {
+        let entry = snap.deleted_continue_watching.entry(al).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+    for fname in deleted_resume_files {
+        snap.known_resume_files.remove(fname);
+        let entry = snap.resume_tombstones.entry(fname.clone()).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+    let _ = snap.save_to(&snap_path);
+    let meta_path = root.join("sync-meta.json");
+    let mut meta = ProfileSyncMeta::load_from(&meta_path);
+    meta.local_updated_at = ts.max(meta.local_updated_at);
+    let _ = meta.save_to(&meta_path);
+}
+
+#[allow(dead_code)]
+pub fn record_cw_deletion_tombstones_in(
+    root: &Path,
+    anilist_id: &str,
+    deleted_resume_files: &[String],
+    deleted_at: u64,
+) {
+    let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+    record_cw_deletion_tombstones_in_locked(root, anilist_id, deleted_resume_files, deleted_at);
+}
+
+pub fn clear_cw_deletion_tombstone_in_locked(root: &Path, anilist_id: &str, play_ts: u64) {
+    let al = extract_anilist_id(anilist_id).to_string();
+    if al.is_empty() {
+        return;
+    }
+    bump_local_mutation_gen();
+    let snap_path = root.join("sync-snapshot.json");
+    let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+    let mut changed = false;
+    if snap
+        .deleted_continue_watching
+        .get(&al)
+        .is_some_and(|&t| play_ts > t)
+    {
+        snap.deleted_continue_watching.remove(&al);
+        changed = true;
+    }
+    if snap
+        .history_tombstones
+        .get(&al)
+        .is_some_and(|&t| play_ts > t)
+    {
+        snap.history_tombstones.remove(&al);
+        changed = true;
+    }
+    if changed {
+        let _ = snap.save_to(&snap_path);
+    }
+}
+
+#[allow(dead_code)]
+pub fn clear_cw_deletion_tombstone_in(root: &Path, anilist_id: &str, play_ts: u64) {
+    let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+    clear_cw_deletion_tombstone_in_locked(root, anilist_id, play_ts);
+}
+
+pub fn record_history_clear_tombstones_in_locked(
+    root: &Path,
+    anilist_ids: &[String],
+    deleted_resume_files: &[String],
+    deleted_at: u64,
+) {
+    bump_local_mutation_gen();
+    let ts = deleted_at.max(unix_now()).max(1);
+    let snap_path = root.join("sync-snapshot.json");
+    let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+    for raw in anilist_ids {
+        let al = extract_anilist_id(raw).to_string();
+        if !al.is_empty() {
+            let h = snap.history_tombstones.entry(al.clone()).or_insert(0);
+            *h = (*h).max(ts);
+            let c = snap.deleted_continue_watching.entry(al).or_insert(0);
+            *c = (*c).max(ts);
+        }
+    }
+    for fname in deleted_resume_files {
+        snap.known_resume_files.remove(fname);
+        let entry = snap.resume_tombstones.entry(fname.clone()).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+    let _ = snap.save_to(&snap_path);
+    let meta_path = root.join("sync-meta.json");
+    let mut meta = ProfileSyncMeta::load_from(&meta_path);
+    meta.local_updated_at = ts.max(meta.local_updated_at);
+    let _ = meta.save_to(&meta_path);
+}
+
+#[allow(dead_code)]
+pub fn record_history_clear_tombstones_in(
+    root: &Path,
+    anilist_ids: &[String],
+    deleted_resume_files: &[String],
+    deleted_at: u64,
+) {
+    let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+    record_history_clear_tombstones_in_locked(root, anilist_ids, deleted_resume_files, deleted_at);
 }
 
 pub const PROFILE_SYNC_SCHEMA_V2: u32 = 2;
@@ -685,6 +828,10 @@ pub struct ProfileSyncBundle {
     pub resume_files: BTreeMap<String, String>,
     #[serde(default)]
     pub resume_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub deleted_continue_watching: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub history_tombstones: BTreeMap<String, u64>,
 }
 
 impl ProfileSyncBundle {
@@ -708,6 +855,8 @@ impl ProfileSyncBundle {
             || has_lib
             || !self.resume_files.is_empty()
             || !self.resume_tombstones.is_empty()
+            || !self.deleted_continue_watching.is_empty()
+            || !self.history_tombstones.is_empty()
     }
 }
 
@@ -719,6 +868,10 @@ pub struct ProfileSyncSnapshot {
     pub known_resume_files: BTreeMap<String, u64>,
     #[serde(default)]
     pub resume_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub deleted_continue_watching: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub history_tombstones: BTreeMap<String, u64>,
 }
 
 impl ProfileSyncSnapshot {
@@ -795,6 +948,24 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
     }
 
     let now = unix_now().max(1);
+    let cutoff = now.saturating_sub(SYNC_TOMBSTONE_MAX_AGE_SECS);
+    let mut deleted_continue_watching = snapshot.deleted_continue_watching.clone();
+    if let Some(ref hidden_raw) = cw_hidden_json {
+        if let Ok(parsed) = serde_json::from_str::<HashMap<String, HiddenCwEntry>>(hidden_raw) {
+            for (al, entry) in parsed {
+                let clean_al = extract_anilist_id(&al).to_string();
+                let eff = entry.effective_hidden_at();
+                if !clean_al.is_empty() && eff > 0 {
+                    let slot = deleted_continue_watching.entry(clean_al).or_insert(0);
+                    *slot = (*slot).max(eff);
+                }
+            }
+        }
+    }
+    let mut history_tombstones = snapshot.history_tombstones.clone();
+    deleted_continue_watching.retain(|_, &mut ts| ts >= cutoff);
+    history_tombstones.retain(|_, &mut ts| ts >= cutoff);
+
     let mut resume_tombstones = snapshot.resume_tombstones.clone();
     for (known_name, &known_ts) in &snapshot.known_resume_files {
         if !resume_files.contains_key(known_name) {
@@ -803,13 +974,43 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
             *entry = (*entry).max(del_ts);
         }
     }
+
+    // Enforce CW/history tombstones against any stale local .conf file (e.g. from late mpv exit)
+    let mut stale_resume_keys = Vec::new();
     for (name, &ts) in &current_resume_ts {
-        if let Some(&tomb_ts) = resume_tombstones.get(name) {
-            if ts > tomb_ts {
+        let anime_tomb = parse_resume_filename_key(name)
+            .map(|(al, _)| {
+                deleted_continue_watching
+                    .get(&al)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(history_tombstones.get(&al).copied().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        let file_tomb = resume_tombstones.get(name).copied().unwrap_or(0);
+        let effective_tomb = file_tomb.max(anime_tomb);
+        if effective_tomb > 0 && ts <= effective_tomb {
+            stale_resume_keys.push((name.clone(), effective_tomb));
+        } else if ts > effective_tomb {
+            if file_tomb > 0 {
                 resume_tombstones.remove(name);
+            }
+            if let Some((al, _)) = parse_resume_filename_key(name) {
+                if deleted_continue_watching
+                    .get(&al)
+                    .is_some_and(|&t| ts > t)
+                {
+                    deleted_continue_watching.remove(&al);
+                }
             }
         }
     }
+    for (stale_key, tomb_ts) in stale_resume_keys {
+        resume_files.remove(&stale_key);
+        let entry = resume_tombstones.entry(stale_key).or_insert(0);
+        *entry = (*entry).max(tomb_ts);
+    }
+    resume_tombstones.retain(|_, &mut ts| ts >= cutoff);
 
     let mut bundle = ProfileSyncBundle {
         profile_id: profile_id.to_string(),
@@ -821,6 +1022,8 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         cw_hidden_json,
         resume_files,
         resume_tombstones,
+        deleted_continue_watching,
+        history_tombstones,
     };
 
     bundle.updated_at = if meta.local_updated_at > 0 {
@@ -880,6 +1083,8 @@ pub fn apply_merged_bundle_to(
         rev: synced_rev,
         known_resume_files,
         resume_tombstones: bundle.resume_tombstones.clone(),
+        deleted_continue_watching: bundle.deleted_continue_watching.clone(),
+        history_tombstones: bundle.history_tombstones.clone(),
     };
     snapshot.save_to(&root.join("sync-snapshot.json"))?;
 
@@ -922,11 +1127,80 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         None
     };
 
-    // 2. Merge ani-hsts per anilist_id (highest timestamp wins)
+    let now = unix_now().max(1);
+    let cutoff = now.saturating_sub(SYNC_TOMBSTONE_MAX_AGE_SECS);
+
+    // 2. Merge deletion tombstones (continue watching + full history)
+    let mut merged_deleted_cw: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, &ts) in local
+        .deleted_continue_watching
+        .iter()
+        .chain(remote.deleted_continue_watching.iter())
+    {
+        let clean = extract_anilist_id(id).to_string();
+        if !clean.is_empty() && ts >= cutoff {
+            let slot = merged_deleted_cw.entry(clean).or_insert(0);
+            *slot = (*slot).max(ts);
+        }
+    }
+    let mut merged_hist_tombstones: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, &ts) in local
+        .history_tombstones
+        .iter()
+        .chain(remote.history_tombstones.iter())
+    {
+        let clean = extract_anilist_id(id).to_string();
+        if !clean.is_empty() && ts >= cutoff {
+            let slot = merged_hist_tombstones.entry(clean).or_insert(0);
+            *slot = (*slot).max(ts);
+        }
+    }
+
+    // 3. Merge cw-hidden.json per anilist_id (highest effective_hidden_at wins) & fold into tombstones
+    let mut hidden_map: BTreeMap<String, HiddenCwEntry> = BTreeMap::new();
+    for raw_opt in [&local.cw_hidden_json, &remote.cw_hidden_json] {
+        if let Some(raw) = raw_opt {
+            if let Ok(parsed) = serde_json::from_str::<HashMap<String, HiddenCwEntry>>(raw) {
+                for (al, mut entry) in parsed {
+                    let clean_al = extract_anilist_id(&al).to_string();
+                    if clean_al.is_empty() {
+                        continue;
+                    }
+                    let eff = entry.effective_hidden_at();
+                    if eff == 0 || eff < cutoff {
+                        continue;
+                    }
+                    entry.hidden_at = eff;
+                    entry.history_timestamp = entry.history_timestamp.max(eff);
+                    let cw_slot = merged_deleted_cw.entry(clean_al.clone()).or_insert(0);
+                    *cw_slot = (*cw_slot).max(eff);
+                    match hidden_map.get_mut(&clean_al) {
+                        Some(existing) => {
+                            if eff > existing.effective_hidden_at() {
+                                *existing = entry;
+                            }
+                        }
+                        None => {
+                            hidden_map.insert(clean_al, entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Merge ani-hsts per anilist_id (highest timestamp wins, suppressed by newer history_tombstones)
     let mut hist_map: BTreeMap<String, HistoryEntry> = BTreeMap::new();
     for (is_remote, raw_opt) in [(false, &local.ani_hsts), (true, &remote.ani_hsts)] {
         if let Some(raw) = raw_opt {
             for entry in parse_history_entries_raw(raw) {
+                let hist_tomb = merged_hist_tombstones
+                    .get(&entry.anilist_id)
+                    .copied()
+                    .unwrap_or(0);
+                if hist_tomb > 0 && hist_tomb >= entry.timestamp {
+                    continue;
+                }
                 match hist_map.get_mut(&entry.anilist_id) {
                     Some(existing) => {
                         let take_new = entry.timestamp > existing.timestamp
@@ -945,7 +1219,15 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
             }
         }
     }
-    let mut hist_entries: Vec<HistoryEntry> = hist_map.into_values().collect();
+    for id in hist_map.keys() {
+        if let Some(&tomb_ts) = merged_hist_tombstones.get(id) {
+            if hist_map[id].timestamp > tomb_ts {
+                merged_hist_tombstones.remove(id);
+            }
+        }
+    }
+
+    let mut hist_entries: Vec<HistoryEntry> = hist_map.values().cloned().collect();
     hist_entries.sort_by(|a, b| {
         a.timestamp
             .cmp(&b.timestamp)
@@ -957,33 +1239,7 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         Some(format_history_entries_raw(&hist_entries))
     };
 
-    // 3. Merge cw-hidden.json per anilist_id (highest history_timestamp wins)
-    let mut hidden_map: HashMap<String, HiddenCwEntry> = HashMap::new();
-    for raw_opt in [&local.cw_hidden_json, &remote.cw_hidden_json] {
-        if let Some(raw) = raw_opt {
-            if let Ok(parsed) = serde_json::from_str::<HashMap<String, HiddenCwEntry>>(raw) {
-                for (al, entry) in parsed {
-                    match hidden_map.get_mut(&al) {
-                        Some(existing) => {
-                            if entry.history_timestamp > existing.history_timestamp {
-                                *existing = entry;
-                            }
-                        }
-                        None => {
-                            hidden_map.insert(al, entry);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let cw_hidden_json = if hidden_map.is_empty() {
-        None
-    } else {
-        serde_json::to_string_pretty(&hidden_map).ok()
-    };
-
-    // 4. Merge resume_files + resume_tombstones per .conf key
+    // 5. Merge resume_files + resume_tombstones + CW/history tombstones per .conf key
     let mut all_resume_keys: BTreeSet<String> = BTreeSet::new();
     all_resume_keys.extend(local.resume_files.keys().cloned());
     all_resume_keys.extend(remote.resume_files.keys().cloned());
@@ -992,6 +1248,7 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
 
     let mut merged_resume_files = BTreeMap::new();
     let mut merged_resume_tombstones = BTreeMap::new();
+    let mut max_surviving_resume_ts_by_anime: HashMap<String, u64> = HashMap::new();
     for key in all_resume_keys {
         let local_file = local.resume_files.get(&key);
         let remote_file = remote.resume_files.get(&key);
@@ -1014,24 +1271,80 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
             (None, None) => None,
         };
 
-        let tomb_ts = local
+        let file_tomb_ts = local
             .resume_tombstones
             .get(&key)
             .copied()
             .unwrap_or(0)
             .max(remote.resume_tombstones.get(&key).copied().unwrap_or(0));
+        let anime_key = parse_resume_filename_key(&key).map(|(al, _)| al);
+        let anime_tomb_ts = anime_key
+            .as_deref()
+            .map(|al| {
+                merged_deleted_cw
+                    .get(al)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(merged_hist_tombstones.get(al).copied().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        let effective_tomb = file_tomb_ts.max(anime_tomb_ts);
 
         match best_file {
-            Some((file_ts, body)) if tomb_ts <= file_ts => {
+            Some((file_ts, body)) if effective_tomb == 0 || file_ts > effective_tomb => {
+                if let Some(ref al) = anime_key {
+                    let slot = max_surviving_resume_ts_by_anime
+                        .entry(al.clone())
+                        .or_insert(0);
+                    *slot = (*slot).max(file_ts);
+                }
                 merged_resume_files.insert(key, body.clone());
             }
             _ => {
-                if tomb_ts > 0 {
-                    merged_resume_tombstones.insert(key, tomb_ts);
+                if effective_tomb >= cutoff && effective_tomb > 0 {
+                    merged_resume_tombstones.insert(key, effective_tomb);
                 }
             }
         }
     }
+
+    // 6. Reconcile cw_hidden & deleted_continue_watching against newer re-watch activity
+    let mut unhidden_ids = Vec::new();
+    for (al, &del_ts) in &merged_deleted_cw {
+        let hist_ts = hist_map.get(al).map(|h| h.timestamp).unwrap_or(0);
+        let res_ts = max_surviving_resume_ts_by_anime
+            .get(al)
+            .copied()
+            .unwrap_or(0);
+        if hist_ts > del_ts || res_ts > del_ts {
+            unhidden_ids.push(al.clone());
+        } else if !hidden_map.contains_key(al) {
+            if let Some(h) = hist_map.get(al) {
+                hidden_map.insert(
+                    al.clone(),
+                    HiddenCwEntry {
+                        ep_no: h.ep_no.clone(),
+                        history_timestamp: del_ts,
+                        hidden_at: del_ts,
+                    },
+                );
+            }
+        }
+    }
+    for al in unhidden_ids {
+        merged_deleted_cw.remove(&al);
+        hidden_map.remove(&al);
+    }
+
+    let cw_hidden_json = if hidden_map.is_empty() {
+        if local.cw_hidden_json.is_some() || remote.cw_hidden_json.is_some() {
+            Some("{}".to_string())
+        } else {
+            None
+        }
+    } else {
+        serde_json::to_string_pretty(&hidden_map).ok()
+    };
 
     ProfileSyncBundle {
         profile_id,
@@ -1043,15 +1356,114 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         cw_hidden_json,
         resume_files: merged_resume_files,
         resume_tombstones: merged_resume_tombstones,
+        deleted_continue_watching: merged_deleted_cw,
+        history_tombstones: merged_hist_tombstones,
     }
 }
 
+fn normalize_library_for_compare(raw: Option<&str>) -> LibraryState {
+    let mut lib = raw
+        .and_then(|s| serde_json::from_str::<LibraryState>(s).ok())
+        .unwrap_or_default();
+    lib.ensure_defaults_and_invariants();
+    for entry in lib.catalog.values_mut() {
+        *entry = entry.normalized_for_sync();
+    }
+    lib
+}
+
+fn parse_cw_hidden_sorted(raw: Option<&str>) -> BTreeMap<String, HiddenCwEntry> {
+    raw.and_then(|s| serde_json::from_str::<BTreeMap<String, HiddenCwEntry>>(s).ok())
+        .unwrap_or_default()
+}
+
 pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) -> bool {
-    a.library_json == b.library_json
-        && a.ani_hsts == b.ani_hsts
-        && a.cw_hidden_json == b.cw_hidden_json
+    normalize_library_for_compare(a.library_json.as_deref())
+        == normalize_library_for_compare(b.library_json.as_deref())
+        && a.ani_hsts.as_deref().unwrap_or("").trim()
+            == b.ani_hsts.as_deref().unwrap_or("").trim()
+        && parse_cw_hidden_sorted(a.cw_hidden_json.as_deref())
+            == parse_cw_hidden_sorted(b.cw_hidden_json.as_deref())
         && a.resume_files == b.resume_files
         && a.resume_tombstones == b.resume_tombstones
+        && a.deleted_continue_watching == b.deleted_continue_watching
+        && a.history_tombstones == b.history_tombstones
+}
+
+fn has_newer_u64_entry(existing: &BTreeMap<String, u64>, incoming: &BTreeMap<String, u64>) -> bool {
+    incoming
+        .iter()
+        .any(|(k, &ts)| ts > existing.get(k).copied().unwrap_or(0))
+}
+
+fn extract_library_tombstones_map(raw: Option<&str>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Some(lib) = raw.and_then(|s| serde_json::from_str::<LibraryState>(s).ok()) else {
+        return out;
+    };
+    for (k, v) in lib.status_tombstones {
+        if v > 0 {
+            out.insert(format!("st:{k}"), v);
+        }
+    }
+    for (k, v) in lib.deleted_list_ids {
+        if v > 0 {
+            out.insert(format!("dl:{k}"), v);
+        }
+    }
+    for (k, v) in lib.deleted_collection_ids {
+        if v > 0 {
+            out.insert(format!("dc:{k}"), v);
+        }
+    }
+    for (cid, map) in lib.collection_removals {
+        for (al, v) in map {
+            if v > 0 {
+                out.insert(format!("cr:{cid}:{al}"), v);
+            }
+        }
+    }
+    for list in lib.status_lists {
+        if list.privacy_updated_at > 0 && !list.id.is_empty() {
+            out.insert(format!("pv:l:{}", list.id), list.privacy_updated_at);
+        }
+    }
+    for col in lib.collections {
+        if col.privacy_updated_at > 0 && !col.id.is_empty() {
+            out.insert(format!("pv:c:{}", col.id), col.privacy_updated_at);
+        }
+    }
+    out
+}
+
+pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSyncBundle>) -> bool {
+    let local_hidden_ts: BTreeMap<String, u64> = parse_cw_hidden_sorted(local.cw_hidden_json.as_deref())
+        .into_iter()
+        .map(|(k, v)| (k, v.effective_hidden_at()))
+        .filter(|(_, ts)| *ts > 0)
+        .collect();
+    let local_lib_tombs = extract_library_tombstones_map(local.library_json.as_deref());
+
+    let Some(rem) = remote else {
+        return !local.deleted_continue_watching.is_empty()
+            || !local.history_tombstones.is_empty()
+            || !local.resume_tombstones.is_empty()
+            || !local_hidden_ts.is_empty()
+            || !local_lib_tombs.is_empty();
+    };
+
+    let rem_hidden_ts: BTreeMap<String, u64> = parse_cw_hidden_sorted(rem.cw_hidden_json.as_deref())
+        .into_iter()
+        .map(|(k, v)| (k, v.effective_hidden_at()))
+        .filter(|(_, ts)| *ts > 0)
+        .collect();
+    let rem_lib_tombs = extract_library_tombstones_map(rem.library_json.as_deref());
+
+    has_newer_u64_entry(&rem.deleted_continue_watching, &local.deleted_continue_watching)
+        || has_newer_u64_entry(&rem.history_tombstones, &local.history_tombstones)
+        || has_newer_u64_entry(&rem.resume_tombstones, &local.resume_tombstones)
+        || has_newer_u64_entry(&rem_hidden_ts, &local_hidden_ts)
+        || has_newer_u64_entry(&rem_lib_tombs, &local_lib_tombs)
 }
 
 fn write_optional_file(path: &Path, content: Option<&str>) -> Result<()> {
@@ -1244,6 +1656,37 @@ pub fn fetch_remote_profiles(base_url: &str) -> Result<Vec<PublicProfile>> {
     let profiles: Vec<PublicProfile> =
         serde_json::from_value(list).context("Malformed profiles response from sync server")?;
     Ok(profiles)
+}
+
+pub fn fetch_admin_profiles(
+    base_url: &str,
+    admin_id: &str,
+    admin_pin_hash: &str,
+) -> Result<Vec<PublicProfile>> {
+    let url = format!("{}/admin/profiles", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(admin_id),
+        "pin_hash": admin_pin_hash.trim().to_ascii_lowercase(),
+    });
+    match post_json(&url, &payload) {
+        Ok(v) => {
+            let list = v
+                .get("profiles")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+            let profiles: Vec<PublicProfile> = serde_json::from_value(list)
+                .context("Malformed profiles response from sync server")?;
+            Ok(profiles)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("HTTP 404") || msg.contains("Not found") {
+                fetch_remote_profiles(base_url)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 fn post_json_classified(url: &str, payload: &serde_json::Value) -> std::result::Result<serde_json::Value, LoginError> {
@@ -1498,10 +1941,37 @@ impl RecommendationItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchInviteItem {
+    pub id: i64,
+    pub room_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_avatar: Option<String>,
+    pub media_id: String,
+    pub media_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub episode_label: Option<String>,
+    #[serde(default)]
+    pub episode_number: Option<i32>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SocialInboxPayload {
     #[serde(default)]
     pub recommendations: Vec<RecommendationItem>,
+    #[serde(default)]
+    pub watch_invites: Vec<WatchInviteItem>,
     #[serde(default)]
     pub friends: Vec<FriendUser>,
     #[serde(default)]
@@ -1512,6 +1982,17 @@ pub struct SocialInboxPayload {
     pub unread_recommendations_count: usize,
     #[serde(default)]
     pub pending_friend_requests_count: usize,
+    #[serde(default)]
+    pub pending_watch_invites_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendLibraryPayload {
+    pub friend: FriendUser,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub library: LibraryState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1531,6 +2012,7 @@ pub struct BroadcastMessage {
 pub struct StartupSocialMeta {
     pub unread_recommendations_count: usize,
     pub pending_friend_requests_count: usize,
+    pub pending_watch_invites_count: usize,
     pub active_broadcast: Option<BroadcastMessage>,
 }
 
@@ -1544,6 +2026,10 @@ impl StartupSocialMeta {
             .get("pending_friend_requests_count")
             .and_then(|n| n.as_u64())
             .unwrap_or(0) as usize;
+        let watch_invites = v
+            .get("pending_watch_invites_count")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
         let active_broadcast = v
             .get("active_broadcast")
             .filter(|b| !b.is_null())
@@ -1552,6 +2038,7 @@ impl StartupSocialMeta {
         Self {
             unread_recommendations_count: unread,
             pending_friend_requests_count: pending,
+            pending_watch_invites_count: watch_invites,
             active_broadcast,
         }
     }
@@ -1753,15 +2240,42 @@ pub fn sync_profile_bidirectional_ex(
             }
         };
 
-    for _attempt in 0..3 {
-        let local = collect_local_bundle(profile_id);
+    let mut effective_force = force;
+    for _attempt in 0..4 {
+        let (local, gen_before) = {
+            let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let gen_now = current_local_mutation_gen();
+            let bundle = collect_local_bundle(profile_id);
+            (bundle, gen_now)
+        };
+        if has_newer_tombstones(&local, remote_opt.as_ref()) {
+            effective_force = true;
+        }
+
         match remote_opt {
             Some(ref remote) => {
                 let mut merged = merge_bundles(&local, remote);
                 let pulled_changes = !bundles_semantically_equal(&local, &merged);
                 if pulled_changes {
-                    apply_merged_bundle(profile_id, &merged, remote.rev)?;
+                    let mut mutated_midflight = false;
+                    {
+                        let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        if current_local_mutation_gen() != gen_before {
+                            mutated_midflight = true;
+                        } else {
+                            apply_merged_bundle(profile_id, &merged, remote.rev)?;
+                        }
+                    }
+                    if mutated_midflight {
+                        effective_force = true;
+                        continue;
+                    }
                 } else {
+                    let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    if current_local_mutation_gen() != gen_before {
+                        effective_force = true;
+                        continue;
+                    }
                     let mut snap = ProfileSyncSnapshot::load_from(
                         &profile_root_dir(profile_id).join("sync-snapshot.json"),
                     );
@@ -1793,15 +2307,44 @@ pub fn sync_profile_bidirectional_ex(
                     &merged,
                     Some(remote.rev),
                     timeout_secs,
-                    force,
+                    effective_force,
                 )? {
                     PushStateOutcome::Pushed {
                         rev,
                         updated_at,
                         throttled,
                     } => {
-                        merged.updated_at = updated_at;
-                        apply_merged_bundle(profile_id, &merged, rev)?;
+                        let mut mutated_midflight = false;
+                        {
+                            let _guard =
+                                profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+                            if current_local_mutation_gen() != gen_before {
+                                mutated_midflight = true;
+                            } else if !throttled {
+                                merged.updated_at = updated_at;
+                                apply_merged_bundle(profile_id, &merged, rev)?;
+                            } else {
+                                let snap_path =
+                                    profile_root_dir(profile_id).join("sync-snapshot.json");
+                                let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+                                snap.resume_tombstones = merged.resume_tombstones.clone();
+                                snap.deleted_continue_watching =
+                                    merged.deleted_continue_watching.clone();
+                                snap.history_tombstones = merged.history_tombstones.clone();
+                                let _ = snap.save_to(&snap_path);
+                            }
+                        }
+                        if mutated_midflight {
+                            remote_opt = fetch_remote_state_with_timeout(
+                                base_url,
+                                profile_id,
+                                pin_hash,
+                                timeout_secs,
+                            )?
+                            .1;
+                            effective_force = true;
+                            continue;
+                        }
                         return Ok(SyncOutcome {
                             pulled_changes,
                             pushed: !throttled,
@@ -1821,6 +2364,7 @@ pub fn sync_profile_bidirectional_ex(
                             )?
                             .1,
                         };
+                        effective_force = true;
                         continue;
                     }
                 }
@@ -1845,15 +2389,35 @@ pub fn sync_profile_bidirectional_ex(
                     &payload,
                     Some(0),
                     timeout_secs,
-                    force,
+                    effective_force,
                 )? {
                     PushStateOutcome::Pushed {
                         rev,
                         updated_at,
                         throttled,
                     } => {
-                        payload.updated_at = updated_at;
-                        apply_merged_bundle(profile_id, &payload, rev)?;
+                        let mut mutated_midflight = false;
+                        {
+                            let _guard =
+                                profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+                            if current_local_mutation_gen() != gen_before {
+                                mutated_midflight = true;
+                            } else if !throttled {
+                                payload.updated_at = updated_at;
+                                apply_merged_bundle(profile_id, &payload, rev)?;
+                            }
+                        }
+                        if mutated_midflight {
+                            remote_opt = fetch_remote_state_with_timeout(
+                                base_url,
+                                profile_id,
+                                pin_hash,
+                                timeout_secs,
+                            )?
+                            .1;
+                            effective_force = true;
+                            continue;
+                        }
                         return Ok(SyncOutcome {
                             pulled_changes: false,
                             pushed: !throttled,
@@ -1873,6 +2437,7 @@ pub fn sync_profile_bidirectional_ex(
                             )?
                             .1,
                         };
+                        effective_force = true;
                         continue;
                     }
                 }
@@ -1883,12 +2448,13 @@ pub fn sync_profile_bidirectional_ex(
     bail!("Cloud sync conflict persisted after retries")
 }
 
+#[allow(dead_code)]
 pub fn push_admin_accounts(
     base_url: &str,
     admin_pin_hash: &str,
     accounts: &[AccountProfile],
-) -> Result<()> {
-    push_admin_accounts_as(base_url, ADMIN_USER_ID, admin_pin_hash, accounts)
+) -> Result<Vec<PublicProfile>> {
+    push_admin_accounts_as(base_url, ADMIN_USER_ID, admin_pin_hash, accounts, &[])
 }
 
 pub fn push_admin_accounts_as(
@@ -1896,18 +2462,30 @@ pub fn push_admin_accounts_as(
     admin_id: &str,
     admin_pin_hash: &str,
     accounts: &[AccountProfile],
-) -> Result<()> {
+    delete_ids: &[String],
+) -> Result<Vec<PublicProfile>> {
     let url = format!("{}/admin/accounts", base_url.trim_end_matches('/'));
     let norm_hash = admin_pin_hash.trim().to_ascii_lowercase();
+    let norm_deletes: Vec<String> = delete_ids
+        .iter()
+        .map(|s| normalize_username(s))
+        .filter(|s| !s.is_empty())
+        .collect();
     let payload = serde_json::json!({
         "id": normalize_username(admin_id),
         "pin_hash": norm_hash,
         "admin_pin_hash": norm_hash,
         "accounts": accounts,
+        "delete_ids": norm_deletes,
     });
     let v = post_json(&url, &payload)?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-        Ok(())
+        let profiles = v
+            .get("profiles")
+            .cloned()
+            .and_then(|p| serde_json::from_value::<Vec<PublicProfile>>(p).ok())
+            .unwrap_or_default();
+        Ok(profiles)
     } else {
         bail!("Failed updating accounts on sync server")
     }
@@ -1980,6 +2558,25 @@ pub fn remove_friend(
     });
     let _ = post_json(&url, &payload)?;
     Ok(())
+}
+
+pub fn fetch_friend_library(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    friend_id: &str,
+) -> Result<FriendLibraryPayload> {
+    let url = format!("{}/friends/library", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "friend_id": normalize_username(friend_id),
+    });
+    let v = post_json(&url, &payload)?;
+    let mut out: FriendLibraryPayload =
+        serde_json::from_value(v).context("Malformed friend library response")?;
+    out.library.dedupe_invariants_only();
+    Ok(out)
 }
 
 pub fn send_recommendations(
@@ -2064,6 +2661,71 @@ pub fn delete_recommendation(
     });
     let v = post_json(&url, &payload)?;
     Ok(v.get("unread_recommendations_count")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as usize)
+}
+
+pub fn send_watch_party_invites(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    room_id: &str,
+    receiver_ids: &[String],
+    media: &crate::watch_party::WatchPartyMedia,
+) -> Result<usize> {
+    let url = format!("{}/watchparty/invite", base_url.trim_end_matches('/'));
+    let normalized_receivers: Vec<String> = receiver_ids
+        .iter()
+        .map(|s| normalize_username(s))
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    let poster_opt = if media.poster_url.trim().is_empty() {
+        None
+    } else {
+        Some(media.poster_url.trim())
+    };
+    let payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+        "room_id": room_id.trim(),
+        "receiver_ids": normalized_receivers,
+        "media_id": media.media_id,
+        "media_type": media.media_type,
+        "title": media.title,
+        "episode_label": media.episode_label,
+        "episode_number": media.episode_number,
+        "source_id": media.source_id,
+        "poster_url": poster_opt,
+    });
+    let v = post_json(&url, &payload)?;
+    Ok(v.get("sent_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize)
+}
+
+pub fn dismiss_watch_party_invite(
+    base_url: &str,
+    id: &str,
+    pin_hash: &str,
+    invite_id: Option<i64>,
+    room_id: Option<&str>,
+    cleanup_room: bool,
+) -> Result<usize> {
+    let url = format!("{}/watchparty/dismiss", base_url.trim_end_matches('/'));
+    let mut payload = serde_json::json!({
+        "id": normalize_username(id),
+        "pin_hash": pin_hash.trim().to_ascii_lowercase(),
+    });
+    if let Some(iid) = invite_id.filter(|&n| n > 0) {
+        payload["invite_id"] = serde_json::json!(iid);
+    }
+    if let Some(rid) = room_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["room_id"] = serde_json::json!(rid);
+    }
+    if cleanup_room {
+        payload["cleanup_room"] = serde_json::json!(true);
+    }
+    let v = post_json(&url, &payload)?;
+    Ok(v.get("pending_watch_invites_count")
         .and_then(|n| n.as_u64())
         .unwrap_or(0) as usize)
 }
@@ -2529,6 +3191,8 @@ mod tests {
             cw_hidden_json: Some("{}".to_string()),
             resume_files,
             resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
         };
 
         apply_merged_bundle_to(&root, &bundle, bundle.rev).unwrap();
@@ -2553,6 +3217,8 @@ mod tests {
             cw_hidden_json: Some("{}".to_string()),
             resume_files: BTreeMap::new(),
             resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
         };
         assert!(!empty_windows.has_any_data());
 
@@ -2574,6 +3240,8 @@ mod tests {
             cw_hidden_json: None,
             resume_files: linux_resumes,
             resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
         };
 
         let merged = merge_bundles(&empty_windows, &remote_linux);
@@ -2610,6 +3278,8 @@ mod tests {
             cw_hidden_json: None,
             resume_files: initial_resumes,
             resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
         };
         apply_merged_bundle_to(&root, &initial, 1).unwrap();
 
@@ -2640,6 +3310,8 @@ mod tests {
             cw_hidden_json: None,
             resume_files: remote_resumes,
             resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
         };
 
         let merged = merge_bundles(&local_after_finish, &remote);
@@ -2787,5 +3459,394 @@ mod tests {
         };
         store.merge_public_profiles(&[pub_newer]);
         assert!(store.verify_pin(&ali.id, "2580"));
+    }
+
+    #[test]
+    fn cw_deletion_survives_throttled_window_and_remote_conflict_merge() {
+        use crate::history::{
+            format_history_entries_raw, hide_cw_entry_at, is_entry_hidden_from_cw,
+            load_cw_hidden_from,
+        };
+
+        let dir = temp_dir("cw_tombstone_conflict");
+        let now = unix_now();
+        let watch_ts = now - 300;
+
+        let hist_entry = HistoryEntry {
+            ep_no: "4".to_string(),
+            anilist_id: "167152".to_string(),
+            title: "Solo Leveling".to_string(),
+            timestamp: watch_ts,
+            resume: None,
+        };
+        let ani_hsts_raw = format_history_entries_raw(std::slice::from_ref(&hist_entry));
+        std::fs::write(dir.join("ani-hsts"), &ani_hsts_raw).unwrap();
+
+        let rdir = dir.join("mpv").join("resume");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let conf_name = "al_167152_ep_4.conf";
+        let conf_body = format!(
+            "pos=420.00\nduration=1440.00\nsaved_at={watch_ts}\npos_str=07:00\n"
+        );
+        std::fs::write(rdir.join(conf_name), &conf_body).unwrap();
+
+        // Simulate prior sync snapshot recording this resume file at rev = 1
+        ProfileSyncSnapshot {
+            rev: 1,
+            known_resume_files: BTreeMap::from([(conf_name.to_string(), watch_ts)]),
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        }
+        .save_to(&dir.join("sync-snapshot.json"))
+        .unwrap();
+
+        // User deletes from Continue Watching during a throttled window
+        let cw_hidden_path = dir.join("cw-hidden.json");
+        hide_cw_entry_at(&cw_hidden_path, &rdir, "167152", "4", watch_ts, true).unwrap();
+        let hidden_after_del = load_cw_hidden_from(&cw_hidden_path);
+        let del_ts = hidden_after_del
+            .get("167152")
+            .unwrap()
+            .effective_hidden_at();
+
+        let local_bundle = collect_local_bundle_from(&dir, "u1");
+        assert!(!local_bundle.resume_files.contains_key(conf_name));
+        assert_eq!(local_bundle.deleted_continue_watching.get("167152"), Some(&del_ts));
+        assert_eq!(local_bundle.resume_tombstones.get(conf_name), Some(&del_ts));
+
+        // Simulate a 409 conflict where a second device still had the item even at the SAME second (del_ts)
+        let stale_remote_conf = format!(
+            "pos=425.00\nduration=1440.00\nsaved_at={del_ts}\npos_str=07:05\n"
+        );
+        let mut remote_resumes = BTreeMap::new();
+        remote_resumes.insert(conf_name.to_string(), stale_remote_conf);
+        let remote_bundle = ProfileSyncBundle {
+            profile_id: "u1".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 2,
+            updated_at: del_ts,
+            library_json: None,
+            ani_hsts: Some(ani_hsts_raw),
+            cw_hidden_json: None,
+            resume_files: remote_resumes,
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        };
+
+        let merged = merge_bundles(&local_bundle, &remote_bundle);
+        assert!(
+            !merged.resume_files.contains_key(conf_name),
+            "Deleted resume file must stay deleted after conflict merge"
+        );
+        assert_eq!(merged.deleted_continue_watching.get("167152"), Some(&del_ts));
+        assert_eq!(merged.resume_tombstones.get(conf_name), Some(&del_ts));
+
+        apply_merged_bundle_to(&dir, &merged, 3).unwrap();
+        assert!(!rdir.join(conf_name).exists());
+
+        let reloaded_hidden = load_cw_hidden_from(&cw_hidden_path);
+        let hist_with_stale_conf = HistoryEntry {
+            ep_no: "4".to_string(),
+            anilist_id: "167152".to_string(),
+            title: "Solo Leveling".to_string(),
+            timestamp: watch_ts,
+            resume: Some(crate::models::ResumeInfo {
+                pos_secs: 425.0,
+                duration_secs: 1440.0,
+                saved_at: del_ts,
+                pos_str: "07:05".to_string(),
+            }),
+        };
+        assert!(
+            is_entry_hidden_from_cw(&hist_with_stale_conf, &reloaded_hidden),
+            "Same-second or older resume must stay hidden from Continue Watching"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cw_rewatch_with_newer_timestamp_restores_deleted_item() {
+        use crate::history::format_history_entries_raw;
+
+        let now = unix_now();
+        let del_ts = now - 200;
+        let rewatch_ts = now - 20;
+
+        let local_hidden = HashMap::from([(
+            "167152".to_string(),
+            HiddenCwEntry {
+                ep_no: "4".to_string(),
+                history_timestamp: now - 300,
+                hidden_at: del_ts,
+            },
+        )]);
+        let local = ProfileSyncBundle {
+            profile_id: "u1".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 2,
+            updated_at: del_ts,
+            library_json: None,
+            ani_hsts: None,
+            cw_hidden_json: Some(serde_json::to_string(&local_hidden).unwrap()),
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::from([("al_167152_ep_4.conf".to_string(), del_ts)]),
+            deleted_continue_watching: BTreeMap::from([("167152".to_string(), del_ts)]),
+            history_tombstones: BTreeMap::new(),
+        };
+
+        let remote_entry = HistoryEntry {
+            ep_no: "5".to_string(),
+            anilist_id: "167152".to_string(),
+            title: "Solo Leveling".to_string(),
+            timestamp: rewatch_ts,
+            resume: None,
+        };
+        let mut remote_resumes = BTreeMap::new();
+        remote_resumes.insert(
+            "al_167152_ep_5.conf".to_string(),
+            format!("pos=180.00\nduration=1440.00\nsaved_at={rewatch_ts}\npos_str=03:00\n"),
+        );
+        let remote = ProfileSyncBundle {
+            profile_id: "u1".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 3,
+            updated_at: rewatch_ts,
+            library_json: None,
+            ani_hsts: Some(format_history_entries_raw(&[remote_entry])),
+            cw_hidden_json: None,
+            resume_files: remote_resumes,
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        };
+
+        let merged = merge_bundles(&local, &remote);
+        assert!(merged.resume_files.contains_key("al_167152_ep_5.conf"));
+        assert!(!merged.deleted_continue_watching.contains_key("167152"));
+        let hidden_map: HashMap<String, HiddenCwEntry> = merged
+            .cw_hidden_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        assert!(!hidden_map.contains_key("167152"));
+    }
+
+    #[test]
+    fn sync_tombstones_older_than_thirty_days_are_pruned() {
+        let now = unix_now();
+        let stale_ts = now.saturating_sub(SYNC_TOMBSTONE_MAX_AGE_SECS + 120);
+        let fresh_ts = now.saturating_sub(60);
+
+        let local = ProfileSyncBundle {
+            profile_id: "u1".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: now,
+            library_json: None,
+            ani_hsts: None,
+            cw_hidden_json: None,
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::from([
+                ("al_1_ep_1.conf".to_string(), stale_ts),
+                ("al_2_ep_1.conf".to_string(), fresh_ts),
+            ]),
+            deleted_continue_watching: BTreeMap::from([
+                ("1".to_string(), stale_ts),
+                ("2".to_string(), fresh_ts),
+            ]),
+            history_tombstones: BTreeMap::from([
+                ("10".to_string(), stale_ts),
+                ("20".to_string(), fresh_ts),
+            ]),
+        };
+        let remote = ProfileSyncBundle {
+            profile_id: "u1".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: now,
+            library_json: None,
+            ani_hsts: None,
+            cw_hidden_json: None,
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        };
+
+        let merged = merge_bundles(&local, &remote);
+        assert!(!merged.resume_tombstones.contains_key("al_1_ep_1.conf"));
+        assert_eq!(merged.resume_tombstones.get("al_2_ep_1.conf"), Some(&fresh_ts));
+        assert!(!merged.deleted_continue_watching.contains_key("1"));
+        assert_eq!(merged.deleted_continue_watching.get("2"), Some(&fresh_ts));
+        assert!(!merged.history_tombstones.contains_key("10"));
+        assert_eq!(merged.history_tombstones.get("20"), Some(&fresh_ts));
+    }
+
+    #[test]
+    fn library_same_second_removal_wins_over_stale_remote() {
+        let mut local_lib = LibraryState::default();
+        local_lib
+            .set_status_list("167152", crate::library::LIST_WATCHING)
+            .unwrap();
+        local_lib.clear_status_list("167152");
+        let tomb_ts = local_lib.status_tombstones.get("167152").copied().unwrap();
+
+        let mut remote_lib = LibraryState::default();
+        if let Some(list) = remote_lib
+            .status_lists
+            .iter_mut()
+            .find(|l| l.id == crate::library::LIST_WATCHING)
+        {
+            list.items.push("167152".to_string());
+            list.updated_at = tomb_ts;
+            list.item_updated_at.insert("167152".to_string(), tomb_ts);
+        }
+
+        let merged = merge_libraries(&local_lib, &remote_lib);
+        let in_watching = merged
+            .status_lists
+            .iter()
+            .find(|l| l.id == crate::library::LIST_WATCHING)
+            .is_some_and(|l| l.items.contains(&"167152".to_string()));
+        assert!(
+            !in_watching,
+            "Same-second removal tombstone must beat remote status_list entry"
+        );
+    }
+
+    #[test]
+    fn bundles_semantically_equal_ignores_json_formatting_and_key_order() {
+        let a = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: 100,
+            library_json: Some(r#"{"version":1,"collections":[],"status_lists":[{"id":"watching","name":"Watching","is_default":true,"items":["21"],"updated_at":10,"item_updated_at":{"21":10}}],"catalog":{"21":{"anime_id":"21::","anilist_id":"21","miruro_id":"","mal_id":"","title":"One Piece","english_title":"","score":89}}}"#.to_string()),
+            ani_hsts: Some("1\tal:21\tOne Piece\t100\n".to_string()),
+            cw_hidden_json: Some(r#"{"99":{"ep_no":"1","history_timestamp":50,"hidden_at":60}}"#.to_string()),
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        };
+        let b = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 2,
+            updated_at: 200,
+            library_json: Some(r#"{"catalog":{"21":{"anilist_id":"21","anime_id":"21::","average_score":89,"english_title":null,"mal_id":"","miruro_id":"","title":"One Piece"}},"status_lists":[{"is_default":true,"item_updated_at":{"21":10},"items":["21"],"name":"Watching","id":"watching","updated_at":10}],"collections":[],"version":1}"#.to_string()),
+            ani_hsts: Some("1\tal:21\tOne Piece\t100".to_string()),
+            cw_hidden_json: Some("{\n  \"99\": {\n    \"hidden_at\": 60,\n    \"history_timestamp\": 50,\n    \"ep_no\": \"1\"\n  }\n}".to_string()),
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::new(),
+            deleted_continue_watching: BTreeMap::new(),
+            history_tombstones: BTreeMap::new(),
+        };
+        assert!(bundles_semantically_equal(&a, &b));
+    }
+
+    #[test]
+    fn has_newer_tombstones_only_triggers_for_strictly_newer_entries() {
+        let mut lib_old = LibraryState::default();
+        lib_old.status_tombstones.insert("21".to_string(), 100);
+        let remote = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: 100,
+            library_json: Some(serde_json::to_string(&lib_old).unwrap()),
+            ani_hsts: None,
+            cw_hidden_json: None,
+            resume_files: BTreeMap::new(),
+            resume_tombstones: BTreeMap::from([("al_1_ep_1.conf".to_string(), 100)]),
+            deleted_continue_watching: BTreeMap::from([("1".to_string(), 100)]),
+            history_tombstones: BTreeMap::from([("2".to_string(), 100)]),
+        };
+        let same_local = remote.clone();
+        assert!(!has_newer_tombstones(&same_local, Some(&remote)));
+
+        let mut newer_cw = remote.clone();
+        newer_cw.deleted_continue_watching.insert("1".to_string(), 101);
+        assert!(has_newer_tombstones(&newer_cw, Some(&remote)));
+
+        let mut lib_new = lib_old.clone();
+        lib_new.status_tombstones.insert("21".to_string(), 105);
+        let mut newer_lib = remote.clone();
+        newer_lib.library_json = Some(serde_json::to_string(&lib_new).unwrap());
+        assert!(has_newer_tombstones(&newer_lib, Some(&remote)));
+    }
+
+    #[test]
+    fn friend_library_payload_deserializes_sanitized_server_json() {
+        let raw = r#"{
+            "ok": true,
+            "friend": { "id": "alice", "name": "Alice", "avatar": null },
+            "updated_at": 1700000123,
+            "library": {
+                "version": 1,
+                "status_lists": [
+                    { "id": "watching", "name": "Watching", "is_default": true, "items": ["21"] },
+                    { "id": "completed", "name": "Completed", "is_default": true, "items": [] },
+                    { "id": "plan_to_watch", "name": "Plan to Watch", "is_default": true, "items": [] }
+                ],
+                "collections": [
+                    { "id": "favorites", "name": "Favorites", "items": ["21"] }
+                ],
+                "catalog": {
+                    "21": {
+                        "anime_id": "21::",
+                        "anilist_id": "21",
+                        "miruro_id": "",
+                        "mal_id": "",
+                        "title": "One Piece"
+                    }
+                }
+            }
+        }"#;
+        let mut payload: FriendLibraryPayload = serde_json::from_str(raw).unwrap();
+        payload.library.ensure_defaults_and_invariants();
+        assert_eq!(payload.friend.id, "alice");
+        assert_eq!(payload.friend.name, "Alice");
+        assert_eq!(payload.updated_at, 1700000123);
+        assert_eq!(payload.library.status_lists.len(), 3);
+        assert_eq!(payload.library.status_lists[0].items, vec!["21"]);
+        assert_eq!(payload.library.collections.len(), 1);
+        assert_eq!(payload.library.collections[0].items, vec!["21"]);
+        assert_eq!(
+            payload.library.get_anime("21").map(|a| a.title.as_str()),
+            Some("One Piece")
+        );
+    }
+
+    #[test]
+    fn friend_library_payload_keeps_hidden_default_lists_omitted() {
+        let raw = r#"{
+            "ok": true,
+            "friend": { "id": "alice", "name": "Alice", "avatar": null },
+            "updated_at": 1700000123,
+            "library": {
+                "version": 1,
+                "status_lists": [
+                    { "id": "completed", "name": "Completed", "is_default": true, "items": ["21"] }
+                ],
+                "collections": [],
+                "catalog": {
+                    "21": {
+                        "anime_id": "21::",
+                        "anilist_id": "21",
+                        "miruro_id": "",
+                        "mal_id": "",
+                        "title": "One Piece"
+                    }
+                }
+            }
+        }"#;
+        let mut payload: FriendLibraryPayload = serde_json::from_str(raw).unwrap();
+        payload.library.dedupe_invariants_only();
+        assert_eq!(payload.library.status_lists.len(), 1);
+        assert_eq!(payload.library.status_lists[0].id, "completed");
+        assert!(payload.library.collections.is_empty());
     }
 }

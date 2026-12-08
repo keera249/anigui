@@ -9,9 +9,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,27 +30,41 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,22 +73,35 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.DiscoveryCategory
+import com.anigui.app.data.DiscoveryFeed
+import com.anigui.app.data.GenreCatalog
 import com.anigui.app.data.MediaFilter
 import com.anigui.app.data.MediaKind
+import com.anigui.app.data.MediaStatusFilter
+import com.anigui.app.data.MinRatingFilter
+import com.anigui.app.data.SearchFilters
+import com.anigui.app.data.SearchSort
+import com.anigui.app.data.YearFilter
 import com.anigui.app.state.UiState
 import kotlin.math.sin
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchDiscoverScreen(
     ui: UiState,
     searchGridState: LazyGridState = rememberLazyGridState(),
-    onSelectDiscoverKind: (MediaKind) -> Unit,
     onSelectMediaFilter: (MediaFilter) -> Unit,
+    onUpdateFilters: ((SearchFilters) -> SearchFilters) -> Unit,
+    onClearFiltersSearchTitleOnly: () -> Unit,
+    onResetAllFilters: () -> Unit,
+    onLoadMoreFiltered: () -> Unit,
+    onBackFromGenre: () -> Unit,
     onRefreshDiscover: () -> Unit,
     onOpenCategory: (DiscoveryCategory) -> Unit,
     onCloseCategory: () -> Unit,
@@ -78,6 +109,7 @@ fun SearchDiscoverScreen(
     onOpenDetails: (AnimeSearchResult) -> Unit
 ) {
     val s = LocalStrings.current
+    var showFilterSheet by remember { mutableStateOf(false) }
 
     // Expanded Discovery Category Paginated Grid
     if (ui.expandedDiscovery != null) {
@@ -123,13 +155,14 @@ fun SearchDiscoverScreen(
                 items(ui.expandedDiscoveryItems, key = { it.anilistId }) { anime ->
                     AnimePosterTile(
                         anime = anime,
-                        statusName = ui.library.statusListFor(anime.anilistId)?.name,
+                        statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
                         onClick = { onOpenDetails(anime) }
                     )
                 }
                 if (ui.expandedDiscoveryHasMore) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Button(
+                            shape = AniButtonShape,
                             onClick = onLoadMoreCategory,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = AniColors.Accent,
@@ -146,12 +179,14 @@ fun SearchDiscoverScreen(
         return
     }
 
-    // Search Results Mode
     val trimmedQuery = ui.searchQuery.trim()
-    if (ui.searchResults.isNotEmpty() || trimmedQuery.isNotEmpty()) {
-        val filteredResults = ui.searchResults.filter { ui.mediaFilter.matches(it.inferredMediaKind()) }
-        val searchInProgress = trimmedQuery.isNotEmpty() &&
-            (ui.isSearching || (ui.completedSearchQuery != trimmedQuery && ui.searchResults.isEmpty()))
+    val useFilteredGrid = trimmedQuery.isNotEmpty() || ui.searchFilters.hasActiveDiscoverMode()
+
+    if (useFilteredGrid) {
+        val filteredResults = ui.searchResults
+        val searchInProgress = ui.isSearching ||
+            (trimmedQuery.isNotEmpty() && ui.completedSearchQuery != trimmedQuery && ui.rawSearchResults.isEmpty())
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -160,58 +195,46 @@ fun SearchDiscoverScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = if (searchInProgress) s.searching else "${s.searchResults} (${filteredResults.size})",
-                    color = AniColors.TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                for (f in MediaFilter.entries) {
-                    val selected = ui.mediaFilter == f
-                    val lbl = when (f) {
-                        MediaFilter.All -> s.mediaAll
-                        MediaFilter.Anime -> s.mediaAnime
-                        MediaFilter.Movie -> s.mediaMovies
-                        MediaFilter.Series -> s.mediaSeries
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (ui.searchOpenedFromDetails) {
+                        IconButton(onClick = onBackFromGenre, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, s.back, tint = AniColors.TextPrimary)
+                        }
+                        Spacer(Modifier.width(4.dp))
                     }
+                    val titlePrefix = if (trimmedQuery.isEmpty()) s.discoverResults else s.searchResults
                     Text(
-                        lbl,
-                        color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        fontSize = 12.5.sp,
-                        modifier = Modifier
-                            .then(
-                                if (selected) {
-                                    Modifier
-                                        .clip(RoundedCornerShape(AniRadii.Pill))
-                                        .background(AniColors.Accent)
-                                        .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Pill))
-                                } else {
-                                    Modifier.liquidGlassSurface(
-                                        tier = GlassTier.Chip,
-                                        shape = RoundedCornerShape(AniRadii.Pill),
-                                        solidFill = AniColors.BgSurface,
-                                        solidBorder = AniColors.BorderSubtle
-                                    )
-                                }
-                            )
-                            .clickable { onSelectMediaFilter(f) }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                        text = if (searchInProgress) s.searching else "$titlePrefix (${filteredResults.size})",
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+
+            SearchFilterToolbar(
+                filters = ui.searchFilters,
+                hasQuery = trimmedQuery.isNotEmpty(),
+                strings = s,
+                onSelectMediaFilter = onSelectMediaFilter,
+                onSelectSort = { sort -> onUpdateFilters { it.copy(sort = sort) } },
+                onOpenFilterSheet = { showFilterSheet = true },
+                onRemoveGenre = { g -> onUpdateFilters { it.removeGenre(g) } },
+                onClearYear = { onUpdateFilters { it.copy(year = YearFilter.Any) } },
+                onClearStatus = { onUpdateFilters { it.copy(status = MediaStatusFilter.Any) } },
+                onClearRating = { onUpdateFilters { it.copy(minRating = MinRatingFilter.Any) } },
+                onResetAll = onResetAllFilters
+            )
+
             if (searchInProgress) {
                 SearchingAnimatedState(
                     title = s.searching,
@@ -226,7 +249,34 @@ fun SearchDiscoverScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Text(s.noResults, color = AniColors.TextSecondary, fontSize = 14.sp)
+                    Text(
+                        s.noResultsFound,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(s.noResults, color = AniColors.TextSecondary, fontSize = 13.5.sp)
+                    Spacer(Modifier.height(14.dp))
+                    if (trimmedQuery.isNotEmpty() && ui.searchFilters.hasNarrowingFilters()) {
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = onClearFiltersSearchTitleOnly,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            )
+                        ) {
+                            Text(s.clearFiltersSearchTitleOnly, fontWeight = FontWeight.Bold)
+                        }
+                    } else if (ui.searchFilters.hasActiveDiscoverMode()) {
+                        OutlinedButton(
+                            shape = AniButtonShape,
+                            onClick = onResetAllFilters
+                        ) {
+                            Text(s.resetFilters, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             } else {
                 LazyVerticalGrid(
@@ -234,7 +284,7 @@ fun SearchDiscoverScreen(
                     columns = GridCells.Adaptive(minSize = 152.dp),
                     contentPadding = PaddingValues(
                         start = 14.dp,
-                        top = 14.dp,
+                        top = 12.dp,
                         end = 14.dp,
                         bottom = LocalFloatingNavBottomPadding.current
                     ),
@@ -242,61 +292,219 @@ fun SearchDiscoverScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(filteredResults, key = { it.animeId }) { anime ->
+                    items(filteredResults, key = { "${it.anilistId}_${it.animeId}" }) { anime ->
                         AnimePosterTile(
                             anime = anime,
-                            statusName = ui.library.statusListFor(anime.anilistId)?.name,
+                            statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
                             collectionCount = ui.library.collectionsFor(anime.anilistId).size,
                             showOpenCta = true,
                             onClick = { onOpenDetails(anime) }
                         )
                     }
+                    if (trimmedQuery.isEmpty() && (ui.searchDiscoverHasMore || ui.searchDiscoverLoadingMore)) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (ui.searchDiscoverLoadingMore) {
+                                    CircularProgressIndicator(
+                                        color = AniColors.Accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                } else {
+                                    Button(
+                                        shape = AniButtonShape,
+                                        onClick = onLoadMoreFiltered,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AniColors.Accent,
+                                            contentColor = AniColors.OnAccent
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(s.loadMore, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        return
-    }
-
-    // Discover Carousels Mode
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .screenCanvasBackground()
-            .verticalScroll(rememberScrollState())
-            .padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(s.search, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 21.sp)
-            IconButton(onClick = onRefreshDiscover) {
-                Icon(Icons.Default.Refresh, null, tint = AniColors.TextSecondary)
+    } else {
+        // Discover Carousels Mode
+        val activeFeed = remember(ui.searchFilters.mediaType, ui.discoveryFeeds, ui.discoveryFeed) {
+            if (ui.searchFilters.mediaType == MediaFilter.All) {
+                interleaveDiscoveryFeeds(ui.discoveryFeeds)
+            } else {
+                val targetKind = when (ui.searchFilters.mediaType) {
+                    MediaFilter.Anime -> MediaKind.Anime
+                    MediaFilter.Movie -> MediaKind.Movie
+                    MediaFilter.Series -> MediaKind.Series
+                    MediaFilter.All -> ui.discoverKind
+                }
+                ui.discoveryFeeds[targetKind] ?: ui.discoveryFeed
             }
         }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .screenCanvasBackground()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(s.search, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 21.sp)
+                IconButton(onClick = onRefreshDiscover) {
+                    Icon(Icons.Default.Refresh, null, tint = AniColors.TextSecondary)
+                }
+            }
+
+            SearchFilterToolbar(
+                filters = ui.searchFilters,
+                hasQuery = false,
+                strings = s,
+                onSelectMediaFilter = onSelectMediaFilter,
+                onSelectSort = { sort -> onUpdateFilters { it.copy(sort = sort) } },
+                onOpenFilterSheet = { showFilterSheet = true },
+                onRemoveGenre = { g -> onUpdateFilters { it.removeGenre(g) } },
+                onClearYear = { onUpdateFilters { it.copy(year = YearFilter.Any) } },
+                onClearStatus = { onUpdateFilters { it.copy(status = MediaStatusFilter.Any) } },
+                onClearRating = { onUpdateFilters { it.copy(minRating = MinRatingFilter.Any) } },
+                onResetAll = onResetAllFilters
+            )
+
+            DiscoveryCarouselSection(
+                kicker = s.airingNow,
+                title = s.latestReleases,
+                items = activeFeed.latest,
+                ui = ui,
+                onShowAll = { onOpenCategory(DiscoveryCategory.Latest) },
+                onOpenDetails = onOpenDetails
+            )
+            DiscoveryCarouselSection(
+                kicker = s.globalCharts,
+                title = s.trendingWorldwide,
+                items = activeFeed.trending,
+                ui = ui,
+                onShowAll = { onOpenCategory(DiscoveryCategory.Trending) },
+                onOpenDetails = onOpenDetails
+            )
+            DiscoveryCarouselSection(
+                kicker = s.allTimeClassics,
+                title = s.topRated,
+                items = activeFeed.topRated,
+                ui = ui,
+                onShowAll = { onOpenCategory(DiscoveryCategory.TopRated) },
+                onOpenDetails = onOpenDetails
+            )
+            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+        }
+    }
+
+    if (showFilterSheet) {
+        SearchFilterBottomSheet(
+            filters = ui.searchFilters,
+            strings = s,
+            onDismiss = { showFilterSheet = false },
+            onUpdateFilters = onUpdateFilters,
+            onResetAll = {
+                onResetAllFilters()
+                showFilterSheet = false
+            }
+        )
+    }
+}
+
+private fun interleaveDiscoveryFeeds(feedsMap: Map<MediaKind, DiscoveryFeed>): DiscoveryFeed {
+    val feeds = listOfNotNull(
+        feedsMap[MediaKind.Anime],
+        feedsMap[MediaKind.Movie],
+        feedsMap[MediaKind.Series]
+    )
+    if (feeds.isEmpty()) return DiscoveryFeed()
+    fun merge(pick: (DiscoveryFeed) -> List<AnimeSearchResult>): List<AnimeSearchResult> {
+        val lists = feeds.map(pick)
+        val out = mutableListOf<AnimeSearchResult>()
+        val seen = mutableSetOf<String>()
+        val maxLen = lists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (l in lists) {
+                l.getOrNull(i)?.let { if (seen.add(it.anilistId)) out.add(it) }
+            }
+        }
+        return out
+    }
+    return DiscoveryFeed(
+        latest = merge { it.latest },
+        trending = merge { it.trending },
+        topRated = merge { it.topRated }
+    )
+}
+
+private fun sortLabel(sort: SearchSort, s: AppStrings): String = when (sort) {
+    SearchSort.MostPopular -> s.sortPopular
+    SearchSort.TopRated -> s.sortTopRated
+    SearchSort.Newest -> s.sortNewest
+    SearchSort.Relevance -> s.sortRelevance
+}
+
+@Composable
+private fun SearchFilterToolbar(
+    filters: SearchFilters,
+    hasQuery: Boolean,
+    strings: AppStrings,
+    onSelectMediaFilter: (MediaFilter) -> Unit,
+    onSelectSort: (SearchSort) -> Unit,
+    onOpenFilterSheet: () -> Unit,
+    onRemoveGenre: (String) -> Unit,
+    onClearYear: () -> Unit,
+    onClearStatus: () -> Unit,
+    onClearRating: () -> Unit,
+    onResetAll: () -> Unit
+) {
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    val activeCount = filters.activeFilterCount()
+    val effectiveSort = filters.effectiveSort(hasQuery)
+    val sortOptions = if (hasQuery) {
+        listOf(SearchSort.Relevance, SearchSort.MostPopular, SearchSort.TopRated, SearchSort.Newest)
+    } else {
+        listOf(SearchSort.MostPopular, SearchSort.TopRated, SearchSort.Newest)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            for (k in MediaKind.entries) {
-                val selected = ui.discoverKind == k
-                val lbl = when (k) {
-                    MediaKind.Anime -> s.mediaAnime
-                    MediaKind.Movie -> s.mediaMovies
-                    MediaKind.Series -> s.mediaSeries
+            for (f in MediaFilter.entries) {
+                val selected = filters.mediaType == f
+                val lbl = when (f) {
+                    MediaFilter.All -> strings.mediaAll
+                    MediaFilter.Anime -> strings.mediaAnime
+                    MediaFilter.Movie -> strings.mediaMovies
+                    MediaFilter.Series -> strings.mediaSeries
                 }
                 Text(
                     lbl,
                     color = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     modifier = Modifier
                         .then(
                             if (selected) {
@@ -313,38 +521,377 @@ fun SearchDiscoverScreen(
                                 )
                             }
                         )
-                        .clickable { onSelectDiscoverKind(k) }
-                        .padding(horizontal = 16.dp, vertical = 7.dp)
+                        .clickable { onSelectMediaFilter(f) }
+                        .padding(horizontal = 13.dp, vertical = 6.dp)
+                )
+            }
+
+            // Sort dropdown pill
+            Box {
+                Row(
+                    modifier = Modifier
+                        .liquidGlassSurface(
+                            tier = GlassTier.Chip,
+                            shape = RoundedCornerShape(AniRadii.Pill),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderStrong
+                        )
+                        .clickable { sortMenuOpen = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        sortLabel(effectiveSort, strings),
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Icon(
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = AniColors.TextSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = sortMenuOpen,
+                    onDismissRequest = { sortMenuOpen = false },
+                    modifier = Modifier.background(AniColors.BgElevated)
+                ) {
+                    for (opt in sortOptions) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    sortLabel(opt, strings),
+                                    color = if (effectiveSort == opt) AniColors.AccentHover else AniColors.TextPrimary,
+                                    fontWeight = if (effectiveSort == opt) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                sortMenuOpen = false
+                                onSelectSort(opt)
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Filter button with active badge
+            Row(
+                modifier = Modifier
+                    .then(
+                        if (activeCount > 0) {
+                            Modifier
+                                .clip(RoundedCornerShape(AniRadii.Pill))
+                                .background(AniColors.Accent)
+                                .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Pill))
+                        } else {
+                            Modifier.liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(AniRadii.Pill),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderStrong
+                            )
+                        }
+                    )
+                    .clickable(onClick = onOpenFilterSheet)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.Tune,
+                    contentDescription = null,
+                    tint = if (activeCount > 0) AniColors.OnAccent else AniColors.TextPrimary,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    if (activeCount > 0) "${strings.filterBtn} ($activeCount)" else strings.filterBtn,
+                    color = if (activeCount > 0) AniColors.OnAccent else AniColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
                 )
             }
         }
 
-        DiscoveryCarouselSection(
-            kicker = s.airingNow,
-            title = s.latestReleases,
-            items = ui.discoveryFeed.latest,
-            ui = ui,
-            onShowAll = { onOpenCategory(DiscoveryCategory.Latest) },
-            onOpenDetails = onOpenDetails
-        )
-        DiscoveryCarouselSection(
-            kicker = s.globalCharts,
-            title = s.trendingWorldwide,
-            items = ui.discoveryFeed.trending,
-            ui = ui,
-            onShowAll = { onOpenCategory(DiscoveryCategory.Trending) },
-            onOpenDetails = onOpenDetails
-        )
-        DiscoveryCarouselSection(
-            kicker = s.allTimeClassics,
-            title = s.topRated,
-            items = ui.discoveryFeed.topRated,
-            ui = ui,
-            onShowAll = { onOpenCategory(DiscoveryCategory.TopRated) },
-            onOpenDetails = onOpenDetails
-        )
-        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+        // Removable active filter chips + Reset All
+        if (filters.hasNarrowingFilters()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (gKey in filters.genres) {
+                    RemovableFilterChip(
+                        label = GenreCatalog.displayLabel(gKey, strings.isArabic),
+                        accent = true,
+                        onRemove = { onRemoveGenre(gKey) }
+                    )
+                }
+                filters.year.displayToken(strings.isArabic)?.let { yrTok ->
+                    RemovableFilterChip(
+                        label = "${strings.releaseYearLabel}: $yrTok",
+                        accent = false,
+                        onRemove = onClearYear
+                    )
+                }
+                if (filters.supportsStatus() && filters.status != MediaStatusFilter.Any) {
+                    val stLbl = if (filters.status == MediaStatusFilter.Ongoing) {
+                        strings.statusOngoing
+                    } else strings.statusCompleted
+                    RemovableFilterChip(
+                        label = stLbl,
+                        accent = false,
+                        onRemove = onClearStatus
+                    )
+                }
+                if (filters.minRating != MinRatingFilter.Any) {
+                    RemovableFilterChip(
+                        label = "${strings.minRatingLabel} ${filters.minRating.chipLabel}",
+                        accent = false,
+                        onRemove = onClearRating
+                    )
+                }
+                Text(
+                    strings.resetFilters,
+                    color = AniColors.AccentHover,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AniRadii.Pill))
+                        .border(1.dp, AniColors.Accent.copy(alpha = 0.5f), RoundedCornerShape(AniRadii.Pill))
+                        .clickable(onClick = onResetAll)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun RemovableFilterChip(
+    label: String,
+    accent: Boolean,
+    onRemove: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(AniRadii.Pill))
+            .background(if (accent) AniColors.AccentSubtle else AniColors.BgElevated)
+            .border(1.dp, if (accent) AniColors.Accent else AniColors.BorderStrong, RoundedCornerShape(AniRadii.Pill))
+            .clickable(onClick = onRemove)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+        Icon(Icons.Default.Close, contentDescription = null, tint = AniColors.TextSecondary, modifier = Modifier.size(13.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun SearchFilterBottomSheet(
+    filters: SearchFilters,
+    strings: AppStrings,
+    onDismiss: () -> Unit,
+    onUpdateFilters: ((SearchFilters) -> SearchFilters) -> Unit,
+    onResetAll: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var customYearText by remember(filters.year) {
+        mutableStateOf((filters.year as? YearFilter.Exact)?.year?.toString().orEmpty())
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = AniColors.BgSurface,
+        contentColor = AniColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(strings.filtersTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Close, strings.close, tint = AniColors.TextSecondary)
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // 1. Genres
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(strings.genresLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (g in GenreCatalog.genresFor(filters.mediaType)) {
+                            val selected = g.key in filters.genres
+                            val label = if (strings.isArabic) g.labelAr else g.labelEn
+                            FilterOptionPill(
+                                label = label,
+                                selected = selected,
+                                onClick = { onUpdateFilters { it.toggleGenre(g.key) } }
+                            )
+                        }
+                    }
+                }
+
+                // 2. Release Year
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(strings.releaseYearLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    val presets = listOf(
+                        YearFilter.Any to strings.yearAny,
+                        YearFilter.Exact(2026) to "2026",
+                        YearFilter.Exact(2025) to "2025",
+                        YearFilter.Range(2020, 2024) to "2020–2024",
+                        YearFilter.Before(2010) to strings.yearBefore2010
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for ((yrVal, lbl) in presets) {
+                            FilterOptionPill(
+                                label = lbl,
+                                selected = filters.year == yrVal,
+                                onClick = {
+                                    customYearText = (yrVal as? YearFilter.Exact)?.year?.toString().orEmpty()
+                                    onUpdateFilters { it.copy(year = yrVal) }
+                                }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customYearText,
+                        onValueChange = { raw ->
+                            val digits = raw.filter { it.isDigit() }.take(4)
+                            customYearText = digits
+                            if (digits.isEmpty()) {
+                                onUpdateFilters { it.copy(year = YearFilter.Any) }
+                            } else if (digits.length == 4) {
+                                digits.toIntOrNull()?.takeIf { it in 1950..2030 }?.let { y ->
+                                    onUpdateFilters { it.copy(year = YearFilter.Exact(y)) }
+                                }
+                            }
+                        },
+                        placeholder = { Text(strings.customYearHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // 3. Status (ONLY for Anime & Series)
+                if (filters.supportsStatus()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(strings.statusLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val opts = listOf(
+                                MediaStatusFilter.Any to strings.yearAny,
+                                MediaStatusFilter.Ongoing to strings.statusOngoing,
+                                MediaStatusFilter.Completed to strings.statusCompleted
+                            )
+                            for ((st, lbl) in opts) {
+                                FilterOptionPill(
+                                    label = lbl,
+                                    selected = filters.status == st,
+                                    onClick = { onUpdateFilters { it.copy(status = st) } }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Minimum Rating
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(strings.minRatingLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (r in MinRatingFilter.entries) {
+                            val lbl = if (r == MinRatingFilter.Any) strings.yearAny else r.chipLabel
+                            FilterOptionPill(
+                                label = lbl,
+                                selected = filters.minRating == r,
+                                onClick = { onUpdateFilters { it.copy(minRating = r) } }
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = AniColors.BorderSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    shape = AniButtonShape,
+                    onClick = onResetAll,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(strings.resetFilters, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    shape = AniButtonShape,
+                    onClick = onDismiss,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(strings.applyFilters, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Text(
+        text = label,
+        color = if (selected) AniColors.OnAccent else AniColors.TextPrimary,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        fontSize = 12.5.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(AniRadii.Pill))
+            .background(if (selected) AniColors.Accent else AniColors.BgElevated)
+            .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(AniRadii.Pill))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp)
+    )
 }
 
 @Composable
@@ -370,6 +917,7 @@ private fun DiscoveryCarouselSection(
                 Text(title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
+                shape = AniButtonShape,
                 onClick = onShowAll,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.height(32.dp)
@@ -397,7 +945,7 @@ private fun DiscoveryCarouselSection(
         ) { anime, width, deckModifier, overlayModifier, _, onCardClick ->
             AnimePosterTile(
                 anime = anime,
-                statusName = ui.library.statusListFor(anime.anilistId)?.name,
+                statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
                 modifier = deckModifier.width(width),
                 overlayModifier = overlayModifier,
                 onClick = onCardClick
@@ -604,6 +1152,7 @@ fun AnimePosterTile(
         }
         if (showOpenCta) {
             Button(
+                shape = AniButtonShape,
                 onClick = onClick,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AniColors.Accent,

@@ -1,23 +1,29 @@
 use crate::accounts::{
-    ADMIN_USER_ID, AccountProfile, AccountsStore, BroadcastMessage, FriendRequestItem, FriendUser,
-    LoginError, PROFILE_SYNC_SCHEMA_V2, ProfileSyncBundle, PublicProfile, RecommendationItem,
-    SavedSession, SocialInboxPayload, StartupSocialMeta, SyncConfig, SyncOutcome,
-    apply_merged_bundle, bundles_semantically_equal, clear_broadcast, collect_local_bundle,
-    delete_recommendation, encode_custom_avatar_from_bytes, encode_custom_avatar_from_path,
-    fetch_remote_profiles, fetch_social_inbox, hash_pin, is_valid_pin,
+    ADMIN_USER_ID, AccountProfile, AccountsStore, BroadcastMessage, FriendLibraryPayload,
+    FriendRequestItem, FriendUser, LoginError, PROFILE_SYNC_SCHEMA_V2, ProfileSyncBundle,
+    PublicProfile, RecommendationItem, SavedSession, SocialInboxPayload, StartupSocialMeta,
+    SyncConfig, SyncOutcome, WatchInviteItem, apply_merged_bundle, bump_local_mutation_gen,
+    bundles_semantically_equal, clear_broadcast, collect_local_bundle, delete_recommendation,
+    dismiss_watch_party_invite, encode_custom_avatar_from_bytes, encode_custom_avatar_from_path,
+    fetch_admin_profiles, fetch_friend_library, fetch_social_inbox, hash_pin, is_valid_pin,
     load_dismissed_broadcast_id, mark_recommendations_read, merge_bundles,
     migrate_legacy_keera_state_if_needed, normalize_pin_digits, normalize_username,
-    pick_avatar_image_file, pick_download_directory, publish_broadcast, push_admin_accounts_as,
-    push_user_avatar, push_user_pin, remote_login_with_credentials, remove_friend,
-    respond_friend_request, save_dismissed_broadcast_id, send_friend_request,
-    send_recommendations, set_active_profile_id, should_skip_playback_sync,
-    sync_profile_bidirectional, sync_profile_bidirectional_ex, test_sync_server,
-    touch_profile_local_update,
+    pick_avatar_image_file, pick_download_directory, profile_disk_lock, publish_broadcast,
+    push_admin_accounts_as, push_user_avatar, push_user_pin, remote_login_with_credentials,
+    remove_friend, respond_friend_request, save_dismissed_broadcast_id, send_friend_request,
+    send_recommendations, send_watch_party_invites, set_active_profile_id,
+    should_skip_playback_sync, sync_profile_bidirectional, sync_profile_bidirectional_ex,
+    test_sync_server, touch_profile_local_update, touch_profile_local_update_locked,
 };
 use crate::arabic_text::{install_fonts, shape_for_egui};
 use crate::cinema::{
     cinemeta_discovery_category_page, cinemeta_discovery_feed, cinemeta_fetch_meta,
-    cinemeta_search, extract_imdb_id_from_result, fetch_cinema_streams,
+    cinemeta_filtered_discover, cinemeta_search_with_meta, extract_imdb_id_from_result,
+    fetch_cinema_streams,
+};
+use crate::discovery::{
+    DiscoverCursor, ItemFilterMeta, SearchFilters, SearchSort, apply_client_filters_and_sort,
+    normalize_media_status,
 };
 use crate::downloads::{
     SavedDownload, cleanup_empty_download_parents, cleanup_orphaned_staging_dirs,
@@ -39,6 +45,7 @@ use crate::miruro::{
     miruro_episodes, miruro_media, miruro_search, select_closest_quality_index,
     select_quality_index,
 };
+use crate::notifications::{self, SocialNotificationEvent};
 use crate::models::{
     AnimeSearchResult, AppSettings, DiscoveryCategory, DiscoveryFeed, DownloadsViewMode,
     FranchiseEntry, HistoryEntry, LatestEpisodeAlert, MediaFilter, MediaKind, NextEpisodeCountdown,
@@ -49,11 +56,13 @@ use crate::player::{
     DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
     attach_mpv_subtitle_ex, build_local_playback_candidate_and_sub,
     download_episode_with_progress, effective_offline_player, estimate_candidate_total_bytes,
-    is_mpv_ipc_alive, launch_playback, send_mpv_sub_delay_delta, send_mpv_sub_delay_reset,
+    is_mpv_ipc_alive, launch_playback, launch_playback_with_start, send_mpv_sub_delay_delta,
+    send_mpv_sub_delay_reset,
 };
 use crate::posters::{
     AniListMetadata, PosterCache, decode_poster_color_image, draw_poster_2_3,
-    fetch_anilist_discovery_category_page, fetch_anilist_discovery_feed, fetch_anilist_franchise,
+    fetch_anilist_discovery_category_page, fetch_anilist_discovery_feed,
+    fetch_anilist_filtered_discover, fetch_anilist_franchise,
     fetch_anilist_latest_airing_with_sequels, fetch_anilist_metadata_batch, is_within_one_week,
     load_or_fetch_poster_bytes, merge_metadata_into_anime, metadata_to_search_result,
 };
@@ -69,10 +78,16 @@ use crate::updater::{
     parse_changelog_lines,
 };
 use crate::views;
+use crate::watch_party::{
+    DesktopWatchPartyEngine, WatchPartyEvent, WatchPartyMedia, WatchPartyRoomSnapshot,
+    create_watch_party_room, join_watch_party_room, match_candidate_index, now_server_ms,
+    parse_episode_number, parse_watch_mode_from_source, send_room_wait_ping,
+    write_room_allow_guests_control,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular as icons;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -83,7 +98,7 @@ fn download_slot_semaphore() -> &'static Arc<(Mutex<usize>, Condvar)> {
     SEM.get_or_init(|| Arc::new((Mutex::new(0), Condvar::new())))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavTab {
     Home,
     Search,
@@ -135,8 +150,14 @@ pub struct DownloadQualityPrompt {
 enum WorkerEvent {
     SearchResults {
         query: String,
+        media_filter: MediaFilter,
         seq: u64,
-        results: Result<Vec<AnimeSearchResult>, String>,
+        results: Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>), String>,
+    },
+    DiscoverFilteredResults {
+        seq: u64,
+        append: bool,
+        results: Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>, DiscoverCursor, bool), String>,
     },
     AutocompleteResults {
         query: String,
@@ -255,7 +276,7 @@ enum WorkerEvent {
     },
     AdminAccountsPushed {
         new_admin_pin_hash: Option<String>,
-        result: Result<(), String>,
+        result: Result<Vec<PublicProfile>, String>,
     },
     SyncUrlTested {
         url: String,
@@ -278,6 +299,7 @@ enum WorkerEvent {
         result: Result<(), String>,
     },
     SocialInboxLoaded {
+        silent: bool,
         result: Result<SocialInboxPayload, String>,
     },
     FriendRequestSent {
@@ -291,6 +313,10 @@ enum WorkerEvent {
     FriendRemoved {
         friend_id: String,
         result: Result<(), String>,
+    },
+    FriendLibraryLoaded {
+        friend_id: String,
+        result: Result<FriendLibraryPayload, String>,
     },
     RecommendationsSent {
         result: Result<(usize, usize), String>,
@@ -310,6 +336,53 @@ enum WorkerEvent {
     BroadcastCleared {
         result: Result<(), String>,
     },
+    WatchPartyRoomCreated {
+        result: Result<(String, WatchPartyRoomSnapshot), String>,
+        launch_target: Option<WatchPartyLaunchTarget>,
+        invites_sent: Option<Result<usize, String>>,
+    },
+    WatchPartyRoomJoined {
+        result: Result<(String, WatchPartyRoomSnapshot), String>,
+    },
+    WatchPartyInvitesSent {
+        result: Result<usize, String>,
+    },
+    WatchPartyInviteDismissed {
+        result: Result<usize, String>,
+    },
+    WatchPartyPlaybackPrepared {
+        result: Result<PlaybackSession, String>,
+        sync_resolved_source: bool,
+    },
+    WatchPartyControlToggled {
+        allow: bool,
+        result: Result<(), String>,
+    },
+    WatchPartyPingSent {
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPartyLaunchTarget {
+    pub anime: AnimeSearchResult,
+    pub episode: String,
+    pub episodes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopSearchSnapshot {
+    pub query: String,
+    pub filters: SearchFilters,
+    pub custom_year_input: String,
+    pub opened_from_details: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DesktopNavEntry {
+    Tab(NavTab),
+    Details(AnimeSearchResult),
+    Search(DesktopSearchSnapshot),
 }
 
 pub struct StartupOptions {
@@ -318,6 +391,8 @@ pub struct StartupOptions {
     pub open_continue_tab: bool,
     pub select_nth: Option<usize>,
 }
+
+const STATUS_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(3);
 
 pub struct AniGuiApp {
     pub tab: NavTab,
@@ -328,7 +403,7 @@ pub struct AniGuiApp {
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
     pub busy_message: Option<String>,
-    pub status_banner: Option<(String, bool)>,
+    pub status_banner: Option<(String, bool, Instant)>,
     metadata_requested_ids: HashSet<String>,
 
     // Home / History / Watching Feed
@@ -343,6 +418,7 @@ pub struct AniGuiApp {
     pub watching_alerts: Vec<LatestEpisodeAlert>,
     pub watching_feed_loading: bool,
     pub pending_remove_history: Option<(String, String)>,
+    pub recently_deleted_cw: HashMap<String, u64>,
 
     // Search & Autocomplete & Discovery
     pub media_filter: MediaFilter,
@@ -350,8 +426,21 @@ pub struct AniGuiApp {
     pub search_query: String,
     pub search_input_error: bool,
     pub search_results: Vec<AnimeSearchResult>,
+    pub raw_search_results: Vec<AnimeSearchResult>,
+    pub search_item_meta: HashMap<String, ItemFilterMeta>,
+    pub search_filters: SearchFilters,
+    pub search_filter_modal_open: bool,
+    pub custom_year_input: String,
+    pub search_has_more: bool,
+    pub search_loading_more: bool,
+    pub search_discover_cursor: DiscoverCursor,
+    pub search_opened_from_details: bool,
+    pub pending_filter_debounce: Option<Instant>,
+    pub search_completed_media_filter: MediaFilter,
+    pub nav_stack: Vec<DesktopNavEntry>,
     pub autocomplete_open: bool,
     pub autocomplete_results: Vec<AnimeSearchResult>,
+    pub autocomplete_selected_idx: Option<usize>,
     pub last_autocomplete_edit: Option<(String, Instant)>,
     last_autocomplete_sent: String,
     pub search_in_flight: bool,
@@ -431,6 +520,7 @@ pub struct AniGuiApp {
     pub profile_pin_error: Option<String>,
     pub sync_url_input: String,
     pub sync_in_flight: bool,
+    pub account_sync_in_flight: bool,
     pub sync_pending_again: bool,
     pub sync_pending_force: bool,
     pub pending_offline_sync: bool,
@@ -467,17 +557,44 @@ pub struct AniGuiApp {
     pub incoming_friend_requests: Vec<FriendRequestItem>,
     pub outgoing_friend_requests: Vec<FriendRequestItem>,
     pub recommendations: Vec<RecommendationItem>,
+    pub watch_invites: Vec<WatchInviteItem>,
     pub unread_recommendations_count: usize,
     pub pending_friend_requests_count: usize,
+    pub pending_watch_invites_count: usize,
     pub social_loading: bool,
     pub social_action_busy: bool,
     pub add_friend_input: String,
     pub confirm_remove_friend_id: Option<String>,
+    pub viewing_friend: Option<FriendUser>,
+    pub viewing_friend_library: Option<LibraryState>,
+    pub friend_library_loading: bool,
+    pub friend_library_error: Option<String>,
+    pub friend_library_mode: usize,
+    pub friend_selected_list_id: String,
+    pub friend_selected_collection_id: String,
     pub rec_add_list_open_id: Option<i64>,
     pub share_modal_anime: Option<AnimeSearchResult>,
     pub share_selected_friend_ids: HashSet<String>,
     pub share_note_input: String,
     pub share_sending: bool,
+    // Watch Party (Firebase RTDB + D1 Invites)
+    pub watch_party_engine: DesktopWatchPartyEngine,
+    watch_party_rx: Receiver<WatchPartyEvent>,
+    pub watch_party_room: Option<WatchPartyRoomSnapshot>,
+    pub watch_party_my_uid: String,
+    pub watch_party_modal_open: bool,
+    pub watch_party_launch_target: Option<WatchPartyLaunchTarget>,
+    pub watch_party_busy: bool,
+    pub watch_party_selected_friend_ids: HashSet<String>,
+    pub watch_party_sending_invites: bool,
+    pub watch_party_join_code_input: String,
+    pub watch_party_banner_invite: Option<WatchInviteItem>,
+    pub social_notification_banner: Option<SocialNotificationEvent>,
+    social_notification_queue: VecDeque<SocialNotificationEvent>,
+    seen_watch_invite_ids: HashSet<i64>,
+    last_social_poll_at: Option<Instant>,
+    watch_party_modal_was_open: bool,
+    watch_party_restore_mpv_fullscreen: bool,
     pub active_broadcast: Option<BroadcastMessage>,
     pub dismissed_broadcast_id: i64,
     pub admin_broadcast_title: String,
@@ -532,6 +649,8 @@ impl AniGuiApp {
             .map(|c| c.id.clone())
             .unwrap_or_default();
         let (tx, rx) = unbounded();
+        let (wp_tx, wp_rx) = unbounded();
+        let watch_party_engine = DesktopWatchPartyEngine::new(wp_tx, cc.egui_ctx.clone());
 
         let default_tab = if startup.initial_query.is_some() {
             NavTab::Search
@@ -561,13 +680,27 @@ impl AniGuiApp {
             watching_alerts: Vec::new(),
             watching_feed_loading: false,
             pending_remove_history: None,
+            recently_deleted_cw: HashMap::new(),
             media_filter: MediaFilter::All,
             discover_kind: MediaKind::Anime,
             search_query: startup.initial_query.clone().unwrap_or_default(),
             search_input_error: false,
             search_results: Vec::new(),
+            raw_search_results: Vec::new(),
+            search_item_meta: HashMap::new(),
+            search_filters: SearchFilters::default(),
+            search_filter_modal_open: false,
+            custom_year_input: String::new(),
+            search_has_more: false,
+            search_loading_more: false,
+            search_discover_cursor: DiscoverCursor::default(),
+            search_opened_from_details: false,
+            pending_filter_debounce: None,
+            search_completed_media_filter: MediaFilter::All,
+            nav_stack: Vec::new(),
             autocomplete_open: false,
             autocomplete_results: Vec::new(),
+            autocomplete_selected_idx: None,
             last_autocomplete_edit: None,
             last_autocomplete_sent: String::new(),
             search_in_flight: false,
@@ -639,6 +772,7 @@ impl AniGuiApp {
             profile_pin_error: None,
             sync_url_input,
             sync_in_flight: false,
+            account_sync_in_flight: false,
             sync_pending_again: false,
             sync_pending_force: false,
             pending_offline_sync: false,
@@ -675,17 +809,43 @@ impl AniGuiApp {
             incoming_friend_requests: Vec::new(),
             outgoing_friend_requests: Vec::new(),
             recommendations: Vec::new(),
+            watch_invites: Vec::new(),
             unread_recommendations_count: 0,
             pending_friend_requests_count: 0,
+            pending_watch_invites_count: 0,
             social_loading: false,
             social_action_busy: false,
             add_friend_input: String::new(),
             confirm_remove_friend_id: None,
+            viewing_friend: None,
+            viewing_friend_library: None,
+            friend_library_loading: false,
+            friend_library_error: None,
+            friend_library_mode: 0,
+            friend_selected_list_id: String::new(),
+            friend_selected_collection_id: String::new(),
             rec_add_list_open_id: None,
             share_modal_anime: None,
             share_selected_friend_ids: HashSet::new(),
             share_note_input: String::new(),
             share_sending: false,
+            watch_party_engine,
+            watch_party_rx: wp_rx,
+            watch_party_room: None,
+            watch_party_my_uid: String::new(),
+            watch_party_modal_open: false,
+            watch_party_launch_target: None,
+            watch_party_busy: false,
+            watch_party_selected_friend_ids: HashSet::new(),
+            watch_party_sending_invites: false,
+            watch_party_join_code_input: String::new(),
+            watch_party_banner_invite: None,
+            social_notification_banner: None,
+            social_notification_queue: VecDeque::new(),
+            seen_watch_invite_ids: HashSet::new(),
+            last_social_poll_at: None,
+            watch_party_modal_was_open: false,
+            watch_party_restore_mpv_fullscreen: false,
             active_broadcast: None,
             dismissed_broadcast_id: load_dismissed_broadcast_id(),
             admin_broadcast_title: String::new(),
@@ -783,7 +943,23 @@ impl AniGuiApp {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status_banner = Some((msg.into(), is_error));
+        self.status_banner = Some((msg.into(), is_error, Instant::now()));
+        self.egui_ctx_cache.request_repaint();
+    }
+
+    fn expire_status_banner_at(&mut self, now: Instant) -> Option<Duration> {
+        let (_, _, shown_at) = self.status_banner.as_ref()?;
+        let elapsed = now.saturating_duration_since(*shown_at);
+        if elapsed >= STATUS_BANNER_AUTO_DISMISS {
+            self.status_banner = None;
+            None
+        } else {
+            Some(STATUS_BANNER_AUTO_DISMISS.saturating_sub(elapsed))
+        }
+    }
+
+    fn expire_status_banner_if_needed(&mut self) -> Option<Duration> {
+        self.expire_status_banner_at(Instant::now())
     }
 
     pub fn lang(&self) -> AppLanguage {
@@ -811,12 +987,29 @@ impl AniGuiApp {
         self.logged_in_user.as_ref().is_some_and(|u| u.is_admin)
     }
 
+    pub fn is_any_sync_busy(&self) -> bool {
+        self.sync_in_flight || self.account_sync_in_flight
+    }
+
     pub fn save_library_and_sync(&mut self) {
-        let _ = self.library.save();
-        self.mark_profile_dirty_and_sync();
+        {
+            let _guard = profile_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
+            bump_local_mutation_gen();
+            let _ = self.library.save();
+            if let Some(ref user) = self.logged_in_user {
+                touch_profile_local_update_locked(&user.id);
+            }
+        }
+        self.pending_sync_debounce_at = None;
+        if self.sync_config.normalized_url().is_none() || self.logged_in_pin_hash.is_none() {
+            return;
+        }
+        let ctx = self.egui_ctx_cache.clone();
+        self.sync_active_profile_now(ctx);
     }
 
     pub fn mark_profile_dirty_and_sync(&mut self) {
+        bump_local_mutation_gen();
         let Some(user) = self.logged_in_user.clone() else {
             return;
         };
@@ -890,10 +1083,20 @@ impl AniGuiApp {
         let Some(base_url) = self.sync_config.normalized_url() else {
             return;
         };
-        self.sync_in_flight = true;
+        let (Some(user), Some(pin_hash)) = (
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+        ) else {
+            return;
+        };
+        if !user.is_admin {
+            return;
+        }
+        self.account_sync_in_flight = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = fetch_remote_profiles(&base_url).map_err(|e| e.to_string());
+            let res =
+                fetch_admin_profiles(&base_url, &user.id, &pin_hash).map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::RemoteProfilesFetched { result: res });
             ctx.request_repaint();
         });
@@ -909,23 +1112,26 @@ impl AniGuiApp {
             self.set_status("Sync server URL must start with https://", true);
             return;
         }
-        self.sync_config.server_url = candidate;
-        self.sync_url_input = self.sync_config.server_url.clone();
-        if let Err(e) = self.sync_config.save() {
-            self.set_status(format!("Failed saving sync URL: {e}"), true);
-            return;
-        }
-        let Some(url) = self.sync_config.normalized_url() else {
+        if candidate.is_empty() {
+            self.sync_config.server_url.clear();
+            self.sync_url_input.clear();
+            if let Err(e) = self.sync_config.save() {
+                self.set_status(format!("Failed saving sync URL: {e}"), true);
+                return;
+            }
             self.last_sync_status = Some("Sync disabled (Local profiles only).".to_string());
             self.set_status("Cleared Sync Server URL (local mode).", false);
             return;
-        };
-        self.sync_in_flight = true;
-        self.last_sync_status = Some(format!("Connecting to {url}..."));
+        }
+        self.account_sync_in_flight = true;
+        self.last_sync_status = Some(format!("Connecting to {candidate}..."));
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = test_sync_server(&url).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::SyncUrlTested { url, result: res });
+            let res = test_sync_server(&candidate).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SyncUrlTested {
+                url: candidate,
+                result: res,
+            });
             ctx.request_repaint();
         });
     }
@@ -943,7 +1149,7 @@ impl AniGuiApp {
         }
 
         if let Some(base_url) = self.sync_config.normalized_url() {
-            self.sync_in_flight = true;
+            self.account_sync_in_flight = true;
             self.login_error = None;
             let tx = self.tx.clone();
             let u = username.clone();
@@ -1053,6 +1259,19 @@ impl AniGuiApp {
             .unwrap_or_default();
         self.admin_edit_names.clear();
         self.admin_edit_pins.clear();
+        self.nav_stack.clear();
+        self.search_filters = SearchFilters::default();
+        self.media_filter = MediaFilter::All;
+        self.raw_search_results.clear();
+        self.search_item_meta.clear();
+        self.search_results.clear();
+        self.search_filter_modal_open = false;
+        self.custom_year_input.clear();
+        self.search_has_more = false;
+        self.search_loading_more = false;
+        self.search_discover_cursor = DiscoverCursor::default();
+        self.search_opened_from_details = false;
+        self.pending_filter_debounce = None;
         self.tab = NavTab::Home;
 
         self.request_missing_posters(ctx);
@@ -1062,15 +1281,21 @@ impl AniGuiApp {
         }
     }
 
-    pub fn switch_user_logout(&mut self, _ctx: egui::Context) {
-        if let (Some(user), Some(pin_hash), Some(base_url)) = (
-            self.logged_in_user.clone(),
-            self.logged_in_pin_hash.clone(),
-            self.sync_config.normalized_url(),
-        ) {
-            thread::spawn(move || {
-                let _ = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 6);
-            });
+    pub fn switch_user_logout(&mut self, ctx: egui::Context) {
+        self.switch_user_logout_inner(ctx, false);
+    }
+
+    fn switch_user_logout_inner(&mut self, _ctx: egui::Context, skip_final_sync: bool) {
+        if !skip_final_sync {
+            if let (Some(user), Some(pin_hash), Some(base_url)) = (
+                self.logged_in_user.clone(),
+                self.logged_in_pin_hash.clone(),
+                self.sync_config.normalized_url(),
+            ) {
+                thread::spawn(move || {
+                    let _ = sync_profile_bidirectional(&base_url, &user.id, &pin_hash, 6);
+                });
+            }
         }
         SavedSession::clear();
         self.session_persisted = false;
@@ -1090,6 +1315,7 @@ impl AniGuiApp {
         self.watching_alerts.clear();
         self.history.clear();
         self.cw_hidden.clear();
+        self.recently_deleted_cw.clear();
         self.library = LibraryState::default();
         self.login_username_input.clear();
         self.login_password_input.clear();
@@ -1113,17 +1339,40 @@ impl AniGuiApp {
         self.incoming_friend_requests.clear();
         self.outgoing_friend_requests.clear();
         self.recommendations.clear();
+        self.watch_invites.clear();
         self.unread_recommendations_count = 0;
         self.pending_friend_requests_count = 0;
+        self.pending_watch_invites_count = 0;
         self.social_loading = false;
         self.social_action_busy = false;
         self.add_friend_input.clear();
         self.confirm_remove_friend_id = None;
+        self.viewing_friend = None;
+        self.viewing_friend_library = None;
+        self.friend_library_loading = false;
+        self.friend_library_error = None;
+        self.friend_library_mode = 0;
+        self.friend_selected_list_id.clear();
+        self.friend_selected_collection_id.clear();
         self.rec_add_list_open_id = None;
         self.share_modal_anime = None;
         self.share_selected_friend_ids.clear();
         self.share_note_input.clear();
         self.share_sending = false;
+        self.watch_party_engine.detach_and_leave_room(false);
+        self.watch_party_engine.clear_active_player();
+        self.watch_party_room = None;
+        self.watch_party_my_uid.clear();
+        self.watch_party_modal_open = false;
+        self.watch_party_launch_target = None;
+        self.watch_party_busy = false;
+        self.watch_party_selected_friend_ids.clear();
+        self.watch_party_sending_invites = false;
+        self.watch_party_join_code_input.clear();
+        self.watch_party_banner_invite = None;
+        self.social_notification_banner = None;
+        self.social_notification_queue.clear();
+        self.seen_watch_invite_ids.clear();
         self.active_broadcast = None;
         self.admin_broadcast_title.clear();
         self.admin_broadcast_body.clear();
@@ -1137,6 +1386,7 @@ impl AniGuiApp {
         &mut self,
         ctx: egui::Context,
         new_admin_pin_hash: Option<String>,
+        delete_ids: Vec<String>,
     ) {
         let Some(base_url) = self.sync_config.normalized_url() else {
             return;
@@ -1149,12 +1399,18 @@ impl AniGuiApp {
             .as_ref()
             .map(|u| u.id.clone())
             .unwrap_or_else(|| ADMIN_USER_ID.to_string());
-        self.sync_in_flight = true;
+        self.account_sync_in_flight = true;
         let accounts_list = self.accounts.profiles.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = push_admin_accounts_as(&base_url, &admin_id, &auth_hash, &accounts_list)
-                .map_err(|e| e.to_string());
+            let res = push_admin_accounts_as(
+                &base_url,
+                &admin_id,
+                &auth_hash,
+                &accounts_list,
+                &delete_ids,
+            )
+            .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::AdminAccountsPushed {
                 new_admin_pin_hash,
                 result: res,
@@ -1164,12 +1420,39 @@ impl AniGuiApp {
     }
 
     pub fn apply_startup_social_meta(&mut self, meta: StartupSocialMeta) {
+        let prev_invites_count = self.pending_watch_invites_count;
+        let prev_fr_count = self.pending_friend_requests_count;
+        let prev_rec_count = self.unread_recommendations_count;
         self.unread_recommendations_count = meta.unread_recommendations_count;
         self.pending_friend_requests_count = meta.pending_friend_requests_count;
+        self.pending_watch_invites_count = meta.pending_watch_invites_count;
         self.active_broadcast = meta.active_broadcast;
+        if (meta.pending_watch_invites_count > 0
+            && (self.watch_invites.is_empty()
+                || meta.pending_watch_invites_count != prev_invites_count))
+            || meta.pending_friend_requests_count > prev_fr_count
+            || meta.unread_recommendations_count > prev_rec_count
+        {
+            self.refresh_social_inbox_silent_async(self.egui_ctx_cache.clone());
+        } else if meta.pending_watch_invites_count == 0 {
+            self.watch_invites.clear();
+            self.watch_party_banner_invite = None;
+        }
+    }
+
+    pub fn advance_social_notification_banner(&mut self) {
+        self.social_notification_banner = self.social_notification_queue.pop_front();
     }
 
     pub fn refresh_social_inbox_async(&mut self, ctx: egui::Context) {
+        self.refresh_social_inbox_inner(ctx, false);
+    }
+
+    pub fn refresh_social_inbox_silent_async(&mut self, ctx: egui::Context) {
+        self.refresh_social_inbox_inner(ctx, true);
+    }
+
+    fn refresh_social_inbox_inner(&mut self, ctx: egui::Context, silent: bool) {
         let (Some(base_url), Some(user), Some(pin_hash)) = (
             self.sync_config.normalized_url(),
             self.logged_in_user.clone(),
@@ -1181,12 +1464,26 @@ impl AniGuiApp {
             return;
         }
         self.social_loading = true;
+        self.last_social_poll_at = Some(Instant::now());
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = fetch_social_inbox(&base_url, &user.id, &pin_hash).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::SocialInboxLoaded { result: res });
+            let _ = tx.send(WorkerEvent::SocialInboxLoaded { silent, result: res });
             ctx.request_repaint();
         });
+    }
+
+    fn maybe_poll_social_inbox(&mut self, ctx: &egui::Context) {
+        if self.logged_in_user.is_none() || self.sync_config.normalized_url().is_none() {
+            return;
+        }
+        let due = self
+            .last_social_poll_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(25));
+        if due {
+            self.refresh_social_inbox_silent_async(ctx.clone());
+        }
+        ctx.request_repaint_after(Duration::from_secs(25));
     }
 
     pub fn send_friend_request_action(&mut self, target: String, ctx: egui::Context) {
@@ -1266,6 +1563,58 @@ impl AniGuiApp {
             });
             ctx.request_repaint();
         });
+    }
+
+    pub fn open_friend_library_action(&mut self, friend: FriendUser, ctx: egui::Context) {
+        self.viewing_friend = Some(friend);
+        self.viewing_friend_library = None;
+        self.friend_library_error = None;
+        self.friend_library_mode = 0;
+        self.friend_selected_list_id.clear();
+        self.friend_selected_collection_id.clear();
+        self.refresh_viewing_friend_library_action(ctx);
+    }
+
+    pub fn refresh_viewing_friend_library_action(&mut self, ctx: egui::Context) {
+        let (Some(friend), Some(base_url), Some(user), Some(pin_hash)) = (
+            self.viewing_friend.clone(),
+            self.sync_config.normalized_url(),
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+        ) else {
+            return;
+        };
+        self.friend_library_loading = true;
+        self.friend_library_error = None;
+        let tx = self.tx.clone();
+        let fid = friend.id.clone();
+        thread::spawn(move || {
+            let res =
+                fetch_friend_library(&base_url, &user.id, &pin_hash, &fid).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::FriendLibraryLoaded {
+                friend_id: fid,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn close_friend_library_action(&mut self) {
+        self.viewing_friend = None;
+        self.viewing_friend_library = None;
+        self.friend_library_loading = false;
+        self.friend_library_error = None;
+    }
+
+    pub fn resolve_friend_anime(&self, anilist_id: &str) -> AnimeSearchResult {
+        if let Some(found) = self
+            .viewing_friend_library
+            .as_ref()
+            .and_then(|lib| lib.get_anime(anilist_id))
+        {
+            return found.clone();
+        }
+        self.resolve_or_placeholder_anime(anilist_id)
     }
 
     pub fn open_share_modal(&mut self, anime: AnimeSearchResult, ctx: egui::Context) {
@@ -1406,6 +1755,335 @@ impl AniGuiApp {
         self.set_status(t_raw(lang, "friends.added_to_list").to_string(), false);
     }
 
+    // --- Watch Party (المشاهدة المشتركة) ---
+
+    pub fn is_watch_party_host(&self) -> bool {
+        self.watch_party_room
+            .as_ref()
+            .is_some_and(|r| !self.watch_party_my_uid.is_empty() && r.host_uid == self.watch_party_my_uid)
+    }
+
+    pub fn open_watch_party_launch_modal(
+        &mut self,
+        anime: AnimeSearchResult,
+        episode: String,
+        episodes: Vec<String>,
+        ctx: egui::Context,
+    ) {
+        if self.logged_in_user.is_none() {
+            self.set_status("Sign in first to start a Watch Party.", true);
+            return;
+        }
+        let ep_clean = if episode.trim().is_empty() {
+            "1".to_string()
+        } else {
+            episode.trim().to_string()
+        };
+        self.watch_party_launch_target = Some(WatchPartyLaunchTarget {
+            anime,
+            episode: ep_clean,
+            episodes,
+        });
+        self.watch_party_modal_open = true;
+        self.watch_party_selected_friend_ids.clear();
+        self.refresh_social_inbox_async(ctx);
+    }
+
+    pub fn open_active_watch_party_modal(&mut self, ctx: egui::Context) {
+        if self.watch_party_room.is_some() {
+            self.watch_party_launch_target = None;
+            self.watch_party_modal_open = true;
+            self.watch_party_selected_friend_ids.clear();
+            self.refresh_social_inbox_async(ctx);
+        }
+    }
+
+    pub fn confirm_launch_watch_party_action(&mut self, ctx: egui::Context) {
+        if self.watch_party_busy {
+            return;
+        }
+        let Some(target) = self.watch_party_launch_target.take() else {
+            return;
+        };
+        let Some(user) = self.logged_in_user.clone() else {
+            self.set_status("Sign in first to start a Watch Party.", true);
+            return;
+        };
+        let receivers: Vec<String> = self
+            .watch_party_selected_friend_ids
+            .iter()
+            .take(10)
+            .cloned()
+            .collect();
+        let sync_url = self.sync_config.normalized_url();
+        let pin_hash = self.logged_in_pin_hash.clone();
+
+        if self.watch_party_room.is_some() {
+            self.watch_party_engine.detach_and_leave_room(false);
+            self.watch_party_room = None;
+        }
+
+        let initial_media = build_watch_party_media_for_target(&target.anime, &target.episode);
+        self.watch_party_modal_open = false;
+        self.watch_party_selected_friend_ids.clear();
+        self.watch_party_busy = true;
+        self.busy_message = Some(t_raw(self.lang(), "wp.creating").to_string());
+        self.set_status(t_raw(self.lang(), "wp.creating").to_string(), false);
+
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = create_watch_party_room(
+                &user.id,
+                &user.name,
+                user.avatar.as_deref(),
+                &initial_media,
+                true,
+                0.0,
+            )
+            .map(|(auth, snap)| (auth.uid, snap))
+            .map_err(|e| e.to_string());
+
+            let invites_sent = match (&res, sync_url, pin_hash) {
+                (Ok((_, snap)), Some(base_url), Some(hash)) if !receivers.is_empty() => Some(
+                    send_watch_party_invites(
+                        &base_url,
+                        &user.id,
+                        &hash,
+                        &snap.room_id,
+                        &receivers,
+                        &snap.media,
+                    )
+                    .map_err(|e| e.to_string()),
+                ),
+                _ => None,
+            };
+
+            let _ = tx.send(WorkerEvent::WatchPartyRoomCreated {
+                result: res,
+                launch_target: Some(target),
+                invites_sent,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn join_watch_party_from_invite_action(
+        &mut self,
+        invite: &WatchInviteItem,
+        ctx: egui::Context,
+    ) {
+        let room_id = invite.room_id.clone();
+        let invite_id = invite.id;
+        self.dismiss_watch_party_invite_action(Some(invite_id), Some(room_id.clone()), ctx.clone());
+        self.join_watch_party_by_code_action(room_id, ctx);
+    }
+
+    pub fn join_watch_party_by_code_action(&mut self, room_code: String, ctx: egui::Context) {
+        let clean = room_code.trim().to_string();
+        if clean.is_empty() || self.watch_party_busy {
+            return;
+        }
+        let Some(user) = self.logged_in_user.clone() else {
+            self.set_status("Sign in first to join a Watch Party.", true);
+            return;
+        };
+        // Leave any previous room first
+        if self.watch_party_room.is_some() {
+            self.watch_party_engine.detach_and_leave_room(false);
+            self.watch_party_room = None;
+        }
+        self.watch_party_busy = true;
+        self.busy_message = Some(t_raw(self.lang(), "wp.joining").to_string());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = join_watch_party_room(&clean, &user.id, &user.name, user.avatar.as_deref())
+                .map(|(auth, snap)| (auth.uid, snap))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WatchPartyRoomJoined { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn dismiss_watch_party_invite_action(
+        &mut self,
+        invite_id: Option<i64>,
+        room_id: Option<String>,
+        ctx: egui::Context,
+    ) {
+        self.watch_invites.retain(|w| {
+            let match_id = invite_id.is_some_and(|iid| w.id == iid);
+            let match_room = room_id.as_deref().is_some_and(|rid| w.room_id == rid);
+            !(match_id || match_room)
+        });
+        if let Some(ref b) = self.watch_party_banner_invite {
+            let match_id = invite_id.is_some_and(|iid| b.id == iid);
+            let match_room = room_id.as_deref().is_some_and(|rid| b.room_id == rid);
+            if match_id || match_room {
+                self.watch_party_banner_invite = self.watch_invites.first().cloned();
+            }
+        }
+        self.pending_watch_invites_count = self.watch_invites.len();
+
+        let (Some(base_url), Some(user), Some(pin_hash)) = (
+            self.sync_config.normalized_url(),
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+        ) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = dismiss_watch_party_invite(
+                &base_url,
+                &user.id,
+                &pin_hash,
+                invite_id,
+                room_id.as_deref(),
+                false,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WatchPartyInviteDismissed { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn send_watch_party_invites_action(&mut self, ctx: egui::Context) {
+        if self.watch_party_sending_invites || self.watch_party_selected_friend_ids.is_empty() {
+            return;
+        }
+        let (Some(room), Some(base_url), Some(user), Some(pin_hash)) = (
+            self.watch_party_room.clone(),
+            self.sync_config.normalized_url(),
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+        ) else {
+            return;
+        };
+        let receivers: Vec<String> = self
+            .watch_party_selected_friend_ids
+            .iter()
+            .take(10)
+            .cloned()
+            .collect();
+        self.watch_party_sending_invites = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = send_watch_party_invites(
+                &base_url,
+                &user.id,
+                &pin_hash,
+                &room.room_id,
+                &receivers,
+                &room.media,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WatchPartyInvitesSent { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn toggle_watch_party_guests_control_action(&mut self, ctx: egui::Context) {
+        if !self.is_watch_party_host() {
+            return;
+        }
+        let Some(ref mut room) = self.watch_party_room else {
+            return;
+        };
+        let next_allow = !room.allow_guests_control;
+        room.allow_guests_control = next_allow;
+        let room_id = room.room_id.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = write_room_allow_guests_control(&room_id, next_allow).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WatchPartyControlToggled {
+                allow: next_allow,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn send_watch_party_wait_ping_action(&mut self, ctx: egui::Context) {
+        let (Some(room), Some(user)) = (self.watch_party_room.clone(), self.logged_in_user.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = send_room_wait_ping(&room.room_id, &user.name).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::WatchPartyPingSent { result: res });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn leave_watch_party_action(&mut self) {
+        let is_host = self.is_watch_party_host();
+        let cleanup_room_id = if is_host {
+            self.watch_party_room.as_ref().map(|r| r.room_id.clone())
+        } else {
+            None
+        };
+        if let (Some(rid), Some(base_url), Some(user), Some(pin_hash)) = (
+            cleanup_room_id,
+            self.sync_config.normalized_url(),
+            self.logged_in_user.clone(),
+            self.logged_in_pin_hash.clone(),
+        ) {
+            let tx = self.tx.clone();
+            let ctx = self.egui_ctx_cache.clone();
+            thread::spawn(move || {
+                let res = dismiss_watch_party_invite(
+                    &base_url,
+                    &user.id,
+                    &pin_hash,
+                    None,
+                    Some(&rid),
+                    true,
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::WatchPartyInviteDismissed { result: res });
+                ctx.request_repaint();
+            });
+        }
+        self.watch_party_engine.detach_and_leave_room(false);
+        self.watch_party_room = None;
+        self.watch_party_modal_open = false;
+        self.watch_party_selected_friend_ids.clear();
+        self.watch_party_sending_invites = false;
+        let msg = if self.lang().is_rtl() {
+            "تمت مغادرة غرفة المشاهدة المشتركة."
+        } else {
+            "Left Watch Party room."
+        };
+        self.set_status(msg.to_string(), false);
+    }
+
+    fn launch_watch_party_media_async(
+        &mut self,
+        media: WatchPartyMedia,
+        launch_target: Option<WatchPartyLaunchTarget>,
+        initial_sync_state: (bool, f64),
+        sync_resolved_source: bool,
+        ctx: egui::Context,
+    ) {
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        self.busy_message = Some(format!("Opening {}...", media.title));
+        thread::spawn(move || {
+            let res = prepare_and_launch_watch_party_media(
+                &media,
+                launch_target.as_ref(),
+                &settings,
+                initial_sync_state,
+                Some((&tx, &ctx)),
+            );
+            let _ = tx.send(WorkerEvent::WatchPartyPlaybackPrepared {
+                result: res,
+                sync_resolved_source,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub fn dismiss_active_broadcast_action(&mut self) {
         if let Some(ref b) = self.active_broadcast {
             self.dismissed_broadcast_id = b.id;
@@ -1486,7 +2164,7 @@ impl AniGuiApp {
                 self.admin_new_user_name.clear();
                 self.admin_new_user_pin.clear();
                 self.set_status(format!("Added user '{}'", created.name), false);
-                self.push_admin_accounts_to_server(ctx, None);
+                self.push_admin_accounts_to_server(ctx, None, Vec::new());
             }
             Err(e) => self.set_status(e.to_string(), true),
         }
@@ -1525,7 +2203,7 @@ impl AniGuiApp {
         };
         if active.id == target_id {
             if let Some(pin_hash) = self.logged_in_pin_hash.clone() {
-                self.sync_in_flight = true;
+                self.account_sync_in_flight = true;
                 let pid = target_id.to_string();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
@@ -1539,7 +2217,7 @@ impl AniGuiApp {
                 });
             }
         } else if active.is_admin {
-            self.push_admin_accounts_to_server(ctx, None);
+            self.push_admin_accounts_to_server(ctx, None, Vec::new());
         }
     }
 
@@ -1594,7 +2272,7 @@ impl AniGuiApp {
                     }
                 }
                 self.set_status(format!("Renamed user to '{}'", new_name.trim()), false);
-                self.push_admin_accounts_to_server(ctx, None);
+                self.push_admin_accounts_to_server(ctx, None, Vec::new());
             }
             Err(e) => self.set_status(e.to_string(), true),
         }
@@ -1638,7 +2316,7 @@ impl AniGuiApp {
         self.profile_pin_error = None;
 
         if let Some(base_url) = self.sync_config.normalized_url() {
-            self.sync_in_flight = true;
+            self.account_sync_in_flight = true;
             let pid = active.id.clone();
             let is_admin = active.is_admin;
             let mut admin_fallback_accounts = if is_admin {
@@ -1656,8 +2334,14 @@ impl AniGuiApp {
                         let msg = e.to_string();
                         if msg.contains("HTTP 404") || msg.contains("Not found") {
                             if let Some(accs) = admin_fallback_accounts.take() {
-                                match push_admin_accounts_as(&base_url, &pid, &current_pin_hash, &accs) {
-                                    Ok(()) => accs
+                                match push_admin_accounts_as(
+                                    &base_url,
+                                    &pid,
+                                    &current_pin_hash,
+                                    &accs,
+                                    &[],
+                                ) {
+                                    Ok(_) => accs
                                         .iter()
                                         .find(|u| u.id == pid)
                                         .map(PublicProfile::from)
@@ -1712,11 +2396,12 @@ impl AniGuiApp {
             self.set_status("Only Keera can change user PINs.", true);
             return;
         }
+        let is_self = self.logged_in_user.as_ref().is_some_and(|u| u.id == id);
         match self.accounts.change_pin(id, new_pin) {
             Ok(()) => {
                 let _ = self.accounts.save();
                 let new_hash = self.accounts.find(id).map(|u| u.pin_hash.clone());
-                if id == ADMIN_USER_ID {
+                if is_self {
                     if let Some(ref mut cur) = self.logged_in_user {
                         cur.using_default_pin = false;
                         if let Some(ref h) = new_hash {
@@ -1737,7 +2422,8 @@ impl AniGuiApp {
                 self.set_status(format!("Updated 4-digit PIN for '{uname}'"), false);
                 self.push_admin_accounts_to_server(
                     ctx,
-                    if id == ADMIN_USER_ID { new_hash } else { None },
+                    if is_self { new_hash } else { None },
+                    Vec::new(),
                 );
             }
             Err(e) => self.set_status(e.to_string(), true),
@@ -1755,7 +2441,7 @@ impl AniGuiApp {
                 self.admin_edit_names.remove(id);
                 self.admin_edit_pins.remove(id);
                 self.set_status(format!("Deleted user '{id}'"), false);
-                self.push_admin_accounts_to_server(ctx, None);
+                self.push_admin_accounts_to_server(ctx, None, vec![id.to_string()]);
             }
             Err(e) => self.set_status(e.to_string(), true),
         }
@@ -1814,11 +2500,13 @@ impl AniGuiApp {
         }
         for (al_id, ep_no, ts) in to_hide {
             if hide_cw_entry(&al_id, &ep_no, ts, false).is_ok() {
+                let eff = unix_now().max(ts).max(1);
                 self.cw_hidden.insert(
                     al_id,
                     HiddenCwEntry {
                         ep_no,
-                        history_timestamp: ts,
+                        history_timestamp: eff,
+                        hidden_at: eff,
                     },
                 );
             }
@@ -1911,9 +2599,59 @@ impl AniGuiApp {
         });
     }
 
+    fn purge_stale_deleted_cw_resume_files(&mut self) {
+        let now = unix_now();
+        self.recently_deleted_cw
+            .retain(|_, &mut ts| now.saturating_sub(ts) <= 300);
+        if self.recently_deleted_cw.is_empty() && self.cw_hidden.is_empty() {
+            return;
+        }
+        let rdir = resume_dir();
+        let Ok(entries) = std::fs::read_dir(&rdir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".conf") {
+                continue;
+            }
+            let Some((al_id, _)) = parse_resume_filename_key(fname) else {
+                continue;
+            };
+            let recent_del = self.recently_deleted_cw.get(&al_id).copied().unwrap_or(0);
+            let hidden_del = self
+                .cw_hidden
+                .get(&al_id)
+                .map(HiddenCwEntry::effective_hidden_at)
+                .unwrap_or(0);
+            let cutoff = if recent_del > 0 {
+                recent_del.saturating_add(2)
+            } else {
+                hidden_del
+            };
+            if cutoff == 0 {
+                continue;
+            }
+            let saved_at = std::fs::read_to_string(&path)
+                .ok()
+                .map(|t| parse_resume_saved_at(&t))
+                .unwrap_or(0);
+            if saved_at <= cutoff {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     pub fn refresh_history(&mut self) {
-        self.history = load_history();
         self.cw_hidden = load_cw_hidden();
+        self.purge_stale_deleted_cw_resume_files();
+        self.history = load_history();
         self.last_history_sig = history_fs_signature();
         self.last_resume_files_snapshot = snapshot_resume_files();
         self.last_hist_file_mtime = hist_file_mtime();
@@ -2077,6 +2815,15 @@ impl AniGuiApp {
     }
 
     pub fn clear_history_action(&mut self) {
+        let now = unix_now().max(1);
+        for e in &self.history {
+            let al = extract_anilist_id(&e.anilist_id).to_string();
+            if !al.is_empty() {
+                self.recently_deleted_cw.insert(al, now.max(e.timestamp));
+            }
+        }
+        self.last_synced_playback = None;
+        self.pending_playback_sync_mark = None;
         match hide_all_cw_entries(&self.history) {
             Ok(()) => {
                 self.refresh_history();
@@ -2098,6 +2845,24 @@ impl AniGuiApp {
             .find(|h| h.anilist_id == al)
             .map(|h| (h.ep_no.clone(), h.timestamp))
             .unwrap_or_else(|| (String::new(), unix_now()));
+        let del_ts = unix_now().max(ts).max(1);
+        if !al.is_empty() {
+            self.recently_deleted_cw.insert(al.clone(), del_ts);
+        }
+        if self
+            .last_synced_playback
+            .as_ref()
+            .is_some_and(|(mid, _, _, _)| extract_anilist_id(mid) == al)
+        {
+            self.last_synced_playback = None;
+        }
+        if self
+            .pending_playback_sync_mark
+            .as_ref()
+            .is_some_and(|(mid, _, _, _)| extract_anilist_id(mid) == al)
+        {
+            self.pending_playback_sync_mark = None;
+        }
         match hide_cw_entry(&al, &ep_no, ts, true) {
             Ok(()) => {
                 self.refresh_history();
@@ -2405,6 +3170,14 @@ impl AniGuiApp {
                 candidate_ids.push(rec.to_anime_search_result().anilist_id);
             }
         }
+        if let Some(ref friend_lib) = self.viewing_friend_library {
+            for list in &friend_lib.status_lists {
+                candidate_ids.extend(list.items.iter().cloned());
+            }
+            for col in &friend_lib.collections {
+                candidate_ids.extend(col.items.iter().cloned());
+            }
+        }
         if let Some(ref sel) = self.selected_anime {
             candidate_ids.push(sel.anilist_id.clone());
         }
@@ -2441,6 +3214,12 @@ impl AniGuiApp {
                         .iter()
                         .find(|r| r.to_anime_search_result().anilist_id == id)
                         .and_then(|r| r.poster_url.clone())
+                })
+                .or_else(|| {
+                    self.viewing_friend_library
+                        .as_ref()
+                        .and_then(|lib| lib.get_anime(&id))
+                        .and_then(|a| a.cover_url.clone())
                 });
             if cover.is_some() {
                 if !self.posters.inflight.contains(&id) && !self.posters.failed.contains(&id) {
@@ -2479,11 +3258,202 @@ impl AniGuiApp {
         }
     }
 
-    pub fn trigger_search(&mut self, ctx: egui::Context) {
+    fn push_nav_entry(&mut self, entry: DesktopNavEntry) {
+        self.nav_stack.push(entry);
+        if self.nav_stack.len() > 20 {
+            let excess = self.nav_stack.len() - 20;
+            self.nav_stack.drain(..excess);
+        }
+    }
+
+    pub fn navigate_back(&mut self, ctx: egui::Context) -> bool {
+        let Some(entry) = self.nav_stack.pop() else {
+            return false;
+        };
+        match entry {
+            DesktopNavEntry::Tab(t) => {
+                self.search_opened_from_details = false;
+                self.tab = t;
+                true
+            }
+            DesktopNavEntry::Details(anime) => {
+                self.search_opened_from_details = false;
+                let cached_eps = self.episode_lists_cache.get(&anime.anilist_id).cloned();
+                self.selected_anime = Some(anime.clone());
+                self.tab = NavTab::Details;
+                self.request_missing_posters(&ctx);
+                if let Some(eps) = cached_eps {
+                    self.episodes = eps;
+                } else {
+                    self.trigger_load_episodes(anime, ctx);
+                }
+                true
+            }
+            DesktopNavEntry::Search(snap) => {
+                self.search_query = snap.query;
+                self.search_filters = snap.filters;
+                self.media_filter = self.search_filters.media_type;
+                if let MediaFilter::Anime = self.media_filter {
+                    self.discover_kind = MediaKind::Anime;
+                } else if let MediaFilter::Movie = self.media_filter {
+                    self.discover_kind = MediaKind::Movie;
+                } else if let MediaFilter::Series = self.media_filter {
+                    self.discover_kind = MediaKind::Series;
+                }
+                self.custom_year_input = snap.custom_year_input;
+                self.search_opened_from_details = snap.opened_from_details;
+                self.discovery_expanded_category = None;
+                self.tab = NavTab::Search;
+                self.run_search_or_discover_now(ctx, false);
+                true
+            }
+        }
+    }
+
+    pub fn open_genre_discover(&mut self, kind: MediaKind, raw_genre: &str, ctx: egui::Context) {
+        if let Some(cur) = self.selected_anime.clone() {
+            self.push_nav_entry(DesktopNavEntry::Details(cur));
+        } else {
+            self.push_nav_entry(DesktopNavEntry::Tab(self.tab));
+        }
+        self.search_query.clear();
+        self.search_input_error = false;
         self.autocomplete_open = false;
+        self.autocomplete_selected_idx = None;
+        self.autocomplete_results.clear();
         self.last_autocomplete_edit = None;
+        self.last_autocomplete_sent.clear();
+        self.pending_filter_debounce = None;
+        self.discovery_expanded_category = None;
+        self.custom_year_input.clear();
+        self.search_filter_modal_open = false;
+
+        self.search_filters = SearchFilters::for_genre(kind, raw_genre);
+        self.media_filter = self.search_filters.media_type;
+        self.discover_kind = kind;
+        self.search_opened_from_details = true;
+        self.tab = NavTab::Search;
+        self.run_search_or_discover_now(ctx, false);
+    }
+
+    pub fn schedule_search_or_filter_refresh(&mut self, ctx: egui::Context) {
+        self.pending_filter_debounce = Some(Instant::now());
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    pub fn reapply_client_filters(&mut self) {
+        let has_query = !self.search_query.trim().is_empty();
+        self.search_results = apply_client_filters_and_sort(
+            &self.raw_search_results,
+            &self.search_item_meta,
+            &self.search_filters,
+            has_query,
+        );
+    }
+
+    pub fn clear_filters_search_title_only(&mut self, ctx: egui::Context) {
+        let has_query = !self.search_query.trim().is_empty();
+        self.search_filters.clear_narrowing_filters(has_query);
+        self.custom_year_input.clear();
+        self.search_filter_modal_open = false;
+        self.pending_filter_debounce = None;
+        self.run_search_or_discover_now(ctx, false);
+    }
+
+    pub fn reset_all_search_filters(&mut self, ctx: egui::Context) {
+        let has_query = !self.search_query.trim().is_empty();
+        self.search_filters.reset_all(has_query);
+        self.media_filter = self.search_filters.media_type;
+        self.custom_year_input.clear();
+        self.search_filter_modal_open = false;
+        self.pending_filter_debounce = None;
+        self.run_search_or_discover_now(ctx, false);
+    }
+
+    pub fn run_search_or_discover_now(&mut self, ctx: egui::Context, show_busy: bool) {
+        self.pending_filter_debounce = None;
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
+            if self.search_filters.sort == SearchSort::Relevance {
+                self.search_filters.sort = SearchSort::MostPopular;
+            }
+            if self.search_filters.has_active_discover_mode() {
+                self.spawn_filtered_discover_request(false, ctx);
+            } else {
+                self.search_in_flight = false;
+                self.search_loading_more = false;
+                self.search_has_more = false;
+                self.search_results.clear();
+                self.raw_search_results.clear();
+                self.search_completed_query.clear();
+                self.ensure_discovery_loaded(ctx, false);
+            }
+            return;
+        }
+
+        if !show_busy
+            && self.search_completed_query == q
+            && self.search_completed_media_filter == self.search_filters.media_type
+            && !self.raw_search_results.is_empty()
+        {
+            self.search_in_flight = false;
+            self.search_has_more = false;
+            self.reapply_client_filters();
+            return;
+        }
+
+        self.spawn_search_request(q, show_busy, ctx);
+    }
+
+    pub fn load_more_filtered_discover(&mut self, ctx: egui::Context) {
+        if self.search_loading_more || self.search_in_flight || !self.search_has_more {
+            return;
+        }
+        if !self.search_query.trim().is_empty() {
+            return;
+        }
+        self.spawn_filtered_discover_request(true, ctx);
+    }
+
+    fn spawn_filtered_discover_request(&mut self, append: bool, ctx: egui::Context) {
+        self.search_req_seq = self.search_req_seq.wrapping_add(1);
+        let seq = self.search_req_seq;
+        if append {
+            self.search_loading_more = true;
+        } else {
+            self.search_in_flight = true;
+            self.search_loading_more = false;
+            self.search_has_more = false;
+            self.search_discover_cursor = DiscoverCursor::default();
+            self.search_completed_query.clear();
+        }
+        let filters = self.search_filters.clone();
+        let cursor = self.search_discover_cursor;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = discover_filtered_unified(&filters, cursor);
+            let _ = tx.send(WorkerEvent::DiscoverFilteredResults {
+                seq,
+                append,
+                results: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_search(&mut self, ctx: egui::Context) {
+        self.autocomplete_open = false;
+        self.autocomplete_selected_idx = None;
+        self.last_autocomplete_edit = None;
+        self.pending_filter_debounce = None;
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            if self.search_filters.has_active_discover_mode() {
+                self.search_input_error = false;
+                self.tab = NavTab::Search;
+                self.run_search_or_discover_now(ctx, false);
+                return;
+            }
             self.search_input_error = true;
             self.search_in_flight = false;
             self.search_completed_query.clear();
@@ -2499,6 +3469,8 @@ impl AniGuiApp {
         self.search_req_seq = self.search_req_seq.wrapping_add(1);
         let seq = self.search_req_seq;
         self.search_in_flight = true;
+        self.search_has_more = false;
+        self.search_loading_more = false;
         if self.search_completed_query != q {
             self.search_completed_query.clear();
         }
@@ -2507,12 +3479,13 @@ impl AniGuiApp {
         }
         let exact = self.settings.exact_match;
         let base = self.settings.miruro_base.clone();
-        let filter = self.media_filter;
+        let filter = self.search_filters.media_type;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = unified_search(&q, exact, &base, filter);
             let _ = tx.send(WorkerEvent::SearchResults {
                 query: q,
+                media_filter: filter,
                 seq,
                 results: res,
             });
@@ -2521,6 +3494,14 @@ impl AniGuiApp {
     }
 
     fn maybe_run_autocomplete(&mut self, ctx: &egui::Context) {
+        if let Some(edited_at) = self.pending_filter_debounce {
+            if edited_at.elapsed() >= Duration::from_millis(350) {
+                self.pending_filter_debounce = None;
+                self.run_search_or_discover_now(ctx.clone(), false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         let Some((ref q, edited_at)) = self.last_autocomplete_edit.clone() else {
             return;
         };
@@ -2532,7 +3513,7 @@ impl AniGuiApp {
                 self.last_autocomplete_edit = None;
                 return;
             }
-            if edited_at.elapsed() < Duration::from_millis(340) {
+            if edited_at.elapsed() < Duration::from_millis(350) {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
@@ -2544,6 +3525,7 @@ impl AniGuiApp {
         }
         if trimmed.chars().count() < 2 {
             self.autocomplete_open = false;
+            self.autocomplete_selected_idx = None;
             self.autocomplete_results.clear();
             return;
         }
@@ -2553,11 +3535,11 @@ impl AniGuiApp {
         }
         self.last_autocomplete_sent = trimmed.clone();
         let base = self.settings.miruro_base.clone();
-        let filter = self.media_filter;
+        let filter = self.search_filters.media_type;
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            if let Ok(mut list) = unified_search(&trimmed, false, &base, filter) {
+            if let Ok((mut list, _)) = unified_search(&trimmed, false, &base, filter) {
                 list.truncate(8);
                 let _ = tx.send(WorkerEvent::AutocompleteResults {
                     query: trimmed,
@@ -2574,7 +3556,19 @@ impl AniGuiApp {
         preloaded_episodes: Option<Vec<String>>,
         ctx: egui::Context,
     ) {
+        if self.tab == NavTab::Search {
+            self.push_nav_entry(DesktopNavEntry::Search(DesktopSearchSnapshot {
+                query: self.search_query.clone(),
+                filters: self.search_filters.clone(),
+                custom_year_input: self.custom_year_input.clone(),
+                opened_from_details: self.search_opened_from_details,
+            }));
+        } else if self.tab != NavTab::Details && self.tab != NavTab::NowPlaying {
+            self.push_nav_entry(DesktopNavEntry::Tab(self.tab));
+        }
+        self.search_filter_modal_open = false;
         self.autocomplete_open = false;
+        self.autocomplete_selected_idx = None;
         if let Some(cached) = self.library.get_anime(&anime.anilist_id) {
             if anime.cover_url.is_none() {
                 anime.cover_url = cached.cover_url.clone();
@@ -2610,6 +3604,10 @@ impl AniGuiApp {
         }
         self.library.upsert_anime(&anime);
         let _ = self.library.save();
+        let clear_al = extract_anilist_id(&anime.anilist_id).to_string();
+        if !clear_al.is_empty() {
+            self.recently_deleted_cw.remove(&clear_al);
+        }
         self.request_missing_posters(&ctx);
 
         self.selected_anime = Some(anime.clone());
@@ -2626,8 +3624,12 @@ impl AniGuiApp {
         }
     }
 
-    pub fn ensure_discovery_loaded(&mut self, ctx: egui::Context, force: bool) {
-        let kind = self.discover_kind;
+    pub fn ensure_discovery_kind_loaded(
+        &mut self,
+        kind: MediaKind,
+        ctx: egui::Context,
+        force: bool,
+    ) {
         if !force
             && (self.discovery_feeds.contains_key(&kind)
                 || self.discovery_loading_kinds.contains(&kind))
@@ -2653,6 +3655,19 @@ impl AniGuiApp {
             let _ = tx.send(WorkerEvent::DiscoveryLoaded { kind, feed });
             ctx.request_repaint();
         });
+    }
+
+    pub fn ensure_discovery_loaded(&mut self, ctx: egui::Context, force: bool) {
+        match self.search_filters.media_type {
+            MediaFilter::All => {
+                for k in [MediaKind::Anime, MediaKind::Movie, MediaKind::Series] {
+                    self.ensure_discovery_kind_loaded(k, ctx.clone(), force);
+                }
+            }
+            MediaFilter::Anime => self.ensure_discovery_kind_loaded(MediaKind::Anime, ctx, force),
+            MediaFilter::Movie => self.ensure_discovery_kind_loaded(MediaKind::Movie, ctx, force),
+            MediaFilter::Series => self.ensure_discovery_kind_loaded(MediaKind::Series, ctx, force),
+        }
     }
 
     pub fn open_discovery_category(&mut self, category: DiscoveryCategory, ctx: egui::Context) {
@@ -3067,6 +4082,10 @@ impl AniGuiApp {
     ) {
         self.library.upsert_anime(&anime);
         let _ = self.library.save();
+        let clear_al = extract_anilist_id(&anime.anilist_id).to_string();
+        if !clear_al.is_empty() {
+            self.recently_deleted_cw.remove(&clear_al);
+        }
         self.request_missing_posters(&ctx);
         if download_only || self.settings.player == PlayerKind::Download {
             self.open_download_quality_prompt(anime, vec![ep_no], ctx);
@@ -3277,6 +4296,8 @@ impl AniGuiApp {
                 }
                 self.show_debug_inspector = false;
                 self.show_sources_drawer = false;
+                self.watch_party_engine
+                    .set_active_player_anilist_id(&anime.anilist_id);
                 self.tab = NavTab::NowPlaying;
                 self.request_missing_posters(ctx);
                 let played_msg = if is_saved_movie {
@@ -3593,6 +4614,10 @@ impl AniGuiApp {
     ) {
         self.library.upsert_anime(&anime);
         let _ = self.library.save();
+        let clear_al = extract_anilist_id(&anime.anilist_id).to_string();
+        if !clear_al.is_empty() {
+            self.recently_deleted_cw.remove(&clear_al);
+        }
         self.request_missing_posters(&ctx);
 
         // Remove any previous Failed item for the exact same anime+episode so queue stays tidy,
@@ -3992,6 +5017,12 @@ impl AniGuiApp {
                 self.set_status(format!("Player error: {e}"), true);
             } else {
                 self.refresh_history();
+                self.watch_party_engine
+                    .set_active_player_anilist_id(&anime.anilist_id);
+                if let Some(ref active_s) = self.active_session {
+                    self.watch_party_engine
+                        .notify_local_media_switched(WatchPartyMedia::from_playback_session(active_s));
+                }
                 let switched_msg = if anime.is_movie_display() {
                     format!("Switched to {} ({})", cand.server, cand.quality)
                 } else if anime.is_series() {
@@ -4164,6 +5195,24 @@ impl AniGuiApp {
                 self.set_status("Deleted collection.", false);
             }
             Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    pub fn set_status_list_visible_to_friends(&mut self, list_id: &str, visible: bool) {
+        if self.library.set_status_list_visible_to_friends(list_id, visible) {
+            self.save_library_and_sync();
+        }
+    }
+
+    pub fn set_collection_visible_to_friends(&mut self, col_id: &str, visible: bool) {
+        if self.library.set_collection_visible_to_friends(col_id, visible) {
+            self.save_library_and_sync();
+        }
+    }
+
+    pub fn set_all_library_visible_to_friends(&mut self, visible: bool) {
+        if self.library.set_all_visible_to_friends(visible) {
+            self.save_library_and_sync();
         }
     }
 
@@ -4356,6 +5405,7 @@ impl AniGuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
         }
         let _ = save_gui_settings_file(&self.settings);
+        crate::app_icon::sync_external_app_icon_async(chosen);
         ctx.request_repaint();
     }
 
@@ -4466,27 +5516,38 @@ impl AniGuiApp {
     fn poll_worker_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                WorkerEvent::SearchResults { query, seq, results } => {
+                WorkerEvent::SearchResults {
+                    query,
+                    media_filter,
+                    seq,
+                    results,
+                } => {
                     if seq != self.search_req_seq {
                         continue;
                     }
                     self.search_in_flight = false;
+                    self.search_loading_more = false;
+                    self.search_has_more = false;
                     self.busy_message = None;
                     self.search_completed_query = query.trim().to_string();
+                    self.search_completed_media_filter = media_filter;
                     match results {
-                        Ok(list) => {
+                        Ok((list, meta)) => {
+                            self.search_item_meta.extend(meta);
                             if list.is_empty() {
+                                self.raw_search_results.clear();
                                 self.search_results.clear();
                             } else {
                                 for item in &list {
                                     self.library.upsert_anime(item);
                                 }
                                 let _ = self.library.save();
+                                self.raw_search_results = list;
+                                self.reapply_client_filters();
                                 self.set_status(
-                                    format!("Found {} results for '{query}'", list.len()),
+                                    format!("Found {} results for '{query}'", self.search_results.len()),
                                     false,
                                 );
-                                self.search_results = list;
                                 self.request_missing_posters(ctx);
 
                                 if self.pending_select_nth.is_some()
@@ -4504,7 +5565,54 @@ impl AniGuiApp {
                                 }
                             }
                         }
-                        Err(err) => self.set_status(err, true),
+                        Err(err) => {
+                            self.raw_search_results.clear();
+                            self.search_results.clear();
+                            self.set_status(err, true);
+                        }
+                    }
+                }
+                WorkerEvent::DiscoverFilteredResults { seq, append, results } => {
+                    if seq != self.search_req_seq {
+                        continue;
+                    }
+                    self.search_in_flight = false;
+                    self.search_loading_more = false;
+                    self.busy_message = None;
+                    match results {
+                        Ok((items, meta, next_cursor, has_more)) => {
+                            self.search_item_meta.extend(meta);
+                            self.search_discover_cursor = next_cursor;
+                            self.search_has_more = has_more;
+                            for item in &items {
+                                self.library.upsert_anime(item);
+                            }
+                            let _ = self.library.save();
+                            if append {
+                                let mut seen: HashSet<String> = self
+                                    .raw_search_results
+                                    .iter()
+                                    .map(|i| i.anilist_id.clone())
+                                    .collect();
+                                for item in items {
+                                    if seen.insert(item.anilist_id.clone()) {
+                                        self.raw_search_results.push(item);
+                                    }
+                                }
+                            } else {
+                                self.raw_search_results = items;
+                            }
+                            self.reapply_client_filters();
+                            self.request_missing_posters(ctx);
+                        }
+                        Err(err) => {
+                            if !append {
+                                self.raw_search_results.clear();
+                                self.search_results.clear();
+                                self.search_has_more = false;
+                            }
+                            self.set_status(err, true);
+                        }
                     }
                 }
                 WorkerEvent::LateSubtitleAttached {
@@ -4557,13 +5665,9 @@ impl AniGuiApp {
                         for item in &results {
                             self.library.upsert_anime(item);
                         }
-                        self.autocomplete_results = results.clone();
-                        if self.tab == NavTab::Search {
-                            self.search_results = results;
-                            self.autocomplete_open = false;
-                        } else {
-                            self.autocomplete_open = true;
-                        }
+                        self.autocomplete_results = results;
+                        self.autocomplete_selected_idx = None;
+                        self.autocomplete_open = self.tab != NavTab::Search;
                         self.request_missing_posters(ctx);
                     }
                 }
@@ -4674,6 +5778,13 @@ impl AniGuiApp {
                             if switched_ep {
                                 self.episode_transition_banner =
                                     Some((session.episode.clone(), Instant::now(), true));
+                            }
+                            if !debug_only {
+                                self.watch_party_engine
+                                    .set_active_player_anilist_id(&session.anime.anilist_id);
+                                self.watch_party_engine.notify_local_media_switched(
+                                    WatchPartyMedia::from_playback_session(&session),
+                                );
                             }
                             self.active_session = Some(session);
                             self.tab = NavTab::NowPlaying;
@@ -5169,7 +6280,7 @@ impl AniGuiApp {
                     }
                 }
                 WorkerEvent::RemoteProfilesFetched { result } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     match result {
                         Ok(remote_list) => {
                             self.accounts.merge_public_profiles(&remote_list);
@@ -5190,7 +6301,7 @@ impl AniGuiApp {
                     remember_me,
                     result,
                 } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     let lang = self.lang();
                     match result {
                         Ok((public_profile, pin_hash, remote_bundle, meta)) => {
@@ -5349,7 +6460,7 @@ impl AniGuiApp {
                                 || err.contains("Invalid username or password");
                             if is_active && is_auth_rejected {
                                 let lang = self.lang();
-                                self.switch_user_logout(ctx.clone());
+                                self.switch_user_logout_inner(ctx.clone(), true);
                                 self.login_error =
                                     Some(t_raw(lang, "accounts.session_expired").to_string());
                                 continue;
@@ -5368,11 +6479,15 @@ impl AniGuiApp {
                     new_admin_pin_hash,
                     result,
                 } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     match result {
-                        Ok(()) => {
+                        Ok(remote_profiles) => {
                             if let Some(new_hash) = new_admin_pin_hash {
                                 self.logged_in_pin_hash = Some(new_hash);
+                            }
+                            if !remote_profiles.is_empty() {
+                                self.accounts.merge_public_profiles(&remote_profiles);
+                                let _ = self.accounts.save();
                             }
                             self.persist_active_session_if_remembered();
                             self.last_sync_status =
@@ -5385,12 +6500,20 @@ impl AniGuiApp {
                     }
                 }
                 WorkerEvent::SyncUrlTested { url, result } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     match result {
                         Ok(()) => {
+                            self.sync_config.server_url = url.clone();
+                            self.sync_url_input = url.clone();
+                            if let Err(e) = self.sync_config.save() {
+                                self.last_sync_status = Some(format!("Failed saving sync URL: {e}"));
+                                self.set_status(format!("Failed saving sync URL: {e}"), true);
+                                continue;
+                            }
                             self.last_sync_status = Some(format!("Connected to {url}"));
                             self.set_status(format!("Connected to sync server {url}"), false);
                             self.refresh_remote_profiles_async(ctx.clone());
+                            self.sync_active_profile_now(ctx.clone());
                         }
                         Err(err) => {
                             self.last_sync_status = Some(format!("Connection failed: {err}"));
@@ -5399,7 +6522,7 @@ impl AniGuiApp {
                     }
                 }
                 WorkerEvent::UserAvatarPushed { profile_id, result } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     match result {
                         Ok(updated) => {
                             if let Some(pin_hash) = self.logged_in_pin_hash.clone() {
@@ -5429,7 +6552,7 @@ impl AniGuiApp {
                     new_pin_hash,
                     result,
                 } => {
-                    self.sync_in_flight = false;
+                    self.account_sync_in_flight = false;
                     let lang = self.lang();
                     match result {
                         Ok(updated) => {
@@ -5500,22 +6623,89 @@ impl AniGuiApp {
                         }
                     }
                 }
-                WorkerEvent::SocialInboxLoaded { result } => {
+                WorkerEvent::SocialInboxLoaded { silent, result } => {
                     self.social_loading = false;
                     match result {
                         Ok(payload) => {
+                            let now_sec = unix_now();
+                            let active_room_id = self
+                                .watch_party_room
+                                .as_ref()
+                                .map(|r| r.room_id.as_str());
+                            if let Some(ref user) = self.logged_in_user {
+                                let prev_state = notifications::load_notified_social(&user.id);
+                                let (next_state, events) = notifications::evaluate_social_inbox(
+                                    &prev_state,
+                                    &payload,
+                                    active_room_id,
+                                    now_sec,
+                                );
+                                notifications::save_notified_social(&user.id, &next_state);
+                                if self.settings.notify_social && !events.is_empty() {
+                                    let lang = self.lang();
+                                    for ev in events {
+                                        let (title, body) =
+                                            notifications::format_social_notification(lang, &ev);
+                                        notifications::send_desktop_os_notification(title, body);
+                                        match ev {
+                                            SocialNotificationEvent::WatchInvite(_) => {
+                                                // Watch Party invites are surfaced by watch_party_invite_banner.
+                                            }
+                                            other => {
+                                                let already_queued = self
+                                                    .social_notification_banner
+                                                    .as_ref()
+                                                    .is_some_and(|b| b == &other)
+                                                    || self
+                                                        .social_notification_queue
+                                                        .contains(&other);
+                                                if !already_queued {
+                                                    if self.social_notification_banner.is_none() {
+                                                        self.social_notification_banner =
+                                                            Some(other);
+                                                    } else {
+                                                        self.social_notification_queue
+                                                            .push_back(other);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let active_invites: Vec<WatchInviteItem> = payload
+                                .watch_invites
+                                .into_iter()
+                                .filter(|w| w.expires_at == 0 || w.expires_at > now_sec)
+                                .collect();
+                            for inv in &active_invites {
+                                if self.seen_watch_invite_ids.insert(inv.id)
+                                    && active_room_id != Some(inv.room_id.as_str())
+                                {
+                                    self.watch_party_banner_invite = Some(inv.clone());
+                                }
+                            }
+                            if let Some(ref cur_b) = self.watch_party_banner_invite {
+                                if !active_invites.iter().any(|w| w.id == cur_b.id) {
+                                    self.watch_party_banner_invite = None;
+                                }
+                            }
                             self.friends = payload.friends;
                             self.incoming_friend_requests = payload.incoming_requests;
                             self.outgoing_friend_requests = payload.outgoing_requests;
                             self.recommendations = payload.recommendations;
+                            self.watch_invites = active_invites;
                             self.unread_recommendations_count =
                                 payload.unread_recommendations_count;
                             self.pending_friend_requests_count =
                                 payload.pending_friend_requests_count;
+                            self.pending_watch_invites_count = self.watch_invites.len();
                             self.request_missing_posters(ctx);
                         }
                         Err(err) => {
-                            self.set_status(format!("Failed loading inbox: {err}"), true);
+                            if !silent {
+                                self.set_status(format!("Failed loading inbox: {err}"), true);
+                            }
                         }
                     }
                 }
@@ -5554,10 +6744,68 @@ impl AniGuiApp {
                     match result {
                         Ok(()) => {
                             self.friends.retain(|f| f.id != friend_id);
+                            if self
+                                .viewing_friend
+                                .as_ref()
+                                .is_some_and(|f| f.id == friend_id)
+                            {
+                                self.close_friend_library_action();
+                            }
                             self.set_status(t_raw(self.lang(), "friends.removed").to_string(), false);
                         }
                         Err(err) => {
                             self.set_status(err, true);
+                        }
+                    }
+                }
+                WorkerEvent::FriendLibraryLoaded { friend_id, result } => {
+                    if self
+                        .viewing_friend
+                        .as_ref()
+                        .is_none_or(|f| !f.id.eq_ignore_ascii_case(&friend_id))
+                    {
+                        continue;
+                    }
+                    self.friend_library_loading = false;
+                    match result {
+                        Ok(payload) => {
+                            self.viewing_friend = Some(payload.friend);
+                            let keep_list = payload
+                                .library
+                                .status_lists
+                                .iter()
+                                .any(|l| l.id == self.friend_selected_list_id);
+                            if !keep_list {
+                                self.friend_selected_list_id = payload
+                                    .library
+                                    .status_lists
+                                    .iter()
+                                    .find(|l| !l.items.is_empty())
+                                    .or_else(|| payload.library.status_lists.first())
+                                    .map(|l| l.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            let keep_col = payload
+                                .library
+                                .collections
+                                .iter()
+                                .any(|c| c.id == self.friend_selected_collection_id);
+                            if !keep_col {
+                                self.friend_selected_collection_id = payload
+                                    .library
+                                    .collections
+                                    .iter()
+                                    .find(|c| !c.items.is_empty())
+                                    .or_else(|| payload.library.collections.first())
+                                    .map(|c| c.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            self.viewing_friend_library = Some(payload.library);
+                            self.friend_library_error = None;
+                            self.request_missing_posters(ctx);
+                        }
+                        Err(err) => {
+                            self.friend_library_error = Some(err);
                         }
                     }
                 }
@@ -5620,6 +6868,277 @@ impl AniGuiApp {
                         }
                     }
                 }
+                WorkerEvent::WatchPartyRoomCreated {
+                    result,
+                    launch_target,
+                    invites_sent,
+                } => {
+                    self.watch_party_busy = false;
+                    match result {
+                        Ok((my_uid, snap)) => {
+                            let code = snap.room_id.clone();
+                            let media = snap.media.clone();
+                            self.watch_party_my_uid = my_uid.clone();
+                            self.watch_party_room = Some(snap.clone());
+                            self.watch_party_banner_invite = None;
+                            self.watch_party_engine.attach_room(my_uid, snap);
+                            self.watch_party_engine
+                                .show_mpv_toast(format!("تم إنشاء الغرفة: {code}"));
+
+                            match invites_sent {
+                                Some(Ok(sent_count)) => {
+                                    let msg = if self.lang().is_rtl() {
+                                        format!("الغرفة {code} جاهزة · تم إرسال {sent_count} دعوة")
+                                    } else {
+                                        format!(
+                                            "Watch Party ready · Room {code} ({sent_count} invite(s) sent)"
+                                        )
+                                    };
+                                    self.set_status(msg, false);
+                                }
+                                Some(Err(err)) => {
+                                    self.set_status(
+                                        format!("Room {code} ready, invite error: {err}"),
+                                        true,
+                                    );
+                                }
+                                None => {
+                                    self.set_status(format!("Watch Party ready · Room {code}"), false);
+                                }
+                            }
+
+                            if let Some(target) = launch_target {
+                                self.launch_watch_party_media_async(
+                                    media,
+                                    Some(target),
+                                    (true, 0.0),
+                                    true,
+                                    ctx.clone(),
+                                );
+                            } else {
+                                self.busy_message = None;
+                            }
+                        }
+                        Err(err) => {
+                            self.busy_message = None;
+                            self.watch_party_modal_open = false;
+                            self.set_status(format!("Watch Party error: {err}"), true);
+                        }
+                    }
+                }
+                WorkerEvent::WatchPartyRoomJoined { result } => {
+                    self.watch_party_busy = false;
+                    self.busy_message = None;
+                    match result {
+                        Ok((my_uid, snap)) => {
+                            let target_sec = snap.state.live_target_position_sec(now_server_ms());
+                            let start_playing = snap.state.is_playing;
+                            let media = snap.media.clone();
+                            let code = snap.room_id.clone();
+                            self.watch_party_my_uid = my_uid.clone();
+                            self.watch_party_room = Some(snap.clone());
+                            self.watch_party_join_code_input.clear();
+                            self.watch_party_banner_invite = None;
+                            self.watch_party_engine.attach_room(my_uid, snap);
+                            self.launch_watch_party_media_async(
+                                media,
+                                None,
+                                (start_playing, target_sec),
+                                false,
+                                ctx.clone(),
+                            );
+                            self.set_status(format!("Joined Watch Party · Room {code}"), false);
+                        }
+                        Err(err) => {
+                            self.set_status(format!("Could not join Watch Party: {err}"), true);
+                        }
+                    }
+                }
+                WorkerEvent::WatchPartyInvitesSent { result } => {
+                    self.watch_party_sending_invites = false;
+                    match result {
+                        Ok(sent_count) => {
+                            self.watch_party_selected_friend_ids.clear();
+                            let msg = if self.lang().is_rtl() {
+                                format!("تم إرسال دعوة المشاهدة المشتركة إلى {sent_count} صديق")
+                            } else {
+                                format!("Watch Party invite sent to {sent_count} friend(s).")
+                            };
+                            self.watch_party_engine.show_mpv_toast(msg.clone());
+                            self.set_status(msg, false);
+                        }
+                        Err(err) => {
+                            self.set_status(format!("Failed sending Watch Party invite: {err}"), true);
+                        }
+                    }
+                }
+                WorkerEvent::WatchPartyInviteDismissed { result } => {
+                    if let Ok(remaining) = result {
+                        self.pending_watch_invites_count = remaining;
+                    }
+                }
+                WorkerEvent::WatchPartyPlaybackPrepared {
+                    result,
+                    sync_resolved_source,
+                } => {
+                    self.busy_message = None;
+                    match result {
+                        Ok(session) => {
+                            let clear_al = extract_anilist_id(&session.anime.anilist_id).to_string();
+                            if !clear_al.is_empty() {
+                                self.recently_deleted_cw.remove(&clear_al);
+                            }
+                            self.library.upsert_anime(&session.anime);
+                            let _ = self.library.save();
+                            self.episode_lists_cache
+                                .insert(session.anime.anilist_id.clone(), session.episodes.clone());
+                            self.watch_party_engine
+                                .set_active_player_anilist_id(&session.anime.anilist_id);
+                            self.active_session = Some(session.clone());
+                            self.tab = NavTab::NowPlaying;
+                            if sync_resolved_source {
+                                let resolved_media =
+                                    WatchPartyMedia::from_playback_session(&session);
+                                if let Some(ref mut room) = self.watch_party_room {
+                                    room.media = resolved_media.clone();
+                                    let room_code = room.room_id.clone();
+                                    self.watch_party_engine
+                                        .show_mpv_toast(format!("تم إنشاء الغرفة: {room_code}"));
+                                }
+                                self.watch_party_engine
+                                    .notify_local_media_switched(resolved_media);
+                            }
+                            self.refresh_history();
+                            self.request_missing_posters(ctx);
+                        }
+                        Err(err) => {
+                            if sync_resolved_source {
+                                self.leave_watch_party_action();
+                            }
+                            self.set_status(format!("Watch Party stream error: {err}"), true);
+                        }
+                    }
+                }
+                WorkerEvent::WatchPartyControlToggled { allow, result } => match result {
+                    Ok(()) => {
+                        let msg = if allow {
+                            "تم تفعيل السماح للأصدقاء بالتحكم"
+                        } else {
+                            "التحكم محصور بالمضيف فقط"
+                        };
+                        self.watch_party_engine.show_mpv_toast(msg);
+                    }
+                    Err(err) => {
+                        if let Some(ref mut room) = self.watch_party_room {
+                            room.allow_guests_control = !allow;
+                        }
+                        self.set_status(format!("Failed updating control permission: {err}"), true);
+                    }
+                },
+                WorkerEvent::WatchPartyPingSent { result } => match result {
+                    Ok(()) => {
+                        self.set_status(t_raw(self.lang(), "wp.wait_sent").to_string(), false);
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Failed sending alert: {err}"), true);
+                    }
+                },
+            }
+        }
+
+        // Drain real-time Watch Party SSE & mpv IPC events
+        let mut wp_events = Vec::new();
+        while let Ok(ev) = self.watch_party_rx.try_recv() {
+            wp_events.push(ev);
+        }
+        for ev in wp_events {
+            match ev {
+                WatchPartyEvent::RoomUpdated(snap) => {
+                    self.watch_party_room = Some(snap);
+                }
+                WatchPartyEvent::RoomClosed => {
+                    self.watch_party_room = None;
+                    self.watch_party_modal_open = false;
+                    self.watch_party_engine
+                        .show_mpv_toast("أنهى المضيف جلسة المشاهدة المشتركة");
+                    self.set_status(t_raw(self.lang(), "wp.ended").to_string(), false);
+                }
+                WatchPartyEvent::RemoteMediaChanged(media) => {
+                    let same_local = self.active_session.as_ref().is_some_and(|s| {
+                        let local_m = WatchPartyMedia::from_playback_session(s);
+                        local_m.media_id == media.media_id
+                            && local_m.episode_label == media.episode_label
+                            && (media.source_id.is_empty() || local_m.source_id == media.source_id)
+                    });
+                    if !same_local {
+                        let sync_state = self
+                            .watch_party_room
+                            .as_ref()
+                            .map(|r| {
+                                (
+                                    r.state.is_playing,
+                                    r.state.live_target_position_sec(now_server_ms()),
+                                )
+                            })
+                            .unwrap_or((true, 0.0));
+                        self.launch_watch_party_media_async(
+                            media,
+                            None,
+                            sync_state,
+                            false,
+                            ctx.clone(),
+                        );
+                    }
+                }
+                WatchPartyEvent::GuestWaitPing {
+                    sender_name,
+                    message,
+                } => {
+                    self.set_status(format!("✋ {sender_name}: {message}"), false);
+                }
+                WatchPartyEvent::MpvStartPartyRequested => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.watch_party_room.is_some() {
+                        self.open_active_watch_party_modal(ctx.clone());
+                    } else if let Some(sess) = self.active_session.clone() {
+                        self.open_watch_party_launch_modal(
+                            sess.anime,
+                            sess.episode,
+                            sess.episodes,
+                            ctx.clone(),
+                        );
+                    }
+                }
+                WatchPartyEvent::MpvOpenInviteModalRequested => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.watch_party_launch_target = None;
+                    self.watch_party_modal_open = true;
+                    self.refresh_social_inbox_async(ctx.clone());
+                }
+                WatchPartyEvent::MpvCopyRoomCodeRequested(code) => {
+                    ctx.copy_text(code);
+                    self.set_status(t_raw(self.lang(), "wp.code_copied").to_string(), false);
+                }
+                WatchPartyEvent::MpvLeavePartyRequested => {
+                    self.leave_watch_party_action();
+                }
+                WatchPartyEvent::MpvToggleGuestsControlRequested => {
+                    self.toggle_watch_party_guests_control_action(ctx.clone());
+                }
+                WatchPartyEvent::MpvGuestPingRequested => {
+                    self.send_watch_party_wait_ping_action(ctx.clone());
+                }
+                WatchPartyEvent::MpvEpisodeSwitched(new_ep) => {
+                    if let Some(ref mut sess) = self.active_session {
+                        sess.episode = new_ep;
+                        let next_media = WatchPartyMedia::from_playback_session(sess);
+                        self.watch_party_engine
+                            .notify_local_media_switched(next_media);
+                    }
+                }
+                WatchPartyEvent::SyncError(err) => {
+                    self.set_status(format!("Watch Party sync: {err}"), true);
+                }
             }
         }
     }
@@ -5634,84 +7153,229 @@ impl AniGuiApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.autocomplete_open = false;
+            self.autocomplete_selected_idx = None;
             return;
         }
 
+        let lang = self.lang();
+        let rtl = self.is_rtl();
         let items = self.autocomplete_results.clone();
+        let item_count = items.len();
+        let selected_idx = self.autocomplete_selected_idx;
+        let query_trimmed = self.search_query.trim().to_string();
+
         let screen_rect = ctx.input(|i| i.content_rect());
-        let max_avail_w = (screen_rect.right() - anchor.left() - 12.0).max(220.0);
-        let drop_w = anchor.width().max(320.0).min(max_avail_w);
+        let max_avail_w = (screen_rect.right() - anchor.left() - 12.0).max(240.0);
+        let drop_w = anchor.width().max(340.0).min(max_avail_w);
         let drop_x = anchor.left().min((screen_rect.right() - drop_w - 8.0).max(8.0));
-        let drop_pos = Pos2::new(drop_x, anchor.bottom() + 4.0);
+        let drop_pos = Pos2::new(drop_x, anchor.bottom() + 6.0);
+
+        let mut clicked_item: Option<AnimeSearchResult> = None;
+        let mut trigger_see_all = false;
 
         let area_resp = egui::Area::new(egui::Id::new("search_autocomplete_dropdown"))
             .order(egui::Order::Foreground)
             .fixed_pos(drop_pos)
             .show(ctx, |ui| {
                 let frame_resp = theme::modal_frame()
-                    .inner_margin(Margin::same(8))
+                    .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width(drop_w);
-                        for item in items {
-                            let row_resp = ui
-                                .horizontal(|ui| {
-                                    let _ = draw_poster_2_3(
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(t(lang, "top.search_suggestions").to_uppercase())
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    theme::pill_badge(
                                         ui,
-                                        &self.posters.textures,
-                                        &item.anilist_id,
-                                        &item.title,
-                                        34.0,
-                                        None,
-                                        Sense::hover(),
+                                        &item_count.to_string(),
+                                        theme::TEXT_SECONDARY,
+                                        theme::BG_ELEVATED,
                                     );
-                                    ui.add_space(6.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(shape_for_egui(&item.title))
-                                                .size(13.5)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                        let mut sub = Vec::new();
-                                        if let Some(ref fmt) = item.format {
-                                            sub.push(fmt.clone());
-                                        }
-                                        if let Some(yr) = item.season_year {
-                                            sub.push(yr.to_string());
-                                        }
-                                        if let Some(sc) = item.score {
-                                            sub.push(format!("{} {sc}%", icons::STAR));
-                                        }
-                                        ui.label(
-                                            RichText::new(if sub.is_empty() {
-                                                format!("AniList #{}", item.anilist_id)
-                                            } else {
-                                                sub.join(" · ")
-                                            })
-                                            .size(11.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click());
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
 
+                        for (idx, item) in items.into_iter().enumerate() {
+                            let is_selected = selected_idx == Some(idx);
+                            let hover_id = ui.make_persistent_id(("ac_row_hover", idx, &item.anilist_id));
+                            let was_hovered = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(hover_id))
+                                .unwrap_or(false);
+
+                            let row_fill = if is_selected {
+                                theme::accent_soft_tint()
+                            } else if was_hovered {
+                                theme::glass_elevated_fill()
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let row_stroke = if is_selected {
+                                Stroke::new(1.0, theme::accent())
+                            } else if was_hovered {
+                                Stroke::new(1.0, theme::glass_border_subtle())
+                            } else {
+                                Stroke::NONE
+                            };
+
+                            let row_frame_resp = egui::Frame::NONE
+                                .fill(row_fill)
+                                .stroke(row_stroke)
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((drop_w - 16.0).max(180.0));
+                                    ui.horizontal(|ui| {
+                                        let _ = draw_poster_2_3(
+                                            ui,
+                                            &self.posters.textures,
+                                            &item.anilist_id,
+                                            &item.title,
+                                            32.0,
+                                            None,
+                                            Sense::hover(),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(shape_for_egui(&item.title))
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                            let kind_lbl = match item.inferred_media_kind() {
+                                                MediaKind::Anime => t_raw(lang, "media.anime"),
+                                                MediaKind::Movie => t_raw(lang, "media.movies"),
+                                                MediaKind::Series => t_raw(lang, "media.series"),
+                                            };
+                                            let mut sub = vec![kind_lbl.to_string()];
+                                            if let Some(ref fmt) = item.format {
+                                                if fmt.to_lowercase() != kind_lbl.to_lowercase() {
+                                                    sub.push(fmt.clone());
+                                                }
+                                            }
+                                            if let Some(yr) = item.season_year {
+                                                sub.push(yr.to_string());
+                                            }
+                                            if let Some(sc) = item.score {
+                                                sub.push(format!("{} {sc}%", icons::STAR));
+                                            }
+                                            ui.label(
+                                                RichText::new(ui_text(lang, &sub.join(" · ")))
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                        });
+                                    });
+                                });
+
+                            let row_resp = row_frame_resp.response.interact(Sense::click());
+                            ui.ctx().data_mut(|d| d.insert_temp(hover_id, row_resp.hovered()));
                             if row_resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if row_resp.clicked() {
-                                self.open_anime_details(item, None, ctx.clone());
+                                clicked_item = Some(item);
                             }
                             ui.add_space(2.0);
                         }
+
+                        if !query_trimmed.is_empty() {
+                            ui.add_space(2.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+
+                            let footer_hover_id = ui.make_persistent_id("ac_see_all_hover");
+                            let footer_hovered = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(footer_hover_id))
+                                .unwrap_or(false);
+                            let footer_fill = if footer_hovered {
+                                theme::accent_soft_tint()
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let footer_stroke = if footer_hovered {
+                                Stroke::new(1.0, theme::accent())
+                            } else {
+                                Stroke::NONE
+                            };
+                            let see_all_lbl = if rtl {
+                                ui_text(
+                                    lang,
+                                    &format!(
+                                        "{} \"{}\" {}",
+                                        t_raw(lang, "top.search_see_all"),
+                                        ltr_iso(&query_trimmed),
+                                        icons::MAGNIFYING_GLASS
+                                    ),
+                                )
+                            } else {
+                                format!(
+                                    "{}  {} \"{}\"",
+                                    icons::MAGNIFYING_GLASS,
+                                    t_raw(lang, "top.search_see_all"),
+                                    query_trimmed
+                                )
+                            };
+                            let footer_resp = egui::Frame::NONE
+                                .fill(footer_fill)
+                                .stroke(footer_stroke)
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((drop_w - 16.0).max(180.0));
+                                    ui.label(
+                                        RichText::new(see_all_lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme::accent_hover()),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            ui.ctx().data_mut(|d| d.insert_temp(footer_hover_id, footer_resp.hovered()));
+                            if footer_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if footer_resp.clicked() {
+                                trigger_see_all = true;
+                            }
+                        }
                     });
-                theme::paint_glass_sheen(ui.painter(), frame_resp.response.rect, 14.0, false);
+                theme::paint_glass_sheen(
+                    ui.painter(),
+                    frame_resp.response.rect,
+                    theme::RADIUS_LG as f32,
+                    false,
+                );
             });
+
+        if let Some(item) = clicked_item {
+            self.open_anime_details(item, None, ctx.clone());
+            return;
+        }
+        if trigger_see_all {
+            self.trigger_search(ctx.clone());
+            return;
+        }
 
         if ctx.input(|i| i.pointer.any_click()) {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                 if !area_resp.response.rect.contains(pos) && !anchor.contains(pos) {
                     self.autocomplete_open = false;
+                    self.autocomplete_selected_idx = None;
                 }
             }
         }
@@ -5980,7 +7644,7 @@ impl AniGuiApp {
                                 }
                             });
                         if glass_on {
-                            theme::paint_glass_sheen(ui.painter(), frame_resp.response.rect, 14.0, true);
+                            theme::paint_glass_sheen(ui.painter(), frame_resp.response.rect, theme::RADIUS_LG as f32, true);
                         }
                     });
 
@@ -6130,7 +7794,7 @@ impl AniGuiApp {
                                 });
                             });
                         if glass_on {
-                            theme::paint_glass_sheen(ui.painter(), frame_resp.response.rect, 14.0, true);
+                            theme::paint_glass_sheen(ui.painter(), frame_resp.response.rect, theme::RADIUS_LG as f32, true);
                         }
                     });
 
@@ -6146,6 +7810,27 @@ impl AniGuiApp {
         self.render_app_content(root_ui);
         self.render_post_login_reveal(&ctx);
         self.render_startup_intro(&ctx);
+
+        if self.watch_party_modal_open && !self.watch_party_modal_was_open {
+            self.watch_party_restore_mpv_fullscreen =
+                self.watch_party_engine.prepare_mpv_for_invite_modal();
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if !self.watch_party_modal_open && self.watch_party_modal_was_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            if self.watch_party_restore_mpv_fullscreen {
+                self.watch_party_restore_mpv_fullscreen = false;
+                self.watch_party_engine.restore_mpv_fullscreen();
+            }
+        }
+        self.watch_party_modal_was_open = self.watch_party_modal_open;
+
+        // Render Watch Party & Invite Friend-Picker at the absolute topmost layer above every view/drawer.
+        views::friends::render_watch_party_modal(self, &ctx);
     }
 
     fn render_post_login_reveal(&mut self, ctx: &egui::Context) {
@@ -6249,6 +7934,7 @@ impl AniGuiApp {
         }
 
         self.poll_history_changes(&ctx);
+        self.maybe_poll_social_inbox(&ctx);
         self.maybe_run_autocomplete(&ctx);
         self.handle_dropped_avatar_files(&ctx);
 
@@ -6271,6 +7957,25 @@ impl AniGuiApp {
             theme::draw_ambient_backdrop(root_ui.painter(), full_rect);
         }
 
+        let search_input_id = egui::Id::new("top_search_text_edit");
+        let can_shortcut_focus_search = self.logged_in_user.is_some()
+            && !self.burger_menu_open
+            && !self.watch_party_modal_open
+            && self.pending_remove_history.is_none()
+            && self.download_prompt.is_none()
+            && self.pending_delete_download_folder.is_none()
+            && self.share_modal_anime.is_none();
+        if can_shortcut_focus_search {
+            let wants_kb = ctx.egui_wants_keyboard_input();
+            let focus_pressed = ctx.input(|i| {
+                (i.modifiers.command && i.key_pressed(egui::Key::K))
+                    || (!wants_kb && i.key_pressed(egui::Key::Slash))
+            });
+            if focus_pressed {
+                ctx.memory_mut(|m| m.request_focus(search_input_id));
+            }
+        }
+
         // Top Bar (mirrors cleanly in RTL mode)
         egui::Panel::top("top_header")
             .frame(theme::chrome_bar_frame())
@@ -6286,64 +7991,247 @@ impl AniGuiApp {
                     );
                     ui.add_space(6.0);
 
-                    let search_w = (viewport_w * 0.24).clamp(140.0, 330.0);
-                    let search_frame = egui::Frame::NONE
-                        .stroke(Stroke::new(
-                            1.0,
-                            if app.search_input_error {
-                                theme::accent()
-                            } else {
-                                theme::BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
+                    let search_bar_w = if viewport_w >= 860.0 {
+                        (viewport_w * 0.34).clamp(240.0, 440.0)
+                    } else {
+                        (viewport_w - 130.0).clamp(210.0, 440.0)
+                    };
+                    let is_focused = ctx.memory(|m| m.has_focus(search_input_id));
+                    let bar_hover_id = egui::Id::new("top_search_bar_hovered");
+                    let was_hovered = ctx
+                        .data(|d| d.get_temp::<bool>(bar_hover_id))
+                        .unwrap_or(false);
+                    let bar_fill = if theme::is_liquid_glass() {
+                        if is_focused {
+                            Color32::from_rgba_unmultiplied(16, 22, 36, 232)
+                        } else if was_hovered {
+                            Color32::from_rgba_unmultiplied(14, 19, 32, 215)
+                        } else {
+                            Color32::from_rgba_unmultiplied(10, 14, 24, 195)
+                        }
+                    } else if is_focused {
+                        theme::BG_ELEVATED
+                    } else if was_hovered {
+                        Color32::from_rgb(20, 23, 33)
+                    } else {
+                        Color32::from_rgb(13, 15, 22)
+                    };
+                    let bar_stroke = if app.search_input_error {
+                        Stroke::new(1.5, Color32::from_rgb(239, 68, 68))
+                    } else if is_focused {
+                        Stroke::new(1.5, theme::accent())
+                    } else if was_hovered {
+                        Stroke::new(1.0, theme::glass_border_strong())
+                    } else {
+                        Stroke::new(1.0, theme::glass_border_subtle())
+                    };
+                    let bar_frame = egui::Frame::NONE
+                        .fill(bar_fill)
+                        .stroke(bar_stroke)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                        .inner_margin(Margin::symmetric(8, 4));
+
                     let search_hint = app.tr("top.search_hint");
-                    let search_resp = search_frame
-                        .show(ui, |ui| {
+                    let bar_frame_resp = bar_frame.show(ui, |ui| {
+                        let inner_w = (search_bar_w - 16.0).max(160.0);
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                            if app.search_in_flight {
+                                ui.add_sized([18.0, 26.0], egui::Spinner::new().size(14.0));
+                            } else {
+                                let icon_col = if is_focused {
+                                    theme::accent_hover()
+                                } else {
+                                    theme::TEXT_MUTED
+                                };
+                                let icon_resp = ui.add_sized(
+                                    [18.0, 26.0],
+                                    egui::Label::new(
+                                        RichText::new(icons::MAGNIFYING_GLASS)
+                                            .size(14.5)
+                                            .color(icon_col),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                if icon_resp.clicked() {
+                                    ctx.memory_mut(|m| m.request_focus(search_input_id));
+                                }
+                            }
+
+                            let show_text_submit = search_bar_w >= 310.0;
+                            let submit_w = if show_text_submit { 58.0 } else { 28.0 };
+                            let has_query = !app.search_query.is_empty();
+                            let show_shortcut_badge =
+                                !has_query && !is_focused && search_bar_w >= 290.0;
+                            let trailing_w = if has_query {
+                                28.0
+                            } else if show_shortcut_badge {
+                                52.0
+                            } else {
+                                0.0
+                            };
+                            let input_w = (inner_w - 24.0 - submit_w - 6.0 - trailing_w).max(90.0);
+
                             let resp = ui.add_sized(
-                                [search_w, 28.0],
+                                [input_w, 26.0],
                                 egui::TextEdit::singleline(&mut app.search_query)
+                                    .id(search_input_id)
                                     .frame(egui::Frame::NONE)
-                                    .margin(Margin::symmetric(8, 5))
-                                    .hint_text(search_hint),
+                                    .margin(Margin::symmetric(2, 4))
+                                    .hint_text(RichText::new(search_hint).color(theme::TEXT_MUTED)),
                             );
                             if resp.changed() {
                                 app.search_input_error = false;
+                                app.autocomplete_selected_idx = None;
                                 if app.search_query.trim().is_empty() {
-                                    app.search_results.clear();
-                                    app.search_in_flight = false;
                                     app.search_completed_query.clear();
                                     app.last_autocomplete_edit = None;
                                     app.autocomplete_open = false;
                                     app.autocomplete_results.clear();
                                     app.last_autocomplete_sent.clear();
-                                    app.ensure_discovery_loaded(ctx.clone(), false);
+                                    if app.search_filters.sort == SearchSort::Relevance {
+                                        app.search_filters.sort = SearchSort::MostPopular;
+                                    }
+                                    if app.search_filters.has_active_discover_mode() {
+                                        app.run_search_or_discover_now(ctx.clone(), false);
+                                    } else {
+                                        app.search_results.clear();
+                                        app.raw_search_results.clear();
+                                        app.search_in_flight = false;
+                                        app.search_has_more = false;
+                                        app.ensure_discovery_loaded(ctx.clone(), false);
+                                    }
                                 } else {
+                                    if !app.search_filters.has_active_discover_mode()
+                                        && app.search_filters.sort == SearchSort::MostPopular
+                                    {
+                                        app.search_filters.sort = SearchSort::Relevance;
+                                    }
                                     app.last_autocomplete_edit =
                                         Some((app.search_query.clone(), Instant::now()));
                                     ctx.request_repaint_after(Duration::from_millis(50));
                                 }
                             }
-                            if resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
+
+                            if resp.has_focus() {
+                                if app.autocomplete_open && !app.autocomplete_results.is_empty() {
+                                    let len = app.autocomplete_results.len();
+                                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                        app.autocomplete_selected_idx = Some(
+                                            app.autocomplete_selected_idx
+                                                .map_or(0, |idx| (idx + 1) % len),
+                                        );
+                                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                                        app.autocomplete_selected_idx =
+                                            Some(match app.autocomplete_selected_idx {
+                                                None | Some(0) => len - 1,
+                                                Some(idx) => idx - 1,
+                                            });
+                                    }
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    if app.autocomplete_open {
+                                        app.autocomplete_open = false;
+                                        app.autocomplete_selected_idx = None;
+                                    } else {
+                                        resp.surrender_focus();
+                                    }
+                                }
+                            }
+
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let picked = if app.autocomplete_open {
+                                    app.autocomplete_selected_idx
+                                        .and_then(|idx| app.autocomplete_results.get(idx).cloned())
+                                } else {
+                                    None
+                                };
+                                if let Some(item) = picked {
+                                    app.open_anime_details(item, None, ctx.clone());
+                                } else {
+                                    app.trigger_search(ctx.clone());
+                                }
+                            }
+
+                            if has_query {
+                                let clear_btn = egui::Button::new(
+                                    RichText::new(icons::X)
+                                        .size(12.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(theme::RADIUS_XS))
+                                .min_size(Vec2::new(22.0, 22.0));
+                                if ui
+                                    .add(clear_btn)
+                                    .on_hover_text(app.tr("top.search_clear"))
+                                    .clicked()
+                                {
+                                    app.search_query.clear();
+                                    app.search_input_error = false;
+                                    app.search_completed_query.clear();
+                                    app.last_autocomplete_edit = None;
+                                    app.autocomplete_open = false;
+                                    app.autocomplete_selected_idx = None;
+                                    app.autocomplete_results.clear();
+                                    app.last_autocomplete_sent.clear();
+                                    if app.search_filters.sort == SearchSort::Relevance {
+                                        app.search_filters.sort = SearchSort::MostPopular;
+                                    }
+                                    if app.search_filters.has_active_discover_mode() {
+                                        app.run_search_or_discover_now(ctx.clone(), false);
+                                    } else {
+                                        app.search_results.clear();
+                                        app.raw_search_results.clear();
+                                        app.search_in_flight = false;
+                                        app.search_has_more = false;
+                                        app.ensure_discovery_loaded(ctx.clone(), false);
+                                    }
+                                    ctx.memory_mut(|m| m.request_focus(search_input_id));
+                                }
+                            } else if show_shortcut_badge {
+                                egui::Frame::NONE
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::glass_border_subtle()))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_XS))
+                                    .inner_margin(Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Ctrl K")
+                                                .size(10.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                            }
+
+                            let submit_lbl = if show_text_submit {
+                                t(lang, "top.search")
+                            } else if rtl {
+                                icons::ARROW_LEFT.to_string()
+                            } else {
+                                icons::ARROW_RIGHT.to_string()
+                            };
+                            let submit_btn = egui::Button::new(
+                                RichText::new(submit_lbl)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::on_accent()),
+                            )
+                            .fill(theme::accent())
+                            .stroke(Stroke::new(1.0, theme::accent_hover()))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                            .min_size(Vec2::new(submit_w, 26.0));
+                            if ui.add(submit_btn).clicked() {
                                 app.trigger_search(ctx.clone());
                             }
-                            resp
-                        })
-                        .inner;
-                    app.search_box_rect = Some(search_resp.rect);
-
-                    if ui
-                        .add(theme::primary_button(icon_label(
-                            lang,
-                            icons::MAGNIFYING_GLASS,
-                            t_raw(lang, "top.search"),
-                        )))
-                        .clicked()
-                    {
-                        app.trigger_search(ctx.clone());
-                    }
+                        });
+                    });
+                    ctx.data_mut(|d| {
+                        d.insert_temp(bar_hover_id, bar_frame_resp.response.hovered());
+                    });
+                    app.search_box_rect = Some(bar_frame_resp.response.rect);
 
                     if let Some(ref msg) = app.busy_message {
                         ui.separator();
@@ -6357,34 +8245,33 @@ impl AniGuiApp {
                 };
 
                 let draw_user_controls = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    let btn_t = theme::ease_out_cubic(app.burger_menu_anim.clamp(0.0, 1.0));
                     let menu_icon = if app.burger_menu_open {
                         icons::X
                     } else {
                         icons::LIST
                     };
                     let menu_btn = egui::Button::new(
-                        RichText::new(menu_icon)
-                            .size(15.5)
-                            .color(if app.burger_menu_open {
-                                theme::on_accent()
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }),
+                        RichText::new(menu_icon).size(15.5).color(views::deck::lerp_color(
+                            theme::TEXT_PRIMARY,
+                            theme::on_accent(),
+                            btn_t,
+                        )),
                     )
-                    .fill(if app.burger_menu_open {
-                        theme::accent()
-                    } else {
-                        theme::BG_ELEVATED
-                    })
+                    .fill(views::deck::lerp_color(
+                        theme::BG_ELEVATED,
+                        theme::accent(),
+                        btn_t,
+                    ))
                     .stroke(Stroke::new(
                         1.0,
-                        if app.burger_menu_open {
-                            theme::accent_hover()
-                        } else {
-                            theme::BORDER_SUBTLE
-                        },
+                        views::deck::lerp_color(
+                            theme::BORDER_SUBTLE,
+                            theme::accent_hover(),
+                            btn_t,
+                        ),
                     ))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                     .min_size(Vec2::new(32.0, 28.0));
                     if ui
                         .add(menu_btn)
@@ -6392,6 +8279,7 @@ impl AniGuiApp {
                         .clicked()
                     {
                         app.burger_menu_open = !app.burger_menu_open;
+                        ui.ctx().request_repaint();
                     }
 
                     let lang_btn_label = if rtl { "EN" } else { "عربي" };
@@ -6416,7 +8304,8 @@ impl AniGuiApp {
                         }
                         if app.sync_config.normalized_url().is_some() {
                             let badge_count = app.unread_recommendations_count
-                                + app.pending_friend_requests_count;
+                                + app.pending_friend_requests_count
+                                + app.pending_watch_invites_count;
                             let friends_active = app.tab == NavTab::Friends;
                             let inbox_btn = egui::Button::new(
                                 RichText::new(icons::TRAY)
@@ -6440,7 +8329,7 @@ impl AniGuiApp {
                                     theme::BORDER_SUBTLE
                                 },
                             ))
-                            .corner_radius(CornerRadius::same(6))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                             .min_size(Vec2::new(32.0, 28.0));
                             let inbox_resp = ui
                                 .add(inbox_btn)
@@ -6459,7 +8348,7 @@ impl AniGuiApp {
                                 app.refresh_social_inbox_async(ctx.clone());
                             }
                             if ui
-                                .add(theme::secondary_button(if app.sync_in_flight {
+                                .add(theme::secondary_button(if app.is_any_sync_busy() {
                                     icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.syncing"))
                                 } else {
                                     icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.sync"))
@@ -6543,8 +8432,209 @@ impl AniGuiApp {
                 }
             });
 
-        // Bottom Status Banner
-        if let Some((ref text, is_err)) = self.status_banner.clone() {
+        // Subtle In-App Watch Party Invite Banner
+        if let Some(banner_inv) = self.watch_party_banner_invite.clone() {
+            let already_in_room = self
+                .watch_party_room
+                .as_ref()
+                .is_some_and(|r| r.room_id == banner_inv.room_id);
+            let expired = banner_inv.expires_at > 0 && banner_inv.expires_at <= unix_now();
+            if already_in_room || expired {
+                self.watch_party_banner_invite = None;
+            } else {
+                let banner_fill = if theme::is_liquid_glass() {
+                    theme::glass_elevated_fill()
+                } else {
+                    theme::BG_ELEVATED
+                };
+                egui::Panel::top("watch_party_invite_banner")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(banner_fill)
+                            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                            .outer_margin(Margin::symmetric(10, 4))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .stroke(Stroke::new(1.0, theme::accent())),
+                    )
+                    .show(root_ui, |ui| {
+                        let invite_text = if rtl {
+                            ui_text(
+                                lang,
+                                &format!(
+                                    "«{} يدعوك لمشاهدة {}»",
+                                    banner_inv.sender_name, banner_inv.title
+                                ),
+                            )
+                        } else {
+                            format!(
+                                "«{} {} {}»",
+                                banner_inv.sender_name,
+                                t_raw(lang, "wp.invites_you"),
+                                banner_inv.title
+                            )
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}  {invite_text}", icons::TELEVISION))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(theme::secondary_button(t(lang, "wp.ignore")))
+                                    .clicked()
+                                {
+                                    self.dismiss_watch_party_invite_action(
+                                        Some(banner_inv.id),
+                                        Some(banner_inv.room_id.clone()),
+                                        ctx.clone(),
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.watch_party_busy,
+                                        theme::primary_button(icon_label(
+                                            lang,
+                                            icons::PLAY,
+                                            t_raw(lang, "wp.join_now"),
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    self.join_watch_party_from_invite_action(
+                                        &banner_inv,
+                                        ctx.clone(),
+                                    );
+                                }
+                            });
+                        });
+                    });
+            }
+        }
+
+        // In-App Social Notification Banner (Friend Requests / Accepted / Recommendations)
+        if self.watch_party_banner_invite.is_none() {
+            if let Some(social_ev) = self.social_notification_banner.clone() {
+                let banner_fill = if theme::is_liquid_glass() {
+                    theme::glass_elevated_fill()
+                } else {
+                    theme::BG_ELEVATED
+                };
+                egui::Panel::top("social_notification_banner")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(banner_fill)
+                            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                            .outer_margin(Margin::symmetric(10, 4))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .stroke(Stroke::new(1.0, theme::accent())),
+                    )
+                    .show(root_ui, |ui| {
+                        let (title_text, body_text) =
+                            notifications::format_social_notification(lang, &social_ev);
+                        let icon_glyph = match social_ev {
+                            SocialNotificationEvent::FriendRequest(_) => icons::USER_PLUS,
+                            SocialNotificationEvent::FriendAccepted(_) => icons::USERS_THREE,
+                            SocialNotificationEvent::Recommendation(_) => icons::PAPER_PLANE_TILT,
+                            SocialNotificationEvent::WatchInvite(_) => icons::TELEVISION,
+                        };
+                        let shaped_msg = if body_text.is_empty() {
+                            ui_text(lang, &title_text)
+                        } else if matches!(social_ev, SocialNotificationEvent::Recommendation(_)) {
+                            ui_text(lang, &format!("{title_text}: {body_text}"))
+                        } else {
+                            ui_text(lang, &body_text)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("{icon_glyph}  {shaped_msg}"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(theme::secondary_button(t(lang, "notif.dismiss")))
+                                    .clicked()
+                                {
+                                    self.advance_social_notification_banner();
+                                }
+                                match social_ev {
+                                    SocialNotificationEvent::FriendRequest(ref req) => {
+                                        if ui
+                                            .add(theme::secondary_button(t(lang, "notif.view")))
+                                            .clicked()
+                                        {
+                                            self.advance_social_notification_banner();
+                                            self.friends_subtab = 1;
+                                            self.tab = NavTab::Friends;
+                                            self.refresh_social_inbox_async(ctx.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.social_action_busy,
+                                                theme::primary_button(icon_label(
+                                                    lang,
+                                                    icons::CHECK,
+                                                    t_raw(lang, "friends.accept"),
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.advance_social_notification_banner();
+                                            self.respond_friend_request_action(
+                                                req.friendship_id,
+                                                true,
+                                                ctx.clone(),
+                                            );
+                                        }
+                                    }
+                                    SocialNotificationEvent::FriendAccepted(_) => {
+                                        if ui
+                                            .add(theme::primary_button(t(lang, "notif.view")))
+                                            .clicked()
+                                        {
+                                            self.advance_social_notification_banner();
+                                            self.friends_subtab = 1;
+                                            self.tab = NavTab::Friends;
+                                            self.refresh_social_inbox_async(ctx.clone());
+                                        }
+                                    }
+                                    SocialNotificationEvent::Recommendation(ref rec) => {
+                                        if ui
+                                            .add(theme::secondary_button(t(lang, "notif.inbox")))
+                                            .clicked()
+                                        {
+                                            self.advance_social_notification_banner();
+                                            self.friends_subtab = 0;
+                                            self.tab = NavTab::Friends;
+                                            self.refresh_social_inbox_async(ctx.clone());
+                                        }
+                                        if ui
+                                            .add(theme::primary_button(t(lang, "notif.open")))
+                                            .clicked()
+                                        {
+                                            self.advance_social_notification_banner();
+                                            self.open_recommendation_details_action(
+                                                rec,
+                                                ctx.clone(),
+                                            );
+                                        }
+                                    }
+                                    SocialNotificationEvent::WatchInvite(_) => {}
+                                }
+                            });
+                        });
+                    });
+            }
+        }
+
+        // Bottom Status Banner (auto-dismiss after 3 seconds)
+        if let Some(remaining) = self.expire_status_banner_if_needed() {
+            ctx.request_repaint_after(remaining + Duration::from_millis(16));
+        }
+        if let Some((ref text, is_err, _)) = self.status_banner.clone() {
             let status_fill = if is_err {
                 theme::accent_subtle()
             } else if theme::is_liquid_glass() {
@@ -6556,6 +8646,12 @@ impl AniGuiApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(status_fill)
+                        .corner_radius(CornerRadius {
+                            nw: theme::RADIUS_MD,
+                            ne: theme::RADIUS_MD,
+                            sw: 0,
+                            se: 0,
+                        })
                         .inner_margin(Margin::symmetric(14, 7))
                         .stroke(Stroke::new(
                             1.0,
@@ -6606,25 +8702,12 @@ impl AniGuiApp {
             self.render_mini_player_bar(root_ui, &ctx);
         }
 
-        // Navigation Rail (Left in LTR, Right in RTL Arabic mode) — Floating Glass Capsule when Liquid Glass is ON
+        // Navigation Rail (Left in LTR, Right in RTL Arabic mode) — Softly Rounded Capsule
         let glass_on = theme::is_liquid_glass();
-        let rail_w = if compact_rail {
-            if glass_on { 68.0 } else { 56.0 }
-        } else if glass_on {
-            196.0
-        } else {
-            182.0
-        };
-        let outer_rail_frame = if glass_on {
-            egui::Frame::NONE
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(8, 10))
-        } else {
-            egui::Frame::NONE
-                .fill(theme::BG_SURFACE)
-                .inner_margin(Margin::symmetric(10, 14))
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-        };
+        let rail_w = if compact_rail { 68.0 } else { 196.0 };
+        let outer_rail_frame = egui::Frame::NONE
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin::symmetric(8, 10));
         let rail_panel = if rtl {
             egui::Panel::right("nav_rail")
         } else {
@@ -6674,66 +8757,282 @@ impl AniGuiApp {
                 }
                 nav_items.push((NavTab::Settings, icons::GEAR, self.tr("nav.settings")));
 
-                let nav_corner = if glass_on { 14 } else { 8 };
-                for (t_tab, icon, text) in nav_items {
-                    let selected = self.tab == t_tab;
-                    let label = if compact_rail {
-                        icon.to_string()
-                    } else if rtl {
-                        format!("{text}  {icon}")
-                    } else {
-                        format!("{icon}  {text}")
-                    };
-                    let btn_w = if compact_rail { 36.0 } else { 162.0 };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(13.5)
-                            .color(if selected {
-                                theme::on_accent()
-                            } else {
-                                theme::TEXT_SECONDARY
-                            }),
-                    )
-                    .fill(if selected {
-                        theme::accent()
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if selected {
-                        Stroke::new(1.0, theme::accent_hover())
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(nav_corner))
-                    .min_size(Vec2::new(btn_w, 36.0));
+                let nav_corner = theme::RADIUS_SM;
+                let btn_w = if compact_rail { 36.0 } else { 162.0 };
+                let row_h = 36.0_f32;
 
-                    let resp = ui.add(btn);
-                    if compact_rail {
-                        resp.clone().on_hover_text(text);
-                    }
-                    if resp.clicked() {
-                        if t_tab == NavTab::Home {
-                            self.refresh_history();
-                            self.check_missing_history_episodes(ctx.clone());
-                        }
-                        if t_tab == NavTab::Search {
-                            self.ensure_discovery_loaded(ctx.clone(), false);
-                        }
-                        if t_tab == NavTab::Downloads {
-                            self.refresh_saved_downloads();
-                        }
-                        self.tab = t_tab;
-                        self.request_missing_posters(&ctx);
+                // Pass 1: Allocate all interactive rows to collect exact target rects
+                let mut rows = Vec::with_capacity(nav_items.len());
+                for (t_tab, icon, text) in nav_items {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, row_h), Sense::click());
+                    rows.push((t_tab, icon, text, rect, resp));
+                }
+
+                let active_row = rows.iter().find(|(t_tab, ..)| *t_tab == self.tab);
+                let active_item_rect = active_row.map(|(_, _, _, r, _)| *r);
+                let active_pressed = active_row.is_some_and(|(_, _, _, _, r)| r.is_pointer_button_down_on());
+
+                // Pass 2: Paint animated hover fills, borders, and leading accent pips
+                let painter = ui.painter();
+                for &(t_tab, _, _, rect, ref resp) in &rows {
+                    let selected = self.tab == t_tab;
+                    let hover_t = ctx.animate_bool_with_time(
+                        ui.make_persistent_id(("nav_hover_t", t_tab)),
+                        resp.hovered() && !selected,
+                        0.14,
+                    );
+                    if hover_t > 0.01 {
+                        let hover_fill = if glass_on {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (18.0 * hover_t).round() as u8,
+                            )
+                        } else {
+                            views::deck::lerp_color(theme::BG_SURFACE, theme::BG_HOVER, hover_t)
+                        };
+                        let b = theme::glass_border_subtle();
+                        let hover_stroke = Color32::from_rgba_unmultiplied(
+                            b.r(),
+                            b.g(),
+                            b.b(),
+                            ((b.a() as f32) * hover_t).round() as u8,
+                        );
+                        painter.rect_filled(rect, CornerRadius::same(nav_corner), hover_fill);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(nav_corner),
+                            Stroke::new(1.0, hover_stroke),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let pip_h = 14.0 * hover_t;
+                        let pip_x = if rtl {
+                            rect.right() - 6.5
+                        } else {
+                            rect.left() + 4.0
+                        };
+                        let pip_rect = egui::Rect::from_min_size(
+                            Pos2::new(pip_x, rect.center().y - pip_h * 0.5),
+                            Vec2::new(2.5, pip_h),
+                        );
+                        let ac = theme::accent();
+                        painter.rect_filled(
+                            pip_rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(
+                                ac.r(),
+                                ac.g(),
+                                ac.b(),
+                                (215.0 * hover_t).round() as u8,
+                            ),
+                        );
                     }
                 }
-                };
-                if glass_on {
-                    let cap_resp = theme::floating_nav_capsule_frame().show(ui, |ui| {
-                        draw_nav_items(ui);
+
+                // Pass 3: Smooth sliding active indicator pill
+                let ind_alpha = ctx.animate_bool_with_time(
+                    egui::Id::new("nav_rail_ind_alpha"),
+                    active_item_rect.is_some(),
+                    0.18,
+                );
+                let ind_y_id = egui::Id::new("nav_rail_ind_y");
+                let ind_x_id = egui::Id::new("nav_rail_ind_x");
+                let ind_w_id = egui::Id::new("nav_rail_ind_w");
+                let mut cur_y_opt = ctx.data(|d| d.get_temp::<f32>(ind_y_id));
+                let mut diff_abs = 0.0_f32;
+                if let Some(target_rect) = active_item_rect {
+                    let target_y = target_rect.top();
+                    let cur_y = cur_y_opt.unwrap_or(target_y);
+                    let diff = target_y - cur_y;
+                    diff_abs = diff.abs();
+                    let next_y = if diff_abs > 0.35 {
+                        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+                        let factor = 1.0 - (-18.0_f32 * dt).exp();
+                        ctx.request_repaint();
+                        cur_y + diff * factor
+                    } else {
+                        target_y
+                    };
+                    cur_y_opt = Some(next_y);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(ind_y_id, next_y);
+                        d.insert_temp(ind_x_id, target_rect.left());
+                        d.insert_temp(ind_w_id, target_rect.width());
                     });
-                    theme::paint_glass_sheen(ui.painter(), cap_resp.response.rect, 22.0, false);
-                } else {
+                }
+                let pill_x_opt = active_item_rect
+                    .map(|r| r.left())
+                    .or_else(|| ctx.data(|d| d.get_temp::<f32>(ind_x_id)));
+                let pill_w_opt = active_item_rect
+                    .map(|r| r.width())
+                    .or_else(|| ctx.data(|d| d.get_temp::<f32>(ind_w_id)));
+
+                if ind_alpha > 0.01 {
+                    if let (Some(cur_y), Some(pill_x), Some(pill_w)) =
+                        (cur_y_opt, pill_x_opt, pill_w_opt)
+                    {
+                        let stretch = (diff_abs * 0.06).min(4.5);
+                        let press_inset = if active_pressed { 1.0_f32 } else { 0.0 };
+                        let pill_rect = egui::Rect::from_min_size(
+                            Pos2::new(pill_x + press_inset, cur_y - stretch * 0.5 + press_inset),
+                            Vec2::new(
+                                (pill_w - press_inset * 2.0).max(8.0),
+                                (row_h + stretch - press_inset * 2.0).max(8.0),
+                            ),
+                        );
+                        let ac = theme::accent();
+                        let ac_hover = theme::accent_hover();
+                        painter.rect_filled(
+                            pill_rect.expand(2.0),
+                            CornerRadius::same(nav_corner + 2),
+                            Color32::from_rgba_unmultiplied(
+                                ac.r(),
+                                ac.g(),
+                                ac.b(),
+                                (34.0 * ind_alpha).round() as u8,
+                            ),
+                        );
+                        painter.rect_filled(
+                            pill_rect,
+                            CornerRadius::same(nav_corner),
+                            Color32::from_rgba_unmultiplied(
+                                ac.r(),
+                                ac.g(),
+                                ac.b(),
+                                ((ac.a() as f32) * ind_alpha).round() as u8,
+                            ),
+                        );
+                        painter.rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(nav_corner),
+                            Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    ac_hover.r(),
+                                    ac_hover.g(),
+                                    ac_hover.b(),
+                                    ((ac_hover.a() as f32) * ind_alpha).round() as u8,
+                                ),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        if glass_on {
+                            theme::paint_glass_sheen(painter, pill_rect, nav_corner as f32, true);
+                        }
+                    }
+                }
+
+                // Pass 4: Paint icons, labels, tooltips & handle clicks on top
+                let mut clicked_tab: Option<NavTab> = None;
+                for (t_tab, icon, text, rect, resp) in rows {
+                    let selected = self.tab == t_tab;
+                    let hover_t = ctx.animate_bool_with_time(
+                        ui.make_persistent_id(("nav_hover_t", t_tab)),
+                        resp.hovered() && !selected,
+                        0.14,
+                    );
+                    let sel_t = ctx.animate_bool_with_time(
+                        ui.make_persistent_id(("nav_sel_t", t_tab)),
+                        selected,
+                        0.16,
+                    );
+                    let idle_to_hover = views::deck::lerp_color(
+                        theme::TEXT_SECONDARY,
+                        theme::TEXT_PRIMARY,
+                        hover_t,
+                    );
+                    let fg = views::deck::lerp_color(idle_to_hover, theme::on_accent(), sel_t);
+                    let nudge = if compact_rail {
+                        0.0
+                    } else if rtl {
+                        -2.5 * hover_t
+                    } else {
+                        2.5 * hover_t
+                    };
+
+                    let row_painter = ui.painter_at(rect);
+                    if compact_rail {
+                        row_painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon,
+                            egui::FontId::proportional(16.0),
+                            fg,
+                        );
+                        resp.clone().on_hover_text(text);
+                    } else if rtl {
+                        row_painter.text(
+                            Pos2::new(rect.right() - 14.0 + nudge, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            icon,
+                            egui::FontId::proportional(15.0),
+                            fg,
+                        );
+                        row_painter.text(
+                            Pos2::new(rect.right() - 36.0 + nudge, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            text,
+                            egui::FontId::proportional(13.5),
+                            fg,
+                        );
+                    } else {
+                        row_painter.text(
+                            Pos2::new(rect.left() + 14.0 + nudge, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            icon,
+                            egui::FontId::proportional(15.0),
+                            fg,
+                        );
+                        row_painter.text(
+                            Pos2::new(rect.left() + 36.0 + nudge, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            egui::FontId::proportional(13.5),
+                            fg,
+                        );
+                    }
+
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        clicked_tab = Some(t_tab);
+                    }
+                }
+
+                if let Some(t_tab) = clicked_tab {
+                    self.search_filter_modal_open = false;
+                    self.search_opened_from_details = false;
+                    if t_tab == NavTab::Home {
+                        self.refresh_history();
+                        self.check_missing_history_episodes(ctx.clone());
+                    }
+                    if t_tab == NavTab::Search {
+                        if self.search_query.trim().is_empty()
+                            && !self.search_filters.has_active_discover_mode()
+                        {
+                            self.ensure_discovery_loaded(ctx.clone(), false);
+                        }
+                    }
+                    if t_tab == NavTab::Downloads {
+                        self.refresh_saved_downloads();
+                    }
+                    self.tab = t_tab;
+                    self.request_missing_posters(&ctx);
+                }
+                };
+                let cap_resp = theme::floating_nav_capsule_frame().show(ui, |ui| {
                     draw_nav_items(ui);
+                });
+                if glass_on {
+                    theme::paint_glass_sheen(
+                        ui.painter(),
+                        cap_resp.response.rect,
+                        theme::RADIUS_LG as f32,
+                        false,
+                    );
                 }
             });
 
@@ -6789,6 +9088,7 @@ impl eframe::App for AniGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.watch_party_engine.detach_and_leave_room(true);
         if let (Some(user), Some(pin_hash), Some(base_url)) = (
             self.logged_in_user.as_ref(),
             self.logged_in_pin_hash.as_ref(),
@@ -6808,14 +9108,22 @@ impl AniGuiApp {
         let prev_ep = prev_episode_before(&session.episodes, &session.episode);
         let next_ep = next_episode_after(&session.episodes, &session.episode);
 
+        let top_round = CornerRadius {
+            nw: theme::RADIUS_MD,
+            ne: theme::RADIUS_MD,
+            sw: 0,
+            se: 0,
+        };
         let mini_frame = if theme::is_liquid_glass() {
             egui::Frame::NONE
                 .fill(theme::glass_elevated_fill())
+                .corner_radius(top_round)
                 .inner_margin(Margin::symmetric(14, 8))
                 .stroke(Stroke::new(1.0, theme::glass_border_strong()))
         } else {
             egui::Frame::NONE
                 .fill(theme::BG_ELEVATED)
+                .corner_radius(top_round)
                 .inner_margin(Margin::symmetric(14, 8))
                 .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
         };
@@ -7063,7 +9371,7 @@ impl AniGuiApp {
                 });
             });
         if let Some(resp) = modal_resp {
-            theme::paint_glass_sheen(&ctx.layer_painter(resp.response.layer_id), resp.response.rect, 14.0, false);
+            theme::paint_glass_sheen(&ctx.layer_painter(resp.response.layer_id), resp.response.rect, theme::RADIUS_LG as f32, false);
         }
     }
 
@@ -7383,7 +9691,7 @@ impl AniGuiApp {
                 });
             });
         if let Some(resp) = dl_modal_resp {
-            theme::paint_glass_sheen(&ctx.layer_painter(resp.response.layer_id), resp.response.rect, 14.0, false);
+            theme::paint_glass_sheen(&ctx.layer_painter(resp.response.layer_id), resp.response.rect, theme::RADIUS_LG as f32, false);
         }
 
         if start_download {
@@ -7409,11 +9717,21 @@ impl AniGuiApp {
     }
 
     fn render_burger_menu_overlay(&mut self, ctx: &egui::Context) {
+        if self.burger_menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.burger_menu_open = false;
+            ctx.request_repaint();
+        }
+
+        const OPEN_DUR: f32 = 0.28;
+        const CLOSE_DUR: f32 = 0.20;
         let target = if self.burger_menu_open { 1.0 } else { 0.0 };
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-        let alpha = 1.0 - (-16.0 * dt).exp();
-        self.burger_menu_anim += (target - self.burger_menu_anim) * alpha;
-        if (target - self.burger_menu_anim).abs() > 0.004 {
+        if self.burger_menu_open {
+            self.burger_menu_anim = (self.burger_menu_anim + dt / OPEN_DUR).min(1.0);
+        } else {
+            self.burger_menu_anim = (self.burger_menu_anim - dt / CLOSE_DUR).max(0.0);
+        }
+        if (target - self.burger_menu_anim).abs() > 0.001 {
             ctx.request_repaint();
         } else {
             self.burger_menu_anim = target;
@@ -7424,16 +9742,21 @@ impl AniGuiApp {
             return;
         }
 
-        if self.burger_menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.burger_menu_open = false;
-            return;
-        }
-
         let screen_rect = ctx.input(|i| i.content_rect());
         let lang = self.lang();
         let rtl = self.is_rtl();
         let glass_on = theme::is_liquid_glass();
-        let eased = theme::ease_out_cubic(t_anim);
+        let (pos_eased, fade_eased) = if self.burger_menu_open {
+            let pos = (0.72 * theme::ease_out_cubic(t_anim) + 0.28 * theme::ease_out_back(t_anim))
+                .clamp(0.0, 1.03);
+            let fade = theme::ease_out_cubic((t_anim * 1.35).min(1.0));
+            (pos, fade)
+        } else {
+            (
+                theme::ease_in_out_cubic(t_anim),
+                theme::ease_out_cubic(t_anim),
+            )
+        };
 
         let mut close_menu = false;
         egui::Area::new(egui::Id::new("burger_menu_scrim"))
@@ -7444,7 +9767,7 @@ impl AniGuiApp {
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(6, 8, 14, (135.0 * eased).round() as u8),
+                    Color32::from_rgba_unmultiplied(6, 8, 14, (140.0 * fade_eased).round() as u8),
                 );
                 if resp.clicked() {
                     close_menu = true;
@@ -7452,8 +9775,9 @@ impl AniGuiApp {
             });
 
         let drawer_w = 276.0_f32.min((screen_rect.width() - 24.0).max(200.0));
-        let slide_offset = (1.0 - eased) * (drawer_w * 0.24);
-        let top_y = screen_rect.top() + 56.0;
+        let slide_offset = (1.0 - pos_eased) * (drawer_w * 0.55);
+        let y_offset = (1.0 - pos_eased) * -12.0;
+        let top_y = screen_rect.top() + 56.0 + y_offset;
         let anchor_x = if rtl {
             screen_rect.left() + 14.0 - slide_offset
         } else {
@@ -7469,7 +9793,7 @@ impl AniGuiApp {
             .order(egui::Order::Tooltip)
             .fixed_pos(egui::pos2(anchor_x, top_y))
             .show(ctx, |ui| {
-                ui.multiply_opacity(eased);
+                ui.multiply_opacity(fade_eased.clamp(0.0, 1.0));
                 let drawer_fill = if glass_on {
                     let ac = theme::accent();
                     Color32::from_rgba_unmultiplied(
@@ -7550,7 +9874,9 @@ impl AniGuiApp {
                                 Some(NavTab::Friends),
                                 icons::TRAY,
                                 self.tr("nav.friends"),
-                                self.unread_recommendations_count + self.pending_friend_requests_count,
+                                self.unread_recommendations_count
+                                    + self.pending_friend_requests_count
+                                    + self.pending_watch_invites_count,
                             ));
                         }
                         if self.is_admin_logged_in() {
@@ -7569,7 +9895,16 @@ impl AniGuiApp {
                             0,
                         ));
 
-                        let inner_w = ui.available_width();
+                        let cascade_for = |idx: usize| -> f32 {
+                            if !self.burger_menu_open {
+                                return fade_eased;
+                            }
+                            let delay = (idx as f32 * 0.05).min(0.30);
+                            let local = ((t_anim - delay) / (1.0 - delay).max(0.20)).clamp(0.0, 1.0);
+                            theme::ease_out_cubic(local)
+                        };
+
+                        let mut row_idx = 0usize;
                         for (tab_opt, icon, lbl, badge) in items {
                             let is_active = tab_opt.is_some_and(|tb| tb == self.tab);
                             let full_lbl = if badge > 0 {
@@ -7578,31 +9913,27 @@ impl AniGuiApp {
                                 lbl
                             };
                             let btn_lbl = icon_label(lang, icon, &full_lbl);
-                            let btn = egui::Button::new(
-                                RichText::new(btn_lbl)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(if is_active {
-                                        theme::on_accent()
-                                    } else {
-                                        theme::TEXT_PRIMARY
-                                    }),
-                            )
-                            .fill(if is_active {
-                                theme::accent()
-                            } else if glass_on {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(if is_active {
-                                Stroke::new(1.0, theme::accent_hover())
-                            } else {
-                                Stroke::NONE
-                            })
-                            .corner_radius(CornerRadius::same(10))
-                            .min_size(Vec2::new(inner_w, 34.0));
-                            if ui.add(btn).clicked() {
+                            let resp = draw_burger_menu_row(
+                                ui,
+                                "nav_row",
+                                row_idx,
+                                btn_lbl,
+                                if is_active {
+                                    theme::on_accent()
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                },
+                                theme::accent(),
+                                is_active,
+                                glass_on,
+                                rtl,
+                                34.0,
+                                13.5,
+                                true,
+                                cascade_for(row_idx),
+                            );
+                            row_idx += 1;
+                            if resp.clicked() {
                                 nav_target = tab_opt;
                                 close_menu = true;
                             }
@@ -7617,67 +9948,76 @@ impl AniGuiApp {
                         } else {
                             ui_text(AppLanguage::Arabic, "العربية")
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("{}  {lang_lbl}", icons::TRANSLATE))
-                                        .size(13.0)
-                                        .color(theme::TEXT_PRIMARY),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(Vec2::new(inner_w, 32.0)),
-                            )
-                            .clicked()
-                        {
+                        let lang_resp = draw_burger_menu_row(
+                            ui,
+                            "lang_row",
+                            row_idx,
+                            format!("{}  {lang_lbl}", icons::TRANSLATE),
+                            theme::TEXT_PRIMARY,
+                            theme::accent(),
+                            false,
+                            glass_on,
+                            rtl,
+                            32.0,
+                            13.0,
+                            false,
+                            cascade_for(row_idx),
+                        );
+                        row_idx += 1;
+                        if lang_resp.clicked() {
                             do_toggle_lang = true;
                             close_menu = true;
                         }
 
                         if self.sync_config.normalized_url().is_some() {
-                            let sync_lbl = if self.sync_in_flight {
+                            let sync_lbl = if self.is_any_sync_busy() {
                                 icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.syncing"))
                             } else {
                                 icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "top.sync"))
                             };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(sync_lbl)
-                                            .size(13.0)
-                                            .color(theme::BADGE_ARABIC),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .min_size(Vec2::new(inner_w, 32.0)),
-                                )
-                                .clicked()
-                            {
+                            let sync_resp = draw_burger_menu_row(
+                                ui,
+                                "sync_row",
+                                row_idx,
+                                sync_lbl,
+                                theme::BADGE_ARABIC,
+                                theme::BADGE_ARABIC,
+                                false,
+                                glass_on,
+                                rtl,
+                                32.0,
+                                13.0,
+                                false,
+                                cascade_for(row_idx),
+                            );
+                            row_idx += 1;
+                            if sync_resp.clicked() {
                                 do_sync = true;
                                 close_menu = true;
                             }
                         }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(icon_label(
-                                        lang,
-                                        icons::SIGN_OUT,
-                                        t_raw(lang, "top.switch_user"),
-                                    ))
-                                    .size(13.0)
-                                    .color(Color32::from_rgb(252, 165, 165)),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(Vec2::new(inner_w, 32.0)),
-                            )
-                            .clicked()
-                        {
+                        let logout_tint = Color32::from_rgb(252, 165, 165);
+                        let logout_resp = draw_burger_menu_row(
+                            ui,
+                            "logout_row",
+                            row_idx,
+                            icon_label(
+                                lang,
+                                icons::SIGN_OUT,
+                                t_raw(lang, "top.switch_user"),
+                            ),
+                            logout_tint,
+                            logout_tint,
+                            false,
+                            glass_on,
+                            rtl,
+                            32.0,
+                            13.0,
+                            false,
+                            cascade_for(row_idx),
+                        );
+                        if logout_resp.clicked() {
                             do_logout = true;
                             close_menu = true;
                         }
@@ -7691,13 +10031,14 @@ impl AniGuiApp {
                 drawer_resp.response.rect.left_top() + Vec2::new(drawer_w * 0.25, 40.0),
                 drawer_w * 0.9,
                 ac,
-                26,
+                (26.0 * fade_eased).round() as u8,
             );
-            theme::paint_glass_sheen(
+            theme::paint_glass_sheen_alpha(
                 &layer_painter,
                 drawer_resp.response.rect,
-                14.0,
+                theme::RADIUS_LG as f32,
                 true,
+                fade_eased,
             );
         }
 
@@ -7721,8 +10062,160 @@ impl AniGuiApp {
         }
         if close_menu {
             self.burger_menu_open = false;
+            ctx.request_repaint();
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_burger_menu_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    row_idx: usize,
+    label: String,
+    text_color: Color32,
+    accent_tint: Color32,
+    is_active: bool,
+    glass_on: bool,
+    rtl: bool,
+    row_height: f32,
+    font_size: f32,
+    bold: bool,
+    cascade_eased: f32,
+) -> egui::Response {
+    let row_w = ui.available_width();
+    let (base_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let c_t = cascade_eased.clamp(0.0, 1.0);
+    if c_t <= 0.01 {
+        return resp;
+    }
+
+    let hover_t = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("burger_row_hover", id_salt, row_idx)),
+        resp.hovered(),
+        0.14,
+    );
+    let press_t = if resp.is_pointer_button_down_on() { 0.14 } else { 0.0 };
+
+    let slide_x = (1.0 - c_t) * if rtl { -14.0 } else { 14.0 };
+    let rect = base_rect.translate(Vec2::new(slide_x, 0.0));
+    let radius = CornerRadius::same(theme::RADIUS_SM);
+    let painter = ui.painter();
+
+    let scale_alpha = |col: Color32, extra: f32| -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            col.r(),
+            col.g(),
+            col.b(),
+            ((col.a() as f32) * c_t * extra.clamp(0.0, 1.0)).round() as u8,
+        )
+    };
+
+    let fill = if is_active {
+        let active_col = views::deck::lerp_color(
+            theme::accent(),
+            theme::accent_hover(),
+            (hover_t * 0.45 + press_t).min(1.0),
+        );
+        scale_alpha(active_col, 1.0)
+    } else {
+        let idle_fill = if glass_on {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let hover_alpha = ((46.0 + press_t * 90.0) * hover_t.max(press_t)).round() as u8;
+        let hover_fill = Color32::from_rgba_unmultiplied(
+            accent_tint.r(),
+            accent_tint.g(),
+            accent_tint.b(),
+            hover_alpha,
+        );
+        scale_alpha(views::deck::lerp_color(idle_fill, hover_fill, hover_t.max(press_t)), 1.0)
+    };
+    if fill.a() > 0 {
+        painter.rect_filled(rect, radius, fill);
+    }
+
+    let stroke_col = if is_active {
+        scale_alpha(theme::accent_hover(), 1.0)
+    } else {
+        Color32::from_rgba_unmultiplied(
+            accent_tint.r(),
+            accent_tint.g(),
+            accent_tint.b(),
+            ((140.0 * hover_t) * c_t).round() as u8,
+        )
+    };
+    if stroke_col.a() > 0 {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let pip_strength = if is_active { 1.0 } else { hover_t };
+    if pip_strength > 0.02 {
+        let pip_h = row_height * 0.52 * pip_strength;
+        let pip_x = if rtl {
+            rect.right() - 6.5
+        } else {
+            rect.left() + 3.5
+        };
+        let pip_rect = egui::Rect::from_min_size(
+            Pos2::new(pip_x, rect.center().y - pip_h * 0.5),
+            Vec2::new(3.0, pip_h),
+        );
+        let pip_col = if is_active {
+            theme::on_accent()
+        } else {
+            accent_tint
+        };
+        painter.rect_filled(
+            pip_rect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(
+                pip_col.r(),
+                pip_col.g(),
+                pip_col.b(),
+                ((225.0 * pip_strength) * c_t).round() as u8,
+            ),
+        );
+    }
+
+    let fg_base = if is_active {
+        text_color
+    } else {
+        views::deck::lerp_color(text_color, Color32::WHITE, hover_t * 0.35)
+    };
+    let fg = scale_alpha(fg_base, 1.0);
+    let mut rich = RichText::new(label).size(font_size).color(fg);
+    if bold {
+        rich = rich.strong();
+    }
+    let avail_text_w = (rect.width() - 28.0).max(40.0);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        avail_text_w,
+        egui::FontSelection::Default,
+    );
+    let nudge = 3.5 * hover_t;
+    let text_x = if rtl {
+        rect.right() - 14.0 - galley.size().x - nudge
+    } else {
+        rect.left() + 14.0 + nudge
+    };
+    let text_y = rect.center().y - galley.size().y * 0.5;
+    painter.galley(Pos2::new(text_x, text_y), galley, fg);
+
+    resp
 }
 
 fn unified_search(
@@ -7730,37 +10223,70 @@ fn unified_search(
     exact_match: bool,
     miruro_base: &str,
     filter: MediaFilter,
-) -> Result<Vec<AnimeSearchResult>, String> {
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>), String> {
     let want_anime = matches!(filter, MediaFilter::All | MediaFilter::Anime);
     let want_cinema = matches!(filter, MediaFilter::All | MediaFilter::Movie | MediaFilter::Series);
 
     let (anime_res, cinema_res) = std::thread::scope(|s| {
-        let ha = want_anime.then(|| s.spawn(|| miruro_search(query, exact_match, miruro_base)));
+        let ha = want_anime.then(|| {
+            s.spawn(|| -> anyhow::Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>)> {
+                let mut list = miruro_search(query, exact_match, miruro_base)?;
+                let ids: Vec<String> = list.iter().map(|a| a.anilist_id.clone()).collect();
+                let meta_list = fetch_anilist_metadata_batch(&ids);
+                let by_id: HashMap<String, AniListMetadata> = meta_list
+                    .into_iter()
+                    .map(|m| (m.anilist_id.clone(), m))
+                    .collect();
+                let mut meta_map = HashMap::new();
+                for item in &mut list {
+                    if let Some(meta) = by_id.get(&item.anilist_id) {
+                        merge_metadata_into_anime(item, meta);
+                        meta_map.insert(
+                            item.anilist_id.clone(),
+                            ItemFilterMeta {
+                                status: normalize_media_status(meta.status.as_deref()),
+                                popularity: meta.popularity,
+                            },
+                        );
+                    }
+                }
+                Ok((list, meta_map))
+            })
+        });
         let hc = want_cinema.then(|| {
             let c_filter = match filter {
                 MediaFilter::Movie => MediaFilter::Movie,
                 MediaFilter::Series => MediaFilter::Series,
                 _ => MediaFilter::All,
             };
-            s.spawn(move || cinemeta_search(query, c_filter))
+            s.spawn(move || cinemeta_search_with_meta(query, c_filter))
         });
-        let a = ha.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())));
-        let c = hc.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())));
+        let a = ha.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Ok((Vec::new(), HashMap::new())))
+        });
+        let c = hc.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Ok((Vec::new(), HashMap::new())))
+        });
         (a, c)
     });
 
     let mut out = Vec::new();
+    let mut meta_map = HashMap::new();
     let mut seen = HashSet::new();
-    let (a_list, a_err) = match anime_res {
+    let ((a_list, a_meta), a_err) = match anime_res {
         Some(Ok(v)) => (v, None),
-        Some(Err(e)) => (Vec::new(), Some(e.to_string())),
-        None => (Vec::new(), None),
+        Some(Err(e)) => ((Vec::new(), HashMap::new()), Some(e.to_string())),
+        None => ((Vec::new(), HashMap::new()), None),
     };
-    let (c_list, c_err) = match cinema_res {
+    let ((c_list, c_meta), c_err) = match cinema_res {
         Some(Ok(v)) => (v, None),
-        Some(Err(e)) => (Vec::new(), Some(e.to_string())),
-        None => (Vec::new(), None),
+        Some(Err(e)) => ((Vec::new(), HashMap::new()), Some(e.to_string())),
+        None => ((Vec::new(), HashMap::new()), None),
     };
+    meta_map.extend(a_meta);
+    meta_map.extend(c_meta);
 
     if filter == MediaFilter::Anime {
         if let Some(e) = a_err {
@@ -7768,7 +10294,7 @@ fn unified_search(
                 return Err(e);
             }
         }
-        return Ok(a_list);
+        return Ok((a_list, meta_map));
     }
     if matches!(filter, MediaFilter::Movie | MediaFilter::Series) {
         if let Some(e) = c_err {
@@ -7776,7 +10302,7 @@ fn unified_search(
                 return Err(e);
             }
         }
-        return Ok(c_list);
+        return Ok((c_list, meta_map));
     }
 
     // Interleave anime and cinema results when All is active
@@ -7793,7 +10319,124 @@ fn unified_search(
             }
         }
     }
-    Ok(out)
+    Ok((out, meta_map))
+}
+
+fn discover_filtered_unified(
+    filters: &SearchFilters,
+    cursor: DiscoverCursor,
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>, DiscoverCursor, bool), String> {
+    let want_anime = matches!(filters.media_type, MediaFilter::All | MediaFilter::Anime);
+    let want_movie = matches!(filters.media_type, MediaFilter::All | MediaFilter::Movie);
+    let want_series = matches!(filters.media_type, MediaFilter::All | MediaFilter::Series);
+
+    let (anime_res, movie_res, series_res) = std::thread::scope(|s| {
+        let ha = want_anime.then(|| {
+            s.spawn(|| fetch_anilist_filtered_discover(filters, cursor.anime_page + 1, 30))
+        });
+        let hm = want_movie.then(|| {
+            s.spawn(|| {
+                cinemeta_filtered_discover(MediaKind::Movie, filters, cursor.movie_skip)
+                    .map_err(|e| e.to_string())
+            })
+        });
+        let hs = want_series.then(|| {
+            s.spawn(|| {
+                cinemeta_filtered_discover(MediaKind::Series, filters, cursor.series_skip)
+                    .map_err(|e| e.to_string())
+            })
+        });
+        let a = ha.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("Anime discover worker panicked".to_string()))
+        });
+        let m = hm.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("Movie discover worker panicked".to_string()))
+        });
+        let sr = hs.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("Series discover worker panicked".to_string()))
+        });
+        (a, m, sr)
+    });
+
+    let mut next_cursor = cursor;
+    let mut meta_map = HashMap::new();
+    let mut any_has_more = false;
+    let mut first_err: Option<String> = None;
+
+    let mut a_items = Vec::new();
+    if let Some(res) = anime_res {
+        match res {
+            Ok((items, meta, has_more)) => {
+                next_cursor.anime_page += 1;
+                any_has_more |= has_more;
+                meta_map.extend(meta);
+                a_items = items;
+            }
+            Err(e) => first_err = Some(e),
+        }
+    }
+
+    let mut m_items = Vec::new();
+    if let Some(res) = movie_res {
+        match res {
+            Ok((items, meta, next_skip, has_more)) => {
+                next_cursor.movie_skip = next_skip;
+                any_has_more |= has_more;
+                meta_map.extend(meta);
+                m_items = items;
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut s_items = Vec::new();
+    if let Some(res) = series_res {
+        match res {
+            Ok((items, meta, next_skip, has_more)) => {
+                next_cursor.series_skip = next_skip;
+                any_has_more |= has_more;
+                meta_map.extend(meta);
+                s_items = items;
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut combined = Vec::new();
+    let mut seen = HashSet::new();
+    let max_len = a_items.len().max(m_items.len()).max(s_items.len());
+    for i in 0..max_len {
+        for list in [&a_items, &m_items, &s_items] {
+            if let Some(item) = list.get(i) {
+                if seen.insert(item.anilist_id.clone()) {
+                    combined.push(item.clone());
+                }
+            }
+        }
+    }
+
+    if combined.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    if matches!(filters.effective_sort(false), SearchSort::TopRated | SearchSort::Newest) {
+        combined = apply_client_filters_and_sort(&combined, &meta_map, filters, false);
+    }
+
+    Ok((combined, meta_map, next_cursor, any_has_more))
 }
 
 fn fetch_media_streams(
@@ -7910,6 +10553,222 @@ fn prepare_and_launch_single(
         },
         debug_only,
     ))
+}
+
+fn build_watch_party_media_for_target(
+    anime: &AnimeSearchResult,
+    ep_no: &str,
+) -> WatchPartyMedia {
+    let media_type = if anime.is_movie() {
+        "movie"
+    } else if anime.is_series() {
+        "series"
+    } else {
+        "anime"
+    };
+    let media_id = if anime.is_cinema() {
+        if !anime.anilist_id.trim().is_empty() {
+            anime.anilist_id.trim().to_string()
+        } else {
+            anime.anime_id.trim().to_string()
+        }
+    } else if !anime.miruro_id.trim().is_empty() && anime.anime_id.contains(':') {
+        anime.anime_id.trim().to_string()
+    } else if !anime.anilist_id.trim().is_empty() {
+        anime.anilist_id.trim().to_string()
+    } else {
+        anime.anime_id.trim().to_string()
+    };
+    let ep_label = if ep_no.trim().is_empty() {
+        "1".to_string()
+    } else {
+        ep_no.trim().to_string()
+    };
+    WatchPartyMedia {
+        media_id,
+        media_type: media_type.to_string(),
+        title: anime.title.clone(),
+        episode_label: ep_label.clone(),
+        episode_number: parse_episode_number(&ep_label),
+        source_id: String::new(),
+        poster_url: anime.cover_url.clone().unwrap_or_default(),
+    }
+}
+
+fn prepare_and_launch_watch_party_media(
+    media: &WatchPartyMedia,
+    launch_target: Option<&WatchPartyLaunchTarget>,
+    settings: &AppSettings,
+    initial_sync_state: (bool, f64),
+    async_sub_hook: Option<(&Sender<WorkerEvent>, &egui::Context)>,
+) -> Result<PlaybackSession, String> {
+    let mut anime = launch_target
+        .map(|t| t.anime.clone())
+        .unwrap_or_else(|| media.to_anime_search_result());
+    let ep_no = launch_target
+        .map(|t| t.episode.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if media.episode_label.trim().is_empty() {
+                media.episode_number.max(1).to_string()
+            } else {
+                media.episode_label.trim().to_string()
+            }
+        });
+
+    let mut episodes = launch_target
+        .map(|t| t.episodes.clone())
+        .unwrap_or_default();
+    if anime.is_cinema() {
+        if anime.tmdb_id.is_none() || episodes.is_empty() {
+            if let Some(imdb) = extract_imdb_id_from_result(&anime) {
+                if let Ok((meta, series_eps)) =
+                    cinemeta_fetch_meta(&imdb, anime.inferred_media_kind())
+                {
+                    anime.tmdb_id = anime.tmdb_id.or(meta.tmdb_id);
+                    if anime.cover_url.is_none() {
+                        anime.cover_url = meta.cover_url;
+                    }
+                    if episodes.is_empty() {
+                        episodes = series_eps.into_iter().map(|e| e.token).collect();
+                    }
+                }
+            }
+        }
+        if episodes.is_empty() {
+            episodes.push(ep_no.clone());
+        }
+    } else {
+        if anime.miruro_id.trim().is_empty() {
+            let found = miruro_search(&anime.title, false, &settings.miruro_base)
+                .map_err(|e| e.to_string())?;
+            let matched = found
+                .iter()
+                .find(|x| !anime.anilist_id.is_empty() && x.anilist_id == anime.anilist_id)
+                .or_else(|| found.first())
+                .cloned()
+                .ok_or_else(|| format!("Show '{}' not found on Miruro", anime.title))?;
+            anime.anime_id = matched.anime_id;
+            anime.miruro_id = matched.miruro_id;
+            if anime.mal_id.is_empty() {
+                anime.mal_id = matched.mal_id;
+            }
+            if anime.cover_url.is_none() {
+                anime.cover_url = matched.cover_url;
+            }
+        }
+        if episodes.is_empty() {
+            if let Ok(eps) = miruro_episodes(&anime.anime_id, &settings.miruro_base) {
+                episodes = eps;
+            }
+        }
+        if episodes.is_empty() {
+            episodes.push(ep_no.clone());
+        }
+    }
+
+    let mode = parse_watch_mode_from_source(Some(&media.source_id), settings.mode);
+    let candidates = fetch_media_streams(&anime, &ep_no, mode, &settings.miruro_base)?;
+    if candidates.is_empty() {
+        return Err("No valid streams available for this Watch Party episode.".to_string());
+    }
+    let selected_index = match_candidate_index(
+        &candidates,
+        Some(&media.source_id),
+        &settings.quality,
+    );
+    let chosen = &candidates[selected_index];
+
+    let mut play_settings = settings.clone();
+    play_settings.mode = mode;
+    if matches!(play_settings.player, PlayerKind::Download | PlayerKind::Debug) {
+        play_settings.player = PlayerKind::Mpv;
+    }
+
+    let can_hot_attach_sub =
+        async_sub_hook.is_some() && play_settings.player == PlayerKind::Mpv;
+    let (resolved_subtitle, needs_async_sub) = if can_hot_attach_sub {
+        resolve_media_cached_or_native_subtitle_fast(
+            &anime,
+            &ep_no,
+            mode,
+            selected_index,
+            &candidates,
+            &play_settings,
+        )
+    } else {
+        (
+            resolve_media_subtitle_with_candidates(
+                &anime,
+                &ep_no,
+                mode,
+                selected_index,
+                &candidates,
+                &play_settings,
+            ),
+            false,
+        )
+    };
+
+    launch_playback_with_start(
+        &anime,
+        &ep_no,
+        &episodes,
+        chosen,
+        &resolved_subtitle,
+        &play_settings,
+        false,
+        Some(initial_sync_state),
+    )
+    .map_err(|e| e.to_string())?;
+
+    if needs_async_sub {
+        if let Some((tx, ctx)) = async_sub_hook {
+            let tx_c = tx.clone();
+            let ctx_c = ctx.clone();
+            let anime_c = anime.clone();
+            let ep_c = ep_no.clone();
+            let cands_c = candidates.clone();
+            let settings_c = play_settings.clone();
+            thread::spawn(move || {
+                let full_sub = resolve_media_subtitle_with_candidates(
+                    &anime_c,
+                    &ep_c,
+                    settings_c.mode,
+                    selected_index,
+                    &cands_c,
+                    &settings_c,
+                );
+                if let Some(sub_arg) = full_sub.as_player_arg() {
+                    if attach_mpv_subtitle(&anime_c.anilist_id, &sub_arg).is_ok() {
+                        let _ = tx_c.send(WorkerEvent::LateSubtitleAttached {
+                            anime_id: anime_c.anime_id,
+                            episode: ep_c,
+                            subtitle: full_sub,
+                        });
+                        ctx_c.request_repaint();
+                    }
+                }
+            });
+        }
+    }
+
+    Ok(PlaybackSession {
+        anime: anime.clone(),
+        episode: ep_no,
+        episodes,
+        mode,
+        candidates,
+        selected_index,
+        resolved_subtitle,
+        manual_sub_shift_ms: load_saved_sub_delay_ms(&anime.anilist_id).unwrap_or_else(|| {
+            if play_settings.auto_sub_sync {
+                0
+            } else {
+                (play_settings.default_sub_delay_secs * 1000.0).round() as i64
+            }
+        }),
+    })
 }
 
 fn gui_settings_path() -> PathBuf {
@@ -8451,26 +11310,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn renders_all_pages_in_ltr_and_rtl_without_top_gaps_or_panics() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_ui_ux_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let prev_data = std::env::var_os("XDG_DATA_HOME");
-        let prev_cfg = std::env::var_os("XDG_CONFIG_HOME");
-        let prev_cache = std::env::var_os("XDG_CACHE_HOME");
-        let prev_state = std::env::var_os("XDG_STATE_HOME");
-        unsafe {
-            std::env::set_var("XDG_DATA_HOME", &tmp);
-            std::env::set_var("XDG_CONFIG_HOME", &tmp);
-            std::env::set_var("XDG_CACHE_HOME", &tmp);
-            std::env::set_var("XDG_STATE_HOME", &tmp);
-        }
-
-        let ctx = egui::Context::default();
-        install_fonts(&ctx);
-        theme::apply_cinematic_theme(&ctx);
-
+    fn build_test_app(ctx: &egui::Context) -> (AniGuiApp, AnimeSearchResult) {
         let anime = AnimeSearchResult {
             anime_id: "151807:solo:52299".to_string(),
             anilist_id: "151807".to_string(),
@@ -8525,7 +11365,7 @@ mod tests {
             has_embedded_subtitle: false,
         };
 
-        let mut app = AniGuiApp {
+        let app = AniGuiApp {
             tab: NavTab::Home,
             settings: AppSettings::default(),
             library,
@@ -8533,7 +11373,7 @@ mod tests {
             tx,
             rx,
             busy_message: None,
-            status_banner: Some(("Ready".to_string(), false)),
+            status_banner: Some(("Ready".to_string(), false, Instant::now())),
             metadata_requested_ids: HashSet::new(),
             history: vec![HistoryEntry {
                 ep_no: "1".to_string(),
@@ -8557,13 +11397,27 @@ mod tests {
             watching_alerts: Vec::new(),
             watching_feed_loading: false,
             pending_remove_history: None,
+            recently_deleted_cw: HashMap::new(),
             media_filter: MediaFilter::All,
             discover_kind: MediaKind::Anime,
             search_query: String::new(),
             search_input_error: false,
             search_results: Vec::new(),
+            raw_search_results: Vec::new(),
+            search_item_meta: HashMap::new(),
+            search_filters: SearchFilters::default(),
+            search_filter_modal_open: false,
+            custom_year_input: String::new(),
+            search_has_more: false,
+            search_loading_more: false,
+            search_discover_cursor: DiscoverCursor::default(),
+            search_opened_from_details: false,
+            pending_filter_debounce: None,
+            search_completed_media_filter: MediaFilter::All,
+            nav_stack: Vec::new(),
             autocomplete_open: false,
             autocomplete_results: Vec::new(),
+            autocomplete_selected_idx: None,
             last_autocomplete_edit: None,
             last_autocomplete_sent: String::new(),
             search_in_flight: false,
@@ -8658,7 +11512,9 @@ mod tests {
             manual_sub_in: String::new(),
             manual_sub_out: String::new(),
             accounts: AccountsStore::default(),
-            sync_config: SyncConfig::default(),
+            sync_config: SyncConfig {
+                server_url: String::new(),
+            },
             logged_in_user: Some(AccountProfile {
                 id: "keera".to_string(),
                 name: "Keera".to_string(),
@@ -8686,6 +11542,7 @@ mod tests {
             profile_pin_error: None,
             sync_url_input: String::new(),
             sync_in_flight: false,
+            account_sync_in_flight: false,
             sync_pending_again: false,
             sync_pending_force: false,
             pending_offline_sync: false,
@@ -8722,17 +11579,46 @@ mod tests {
             incoming_friend_requests: Vec::new(),
             outgoing_friend_requests: Vec::new(),
             recommendations: Vec::new(),
+            watch_invites: Vec::new(),
             unread_recommendations_count: 0,
             pending_friend_requests_count: 0,
+            pending_watch_invites_count: 0,
             social_loading: false,
             social_action_busy: false,
             add_friend_input: String::new(),
             confirm_remove_friend_id: None,
+            viewing_friend: None,
+            viewing_friend_library: None,
+            friend_library_loading: false,
+            friend_library_error: None,
+            friend_library_mode: 0,
+            friend_selected_list_id: String::new(),
+            friend_selected_collection_id: String::new(),
             rec_add_list_open_id: None,
             share_modal_anime: None,
             share_selected_friend_ids: HashSet::new(),
             share_note_input: String::new(),
             share_sending: false,
+            watch_party_engine: {
+                let (wp_tx, _) = unbounded();
+                DesktopWatchPartyEngine::new(wp_tx, ctx.clone())
+            },
+            watch_party_rx: unbounded().1,
+            watch_party_room: None,
+            watch_party_my_uid: String::new(),
+            watch_party_modal_open: false,
+            watch_party_launch_target: None,
+            watch_party_busy: false,
+            watch_party_selected_friend_ids: HashSet::new(),
+            watch_party_sending_invites: false,
+            watch_party_join_code_input: String::new(),
+            watch_party_banner_invite: None,
+            social_notification_banner: None,
+            social_notification_queue: VecDeque::new(),
+            seen_watch_invite_ids: HashSet::new(),
+            last_social_poll_at: None,
+            watch_party_modal_was_open: false,
+            watch_party_restore_mpv_fullscreen: false,
             active_broadcast: None,
             dismissed_broadcast_id: 0,
             admin_broadcast_title: String::new(),
@@ -8743,6 +11629,30 @@ mod tests {
             pending_startup_query: None,
             egui_ctx_cache: ctx.clone(),
         };
+        (app, anime)
+    }
+
+    #[test]
+    fn renders_all_pages_in_ltr_and_rtl_without_top_gaps_or_panics() {
+        let tmp = std::env::temp_dir().join(format!("ani_gui_ui_ux_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_cfg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_cache = std::env::var_os("XDG_CACHE_HOME");
+        let prev_state = std::env::var_os("XDG_STATE_HOME");
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &tmp);
+            std::env::set_var("XDG_CONFIG_HOME", &tmp);
+            std::env::set_var("XDG_CACHE_HOME", &tmp);
+            std::env::set_var("XDG_STATE_HOME", &tmp);
+        }
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        theme::apply_cinematic_theme(&ctx);
+
+        let (mut app, anime) = build_test_app(&ctx);
 
         let tabs = [
             NavTab::Home,
@@ -9097,5 +12007,40 @@ mod tests {
 
         theme::set_active_theme(prev_theme);
         theme::set_liquid_glass(prev_glass);
+    }
+
+    #[test]
+    fn status_banner_auto_dismisses_after_three_seconds() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = build_test_app(&ctx);
+
+        let t0 = Instant::now();
+        app.status_banner = Some(("Loaded 9 episodes".to_string(), false, t0));
+        assert_eq!(
+            app.expire_status_banner_at(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(1))
+        );
+        assert!(app.status_banner.is_some());
+
+        assert_eq!(
+            app.expire_status_banner_at(t0 + Duration::from_secs(3)),
+            None
+        );
+        assert!(app.status_banner.is_none());
+
+        app.set_status("Saved successfully", false);
+        let (msg, is_err, shown_at) = app.status_banner.as_ref().expect("status set").clone();
+        assert_eq!(msg, "Saved successfully");
+        assert!(!is_err);
+        assert_eq!(
+            app.expire_status_banner_at(shown_at + Duration::from_secs(2)),
+            Some(Duration::from_secs(1))
+        );
+        assert!(app.status_banner.is_some());
+        assert_eq!(
+            app.expire_status_banner_at(shown_at + Duration::from_secs(3)),
+            None
+        );
+        assert!(app.status_banner.is_none());
     }
 }

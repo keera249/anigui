@@ -1,11 +1,18 @@
 package com.anigui.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,14 +34,22 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,10 +78,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.BuildConfig
@@ -76,6 +94,7 @@ import com.anigui.app.data.AppSettings
 import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
 import com.anigui.app.data.DEFAULT_SYNC_SERVER_URL
+import com.anigui.app.data.LibraryState
 import com.anigui.app.data.WatchMode
 import com.anigui.app.data.normalizePinDigits
 import com.anigui.app.state.UiState
@@ -127,6 +146,7 @@ fun MyProfileCard(
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
+                        shape = AniButtonShape,
                         onClick = { onPickPhoto(prof.id) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.Accent,
@@ -139,6 +159,7 @@ fun MyProfileCard(
                         Text(" ${s.uploadPhoto}", fontSize = 11.5.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = { onSetAvatar(prof.id, null) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
@@ -224,6 +245,7 @@ fun MyProfileCard(
             Text(pinLocalError!!, color = AniColors.ErrorText, fontSize = 12.sp)
         }
         Button(
+            shape = AniButtonShape,
             onClick = {
                 if (newPin != confirmPin) {
                     pinLocalError = s.pinMismatchError
@@ -251,6 +273,7 @@ fun MyProfileCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedButton(
+                shape = AniButtonShape,
                 onClick = onCheckUpdates,
                 enabled = !ui.updateChecking && !ui.updateDownloading,
                 modifier = Modifier.weight(1f)
@@ -275,6 +298,7 @@ fun MyProfileCard(
             onGrantStorageAccess = onGrantStorageAccess
         )
         OutlinedButton(
+            shape = AniButtonShape,
             onClick = onLogout,
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -383,6 +407,7 @@ fun UsersAdminScreen(
                 }
             }
             Button(
+                shape = AniButtonShape,
                 onClick = {
                     val chosenPreset = "preset:${BUILTIN_AVATARS[presetIdx % BUILTIN_AVATARS.size].id}"
                     onAddUser(newName, newPin, chosenPreset)
@@ -458,12 +483,13 @@ fun UsersAdminScreen(
                                 if (u.usingDefaultPin) StatusPill("Default PIN", AniColors.BadgeWarn)
                             }
                         }
-                        OutlinedButton(onClick = { showPhotoPicker = !showPhotoPicker }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        OutlinedButton(onClick = { showPhotoPicker = !showPhotoPicker }, contentPadding = PaddingValues(horizontal = 8.dp), shape = AniButtonShape) {
                             Text(s.photo, color = AniColors.TextPrimary, fontSize = 11.5.sp)
                         }
                         if (u.id != ADMIN_USER_ID) {
                             if (confirmDel) {
                                 Button(
+                                    shape = AniButtonShape,
                                     onClick = { confirmDel = false; onDeleteUser(u.id) },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = AniColors.DestructiveFill,
@@ -482,6 +508,7 @@ fun UsersAdminScreen(
                     if (showPhotoPicker) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
+                                shape = AniButtonShape,
                                 onClick = { onPickPhoto(u.id) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = AniColors.Accent,
@@ -490,7 +517,7 @@ fun UsersAdminScreen(
                             ) {
                                 Text(s.uploadPhoto, fontSize = 11.5.sp)
                             }
-                            OutlinedButton(onClick = { onSetAvatar(u.id, null) }) {
+                            OutlinedButton(onClick = { onSetAvatar(u.id, null) }, shape = AniButtonShape) {
                                 Text(s.resetInitials, color = AniColors.TextPrimary, fontSize = 11.5.sp)
                             }
                         }
@@ -517,7 +544,7 @@ fun UsersAdminScreen(
                             colors = aniTextFieldColors(),
                             modifier = Modifier.weight(1f)
                         )
-                        OutlinedButton(onClick = { onRenameUser(u.id, editName) }) {
+                        OutlinedButton(onClick = { onRenameUser(u.id, editName) }, shape = AniButtonShape) {
                             Text(s.saveName, color = AniColors.TextPrimary, fontSize = 11.5.sp)
                         }
                     }
@@ -533,6 +560,7 @@ fun UsersAdminScreen(
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedButton(
+                            shape = AniButtonShape,
                             onClick = {
                                 onSetUserPin(u.id, editPin)
                                 editPin = ""
@@ -560,8 +588,10 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
     onSelectTheme: (AppTheme) -> Unit,
-    onToggleSyncAppIcon: (Boolean) -> Unit,
     onToggleLiquidGlass: (Boolean) -> Unit,
+    onSetListVisibleToFriends: (String, Boolean) -> Unit,
+    onSetCollectionVisibleToFriends: (String, Boolean) -> Unit,
+    onSetAllLibraryVisibleToFriends: (Boolean) -> Unit,
     onSaveDownloadDir: (String) -> Unit,
     onBrowseDownloadFolder: () -> Unit,
     onResetDownloadFolder: () -> Unit,
@@ -574,389 +604,1089 @@ fun SettingsScreen(
     onClearBroadcast: () -> Unit = {}
 ) {
     val s = LocalStrings.current
-    val isAdmin = ui.activeProfile?.isAdmin == true
+    val prof = ui.activeProfile
+    val isAdmin = prof?.isAdmin == true
     var draft by remember(ui.settings) { mutableStateOf(ui.settings) }
     var syncInput by remember(ui.syncServerUrl) { mutableStateOf(ui.syncServerUrl) }
+
+    var avatarExpanded by remember { mutableStateOf(false) }
+    var pinExpanded by remember { mutableStateOf(false) }
+    var storageExpanded by remember { mutableStateOf(false) }
+    var playbackAdvancedExpanded by remember { mutableStateOf(false) }
+    var syncExpanded by remember { mutableStateOf(false) }
+    var broadcastExpanded by remember { mutableStateOf(false) }
+    var translatorExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .screenCanvasBackground()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Icon(Icons.Rounded.Settings, null, tint = AniColors.AccentHover, modifier = Modifier.size(22.dp))
-            Text(s.settings, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-        }
-
-        if (!isAdmin) {
-            MyProfileCard(
-                ui = ui,
-                onPickPhoto = onPickPhoto,
-                onSetAvatar = onSetAvatar,
-                onSetLanguage = { onSaveSettings(ui.settings.copy(language = it)) },
-                onChangeOwnPin = onChangeOwnPin,
-                onSaveDownloadDir = onSaveDownloadDir,
-                onBrowseDownloadFolder = onBrowseDownloadFolder,
-                onResetDownloadFolder = onResetDownloadFolder,
-                onGrantStorageAccess = onGrantStorageAccess,
-                onCheckUpdates = onCheckUpdates,
-                onLogout = onLogout
-            )
-            AppearanceThemeCard(
-                activeTheme = ui.activeTheme,
-                syncAppIcon = ui.syncAppIcon,
-                liquidGlassEnabled = ui.liquidGlassEnabled,
-                onSelectTheme = onSelectTheme,
-                onToggleSyncAppIcon = onToggleSyncAppIcon,
-                onToggleLiquidGlass = onToggleLiquidGlass
-            )
-            SubtitleSettingsCard(
-                settings = ui.settings,
-                onUpdateSettings = onSaveSettings
-            )
-            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
-            return
-        }
-
-        AppearanceThemeCard(
-            activeTheme = ui.activeTheme,
-            syncAppIcon = ui.syncAppIcon,
-            liquidGlassEnabled = ui.liquidGlassEnabled,
-            onSelectTheme = onSelectTheme,
-            onToggleSyncAppIcon = onToggleSyncAppIcon,
-            onToggleLiquidGlass = onToggleLiquidGlass
-        )
-
-        // Playback & Scraper Settings
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlassSurface(
-                    tier = GlassTier.Card,
-                    shape = RoundedCornerShape(AniRadii.Card),
-                    solidFill = AniColors.BgSurface,
-                    solidBorder = AniColors.BorderSubtle
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(s.playbackScraperSettings, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
-
-            // Language
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(s.appLanguage, color = AniColors.TextSecondary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                LangChip("English", draft.language == AppLanguage.English) {
-                    draft = draft.copy(language = AppLanguage.English)
-                    onSaveSettings(draft)
-                }
-                LangChip("العربية", draft.language == AppLanguage.Arabic) {
-                    draft = draft.copy(language = AppLanguage.Arabic)
-                    onSaveSettings(draft)
-                }
-            }
-
-            // Audio Mode
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(s.audioMode, color = AniColors.TextSecondary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                LangChip("SUB (Arabic)", draft.mode == WatchMode.Sub) { draft = draft.copy(mode = WatchMode.Sub) }
-                LangChip("DUB", draft.mode == WatchMode.Dub) { draft = draft.copy(mode = WatchMode.Dub) }
-            }
-
-            // Video Quality
-            Text(s.videoQuality, color = AniColors.TextSecondary, fontSize = 13.sp)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("best", "1080p", "720p", "480p", "360p", "worst").forEach { q ->
-                    LangChip(q, draft.quality.equals(q, ignoreCase = true)) { draft = draft.copy(quality = q) }
-                }
-            }
-
-            // Miruro Base URL
-            Text(s.miruroBaseUrl, color = AniColors.TextSecondary, fontSize = 13.sp)
-            OutlinedTextField(
-                value = draft.miruroBase,
-                onValueChange = { draft = draft.copy(miruroBase = it) },
-                singleLine = true,
-                colors = aniTextFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Checkboxes
-            val checkColors = CheckboxDefaults.colors(
-                checkedColor = AniColors.Accent,
-                checkmarkColor = AniColors.OnAccent,
-                uncheckedColor = AniColors.BorderStrong
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(exactMatch = !draft.exactMatch) }) {
-                Checkbox(
-                    checked = draft.exactMatch,
-                    onCheckedChange = { draft = draft.copy(exactMatch = it) },
-                    colors = checkColors
-                )
-                Text(s.exactTitleMatch, color = AniColors.TextPrimary, fontSize = 13.sp)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(skipIntro = !draft.skipIntro) }) {
-                Checkbox(
-                    checked = draft.skipIntro,
-                    onCheckedChange = { draft = draft.copy(skipIntro = it) },
-                    colors = checkColors
-                )
-                Text(s.aniSkipOption, color = AniColors.TextPrimary, fontSize = 13.sp)
-            }
-
-            // Caption Timing
-            Text(s.captionTiming, color = AniColors.TextSecondary, fontSize = 13.sp)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LangChip(s.automaticRecommended, draft.autoSubSync) { draft = draft.copy(autoSubSync = true) }
-                LangChip(s.manualDefaultOffset, !draft.autoSubSync) { draft = draft.copy(autoSubSync = false) }
-            }
-            if (!draft.autoSubSync) {
-                var sliderVal by remember(draft.defaultSubDelaySecs) { mutableFloatStateOf(draft.defaultSubDelaySecs.toFloat()) }
-                Text("%+.2fs".format(java.util.Locale.US, sliderVal), color = AniColors.BadgeWarn, fontWeight = FontWeight.Bold)
-                Slider(
-                    value = sliderVal,
-                    onValueChange = {
-                        sliderVal = it
-                        draft = draft.copy(defaultSubDelaySecs = it.toDouble())
-                    },
-                    valueRange = -30f..30f,
-                    colors = SliderDefaults.colors(thumbColor = AniColors.Accent, activeTrackColor = AniColors.Accent)
-                )
-            }
-
-            Button(
-                onClick = { onSaveSettings(draft) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AniColors.Accent,
-                    contentColor = AniColors.OnAccent
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) { Text(s.saveSettings) }
-        }
-
-        // Subtitle Appearance Settings (no background by default, customizable)
-        SubtitleSettingsCard(
-            settings = ui.settings,
-            onUpdateSettings = { updated ->
-                draft = updated
-                onSaveSettings(updated)
-            }
-        )
-
-        // Cloud Sync Server Section (Admin Settings only)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlassSurface(
-                    tier = GlassTier.Card,
-                    shape = RoundedCornerShape(AniRadii.Card),
-                    solidFill = AniColors.BgSurface,
-                    solidBorder = AniColors.BorderSubtle
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.CloudSync, null, tint = AniColors.BadgeArabic)
-                Text(s.syncServer, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            }
-            Text(s.cloudSyncDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
-            Text(s.syncServerUrl, color = AniColors.TextSecondary, fontSize = 12.5.sp)
-            OutlinedTextField(
-                value = syncInput,
-                onValueChange = { syncInput = it },
-                placeholder = { Text(DEFAULT_SYNC_SERVER_URL, color = AniColors.TextMuted) },
-                singleLine = true,
-                colors = aniTextFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onConnectSync(syncInput) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AniColors.Accent,
-                        contentColor = AniColors.OnAccent
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) { Text(s.saveAndConnect, fontSize = 12.sp) }
-                OutlinedButton(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
-                    Text(s.syncMyProfileNow, color = AniColors.TextPrimary, fontSize = 12.sp)
-                }
-            }
-            OutlinedButton(onClick = onPushUsers, modifier = Modifier.fillMaxWidth()) {
-                Text(s.pushUsersToServer, color = AniColors.TextPrimary, fontSize = 12.sp)
-            }
-            if (ui.lastSyncMessage.isNotBlank()) {
-                Text(ui.lastSyncMessage, color = AniColors.BadgeArabic, fontSize = 12.sp)
-            }
-        }
-
-        // Admin Broadcasts Card (Server-verified Admin only)
-        if (isAdmin) {
-            var bTitle by remember { mutableStateOf("") }
-            var bBody by remember { mutableStateOf("") }
-            var bLabel by remember { mutableStateOf("") }
-            var bUrl by remember { mutableStateOf("") }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlassSurface(
-                        tier = GlassTier.Card,
-                        shape = RoundedCornerShape(AniRadii.Card),
-                        accentBorder = AniColors.Accent.copy(alpha = 0.42f),
-                        solidFill = AniColors.BgSurface,
-                        solidBorder = AniColors.BorderSubtle
-                    )
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Rounded.Campaign, null, tint = AniColors.AccentHover, modifier = Modifier.size(20.dp))
-                    Text(s.adminBroadcastsTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                }
-                Text(s.adminBroadcastsDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
-                ui.activeBroadcast?.let { activeB ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .liquidGlassSurface(
-                                tier = GlassTier.Elevated,
-                                shape = RoundedCornerShape(AniRadii.Tile),
-                                solidFill = AniColors.BgElevated,
-                                solidBorder = AniColors.BorderStrong
-                            )
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        StatusPill("${s.activeBroadcastLabel} #${activeB.id}", AniColors.BadgeArabic)
-                        Text(activeB.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                        Text(activeB.body, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 3)
-                    }
-                } ?: Text(s.noActiveBroadcast, color = AniColors.TextMuted, fontSize = 12.sp)
+                Icon(Icons.Rounded.Settings, null, tint = AniColors.AccentHover, modifier = Modifier.size(22.dp))
+                Text(
+                    s.settings,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 21.sp
+                )
+            }
+            StatusPill("v${BuildConfig.VERSION_NAME}", AniColors.TextSecondary)
+        }
 
-                OutlinedTextField(
-                    value = bTitle,
-                    onValueChange = { bTitle = it.take(120) },
-                    placeholder = { Text(s.broadcastTitleHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
-                    singleLine = true,
-                    colors = aniTextFieldColors(),
+        // 1. Account (All users)
+        if (prof != null) {
+            var currentPin by remember(prof.id) { mutableStateOf("") }
+            var newPin by remember(prof.id) { mutableStateOf("") }
+            var confirmPin by remember(prof.id) { mutableStateOf("") }
+            var pinLocalError by remember(prof.id) { mutableStateOf<String?>(null) }
+
+            SettingsGroupLabel(s.settingsAccount)
+            SettingsGroupCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = bBody,
-                    onValueChange = { bBody = it.take(2000) },
-                    placeholder = { Text(s.broadcastBodyHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
-                    minLines = 3,
-                    maxLines = 6,
-                    colors = aniTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = bLabel,
-                        onValueChange = { bLabel = it.take(40) },
-                        placeholder = { Text(s.broadcastActionLabelHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
-                        singleLine = true,
-                        colors = aniTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = bUrl,
-                        onValueChange = { bUrl = it.take(512) },
-                        placeholder = { Text(s.broadcastActionUrlHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
-                        singleLine = true,
-                        colors = aniTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
+                ) {
+                    AvatarCircle(avatar = prof.avatar, name = prof.name, isAdmin = prof.isAdmin, size = 50.dp)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                prof.name,
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (prof.isAdmin) StatusPill(s.admin, AniColors.Accent)
+                        }
+                        if (ui.syncServerUrl.isNotBlank()) {
+                            Text(
+                                if (ui.cloudConnected) s.cloudSync else s.localProfiles,
+                                color = AniColors.TextMuted,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                HorizontalDivider(color = AniColors.BorderSubtle)
+
+                ExpandableSettingsRow(
+                    icon = Icons.Default.PhotoLibrary,
+                    iconTint = AniColors.AccentHover,
+                    title = s.settingsEditAvatar,
+                    subtitle = null,
+                    expanded = avatarExpanded,
+                    onToggle = { avatarExpanded = !avatarExpanded }
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = { onPickPhoto(prof.id) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(Icons.Default.PhotoLibrary, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(s.uploadPhoto, fontSize = 12.sp)
+                        }
+                        if (prof.avatar != null) {
+                            OutlinedButton(
+                                shape = AniButtonShape,
+                                onClick = { onSetAvatar(prof.id, null) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text(s.resetInitials, color = AniColors.TextPrimary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Text(
+                        s.builtinAvatars,
+                        color = AniColors.TextMuted,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.5.sp
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (av in BUILTIN_AVATARS) {
+                            val key = "preset:${av.id}"
+                            val active = prof.avatar == key
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) AniColors.AccentSubtle else Color.Transparent)
+                                    .clickable { onSetAvatar(prof.id, key) }
+                                    .padding(4.dp)
+                            ) {
+                                AvatarCircle(
+                                    avatar = key,
+                                    name = av.label,
+                                    isAdmin = false,
+                                    size = 46.dp,
+                                    borderColor = if (active) AniColors.Accent else AniColors.BorderSubtle
+                                )
+                                Text(av.label, color = AniColors.TextSecondary, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = AniColors.BorderSubtle)
+
+                ExpandableSettingsRow(
+                    icon = Icons.Default.Lock,
+                    iconTint = AniColors.AccentHover,
+                    title = s.changePasswordTitle,
+                    subtitle = null,
+                    expanded = pinExpanded,
+                    onToggle = { pinExpanded = !pinExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = currentPin,
+                        onValueChange = { val v = filterPinInput(it); currentPin = v; pinLocalError = null },
+                        placeholder = { Text(s.currentPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = newPin,
+                            onValueChange = { val v = filterPinInput(it); newPin = v; pinLocalError = null },
+                            placeholder = { Text(s.newPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            colors = aniTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = confirmPin,
+                            onValueChange = { val v = filterPinInput(it); confirmPin = v; pinLocalError = null },
+                            placeholder = { Text(s.confirmPinHint, color = AniColors.TextMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            colors = aniTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (!pinLocalError.isNullOrBlank()) {
+                        Text(pinLocalError!!, color = AniColors.ErrorText, fontSize = 12.sp)
+                    }
                     Button(
+                        shape = AniButtonShape,
                         onClick = {
-                            onPublishBroadcast(bTitle, bBody, bLabel, bUrl) {
-                                bTitle = ""
-                                bBody = ""
-                                bLabel = ""
-                                bUrl = ""
+                            if (newPin != confirmPin) {
+                                pinLocalError = s.pinMismatchError
+                            } else {
+                                pinLocalError = null
+                                onChangeOwnPin(currentPin, newPin, confirmPin) {
+                                    currentPin = ""
+                                    newPin = ""
+                                    confirmPin = ""
+                                    pinExpanded = false
+                                }
                             }
                         },
-                        enabled = !ui.broadcastBusy && bTitle.trim().isNotEmpty() && bBody.trim().isNotEmpty(),
+                        enabled = currentPin.length == 4 && newPin.length == 4 && confirmPin.length == 4 && !ui.isSyncing,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.Accent,
                             contentColor = AniColors.OnAccent
                         ),
-                        modifier = Modifier.weight(1f)
-                    ) { Text(s.publishBroadcast, fontSize = 12.sp) }
-                    if (ui.activeBroadcast != null) {
-                        OutlinedButton(
-                            onClick = onClearBroadcast,
-                            enabled = !ui.broadcastBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(s.updatePassword) }
+                }
+            }
+        }
+
+        // 2. Privacy (All logged-in users)
+        if (prof != null) {
+            SettingsGroupLabel(s.settingsPrivacy)
+            PrivacySettingsCard(
+                library = ui.library,
+                onSetListVisibleToFriends = onSetListVisibleToFriends,
+                onSetCollectionVisibleToFriends = onSetCollectionVisibleToFriends,
+                onSetAllLibraryVisibleToFriends = onSetAllLibraryVisibleToFriends
+            )
+        }
+
+        // 3. Appearance (All users)
+        SettingsGroupLabel(s.settingsAppearance)
+        SettingsGroupCard {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Language, null, tint = AniColors.Accent, modifier = Modifier.size(18.dp))
+                Text(
+                    s.appLanguage,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                LangChip("English", ui.settings.language == AppLanguage.English) {
+                    val updated = ui.settings.copy(language = AppLanguage.English)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+                LangChip("العربية", ui.settings.language == AppLanguage.Arabic) {
+                    val updated = ui.settings.copy(language = AppLanguage.Arabic)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+            }
+
+            HorizontalDivider(color = AniColors.BorderSubtle)
+
+            CompactThemeSwatchRow(
+                activeTheme = ui.activeTheme,
+                onSelectTheme = onSelectTheme
+            )
+
+            HorizontalDivider(color = AniColors.BorderSubtle)
+
+            SettingsSwitchRow(
+                title = s.liquidGlassTitle,
+                hint = s.liquidGlassHint,
+                checked = ui.liquidGlassEnabled,
+                onCheckedChange = onToggleLiquidGlass
+            )
+        }
+
+        // 3. Notifications (All users)
+        SettingsGroupLabel(s.notificationsTitle)
+        SettingsGroupCard {
+            SettingsSwitchRow(
+                title = s.notifyNewEpisodesTitle,
+                hint = s.notifyNewEpisodesHint,
+                checked = ui.settings.notifyNewEpisodes,
+                onCheckedChange = {
+                    val updated = ui.settings.copy(notifyNewEpisodes = it)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+            )
+            HorizontalDivider(color = AniColors.BorderSubtle)
+            SettingsSwitchRow(
+                title = s.notifyAppUpdatesTitle,
+                hint = s.notifyAppUpdatesHint,
+                checked = ui.settings.notifyAppUpdates,
+                onCheckedChange = {
+                    val updated = ui.settings.copy(notifyAppUpdates = it)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+            )
+            HorizontalDivider(color = AniColors.BorderSubtle)
+            SettingsSwitchRow(
+                title = s.notifySocialTitle,
+                hint = s.notifySocialHint,
+                checked = ui.settings.notifySocial,
+                onCheckedChange = {
+                    val updated = ui.settings.copy(notifySocial = it)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+            )
+        }
+
+        // 4. Storage & Updates (All users)
+        SettingsGroupLabel(s.settingsStorageApp)
+        SettingsGroupCard {
+            ExpandableSettingsRow(
+                icon = Icons.Default.FolderOpen,
+                iconTint = if (ui.hasStorageAccess) AniColors.Accent else AniColors.BadgeWarn,
+                title = s.downloadDirectory,
+                subtitle = ui.downloadsPath,
+                expanded = storageExpanded,
+                onToggle = { storageExpanded = !storageExpanded },
+                badge = if (!ui.hasStorageAccess) {
+                    { StatusPill("!", AniColors.BadgeWarn) }
+                } else null
+            ) {
+                var draftPath by remember(ui.downloadsPath) { mutableStateOf(ui.downloadsPath) }
+                OutlinedTextField(
+                    value = draftPath,
+                    onValueChange = { draftPath = it },
+                    singleLine = true,
+                    colors = aniTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onBrowseDownloadFolder,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = AniButtonShape
+                    ) {
+                        Text(s.browseFolder, color = AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = { onSaveDownloadDir(draftPath) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(s.saveFolder, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onResetDownloadFolder,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = AniButtonShape
+                    ) {
+                        Text(s.resetDefaultFolder, color = AniColors.TextSecondary, fontSize = 12.sp)
+                    }
+                }
+                if (!ui.hasStorageAccess) {
+                    Text(s.storagePermissionNeeded, color = AniColors.BadgeWarn, fontSize = 12.sp)
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = onGrantStorageAccess,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.BadgeWarn,
+                            contentColor = Color.Black
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(s.grantStorageAccess, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Text(s.downloadFolderHint, color = AniColors.TextMuted, fontSize = 11.5.sp)
+                }
+            }
+
+            HorizontalDivider(color = AniColors.BorderSubtle)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Default.Refresh, null, tint = AniColors.AccentHover, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        s.checkForUpdates,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp
+                    )
+                    Text(
+                        "v${BuildConfig.VERSION_NAME}",
+                        color = AniColors.TextMuted,
+                        fontSize = 11.5.sp
+                    )
+                }
+                OutlinedButton(
+                    shape = AniButtonShape,
+                    onClick = onCheckUpdates,
+                    enabled = !ui.updateChecking && !ui.updateDownloading,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text(
+                        if (ui.updateChecking) s.checkingUpdates else s.checkForUpdates,
+                        color = AniColors.TextPrimary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // 5. Playback (Admin only)
+        if (isAdmin) {
+            SettingsGroupLabel(s.settingsPlayback)
+            SettingsGroupCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(s.audioMode, color = AniColors.TextSecondary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    LangChip("SUB (Arabic)", draft.mode == WatchMode.Sub) { draft = draft.copy(mode = WatchMode.Sub) }
+                    LangChip("DUB", draft.mode == WatchMode.Dub) { draft = draft.copy(mode = WatchMode.Dub) }
+                }
+
+                Text(s.videoQuality, color = AniColors.TextSecondary, fontSize = 12.5.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("best", "1080p", "720p", "480p", "360p", "worst").forEach { q ->
+                        LangChip(q, draft.quality.equals(q, ignoreCase = true)) { draft = draft.copy(quality = q) }
+                    }
+                }
+
+                val checkColors = CheckboxDefaults.colors(
+                    checkedColor = AniColors.Accent,
+                    checkmarkColor = AniColors.OnAccent,
+                    uncheckedColor = AniColors.BorderStrong
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(exactMatch = !draft.exactMatch) }) {
+                    Checkbox(
+                        checked = draft.exactMatch,
+                        onCheckedChange = { draft = draft.copy(exactMatch = it) },
+                        colors = checkColors
+                    )
+                    Text(s.exactTitleMatch, color = AniColors.TextPrimary, fontSize = 13.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { draft = draft.copy(skipIntro = !draft.skipIntro) }) {
+                    Checkbox(
+                        checked = draft.skipIntro,
+                        onCheckedChange = { draft = draft.copy(skipIntro = it) },
+                        colors = checkColors
+                    )
+                    Text(s.aniSkipOption, color = AniColors.TextPrimary, fontSize = 13.sp)
+                }
+
+                HorizontalDivider(color = AniColors.BorderSubtle)
+
+                ExpandableSettingsRow(
+                    icon = Icons.Default.Tune,
+                    iconTint = AniColors.TextSecondary,
+                    title = s.settingsAdvanced,
+                    subtitle = draft.miruroBase,
+                    expanded = playbackAdvancedExpanded,
+                    onToggle = { playbackAdvancedExpanded = !playbackAdvancedExpanded }
+                ) {
+                    Text(s.miruroBaseUrl, color = AniColors.TextSecondary, fontSize = 12.5.sp)
+                    OutlinedTextField(
+                        value = draft.miruroBase,
+                        onValueChange = { draft = draft.copy(miruroBase = it) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(s.captionTiming, color = AniColors.TextSecondary, fontSize = 12.5.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LangChip(s.automaticRecommended, draft.autoSubSync) { draft = draft.copy(autoSubSync = true) }
+                        LangChip(s.manualDefaultOffset, !draft.autoSubSync) { draft = draft.copy(autoSubSync = false) }
+                    }
+                    if (!draft.autoSubSync) {
+                        var sliderVal by remember(draft.defaultSubDelaySecs) { mutableFloatStateOf(draft.defaultSubDelaySecs.toFloat()) }
+                        Text("%+.2fs".format(java.util.Locale.US, sliderVal), color = AniColors.BadgeWarn, fontWeight = FontWeight.Bold)
+                        Slider(
+                            value = sliderVal,
+                            onValueChange = {
+                                sliderVal = it
+                                draft = draft.copy(defaultSubDelaySecs = it.toDouble())
+                            },
+                            valueRange = -30f..30f,
+                            colors = SliderDefaults.colors(thumbColor = AniColors.Accent, activeTrackColor = AniColors.Accent)
+                        )
+                    }
+                }
+
+                Button(
+                    shape = AniButtonShape,
+                    onClick = { onSaveSettings(draft) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AniColors.Accent,
+                        contentColor = AniColors.OnAccent
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(s.saveSettings) }
+            }
+
+            // 6. Admin Tools (Admin only)
+            var bTitle by remember { mutableStateOf("") }
+            var bBody by remember { mutableStateOf("") }
+            var bLabel by remember { mutableStateOf("") }
+            var bUrl by remember { mutableStateOf("") }
+
+            SettingsGroupLabel(s.settingsAdminTools)
+            SettingsGroupCard {
+                ExpandableSettingsRow(
+                    icon = Icons.Default.CloudSync,
+                    iconTint = AniColors.BadgeArabic,
+                    title = s.syncServer,
+                    subtitle = ui.syncServerUrl.ifBlank { DEFAULT_SYNC_SERVER_URL },
+                    expanded = syncExpanded,
+                    onToggle = { syncExpanded = !syncExpanded }
+                ) {
+                    Text(s.cloudSyncDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                    OutlinedTextField(
+                        value = syncInput,
+                        onValueChange = { syncInput = it },
+                        placeholder = { Text(DEFAULT_SYNC_SERVER_URL, color = AniColors.TextMuted) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = { onConnectSync(syncInput) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
                             modifier = Modifier.weight(1f)
-                        ) { Text(s.deactivateBroadcast, color = AniColors.ErrorText, fontSize = 12.sp) }
+                        ) { Text(s.saveAndConnect, fontSize = 12.sp) }
+                        OutlinedButton(onClick = onSyncNow, modifier = Modifier.weight(1f), shape = AniButtonShape) {
+                            Text(s.syncMyProfileNow, color = AniColors.TextPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    OutlinedButton(onClick = onPushUsers, modifier = Modifier.fillMaxWidth(), shape = AniButtonShape) {
+                        Text(s.pushUsersToServer, color = AniColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    if (ui.lastSyncMessage.isNotBlank()) {
+                        Text(ui.lastSyncMessage, color = AniColors.BadgeArabic, fontSize = 12.sp)
+                    }
+                }
+
+                HorizontalDivider(color = AniColors.BorderSubtle)
+
+                ExpandableSettingsRow(
+                    icon = Icons.Rounded.Campaign,
+                    iconTint = AniColors.AccentHover,
+                    title = s.adminBroadcastsTitle,
+                    subtitle = ui.activeBroadcast?.title ?: s.noActiveBroadcast,
+                    expanded = broadcastExpanded,
+                    onToggle = { broadcastExpanded = !broadcastExpanded },
+                    badge = ui.activeBroadcast?.let { activeB ->
+                        { StatusPill("#${activeB.id}", AniColors.BadgeArabic) }
+                    }
+                ) {
+                    Text(s.adminBroadcastsDesc, color = AniColors.TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                    ui.activeBroadcast?.let { activeB ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlassSurface(
+                                    tier = GlassTier.Elevated,
+                                    shape = RoundedCornerShape(AniRadii.Tile),
+                                    solidFill = AniColors.BgElevated,
+                                    solidBorder = AniColors.BorderStrong
+                                )
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            StatusPill("${s.activeBroadcastLabel} #${activeB.id}", AniColors.BadgeArabic)
+                            Text(activeB.title, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                            Text(activeB.body, color = AniColors.TextSecondary, fontSize = 12.sp, maxLines = 3)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = bTitle,
+                        onValueChange = { bTitle = it.take(120) },
+                        placeholder = { Text(s.broadcastTitleHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                        singleLine = true,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = bBody,
+                        onValueChange = { bBody = it.take(2000) },
+                        placeholder = { Text(s.broadcastBodyHint, color = AniColors.TextMuted, fontSize = 12.5.sp) },
+                        minLines = 3,
+                        maxLines = 6,
+                        colors = aniTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = bLabel,
+                            onValueChange = { bLabel = it.take(40) },
+                            placeholder = { Text(s.broadcastActionLabelHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
+                            singleLine = true,
+                            colors = aniTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = bUrl,
+                            onValueChange = { bUrl = it.take(512) },
+                            placeholder = { Text(s.broadcastActionUrlHint, color = AniColors.TextMuted, fontSize = 11.5.sp) },
+                            singleLine = true,
+                            colors = aniTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = {
+                                onPublishBroadcast(bTitle, bBody, bLabel, bUrl) {
+                                    bTitle = ""
+                                    bBody = ""
+                                    bLabel = ""
+                                    bUrl = ""
+                                }
+                            },
+                            enabled = !ui.broadcastBusy && bTitle.trim().isNotEmpty() && bBody.trim().isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(s.publishBroadcast, fontSize = 12.sp) }
+                        if (ui.activeBroadcast != null) {
+                            OutlinedButton(
+                                shape = AniButtonShape,
+                                onClick = onClearBroadcast,
+                                enabled = !ui.broadcastBusy,
+                                modifier = Modifier.weight(1f)
+                            ) { Text(s.deactivateBroadcast, color = AniColors.ErrorText, fontSize = 12.sp) }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = AniColors.BorderSubtle)
+
+                ExpandableSettingsRow(
+                    icon = Icons.Default.Translate,
+                    iconTint = AniColors.AccentHover,
+                    title = s.offlineSubTranslator,
+                    subtitle = s.arabicSubEngineTitle,
+                    expanded = translatorExpanded,
+                    onToggle = { translatorExpanded = !translatorExpanded }
+                ) {
+                    Text(s.arabicSubEngineDesc, color = AniColors.TextMuted, fontSize = 11.5.sp, lineHeight = 16.sp)
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = onPickSubtitleToTranslate,
+                        enabled = !ui.translatorBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (ui.translatorBusy) {
+                            CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(s.pickSubtitleFile)
+                    }
+                    if (!ui.translatorResultPath.isNullOrBlank()) {
+                        Text(ui.translatorResultPath, color = AniColors.BadgeArabic, fontSize = 12.sp)
                     }
                 }
             }
         }
 
-        // Built-in Arabic Subtitle Engine Card
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlassSurface(
-                    tier = GlassTier.Card,
-                    shape = RoundedCornerShape(AniRadii.Card),
-                    accentBorder = AniColors.BadgeArabic.copy(alpha = 0.45f),
-                    solidFill = AniColors.BgSurface,
-                    solidBorder = AniColors.BadgeArabic.copy(alpha = 0.4f)
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        // 7. Sign Out (All users)
+        OutlinedButton(
+            shape = AniButtonShape,
+            onClick = onLogout,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text(s.arabicSubEngineTitle, color = AniColors.BadgeArabic, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            Text(s.arabicSubEngineDesc, color = AniColors.TextSecondary, fontSize = 12.5.sp, lineHeight = 18.sp)
+            Icon(Icons.AutoMirrored.Filled.Logout, null, tint = AniColors.ErrorText, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.logOut, color = AniColors.ErrorText, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
         }
 
-        // Offline Local Subtitle Translator
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlassSurface(
-                    tier = GlassTier.Card,
-                    shape = RoundedCornerShape(AniRadii.Card),
-                    solidFill = AniColors.BgSurface,
-                    solidBorder = AniColors.BorderSubtle
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+    }
+}
+
+@Composable
+private fun PrivacySettingsCard(
+    library: LibraryState,
+    onSetListVisibleToFriends: (String, Boolean) -> Unit,
+    onSetCollectionVisibleToFriends: (String, Boolean) -> Unit,
+    onSetAllLibraryVisibleToFriends: (Boolean) -> Unit
+) {
+    val s = LocalStrings.current
+    val totalCount = library.statusLists.size + library.collections.size
+    val visibleCount = library.statusLists.count { it.visibleToFriends } +
+        library.collections.count { it.visibleToFriends }
+
+    SettingsGroupCard {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.Translate, null, tint = AniColors.AccentHover)
-                Text(s.offlineSubTranslator, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            }
-            Button(
-                onClick = onPickSubtitleToTranslate,
-                enabled = !ui.translatorBusy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AniColors.Accent,
-                    contentColor = AniColors.OnAccent
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (ui.translatorBusy) {
-                    CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
+            Icon(Icons.Default.Lock, null, tint = AniColors.AccentHover, modifier = Modifier.size(19.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        s.privacyFriendsTitle,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                    StatusPill("$visibleCount/$totalCount", AniColors.AccentHover)
                 }
-                Text(s.pickSubtitleFile)
-            }
-            if (!ui.translatorResultPath.isNullOrBlank()) {
-                Text(ui.translatorResultPath, color = AniColors.BadgeArabic, fontSize = 12.sp)
+                Text(
+                    s.privacyFriendsHint,
+                    color = AniColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp
+                )
             }
         }
-        Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedButton(
+                onClick = { onSetAllLibraryVisibleToFriends(true) },
+                enabled = visibleCount < totalCount,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                shape = AniButtonShape,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(s.privacyShowAll, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = { onSetAllLibraryVisibleToFriends(false) },
+                enabled = visibleCount > 0,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                shape = AniButtonShape,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(s.privacyHideAll, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+
+        Text(
+            s.lists.uppercase(),
+            color = AniColors.TextMuted,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            letterSpacing = 0.6.sp
+        )
+
+        for (sl in library.statusLists) {
+            PrivacyToggleRow(
+                label = "${s.localizeListName(sl.id, sl.name)} (${sl.items.size})",
+                visible = sl.visibleToFriends,
+                onToggle = { onSetListVisibleToFriends(sl.id, it) }
+            )
+        }
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+
+        Text(
+            s.collections.uppercase(),
+            color = AniColors.TextMuted,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            letterSpacing = 0.6.sp
+        )
+
+        if (library.collections.isEmpty()) {
+            Text(
+                s.friendNoCollections,
+                color = AniColors.TextMuted,
+                fontSize = 12.sp
+            )
+        } else {
+            for (col in library.collections) {
+                PrivacyToggleRow(
+                    label = "${s.localizeCollectionName(col.id, col.name)} (${col.items.size})",
+                    visible = col.visibleToFriends,
+                    onToggle = { onSetCollectionVisibleToFriends(col.id, it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrivacyToggleRow(
+    label: String,
+    visible: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val s = LocalStrings.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onToggle(!visible) }
+            .padding(vertical = 2.dp)
+    ) {
+        Icon(
+            imageVector = if (visible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+            contentDescription = null,
+            tint = if (visible) AniColors.AccentHover else AniColors.TextMuted,
+            modifier = Modifier.size(18.dp)
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                label,
+                color = if (visible) AniColors.TextPrimary else AniColors.TextSecondary,
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                if (visible) s.privacyVisible else s.privacyHidden,
+                color = if (visible) AniColors.AccentHover else AniColors.TextMuted,
+                fontSize = 11.sp
+            )
+        }
+        Switch(
+            checked = visible,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = AniColors.OnAccent,
+                checkedTrackColor = AniColors.Accent,
+                uncheckedThumbColor = AniColors.TextMuted,
+                uncheckedTrackColor = AniColors.BgElevated
+            )
+        )
+    }
+}
+
+@Composable
+private fun SettingsGroupLabel(text: String) {
+    Text(
+        text = text.uppercase(),
+        color = AniColors.TextMuted,
+        fontWeight = FontWeight.Bold,
+        fontSize = 11.5.sp,
+        letterSpacing = 0.7.sp,
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+    )
+}
+
+@Composable
+private fun SettingsGroupCard(
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        content = content
+    )
+}
+
+@Composable
+private fun ExpandableSettingsRow(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    subtitle: String?,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    badge: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val chevronAngle by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "settingsChevron")
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 4.dp)
+        ) {
+            Icon(icon, null, tint = iconTint, modifier = Modifier.size(19.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        subtitle,
+                        color = AniColors.TextMuted,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (badge != null) badge()
+            Icon(
+                Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                tint = AniColors.TextSecondary,
+                modifier = Modifier
+                    .size(20.dp)
+                    .rotate(chevronAngle)
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                content = content
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactThemeSwatchRow(
+    activeTheme: AppTheme,
+    onSelectTheme: (AppTheme) -> Unit
+) {
+    val s = LocalStrings.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Palette, null, tint = AniColors.Accent, modifier = Modifier.size(18.dp))
+                Text(
+                    s.settingsThemeColor,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp
+                )
+            }
+            Text(
+                themeDisplayLabel(activeTheme, s),
+                color = AniColors.AccentHover,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            for (theme in AppTheme.entries) {
+                val selected = theme == activeTheme
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(theme.primaryAccent)
+                        .border(
+                            width = if (selected) 2.5.dp else 1.dp,
+                            color = if (selected) Color.White else Color.White.copy(alpha = 0.22f),
+                            shape = CircleShape
+                        )
+                        .clickable { onSelectTheme(theme) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (selected) {
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = themeDisplayLabel(theme, s),
+                            tint = theme.onAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                title,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.5.sp
+            )
+            Text(
+                hint,
+                color = AniColors.TextSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = AniColors.OnAccent,
+                checkedTrackColor = AniColors.Accent,
+                uncheckedThumbColor = AniColors.TextMuted,
+                uncheckedTrackColor = AniColors.BgElevated
+            )
+        )
     }
 }
 
@@ -990,6 +1720,7 @@ fun ScheduleScreen(
                 modifier = Modifier.weight(1f)
             )
             Button(
+                shape = AniButtonShape,
                 onClick = { onSearchSchedule(query) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AniColors.Accent,
@@ -1044,10 +1775,8 @@ private fun themeDisplayLabel(theme: AppTheme, s: AppStrings): String = when (th
 @Composable
 fun AppearanceThemeCard(
     activeTheme: AppTheme,
-    syncAppIcon: Boolean,
     liquidGlassEnabled: Boolean,
     onSelectTheme: (AppTheme) -> Unit,
-    onToggleSyncAppIcon: (Boolean) -> Unit,
     onToggleLiquidGlass: (Boolean) -> Unit
 ) {
     val s = LocalStrings.current
@@ -1197,58 +1926,122 @@ fun AppearanceThemeCard(
                 )
             )
         }
+    }
+}
+
+@Composable
+fun NotificationsSettingsCard(
+    settings: AppSettings,
+    onToggleNewEpisodes: (Boolean) -> Unit,
+    onToggleAppUpdates: (Boolean) -> Unit,
+    onToggleSocial: (Boolean) -> Unit = {}
+) {
+    val s = LocalStrings.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .liquidGlassSurface(
+                tier = GlassTier.Card,
+                shape = RoundedCornerShape(AniRadii.Card),
+                solidFill = AniColors.BgSurface,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(Icons.Rounded.NotificationsActive, null, tint = AniColors.Accent, modifier = Modifier.size(18.dp))
+            Text(
+                s.notificationsTitle,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        }
+
+        NotificationToggleRow(
+            title = s.notifyNewEpisodesTitle,
+            hint = s.notifyNewEpisodesHint,
+            checked = settings.notifyNewEpisodes,
+            onCheckedChange = onToggleNewEpisodes
+        )
 
         HorizontalDivider(color = AniColors.BorderSubtle)
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+        NotificationToggleRow(
+            title = s.notifyAppUpdatesTitle,
+            hint = s.notifyAppUpdatesHint,
+            checked = settings.notifyAppUpdates,
+            onCheckedChange = onToggleAppUpdates
+        )
+
+        HorizontalDivider(color = AniColors.BorderSubtle)
+
+        NotificationToggleRow(
+            title = s.notifySocialTitle,
+            hint = s.notifySocialHint,
+            checked = settings.notifySocial,
+            onCheckedChange = onToggleSocial
+        )
+    }
+}
+
+@Composable
+private fun NotificationToggleRow(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp)
+    ) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable { onToggleSyncAppIcon(!syncAppIcon) }
-                .padding(vertical = 4.dp)
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    s.syncAppIcon,
-                    color = AniColors.TextPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.5.sp
-                )
-                Text(
-                    s.syncAppIconHint,
-                    color = AniColors.TextSecondary,
-                    fontSize = 11.5.sp,
-                    lineHeight = 15.sp
-                )
-            }
-            Switch(
-                checked = syncAppIcon,
-                onCheckedChange = onToggleSyncAppIcon,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = AniColors.OnAccent,
-                    checkedTrackColor = AniColors.Accent,
-                    uncheckedThumbColor = AniColors.TextMuted,
-                    uncheckedTrackColor = AniColors.BgElevated
-                )
+            Text(
+                title,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.5.sp
+            )
+            Text(
+                hint,
+                color = AniColors.TextSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp
             )
         }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = AniColors.OnAccent,
+                checkedTrackColor = AniColors.Accent,
+                uncheckedThumbColor = AniColors.TextMuted,
+                uncheckedTrackColor = AniColors.BgElevated
+            )
+        )
     }
 }
 
 @Composable
 fun AppearanceThemeDialog(
     activeTheme: AppTheme,
-    syncAppIcon: Boolean,
     liquidGlassEnabled: Boolean,
     onSelectTheme: (AppTheme) -> Unit,
-    onToggleSyncAppIcon: (Boolean) -> Unit,
     onToggleLiquidGlass: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1331,31 +2124,6 @@ fun AppearanceThemeDialog(
                     Switch(
                         checked = liquidGlassEnabled,
                         onCheckedChange = onToggleLiquidGlass,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = AniColors.OnAccent,
-                            checkedTrackColor = AniColors.Accent,
-                            uncheckedThumbColor = AniColors.TextMuted,
-                            uncheckedTrackColor = AniColors.BgElevated
-                        )
-                    )
-                }
-                HorizontalDivider(color = AniColors.BorderSubtle)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onToggleSyncAppIcon(!syncAppIcon) }
-                        .padding(vertical = 4.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(s.syncAppIcon, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text(s.syncAppIconHint, color = AniColors.TextSecondary, fontSize = 11.sp, lineHeight = 14.sp)
-                    }
-                    Switch(
-                        checked = syncAppIcon,
-                        onCheckedChange = onToggleSyncAppIcon,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = AniColors.OnAccent,
                             checkedTrackColor = AniColors.Accent,

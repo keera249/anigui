@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod app_icon;
 mod arabic_text;
 mod cinema;
+mod discovery;
 mod downloads;
 mod history;
 mod http;
@@ -11,6 +13,7 @@ mod library;
 mod miruro;
 mod models;
 mod mpv_config;
+mod notifications;
 mod player;
 mod posters;
 mod subtitles;
@@ -18,6 +21,7 @@ mod theme;
 mod ui;
 mod updater;
 mod views;
+mod watch_party;
 
 use crate::downloads::{find_companion_subtitle, find_saved_episode, load_and_scan_saved_downloads};
 use crate::history::{clear_all_history, update_history};
@@ -25,7 +29,6 @@ use crate::miruro::{
     extract_anilist_id, extract_mal_id, fetch_next_episode_countdown, miruro_media,
     select_quality_index,
 };
-use std::collections::HashMap;
 use crate::models::{AppSettings, PlayerKind, VERSION_NUMBER, WatchMode};
 use crate::mpv_config::ensure_managed_mpv_config;
 use crate::player::fetch_aniskip_raw_json;
@@ -193,7 +196,7 @@ fn main() -> anyhow::Result<()> {
         let al_id = extract_anilist_id(anime_id);
         let saved_list = load_and_scan_saved_downloads(
             std::path::Path::new(&settings.download_dir),
-            &HashMap::new(),
+            &std::collections::BTreeMap::new(),
         );
         if let Some(saved) = find_saved_episode(&saved_list, al_id, anime_title, ep_no) {
             let sub_link = saved

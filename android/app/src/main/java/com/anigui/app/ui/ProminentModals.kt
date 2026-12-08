@@ -201,6 +201,7 @@ fun AppUpdateModalDialog(
                     ) {
                         if (!info.isMandatory) {
                             OutlinedButton(
+                                shape = AniButtonShape,
                                 onClick = onDismiss,
                                 modifier = Modifier.weight(1f).height(44.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp)
@@ -209,6 +210,7 @@ fun AppUpdateModalDialog(
                             }
                         }
                         Button(
+                            shape = AniButtonShape,
                             onClick = onUpdateNow,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = AniColors.Accent,
@@ -325,6 +327,7 @@ fun BroadcastModalDialog(
                     val actionUrl = broadcast.actionUrl
                     if (!actionUrl.isNullOrBlank()) {
                         OutlinedButton(
+                            shape = AniButtonShape,
                             onClick = {
                                 runCatching {
                                     ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(actionUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -343,6 +346,7 @@ fun BroadcastModalDialog(
                         }
                     }
                     Button(
+                        shape = AniButtonShape,
                         onClick = onDismiss,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.Accent,

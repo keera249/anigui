@@ -112,7 +112,7 @@ pub fn paint_deck_card_elevation(
         .expand(2.5 + 3.5 * focus);
     painter.rect_filled(
         shadow_rect,
-        CornerRadius::same(corner_val + 4),
+        CornerRadius::same(corner_val + 2),
         Color32::from_rgba_unmultiplied(4, 6, 10, (68.0 + 48.0 * focus).round() as u8),
     );
     if focus > 0.04 {
@@ -124,7 +124,7 @@ pub fn paint_deck_card_elevation(
         let glow_alpha = ((if glass { 56.0 } else { 40.0 }) * focus).round() as u8;
         painter.rect_filled(
             card_rect.expand(2.0 + 3.0 * focus),
-            CornerRadius::same(corner_val + 3),
+            CornerRadius::same(corner_val + 1),
             Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), glow_alpha),
         );
     }

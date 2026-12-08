@@ -16,6 +16,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.anigui.app.data.AppNotificationHelper
 import com.anigui.app.data.DownloadForegroundService
 import com.anigui.app.data.NavTab
 import com.anigui.app.state.AppViewModel
@@ -26,7 +27,6 @@ class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var pendingAvatarProfileId: String? = null
     private var promptedNotificationsThisSession = false
-    private var launchingExternalActivity = false
 
     private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val target = pendingAvatarProfileId ?: return@registerForActivityResult
@@ -61,10 +61,9 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 promptedNotificationsThisSession = true
-                launchingExternalActivity = true
                 runCatching {
                     notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }.onFailure { launchingExternalActivity = false }
+                }
             }
         }
     }
@@ -72,6 +71,35 @@ class MainActivity : ComponentActivity() {
     private fun handleDeepLinkIntent(intent: Intent?) {
         if (intent?.getStringExtra(DownloadForegroundService.EXTRA_OPEN_TAB) == "downloads") {
             vm.navigate(NavTab.Downloads)
+        }
+        when (intent?.getStringExtra(AppNotificationHelper.EXTRA_NOTIF_ACTION)) {
+            AppNotificationHelper.ACTION_OPEN_LATEST_EPISODE -> {
+                val alId = intent.getStringExtra(AppNotificationHelper.EXTRA_ANILIST_ID).orEmpty()
+                val epNo = intent.getStringExtra(AppNotificationHelper.EXTRA_EPISODE_NO).orEmpty()
+                val title = intent.getStringExtra(AppNotificationHelper.EXTRA_ANIME_TITLE).orEmpty()
+                if (alId.isNotBlank()) {
+                    vm.handleEpisodeNotificationTap(alId, epNo, title)
+                }
+            }
+            AppNotificationHelper.ACTION_OPEN_APP_UPDATE -> {
+                vm.handleAppUpdateNotificationTap()
+            }
+            AppNotificationHelper.ACTION_OPEN_FRIENDS_REQUESTS,
+            AppNotificationHelper.ACTION_OPEN_FRIENDS_INBOX -> {
+                vm.handleSocialNotificationTap(
+                    action = intent.getStringExtra(AppNotificationHelper.EXTRA_NOTIF_ACTION).orEmpty()
+                )
+            }
+            AppNotificationHelper.ACTION_OPEN_RECOMMENDATION -> {
+                vm.handleSocialNotificationTap(
+                    action = AppNotificationHelper.ACTION_OPEN_RECOMMENDATION,
+                    mediaId = intent.getStringExtra(AppNotificationHelper.EXTRA_MEDIA_ID).orEmpty(),
+                    mediaType = intent.getStringExtra(AppNotificationHelper.EXTRA_MEDIA_TYPE).orEmpty(),
+                    title = intent.getStringExtra(AppNotificationHelper.EXTRA_MEDIA_TITLE).orEmpty(),
+                    posterUrl = intent.getStringExtra(AppNotificationHelper.EXTRA_MEDIA_POSTER),
+                    recId = intent.getLongExtra(AppNotificationHelper.EXTRA_RECOMMENDATION_ID, 0L)
+                )
+            }
         }
     }
 
@@ -118,24 +146,18 @@ class MainActivity : ComponentActivity() {
                     Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                     Uri.parse("package:$packageName")
                 )
-                launchingExternalActivity = true
                 runCatching { startActivity(intent) }.onFailure {
-                    launchingExternalActivity = true
                     runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-                        .onFailure { launchingExternalActivity = false }
                 }
             } else if (!vm.store.hasStorageAccessFor()) {
-                launchingExternalActivity = true
                 runCatching { folderPicker.launch(null) }
-                    .onFailure { launchingExternalActivity = false }
             } else {
                 vm.onStoragePermissionCompleted()
             }
         } else {
-            launchingExternalActivity = true
             runCatching {
                 legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            }.onFailure { launchingExternalActivity = false }
+            }
         }
     }
 
@@ -149,22 +171,16 @@ class MainActivity : ComponentActivity() {
                 vm = vm,
                 onPickAvatarPhoto = { profileId ->
                     pendingAvatarProfileId = profileId
-                    launchingExternalActivity = true
                     runCatching { photoPicker.launch("image/*") }
-                        .onFailure { launchingExternalActivity = false }
                 },
                 onPickSubtitleFile = {
-                    launchingExternalActivity = true
                     runCatching { subtitlePicker.launch(arrayOf("*/*")) }
-                        .onFailure { launchingExternalActivity = false }
                 },
                 onPickDownloadFolder = {
                     if (!vm.store.hasStorageAccessFor()) {
                         requestStorageAccess()
                     } else {
-                        launchingExternalActivity = true
                         runCatching { folderPicker.launch(null) }
-                            .onFailure { launchingExternalActivity = false }
                     }
                 },
                 onRequestStorageAccess = {
@@ -185,17 +201,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        launchingExternalActivity = false
         vm.onStoragePermissionCompleted()
         vm.resumePendingApkInstall()
-        vm.syncNow(silent = true)
+        vm.onAppResumed()
     }
 
     override fun onStop() {
         super.onStop()
         vm.onAppBackgrounded()
-        if (!isChangingConfigurations && !launchingExternalActivity) {
-            vm.themeManager.applyPendingLauncherIconIfNeeded()
-        }
     }
 }

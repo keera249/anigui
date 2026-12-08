@@ -83,7 +83,7 @@ fun ListsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(s.lists, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-            OutlinedButton(onClick = { showCreate = !showCreate }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+            OutlinedButton(onClick = { showCreate = !showCreate }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
                 Icon(Icons.Default.Add, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
                 Text(s.createCustomList, color = AniColors.TextPrimary, fontSize = 12.sp)
             }
@@ -100,6 +100,7 @@ fun ListsScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Button(
+                    shape = AniButtonShape,
                     onClick = {
                         onCreateList(newListName)
                         newListName = ""
@@ -142,7 +143,7 @@ fun ListsScreen(
                         .clickable { selectedId = sl.id }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
-                    Text("${sl.name} (${sl.items.size})", color = if (active) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    Text("${s.localizeListName(sl.id, sl.name)} (${sl.items.size})", color = if (active) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                 }
             }
         }
@@ -169,11 +170,12 @@ fun ListsScreen(
                     colors = aniTextFieldColors(),
                     modifier = Modifier.weight(1f)
                 )
-                OutlinedButton(onClick = { onRenameList(activeList.id, renameInput) }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                OutlinedButton(onClick = { onRenameList(activeList.id, renameInput) }, contentPadding = PaddingValues(horizontal = 10.dp), shape = AniButtonShape) {
                     Text(s.rename, color = AniColors.TextPrimary, fontSize = 12.sp)
                 }
                 if (confirmDelete) {
                     Button(
+                        shape = AniButtonShape,
                         onClick = {
                             onDeleteList(activeList.id)
                             confirmDelete = false
@@ -241,6 +243,7 @@ fun ListsScreen(
                         )
                         Box {
                             OutlinedButton(
+                                shape = AniButtonShape,
                                 onClick = { moveMenu = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                 modifier = Modifier
@@ -257,7 +260,7 @@ fun ListsScreen(
                             ) {
                                 lists.forEach { target ->
                                     DropdownMenuItem(
-                                        text = { Text(target.name, color = AniColors.TextPrimary) },
+                                        text = { Text(s.localizeListName(target.id, target.name), color = AniColors.TextPrimary) },
                                         onClick = {
                                             moveMenu = false
                                             onMoveAnime(anime, target.id)
@@ -297,7 +300,9 @@ fun CollectionsScreen(
     val activeCol = cols.firstOrNull { it.id == selectedId } ?: cols.firstOrNull()
     var newColName by remember { mutableStateOf("") }
     var showCreate by remember { mutableStateOf(false) }
-    var renameInput by remember(activeCol?.id) { mutableStateOf(activeCol?.name.orEmpty()) }
+    var renameInput by remember(activeCol?.id, s.isArabic) {
+        mutableStateOf(activeCol?.let { s.localizeCollectionName(it.id, it.name) }.orEmpty())
+    }
     var confirmDelete by remember(activeCol?.id) { mutableStateOf(false) }
 
     Column(
@@ -313,7 +318,7 @@ fun CollectionsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(s.collections, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-            OutlinedButton(onClick = { showCreate = !showCreate }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+            OutlinedButton(onClick = { showCreate = !showCreate }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
                 Icon(Icons.Default.Add, null, tint = AniColors.BadgeArabic, modifier = Modifier.size(16.dp))
                 Text(s.createCollection, color = AniColors.TextPrimary, fontSize = 12.sp)
             }
@@ -330,6 +335,7 @@ fun CollectionsScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Button(
+                    shape = AniButtonShape,
                     onClick = {
                         onCreateCollection(newColName)
                         newColName = ""
@@ -372,7 +378,7 @@ fun CollectionsScreen(
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Text(
-                        "${col.name} (${col.items.size})",
+                        "${s.localizeCollectionName(col.id, col.name)} (${col.items.size})",
                         color = if (active) AniColors.BadgeArabic else AniColors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.5.sp
@@ -402,11 +408,12 @@ fun CollectionsScreen(
                     colors = aniTextFieldColors(),
                     modifier = Modifier.weight(1f)
                 )
-                OutlinedButton(onClick = { onRenameCollection(activeCol.id, renameInput) }, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                OutlinedButton(onClick = { onRenameCollection(activeCol.id, renameInput) }, contentPadding = PaddingValues(horizontal = 10.dp), shape = AniButtonShape) {
                     Text(s.rename, color = AniColors.TextPrimary, fontSize = 12.sp)
                 }
                 if (confirmDelete) {
                     Button(
+                        shape = AniButtonShape,
                         onClick = {
                             onDeleteCollection(activeCol.id)
                             confirmDelete = false
@@ -444,7 +451,7 @@ fun CollectionsScreen(
             ) {
                 items(itemsList, key = { it }) { alId ->
                     val anime = ui.library.catalog[alId] ?: AnimeSearchResult("$alId::", alId, title = "Anime #$alId")
-                    val statusBadge = ui.library.statusListFor(alId)?.name
+                    val statusBadge = ui.library.statusListFor(alId)?.let { s.localizeListName(it.id, it.name) }
                     Column(
                         modifier = Modifier
                             .liquidGlassSurface(
@@ -473,6 +480,7 @@ fun CollectionsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Button(
+                                shape = AniButtonShape,
                                 onClick = { onOpenDetails(anime) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = AniColors.Accent,

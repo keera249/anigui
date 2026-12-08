@@ -24,14 +24,38 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+
+private const val TOAST_AUTO_DISMISS_MS = 3_000L
 
 data class LoginLoadingState(
     val profile: PublicProfile,
     val statusText: String,
     val ready: Boolean = false
+)
+
+sealed interface SocialBannerAlert {
+    data class FriendRequest(val request: FriendRequestItem) : SocialBannerAlert
+    data class FriendAccepted(val friend: FriendUser) : SocialBannerAlert
+    data class Recommendation(val recommendation: RecommendationItem) : SocialBannerAlert
+}
+
+private data class PendingSocialNotification(
+    val action: String,
+    val mediaId: String = "",
+    val mediaType: String = "",
+    val title: String = "",
+    val posterUrl: String? = null,
+    val recId: Long = 0L
 )
 
 data class DownloadQualityModalState(
@@ -43,6 +67,38 @@ data class DownloadQualityModalState(
     val selectedCandidateIndex: Int = 0,
     val selectedQualityPref: String = "best",
     val error: String? = null
+)
+
+data class WatchPartyLaunchTarget(
+    val anime: AnimeSearchResult,
+    val episode: String,
+    val knownEpisodes: List<String> = emptyList()
+)
+
+sealed class NavBackEntry {
+    data class Tab(val tab: NavTab) : NavBackEntry()
+    data class Details(
+        val anime: AnimeSearchResult,
+        val episodes: List<String>,
+        val seriesEpisodes: List<SeriesEpisodeMeta>,
+        val selectedSeason: Int,
+        val franchise: List<FranchiseEntry>
+    ) : NavBackEntry()
+    data class Search(
+        val query: String,
+        val filters: SearchFilters,
+        val results: List<AnimeSearchResult>,
+        val rawResults: List<AnimeSearchResult>,
+        val hasMore: Boolean,
+        val cursor: DiscoverCursor,
+        val openedFromDetails: Boolean
+    ) : NavBackEntry()
+}
+
+private data class DiscoverBatchResult(
+    val items: List<AnimeSearchResult>,
+    val nextCursor: DiscoverCursor,
+    val hasMore: Boolean
 )
 
 data class UiState(
@@ -62,7 +118,7 @@ data class UiState(
     // Settings & Navigation
     val settings: AppSettings = AppSettings(),
     val currentTab: NavTab = NavTab.Home,
-    val navBackStack: List<NavTab> = emptyList(),
+    val navBackStack: List<NavBackEntry> = emptyList(),
     val detailsReturnTab: NavTab = NavTab.Home,
     val isPlayerFullscreen: Boolean = false,
 
@@ -86,6 +142,12 @@ data class UiState(
     val autocompleteResults: List<AnimeSearchResult> = emptyList(),
     val showAutocomplete: Boolean = false,
     val searchResults: List<AnimeSearchResult> = emptyList(),
+    val rawSearchResults: List<AnimeSearchResult> = emptyList(),
+    val searchFilters: SearchFilters = SearchFilters(),
+    val searchDiscoverHasMore: Boolean = false,
+    val searchDiscoverLoadingMore: Boolean = false,
+    val searchDiscoverCursor: DiscoverCursor = DiscoverCursor(),
+    val searchOpenedFromDetails: Boolean = false,
     val isSearching: Boolean = false,
     val completedSearchQuery: String = "",
     val completedSearchFilter: MediaFilter = MediaFilter.All,
@@ -138,35 +200,63 @@ data class UiState(
     val storagePermissionPromptNonce: Int = 0,
     val notificationPermissionPromptNonce: Int = 0,
 
-    // Theme & Dynamic App Icon
+    // Theme & Appearance
     val activeTheme: AppTheme = AppTheme.Crimson,
-    val syncAppIcon: Boolean = true,
     val liquidGlassEnabled: Boolean = true,
     val showLaunchIntro: Boolean = true,
 
     // Friends & Recommendations (No Chat)
     val unreadRecommendationsCount: Int = 0,
     val pendingFriendRequestsCount: Int = 0,
+    val pendingWatchInvitesCount: Int = 0,
     val socialLoading: Boolean = false,
     val socialActionBusy: Boolean = false,
     val socialLoadedOnce: Boolean = false,
     val recommendations: List<RecommendationItem> = emptyList(),
+    val watchInvites: List<WatchInviteItem> = emptyList(),
     val friends: List<FriendUser> = emptyList(),
     val incomingFriendRequests: List<FriendRequestItem> = emptyList(),
     val outgoingFriendRequests: List<FriendRequestItem> = emptyList(),
+    val friendsSubTab: Int = 0,
+    val viewingFriend: FriendUser? = null,
+    val viewingFriendLibrary: LibraryState? = null,
+    val friendLibraryLoading: Boolean = false,
+    val friendLibraryError: String? = null,
     val shareTargetAnime: AnimeSearchResult? = null,
     val shareSending: Boolean = false,
+    val socialNotificationBanner: SocialBannerAlert? = null,
+
+    // Watch Party (المشاهدة المشتركة)
+    val watchPartyLaunchTarget: WatchPartyLaunchTarget? = null,
+    val watchPartyBannerInvite: WatchInviteItem? = null,
+    val watchPartyRoom: WatchPartyRoomSnapshot? = null,
+    val watchPartyMyUid: String = "",
+    val watchPartyBusy: Boolean = false,
+    val watchPartySendingInvites: Boolean = false,
+    val watchPartyToast: String? = null,
 
     // Admin Broadcasts
     val activeBroadcast: BroadcastMessage? = null,
     val dismissedBroadcastId: Long = 0L,
     val broadcastBusy: Boolean = false
 ) {
+    val isWatchPartyHost: Boolean
+        get() = watchPartyRoom != null && watchPartyMyUid.isNotBlank() && watchPartyRoom.hostUid == watchPartyMyUid
+
+    val canControlWatchParty: Boolean
+        get() = watchPartyRoom?.canControl(watchPartyMyUid) ?: true
+
     val visibleContinueWatching: List<WatchHistoryEntry>
         get() = history.filter { entry ->
             val hidden = cwHidden[entry.anilistId]
             val isFinishedMovie = entry.anilistId.startsWith("mv_") && entry.resume == null
-            !isFinishedMovie && !(hidden != null && entry.resume == null && entry.timestamp <= hidden.historyTimestamp)
+            val isHidden = if (hidden == null) {
+                false
+            } else {
+                val cut = hidden.effectiveHiddenAt()
+                if (entry.resume != null) entry.resume.savedAt <= cut else entry.timestamp <= cut
+            }
+            !isFinishedMovie && !isHidden
         }
 }
 
@@ -190,10 +280,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var searchJob: Job? = null
     private var debouncedSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
+    private var invitePollJob: Job? = null
+    private val syncMutex = Mutex()
+    private val localMutationGen = AtomicLong(1L)
+    private val syncPendingAgain = AtomicBoolean(false)
+    private val syncPendingForce = AtomicBoolean(false)
+    private val deletedCwSessionGuard = ConcurrentHashMap<String, Long>()
     private var subtitleBgJob: Job? = null
-    private var toastDismissJob: Job? = null
+    private val toastDismissJob = AtomicReference<Job?>(null)
+    private val toastSequence = AtomicLong(0L)
+    private var watchPartyStreamJob: Job? = null
+    private var watchPartyWriteJob: Job? = null
+    private var watchPartyToastJob: Job? = null
+    private val watchPartyWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val seenWatchInviteIds = mutableSetOf<Long>()
+    private val seenPingTimestamps = mutableMapOf<String, Long>()
+    @Volatile private var lastSyncedRemoteMediaKey: String = ""
+    @Volatile private var watchPartyStreamInitialized: Boolean = false
     private var pendingDownloadRequest: Pair<AnimeSearchResult, List<String>>? = null
+    private var pendingEpisodeNotification: Triple<String, String, String>? = null
+    private var pendingSocialNotification: PendingSocialNotification? = null
+    private val socialBannerQueue = ArrayDeque<SocialBannerAlert>()
+    private val socialBannerLock = Any()
     @Volatile private var lastSyncedPlayback: SyncedPlaybackMark? = null
+    @Volatile private var lastResumeSyncAtMs: Long = 0L
 
     init {
         val settings = store.loadSettings()
@@ -202,9 +312,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedSession = store.loadSession()
         val dismissedBroadcastId = store.loadDismissedBroadcastId()
         val initialTheme = themeManager.activeTheme.value
-        val initialSyncIcon = themeManager.syncAppIcon.value
         val initialLiquidGlass = themeManager.liquidGlassEnabled.value
-        themeManager.applyLauncherIcon(if (initialSyncIcon) initialTheme else AppTheme.Crimson)
         if (savedSession != null) {
             // Auto-login immediately from encrypted local session (works 100% offline with zero login screen flash)
             val lib = store.loadLibrary(savedSession.profileId)
@@ -214,7 +322,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     settings = settings,
                     activeTheme = initialTheme,
-                    syncAppIcon = initialSyncIcon,
                     liquidGlassEnabled = initialLiquidGlass,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
@@ -228,7 +335,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     library = lib,
                     history = hist,
                     cwHidden = hidden,
-                    dismissedBroadcastId = dismissedBroadcastId
+                    dismissedBroadcastId = dismissedBroadcastId,
+                    notificationPermissionPromptNonce = if (settings.notifyNewEpisodes || settings.notifyAppUpdates || settings.notifySocial) {
+                        it.notificationPermissionPromptNonce + 1
+                    } else {
+                        it.notificationPermissionPromptNonce
+                    }
                 )
             }
             viewModelScope.launch(Dispatchers.IO) {
@@ -239,18 +351,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (savedSession.profile.isAdmin) {
                         refreshProfilesFromServer()
                     }
+                    refreshSocialInbox(silent = true)
                 }
                 enrichMissingMetadata()
                 refreshDiscoveryFeed()
                 refreshLatestEpisodes()
                 startPeriodicSync()
+                startWatchInvitePolling()
             }
         } else {
             _ui.update {
                 it.copy(
                     settings = settings,
                     activeTheme = initialTheme,
-                    syncAppIcon = initialSyncIcon,
                     liquidGlassEnabled = initialLiquidGlass,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
@@ -276,6 +389,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val info = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)
+                val now = nowUnix()
+                val prevUpdateState = store.loadUpdateNotificationState()
+                if (info != null) {
+                    val settings = _ui.value.settings
+                    if (settings.notifyAppUpdates && EpisodeNotificationTracker.shouldNotifyUpdate(
+                            remoteVersion = info.version,
+                            currentInstalledVersion = BuildConfig.VERSION_NAME,
+                            lastNotifiedVersion = prevUpdateState.lastNotifiedVersion
+                        )
+                    ) {
+                        val posted = AppNotificationHelper.notifyAppUpdate(getApplication(), info, settings.language)
+                        store.saveUpdateNotificationState(
+                            UpdateNotificationState(
+                                lastNotifiedVersion = if (posted) info.version else prevUpdateState.lastNotifiedVersion,
+                                lastCheckedAt = now
+                            )
+                        )
+                    } else {
+                        store.saveUpdateNotificationState(prevUpdateState.copy(lastCheckedAt = now))
+                    }
+                } else {
+                    store.saveUpdateNotificationState(prevUpdateState.copy(lastCheckedAt = now))
+                }
                 _ui.update {
                     it.copy(
                         updateChecking = false,
@@ -303,6 +439,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun startAppSelfUpdate() {
         val info = _ui.value.availableUpdate ?: return
         if (_ui.value.updateDownloading) return
+        AppNotificationHelper.cancelAppUpdateNotification(getApplication())
         _ui.update {
             it.copy(
                 updateDownloading = true,
@@ -358,41 +495,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Toast & Busy helpers ---
     fun dismissToast() {
-        toastDismissJob?.cancel()
-        toastDismissJob = null
+        toastSequence.incrementAndGet()
+        toastDismissJob.getAndSet(null)?.cancel()
         _ui.update { it.copy(infoToast = null, errorToast = null) }
     }
 
     fun showToastInfo(msg: String) = showInfo(msg)
     fun showToastError(msg: String) = showError(msg)
 
-    private fun scheduleToastAutoDismiss() {
-        toastDismissJob?.cancel()
-        toastDismissJob = viewModelScope.launch {
-            delay(3000L)
-            _ui.update { it.copy(infoToast = null, errorToast = null) }
+    private fun scheduleToastAutoDismiss(seq: Long) {
+        val job = viewModelScope.launch {
+            delay(TOAST_AUTO_DISMISS_MS)
+            if (toastSequence.get() == seq) {
+                _ui.update { it.copy(infoToast = null, errorToast = null) }
+            }
         }
+        toastDismissJob.getAndSet(job)?.cancel()
     }
 
     private fun showInfo(msg: String) {
+        val seq = toastSequence.incrementAndGet()
         _ui.update { it.copy(infoToast = msg, errorToast = null) }
-        scheduleToastAutoDismiss()
+        scheduleToastAutoDismiss(seq)
     }
 
     private fun showError(msg: String) {
+        val seq = toastSequence.incrementAndGet()
         _ui.update { it.copy(errorToast = msg, infoToast = null) }
-        scheduleToastAutoDismiss()
+        scheduleToastAutoDismiss(seq)
     }
 
-    // --- Theme & Dynamic App Icon ---
+    // --- Theme & Appearance ---
     fun selectAppTheme(theme: AppTheme) {
         themeManager.selectTheme(theme)
         _ui.update { it.copy(activeTheme = theme) }
-    }
-
-    fun setSyncAppIcon(enabled: Boolean) {
-        themeManager.setSyncAppIcon(enabled)
-        _ui.update { it.copy(syncAppIcon = enabled) }
     }
 
     fun setLiquidGlassEnabled(enabled: Boolean) {
@@ -418,9 +554,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveSettings(newSettings: AppSettings) {
-        val oldDir = _ui.value.settings.customDownloadDir.trim()
+        val oldSettings = _ui.value.settings
+        val oldDir = oldSettings.customDownloadDir.trim()
         store.saveSettings(newSettings)
-        _ui.update { it.copy(settings = newSettings) }
+        val shouldPromptPerm = (!oldSettings.notifyNewEpisodes && newSettings.notifyNewEpisodes) ||
+            (!oldSettings.notifyAppUpdates && newSettings.notifyAppUpdates) ||
+            (!oldSettings.notifySocial && newSettings.notifySocial)
+        _ui.update {
+            it.copy(
+                settings = newSettings,
+                notificationPermissionPromptNonce = if (shouldPromptPerm) {
+                    it.notificationPermissionPromptNonce + 1
+                } else {
+                    it.notificationPermissionPromptNonce
+                }
+            )
+        }
+        if (oldSettings.language != newSettings.language) {
+            AppNotificationHelper.ensureChannels(getApplication(), newSettings.language)
+        }
+        BackgroundCheckScheduler.syncSchedule(getApplication(), newSettings)
         if (oldDir != newSettings.customDownloadDir.trim()) {
             refreshStorageState()
             downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
@@ -504,17 +657,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val url = (customUrl ?: _ui.value.syncServerUrl).trim().trimEnd('/')
         if (customUrl != null) {
-            store.saveSyncServerUrl(url)
-            _ui.update { it.copy(syncServerUrl = url, lastSyncMessage = if (url.isBlank()) "Local profiles only" else "Connecting to $url...") }
-        }
-        if (url.isBlank()) {
+            if (url.isNotBlank() && !url.startsWith("https://", ignoreCase = true)) {
+                showError("Sync server URL must start with https://")
+                return
+            }
+            if (url.isBlank()) {
+                store.saveSyncServerUrl("")
+                val local = store.loadAccounts()
+                _ui.update {
+                    it.copy(
+                        syncServerUrl = "",
+                        cloudConnected = false,
+                        lastSyncMessage = "Local profiles only",
+                        localAccounts = local,
+                        profiles = local.map { a -> PublicProfile.fromAccount(a) }
+                    )
+                }
+                return
+            }
+            _ui.update { it.copy(lastSyncMessage = "Connecting to $url...") }
+        } else if (url.isBlank()) {
             val local = store.loadAccounts()
             _ui.update { it.copy(cloudConnected = false, localAccounts = local, profiles = local.map { a -> PublicProfile.fromAccount(a) }) }
             return
         }
+        val activeProf = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        if (!activeProf.isAdmin || pinHash.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val remote = SyncBackend.fetchProfiles(url)
+                if (customUrl != null) {
+                    if (!SyncBackend.checkHealth(url)) {
+                        throw IOException("Sync server health check failed")
+                    }
+                    store.saveSyncServerUrl(url)
+                    _ui.update { it.copy(syncServerUrl = url, cloudConnected = true) }
+                }
+                val remote = SyncBackend.fetchAdminProfiles(url, activeProf.id, pinHash)
                 if (remote.isNotEmpty()) {
                     // Merge remote public profiles with local accounts preserving local hashes
                     val localMap = store.loadAccounts().associateBy { normalizeUsername(it.id) }
@@ -536,17 +715,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         it.copy(
                             cloudConnected = true,
                             profiles = remote,
-                            localAccounts = mergedAccounts
+                            localAccounts = mergedAccounts,
+                            lastSyncMessage = if (customUrl != null) "Connected to $url (${remote.size} profiles)" else it.lastSyncMessage
                         )
                     }
+                } else if (customUrl != null) {
+                    _ui.update { it.copy(cloudConnected = true, lastSyncMessage = "Connected to $url") }
+                }
+                if (customUrl != null) {
+                    syncNow(silent = true, force = true)
                 }
             } catch (e: Exception) {
                 val local = store.loadAccounts()
                 _ui.update {
                     it.copy(
-                        cloudConnected = false,
+                        cloudConnected = if (customUrl != null) it.syncServerUrl.isNotBlank() && it.cloudConnected else false,
                         localAccounts = local,
-                        profiles = local.map { a -> PublicProfile.fromAccount(a) }
+                        profiles = local.map { a -> PublicProfile.fromAccount(a) },
+                        lastSyncMessage = if (customUrl != null) "Connection failed: ${e.message}" else it.lastSyncMessage
                     )
                 }
                 if (customUrl != null) showError("Sync server unreachable: ${e.message}")
@@ -594,6 +780,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 loginLoading = LoginLoadingState(remote.profile, "Syncing your lists, collections & watch history..."),
                                 unreadRecommendationsCount = remote.meta.unreadRecommendationsCount,
                                 pendingFriendRequestsCount = remote.meta.pendingFriendRequestsCount,
+                                pendingWatchInvitesCount = remote.meta.pendingWatchInvitesCount,
                                 activeBroadcast = remote.meta.activeBroadcast
                             )
                         }
@@ -652,6 +839,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         loginLoading = LoginLoadingState(loggedIn, "Welcome back, ${loggedIn.name}!", ready = true),
                         unreadRecommendationsCount = meta.unreadRecommendationsCount,
                         pendingFriendRequestsCount = meta.pendingFriendRequestsCount,
+                        pendingWatchInvitesCount = meta.pendingWatchInvitesCount,
                         activeBroadcast = meta.activeBroadcast ?: it.activeBroadcast
                     )
                 }
@@ -675,10 +863,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val hist = store.loadHistory(profile.id)
             val hidden = store.loadCwHidden(profile.id)
             downloadManager.refreshSavedDownloads(lib.catalog)
+            toastSequence.incrementAndGet()
+            toastDismissJob.getAndSet(null)?.cancel()
             _ui.update {
                 it.copy(
                     loginBusy = false,
                     loginLoading = null,
+                    infoToast = null,
+                    errorToast = null,
                     activeProfile = profile,
                     activePinHash = pinHash,
                     sessionPersisted = persistSession,
@@ -687,21 +879,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     library = lib,
                     history = hist,
                     cwHidden = hidden,
-                    localAccounts = store.loadAccounts()
+                    localAccounts = store.loadAccounts(),
+                    notificationPermissionPromptNonce = if (it.settings.notifyNewEpisodes || it.settings.notifyAppUpdates || it.settings.notifySocial) {
+                        it.notificationPermissionPromptNonce + 1
+                    } else {
+                        it.notificationPermissionPromptNonce
+                    }
+                )
+            }
+            BackgroundCheckScheduler.syncSchedule(getApplication(), _ui.value.settings)
+            pendingEpisodeNotification?.let { (alId, epNo, title) ->
+                pendingEpisodeNotification = null
+                handleEpisodeNotificationTap(alId, epNo, title)
+            }
+            pendingSocialNotification?.let { pending ->
+                pendingSocialNotification = null
+                handleSocialNotificationTap(
+                    action = pending.action,
+                    mediaId = pending.mediaId,
+                    mediaType = pending.mediaType,
+                    title = pending.title,
+                    posterUrl = pending.posterUrl,
+                    recId = pending.recId
                 )
             }
             if (profile.isAdmin && _ui.value.syncServerUrl.isNotBlank()) {
                 refreshProfilesFromServer()
             }
+            if (_ui.value.syncServerUrl.isNotBlank()) {
+                refreshSocialInbox(silent = true)
+            }
             enrichMissingMetadata()
             refreshDiscoveryFeed()
             refreshLatestEpisodes()
             startPeriodicSync()
+            startWatchInvitePolling()
         }
     }
 
     fun logout(expiredMessage: String? = null) {
+        leaveWatchParty(silent = true)
+        seenWatchInviteIds.clear()
+        synchronized(socialBannerLock) { socialBannerQueue.clear() }
+        deletedCwSessionGuard.clear()
         periodicSyncJob?.cancel()
+        debouncedSyncJob?.cancel()
+        invitePollJob?.cancel()
         lastSyncedPlayback = null
         val prof = _ui.value.activeProfile
         val pinHash = _ui.value.activePinHash
@@ -724,15 +947,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 loginLoading = null,
                 currentTab = NavTab.Home,
                 navBackStack = emptyList(),
+                searchQuery = "",
+                searchResults = emptyList(),
+                rawSearchResults = emptyList(),
+                searchFilters = SearchFilters(),
+                mediaFilter = MediaFilter.All,
+                searchDiscoverHasMore = false,
+                searchDiscoverLoadingMore = false,
+                searchDiscoverCursor = DiscoverCursor(),
+                searchOpenedFromDetails = false,
                 latestEpisodes = emptyList(),
                 unreadRecommendationsCount = 0,
                 pendingFriendRequestsCount = 0,
+                pendingWatchInvitesCount = 0,
                 recommendations = emptyList(),
+                watchInvites = emptyList(),
+                watchPartyLaunchTarget = null,
+                watchPartyBannerInvite = null,
+                watchPartyRoom = null,
+                watchPartyMyUid = "",
+                watchPartyBusy = false,
+                watchPartySendingInvites = false,
+                watchPartyToast = null,
                 friends = emptyList(),
                 incomingFriendRequests = emptyList(),
                 outgoingFriendRequests = emptyList(),
+                friendsSubTab = 0,
+                viewingFriend = null,
+                viewingFriendLibrary = null,
+                friendLibraryLoading = false,
+                friendLibraryError = null,
                 socialLoadedOnce = false,
                 shareTargetAnime = null,
+                socialNotificationBanner = null,
                 activeBroadcast = null,
                 errorToast = expiredMessage
             )
@@ -751,6 +998,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun startWatchInvitePolling() {
+        invitePollJob?.cancel()
+        invitePollJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(25_000L)
+                val st = _ui.value
+                if (st.activeProfile != null &&
+                    st.syncServerUrl.isNotBlank() &&
+                    st.activePinHash.isNotBlank()
+                ) {
+                    refreshSocialInbox(silent = true)
+                }
+            }
+        }
+    }
+
     fun scheduleDebouncedSync() {
         debouncedSyncJob?.cancel()
         debouncedSyncJob = viewModelScope.launch(Dispatchers.IO) {
@@ -764,45 +1027,89 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pinHash = _ui.value.activePinHash
         val url = _ui.value.syncServerUrl
         if (url.isBlank() || pinHash.isBlank()) return
+        if (!syncMutex.tryLock()) {
+            syncPendingAgain.set(true)
+            if (force) syncPendingForce.set(true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(isSyncing = true) }
+            var curForce = force
+            var curSilent = silent
             try {
-                val res = SyncBackend.syncProfileBidirectional(store, url, prof.id, pinHash, force = force)
-                val lib = store.loadLibrary(prof.id)
-                val hist = store.loadHistory(prof.id)
-                val hidden = store.loadCwHidden(prof.id)
-                _ui.update {
-                    it.copy(
-                        isSyncing = false,
-                        cloudConnected = true,
-                        activeProfile = res.profile ?: it.activeProfile,
-                        library = lib,
-                        history = hist,
-                        cwHidden = hidden,
-                        unreadRecommendationsCount = res.meta?.unreadRecommendationsCount ?: it.unreadRecommendationsCount,
-                        pendingFriendRequestsCount = res.meta?.pendingFriendRequestsCount ?: it.pendingFriendRequestsCount,
-                        activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
-                        lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
-                    )
+                while (true) {
+                    syncPendingAgain.set(false)
+                    syncPendingForce.set(false)
+                    val curProf = _ui.value.activeProfile ?: break
+                    val curPin = _ui.value.activePinHash
+                    val curUrl = _ui.value.syncServerUrl
+                    if (curProf.id != prof.id || curUrl.isBlank() || curPin.isBlank()) break
+                    _ui.update { it.copy(isSyncing = true) }
+                    try {
+                        val res = SyncBackend.syncProfileBidirectional(
+                            store = store,
+                            serverUrl = curUrl,
+                            profileId = curProf.id,
+                            pinHash = curPin,
+                            force = curForce,
+                            getMutationGen = { localMutationGen.get() }
+                        )
+                        val lib = store.loadLibrary(curProf.id)
+                        val hist = store.loadHistory(curProf.id)
+                        val hidden = store.loadCwHidden(curProf.id)
+                        val prevInviteCount = _ui.value.pendingWatchInvitesCount
+                        val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
+                        val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
+                        val nextInviteCount = res.meta?.pendingWatchInvitesCount ?: prevInviteCount
+                        val nextFriendReqCount = res.meta?.pendingFriendRequestsCount ?: prevFriendReqCount
+                        val nextUnreadRecCount = res.meta?.unreadRecommendationsCount ?: prevUnreadRecCount
+                        _ui.update {
+                            it.copy(
+                                isSyncing = false,
+                                cloudConnected = true,
+                                activeProfile = res.profile ?: it.activeProfile,
+                                library = lib,
+                                history = hist,
+                                cwHidden = hidden,
+                                unreadRecommendationsCount = nextUnreadRecCount,
+                                pendingFriendRequestsCount = nextFriendReqCount,
+                                pendingWatchInvitesCount = nextInviteCount,
+                                activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
+                                lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
+                            )
+                        }
+                        if ((nextInviteCount > 0 && (nextInviteCount != prevInviteCount || _ui.value.watchInvites.isEmpty())) ||
+                            nextFriendReqCount > prevFriendReqCount ||
+                            nextUnreadRecCount > prevUnreadRecCount
+                        ) {
+                            refreshSocialInbox(silent = true)
+                        } else if (nextInviteCount == 0 && prevInviteCount > 0) {
+                            _ui.update { it.copy(watchInvites = emptyList(), watchPartyBannerInvite = null) }
+                        }
+                        val updatedProf = res.profile ?: _ui.value.activeProfile
+                        if (_ui.value.sessionPersisted && updatedProf != null) {
+                            store.saveSession(SavedSession(updatedProf.id, curPin, updatedProf))
+                        }
+                        if (!curSilent) showInfo("Synced with cloud (rev ${res.rev})")
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty()
+                        val isAuthRejected = e is SyncBackend.AuthFailedException ||
+                            msg.contains("Unauthorized", ignoreCase = true) ||
+                            msg.contains("User not found", ignoreCase = true) ||
+                            msg.contains("Invalid username or password", ignoreCase = true)
+                        if (isAuthRejected) {
+                            _ui.update { it.copy(isSyncing = false) }
+                            logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
+                            break
+                        }
+                        _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
+                        if (!curSilent) showError("Sync failed: ${e.message}")
+                    }
+                    if (!syncPendingAgain.getAndSet(false)) break
+                    curForce = syncPendingForce.getAndSet(false)
+                    curSilent = true
                 }
-                val updatedProf = res.profile ?: _ui.value.activeProfile
-                if (_ui.value.sessionPersisted && updatedProf != null) {
-                    store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
-                }
-                if (!silent) showInfo("Synced with cloud (rev ${res.rev})")
-            } catch (e: Exception) {
-                val msg = e.message.orEmpty()
-                val isAuthRejected = e is SyncBackend.AuthFailedException ||
-                    msg.contains("Unauthorized", ignoreCase = true) ||
-                    msg.contains("User not found", ignoreCase = true) ||
-                    msg.contains("Invalid username or password", ignoreCase = true)
-                if (isAuthRejected) {
-                    _ui.update { it.copy(isSyncing = false) }
-                    logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
-                    return@launch
-                }
-                _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
-                if (!silent) showError("Sync failed: ${e.message}")
+            } finally {
+                syncMutex.unlock()
             }
         }
     }
@@ -836,53 +1143,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             withContext(NonCancellable) {
                 if (shouldSkipPlaybackSync(mediaId, episode, posSecs, completed)) return@withContext
-                _ui.update { it.copy(isSyncing = true) }
-                try {
-                    val res = SyncBackend.syncProfileBidirectional(
-                        store = store,
-                        serverUrl = url,
-                        profileId = prof.id,
-                        pinHash = pinHash,
-                        force = force
-                    )
-                    if (!res.throttled) {
-                        lastSyncedPlayback = SyncedPlaybackMark(mediaId, episode, posSecs, completed)
-                    }
-                    val lib = store.loadLibrary(prof.id)
-                    val hist = store.loadHistory(prof.id)
-                    val hidden = store.loadCwHidden(prof.id)
-                    _ui.update {
-                        it.copy(
-                            isSyncing = false,
-                            cloudConnected = true,
-                            activeProfile = res.profile ?: it.activeProfile,
-                            library = lib,
-                            history = hist,
-                            cwHidden = hidden,
-                            unreadRecommendationsCount = res.meta?.unreadRecommendationsCount ?: it.unreadRecommendationsCount,
-                            pendingFriendRequestsCount = res.meta?.pendingFriendRequestsCount ?: it.pendingFriendRequestsCount,
-                            activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
-                            lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
+                syncMutex.withLock {
+                    if (shouldSkipPlaybackSync(mediaId, episode, posSecs, completed)) return@withLock
+                    _ui.update { it.copy(isSyncing = true) }
+                    try {
+                        val res = SyncBackend.syncProfileBidirectional(
+                            store = store,
+                            serverUrl = url,
+                            profileId = prof.id,
+                            pinHash = pinHash,
+                            force = force,
+                            getMutationGen = { localMutationGen.get() }
                         )
+                        if (!res.throttled) {
+                            lastSyncedPlayback = SyncedPlaybackMark(mediaId, episode, posSecs, completed)
+                        }
+                        val lib = store.loadLibrary(prof.id)
+                        val hist = store.loadHistory(prof.id)
+                        val hidden = store.loadCwHidden(prof.id)
+                        val prevInviteCount = _ui.value.pendingWatchInvitesCount
+                        val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
+                        val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
+                        val nextInviteCount = res.meta?.pendingWatchInvitesCount ?: prevInviteCount
+                        val nextFriendReqCount = res.meta?.pendingFriendRequestsCount ?: prevFriendReqCount
+                        val nextUnreadRecCount = res.meta?.unreadRecommendationsCount ?: prevUnreadRecCount
+                        _ui.update {
+                            it.copy(
+                                isSyncing = false,
+                                cloudConnected = true,
+                                activeProfile = res.profile ?: it.activeProfile,
+                                library = lib,
+                                history = hist,
+                                cwHidden = hidden,
+                                unreadRecommendationsCount = nextUnreadRecCount,
+                                pendingFriendRequestsCount = nextFriendReqCount,
+                                pendingWatchInvitesCount = nextInviteCount,
+                                activeBroadcast = res.meta?.activeBroadcast ?: it.activeBroadcast,
+                                lastSyncMessage = if (res.throttled) "Cloud sync deferred (throttled)" else "Synced (rev ${res.rev})"
+                            )
+                        }
+                        if ((nextInviteCount > 0 && (nextInviteCount != prevInviteCount || _ui.value.watchInvites.isEmpty())) ||
+                            nextFriendReqCount > prevFriendReqCount ||
+                            nextUnreadRecCount > prevUnreadRecCount
+                        ) {
+                            refreshSocialInbox(silent = true)
+                        } else if (nextInviteCount == 0 && prevInviteCount > 0) {
+                            _ui.update { it.copy(watchInvites = emptyList(), watchPartyBannerInvite = null) }
+                        }
+                        val updatedProf = res.profile ?: _ui.value.activeProfile
+                        if (_ui.value.sessionPersisted && updatedProf != null) {
+                            store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
+                        }
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty()
+                        val isAuthRejected = e is SyncBackend.AuthFailedException ||
+                            msg.contains("Unauthorized", ignoreCase = true) ||
+                            msg.contains("User not found", ignoreCase = true) ||
+                            msg.contains("Invalid username or password", ignoreCase = true)
+                        if (isAuthRejected) {
+                            _ui.update { it.copy(isSyncing = false) }
+                            logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
+                            return@withLock
+                        }
+                        _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
                     }
-                    val updatedProf = res.profile ?: _ui.value.activeProfile
-                    if (_ui.value.sessionPersisted && updatedProf != null) {
-                        store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
-                    }
-                } catch (e: Exception) {
-                    val msg = e.message.orEmpty()
-                    val isAuthRejected = e is SyncBackend.AuthFailedException ||
-                        msg.contains("Unauthorized", ignoreCase = true) ||
-                        msg.contains("User not found", ignoreCase = true) ||
-                        msg.contains("Invalid username or password", ignoreCase = true)
-                    if (isAuthRejected) {
-                        _ui.update { it.copy(isSyncing = false) }
-                        logout(expiredMessage = "Your session expired or password was changed. Please sign in again.")
-                        return@withContext
-                    }
-                    _ui.update { it.copy(isSyncing = false, lastSyncMessage = "Sync failed: ${e.message}") }
+                }
+                if (syncPendingAgain.getAndSet(false)) {
+                    syncNow(silent = true, force = syncPendingForce.getAndSet(false))
                 }
             }
+        }
+    }
+
+    fun onAppResumed() {
+        if (_ui.value.activeProfile == null || _ui.value.syncServerUrl.isBlank()) return
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastResumeSyncAtMs >= 20_000L) {
+            lastResumeSyncAtMs = nowMs
+            syncNow(silent = true, force = false)
         }
     }
 
@@ -898,13 +1236,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Navigation ---
-    private fun pushTabOntoBackStack(cur: UiState, target: NavTab): List<NavTab> {
-        if (target == cur.currentTab) return cur.navBackStack
-        val next = if (cur.navBackStack.lastOrNull() == cur.currentTab) {
-            cur.navBackStack
-        } else {
-            cur.navBackStack + cur.currentTab
+    private fun captureCurrentBackEntry(cur: UiState): NavBackEntry? = when (cur.currentTab) {
+        NavTab.Details -> cur.detailsAnime?.let {
+            NavBackEntry.Details(
+                anime = it,
+                episodes = cur.detailsEpisodes,
+                seriesEpisodes = cur.detailsSeriesEpisodes,
+                selectedSeason = cur.selectedSeriesSeason,
+                franchise = cur.detailsFranchise
+            )
         }
+        NavTab.Search -> NavBackEntry.Search(
+            query = cur.searchQuery,
+            filters = cur.searchFilters,
+            results = cur.searchResults,
+            rawResults = cur.rawSearchResults,
+            hasMore = cur.searchDiscoverHasMore,
+            cursor = cur.searchDiscoverCursor,
+            openedFromDetails = cur.searchOpenedFromDetails
+        )
+        else -> NavBackEntry.Tab(cur.currentTab)
+    }
+
+    private fun pushTabOntoBackStack(cur: UiState, target: NavTab): List<NavBackEntry> {
+        if (target == cur.currentTab) return cur.navBackStack
+        val entry = captureCurrentBackEntry(cur) ?: return cur.navBackStack
+        val last = cur.navBackStack.lastOrNull()
+        val sameTab = when {
+            last is NavBackEntry.Tab && entry is NavBackEntry.Tab -> last.tab == entry.tab
+            last is NavBackEntry.Search && entry is NavBackEntry.Search ->
+                last.query == entry.query && last.filters == entry.filters
+            last is NavBackEntry.Details && entry is NavBackEntry.Details ->
+                last.anime.anilistId == entry.anime.anilistId
+            else -> false
+        }
+        val next = if (sameTab) cur.navBackStack else cur.navBackStack + entry
         return if (next.size > 20) next.takeLast(20) else next
     }
 
@@ -917,14 +1283,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             cur.copy(
                 navBackStack = pushTabOntoBackStack(cur, tab),
                 currentTab = tab,
+                searchOpenedFromDetails = if (tab == NavTab.Search) false else cur.searchOpenedFromDetails,
                 showAutocomplete = false,
                 autocompleteResults = if (leavingSearchArea) emptyList() else cur.autocompleteResults,
                 isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen,
                 selectedDownloadFolderKey = if (tab != NavTab.Downloads) null else cur.selectedDownloadFolderKey
             )
         }
-        if (tab == NavTab.Search && _ui.value.discoveryFeed.trending.isEmpty() && _ui.value.searchResults.isEmpty()) {
-            refreshDiscoveryFeed()
+        if (tab == NavTab.Search) {
+            val cur = _ui.value
+            if (cur.searchQuery.isBlank() && !cur.searchFilters.hasActiveDiscoverMode()) {
+                if (cur.mediaFilter == MediaFilter.All) {
+                    ensureAllDiscoveryFeedsLoaded()
+                } else if (cur.discoveryFeed.trending.isEmpty()) {
+                    refreshDiscoveryFeed()
+                }
+            }
         }
     }
 
@@ -962,38 +1336,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             closeDownloadFolder()
             return true
         }
+        if (cur.currentTab == NavTab.Friends && cur.viewingFriend != null) {
+            closeFriendLibrary()
+            return true
+        }
         if (cur.currentTab == NavTab.Search && cur.expandedDiscovery != null) {
             closeExpandedDiscovery()
             return true
         }
-        if (cur.currentTab == NavTab.Search && (cur.searchResults.isNotEmpty() || cur.searchQuery.isNotBlank())) {
+        if (cur.currentTab == NavTab.Search && !cur.searchOpenedFromDetails &&
+            (cur.searchResults.isNotEmpty() || cur.searchQuery.isNotBlank() || cur.searchFilters.hasActiveDiscoverMode())
+        ) {
             searchJob?.cancel()
             _ui.update {
                 it.copy(
                     searchResults = emptyList(),
+                    rawSearchResults = emptyList(),
                     searchQuery = "",
+                    searchFilters = SearchFilters(),
+                    mediaFilter = MediaFilter.All,
+                    searchDiscoverHasMore = false,
+                    searchDiscoverLoadingMore = false,
+                    searchDiscoverCursor = DiscoverCursor(),
                     isSearching = false,
                     completedSearchQuery = ""
                 )
             }
+            ensureAllDiscoveryFeedsLoaded()
             return true
         }
         if (cur.navBackStack.isNotEmpty()) {
             val remaining = cur.navBackStack.toMutableList()
             while (remaining.isNotEmpty()) {
-                val prev = remaining.removeAt(remaining.lastIndex)
-                if (prev == cur.currentTab) continue
-                if (prev == NavTab.Details && cur.detailsAnime == null) continue
-                if (prev == NavTab.NowPlaying && (cur.activeSession == null || !cur.miniPlayerActive)) continue
-                _ui.update {
-                    it.copy(
-                        currentTab = prev,
-                        navBackStack = remaining,
-                        isPlayerFullscreen = false,
-                        showAutocomplete = false
-                    )
+                when (val prev = remaining.removeAt(remaining.lastIndex)) {
+                    is NavBackEntry.Tab -> {
+                        if (prev.tab == cur.currentTab) continue
+                        if (prev.tab == NavTab.Details && cur.detailsAnime == null) continue
+                        if (prev.tab == NavTab.NowPlaying && (cur.activeSession == null || !cur.miniPlayerActive)) continue
+                        _ui.update {
+                            it.copy(
+                                currentTab = prev.tab,
+                                navBackStack = remaining,
+                                searchOpenedFromDetails = false,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
+                    is NavBackEntry.Details -> {
+                        _ui.update {
+                            it.copy(
+                                currentTab = NavTab.Details,
+                                navBackStack = remaining,
+                                detailsAnime = prev.anime,
+                                detailsEpisodes = prev.episodes,
+                                detailsSeriesEpisodes = prev.seriesEpisodes,
+                                selectedSeriesSeason = prev.selectedSeason,
+                                detailsFranchise = prev.franchise,
+                                detailsLoadingEpisodes = false,
+                                detailsLoadingFranchise = false,
+                                searchOpenedFromDetails = false,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
+                    is NavBackEntry.Search -> {
+                        _ui.update {
+                            it.copy(
+                                currentTab = NavTab.Search,
+                                navBackStack = remaining,
+                                searchQuery = prev.query,
+                                searchFilters = prev.filters,
+                                mediaFilter = prev.filters.mediaType,
+                                searchResults = prev.results,
+                                rawSearchResults = prev.rawResults,
+                                searchDiscoverHasMore = prev.hasMore,
+                                searchDiscoverCursor = prev.cursor,
+                                searchOpenedFromDetails = prev.openedFromDetails,
+                                expandedDiscovery = null,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
                 }
-                return true
             }
         }
         if (cur.currentTab != NavTab.Home) {
@@ -1001,6 +1431,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     currentTab = NavTab.Home,
                     navBackStack = emptyList(),
+                    searchOpenedFromDetails = false,
                     isPlayerFullscreen = false,
                     showAutocomplete = false
                 )
@@ -1101,23 +1532,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmRemoveCw() {
         val prof = _ui.value.activeProfile ?: return
         val target = _ui.value.removeCwTarget ?: return
+        val cleanAl = target.anilistId.removePrefix("al:").trim()
+        debouncedSyncJob?.cancel()
+        localMutationGen.incrementAndGet()
+        if (cleanAl.isNotBlank()) {
+            deletedCwSessionGuard[cleanAl] = nowUnix()
+            if (lastSyncedPlayback?.mediaId?.removePrefix("al:")?.trim() == cleanAl) {
+                lastSyncedPlayback = null
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             store.hideFromContinueWatching(prof.id, target)
             val hist = store.loadHistory(prof.id)
             val hidden = store.loadCwHidden(prof.id)
             _ui.update { it.copy(history = hist, cwHidden = hidden, removeCwTarget = null) }
-            scheduleDebouncedSync()
+            syncNow(silent = true, force = true)
         }
     }
 
     fun clearAllContinueWatching() {
         val prof = _ui.value.activeProfile ?: return
+        debouncedSyncJob?.cancel()
+        localMutationGen.incrementAndGet()
+        val now = nowUnix()
+        _ui.value.history.forEach { e ->
+            val cleanAl = e.anilistId.removePrefix("al:").trim()
+            if (cleanAl.isNotBlank()) deletedCwSessionGuard[cleanAl] = now
+        }
+        lastSyncedPlayback = null
         viewModelScope.launch(Dispatchers.IO) {
             store.clearAllContinueWatching(prof.id)
             val hist = store.loadHistory(prof.id)
             val hidden = store.loadCwHidden(prof.id)
             _ui.update { it.copy(history = hist, cwHidden = hidden) }
-            scheduleDebouncedSync()
+            syncNow(silent = true, force = true)
         }
     }
 
@@ -1126,9 +1574,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prof = _ui.value.activeProfile ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val lib = _ui.value.library
-            val histMap = _ui.value.history.associateBy { it.anilistId.removePrefix("al:").trim() }
             val seedIds = lib.trackedLatestSeedIds()
-            val droppedIds = lib.droppedAnimeIds()
             if (seedIds.isEmpty()) {
                 _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
                 return@launch
@@ -1136,68 +1582,322 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(checkingLatest = true) }
             try {
                 val now = nowUnix()
-                val airing = ExternalApis.fetchLatestAiringWithSequels(seedIds, droppedIds, now)
-                val recentIds = airing
-                    .filter { (id, ts) -> id !in droppedIds && ts <= now && (now - ts) <= ONE_WEEK_SECS }
-                    .keys
-                    .toList()
-                if (recentIds.isEmpty()) {
-                    _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
-                    return@launch
-                }
-                val metaMap = ExternalApis.fetchAnilistMetadataBatch(recentIds.filter {
-                    val existing = lib.catalog[it] ?: lib.catalog["al:$it"]
-                    existing == null || existing.coverUrl.isNullOrBlank()
-                })
-                val miruroBase = _ui.value.settings.miruroBase
-                val alerts = coroutineScope {
-                    recentIds.chunked(4).flatMap { wave ->
-                        wave.map { alId ->
-                            async(Dispatchers.IO) {
-                                var anime = lib.catalog[alId] ?: lib.catalog["al:$alId"] ?: metaMap[alId]
-                                    ?: histMap[alId]?.let { AnimeSearchResult("$alId::", alId, title = it.title) }
-                                    ?: return@async null
-                                metaMap[alId]?.let { anime = anime.mergeWith(it) }
-                                if (anime.miruroId.isBlank()) {
-                                    val found = runCatching { MiruroClient.search(miruroBase, anime.title, false) }.getOrNull()
-                                    val match = found?.firstOrNull { it.anilistId == alId } ?: found?.firstOrNull()
-                                    if (match != null) anime = anime.mergeWith(match)
-                                }
-                                val eps = if (anime.miruroId.isNotBlank()) {
-                                    runCatching { MiruroClient.fetchEpisodes(miruroBase, anime.miruroId) }.getOrDefault(emptyList())
-                                } else emptyList()
-                                val latestEp = eps.lastOrNull() ?: return@async null
-                                val watchedEp = histMap[alId]?.epNo
-                                val watchedNum = watchedEp?.toDoubleOrNull() ?: 0.0
-                                val latestNum = latestEp.toDoubleOrNull() ?: 0.0
-                                val hasNew = watchedEp == null || latestNum > watchedNum
-                                LatestEpisodeAlert(
-                                    anilistId = alId,
-                                    anime = anime,
-                                    latestEp = latestEp,
-                                    totalEpisodes = eps.size,
-                                    watchedEp = watchedEp,
-                                    hasNew = hasNew,
-                                    airedAtUnix = airing[alId] ?: now
-                                )
-                            }
-                        }.awaitAll().filterNotNull()
-                    }
-                }
-                val sorted = alerts.sortedWith(compareByDescending<LatestEpisodeAlert> { it.hasNew }.thenByDescending { it.airedAtUnix })
+                val sorted = LatestEpisodesChecker.fetchAlerts(
+                    library = lib,
+                    history = _ui.value.history,
+                    miruroBase = _ui.value.settings.miruroBase,
+                    nowUnix = now
+                )
                 _ui.update { it.copy(latestEpisodes = sorted, checkingLatest = false) }
+                val prevState = store.loadNotifiedEpisodes(prof.id)
+                val eval = EpisodeNotificationTracker.evaluateEpisodes(prevState, sorted, now)
+                store.saveNotifiedEpisodes(prof.id, eval.nextState)
+                val settings = _ui.value.settings
+                if (settings.notifyNewEpisodes && eval.toNotify.isNotEmpty()) {
+                    AppNotificationHelper.notifyNewEpisodes(getApplication(), eval.toNotify, settings.language)
+                }
             } catch (_: Exception) {
                 _ui.update { it.copy(checkingLatest = false) }
             }
         }
     }
 
-    fun setMediaFilter(filter: MediaFilter) {
-        _ui.update { it.copy(mediaFilter = filter) }
-        val q = _ui.value.searchQuery.trim()
-        if (q.isNotBlank() && _ui.value.currentTab == NavTab.Search) {
-            executeSearch(q)
+    fun handleEpisodeNotificationTap(anilistId: String, epNo: String, title: String) {
+        val cleanId = anilistId.removePrefix("al:").trim()
+        if (cleanId.isBlank()) return
+        if (_ui.value.activeProfile == null) {
+            pendingEpisodeNotification = Triple(cleanId, epNo, title)
+            return
         }
+        val anime = _ui.value.latestEpisodes.firstOrNull { it.anilistId == cleanId }?.anime
+            ?: _ui.value.library.catalog[cleanId]
+            ?: _ui.value.library.catalog["al:$cleanId"]
+            ?: AnimeSearchResult(
+                animeId = "$cleanId::",
+                anilistId = cleanId,
+                title = title.ifBlank { "Anime #$cleanId" }
+            )
+        openAnimeDetails(anime, NavTab.Home)
+    }
+
+    fun handleAppUpdateNotificationTap() {
+        if (_ui.value.availableUpdate != null) {
+            _ui.update { it.copy(updateDismissed = false) }
+        } else {
+            checkForAppUpdates(manual = true)
+        }
+    }
+
+    private fun ensureAllDiscoveryFeedsLoaded() {
+        val feeds = _ui.value.discoveryFeeds
+        for (k in MediaKind.entries) {
+            if (feeds[k] == null || feeds[k]?.trending.isNullOrEmpty()) {
+                refreshDiscoveryFeed(k)
+            }
+        }
+    }
+
+    private suspend fun discoverFilteredUnified(
+        filters: SearchFilters,
+        cursor: DiscoverCursor
+    ): DiscoverBatchResult = coroutineScope {
+        val wantAnime = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Anime
+        val wantMovie = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Movie
+        val wantSeries = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Series
+
+        val aDef = if (wantAnime) {
+            async { runCatching { ExternalApis.fetchFilteredDiscover(filters, cursor.animePage + 1, 30) }.getOrNull() }
+        } else null
+        val mDef = if (wantMovie) {
+            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Movie, filters, cursor.movieSkip) }.getOrNull() }
+        } else null
+        val sDef = if (wantSeries) {
+            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Series, filters, cursor.seriesSkip) }.getOrNull() }
+        } else null
+
+        val aRes = aDef?.await()
+        val mRes = mDef?.await()
+        val sRes = sDef?.await()
+
+        val nextCursor = DiscoverCursor(
+            animePage = if (aRes != null) cursor.animePage + 1 else cursor.animePage,
+            movieSkip = mRes?.second ?: cursor.movieSkip,
+            seriesSkip = sRes?.second ?: cursor.seriesSkip
+        )
+        val hasMore = (aRes?.second == true) || (mRes?.third == true) || (sRes?.third == true)
+
+        val aList = aRes?.first.orEmpty()
+        val mList = mRes?.first.orEmpty()
+        val sList = sRes?.first.orEmpty()
+        val combined = mutableListOf<AnimeSearchResult>()
+        val seen = mutableSetOf<String>()
+        val maxLen = maxOf(aList.size, mList.size, sList.size)
+        for (i in 0 until maxLen) {
+            aList.getOrNull(i)?.let { if (seen.add(it.anilistId)) combined.add(it) }
+            mList.getOrNull(i)?.let { if (seen.add(it.anilistId)) combined.add(it) }
+            sList.getOrNull(i)?.let { if (seen.add(it.anilistId)) combined.add(it) }
+        }
+
+        val finalItems = if (filters.effectiveSort(hasQuery = false) in listOf(SearchSort.TopRated, SearchSort.Newest)) {
+            SearchFilterEngine.applyClientFiltersAndSort(combined, filters, hasQuery = false)
+        } else {
+            combined
+        }
+        DiscoverBatchResult(finalItems, nextCursor, hasMore)
+    }
+
+    fun updateSearchFilters(
+        debounceMs: Long = 350L,
+        transform: (SearchFilters) -> SearchFilters
+    ) {
+        val prev = _ui.value
+        val nextFilters = transform(prev.searchFilters)
+        val nextDiscoverKind = when (nextFilters.mediaType) {
+            MediaFilter.Anime -> MediaKind.Anime
+            MediaFilter.Movie -> MediaKind.Movie
+            MediaFilter.Series -> MediaKind.Series
+            MediaFilter.All -> prev.discoverKind
+        }
+        val query = prev.searchQuery.trim()
+        val effectiveFilters = if (query.isEmpty() && nextFilters.sort == SearchSort.Relevance) {
+            nextFilters.copy(sort = SearchSort.MostPopular)
+        } else {
+            nextFilters
+        }
+
+        _ui.update {
+            it.copy(
+                searchFilters = effectiveFilters,
+                mediaFilter = effectiveFilters.mediaType,
+                discoverKind = nextDiscoverKind,
+                expandedDiscovery = null
+            )
+        }
+
+        if (prev.currentTab != NavTab.Search) {
+            if (query.isBlank() && !effectiveFilters.hasActiveDiscoverMode()) {
+                if (effectiveFilters.mediaType == MediaFilter.All) ensureAllDiscoveryFeedsLoaded()
+                else refreshDiscoveryFeed(nextDiscoverKind)
+            }
+            return
+        }
+
+        searchJob?.cancel()
+        if (query.isEmpty() && !effectiveFilters.hasActiveDiscoverMode()) {
+            _ui.update {
+                it.copy(
+                    searchResults = emptyList(),
+                    rawSearchResults = emptyList(),
+                    searchDiscoverHasMore = false,
+                    searchDiscoverLoadingMore = false,
+                    searchDiscoverCursor = DiscoverCursor(),
+                    isSearching = false,
+                    completedSearchQuery = ""
+                )
+            }
+            if (effectiveFilters.mediaType == MediaFilter.All) {
+                ensureAllDiscoveryFeedsLoaded()
+            } else {
+                val cached = _ui.value.discoveryFeeds[nextDiscoverKind]
+                if (cached == null || cached.trending.isEmpty()) refreshDiscoveryFeed(nextDiscoverKind)
+                else _ui.update { it.copy(discoveryFeed = cached) }
+            }
+            return
+        }
+
+        // Fast client-side re-filter when query & mediaType match cached raw results
+        if (query.isNotEmpty() &&
+            prev.completedSearchQuery == query &&
+            prev.completedSearchFilter == effectiveFilters.mediaType &&
+            prev.rawSearchResults.isNotEmpty()
+        ) {
+            val filtered = SearchFilterEngine.applyClientFiltersAndSort(prev.rawSearchResults, effectiveFilters, hasQuery = true)
+            _ui.update {
+                it.copy(
+                    searchResults = filtered,
+                    isSearching = false,
+                    searchDiscoverHasMore = false
+                )
+            }
+            return
+        }
+
+        _ui.update { it.copy(isSearching = true, searchDiscoverHasMore = false, searchDiscoverLoadingMore = false) }
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            if (debounceMs > 0L) delay(debounceMs)
+            if (query.isEmpty()) {
+                val batch = runCatching {
+                    discoverFilteredUnified(effectiveFilters, DiscoverCursor())
+                }.getOrElse { DiscoverBatchResult(emptyList(), DiscoverCursor(), false) }
+                prefetchPosters(batch.items, maxItems = 30)
+                _ui.update { cur ->
+                    if (cur.searchQuery.trim().isEmpty() && cur.searchFilters == effectiveFilters) {
+                        cur.copy(
+                            rawSearchResults = batch.items,
+                            searchResults = batch.items,
+                            searchDiscoverCursor = batch.nextCursor,
+                            searchDiscoverHasMore = batch.hasMore,
+                            isSearching = false,
+                            completedSearchQuery = ""
+                        )
+                    } else cur
+                }
+            } else {
+                val raw = runCatching {
+                    unifiedSearch(query, _ui.value.settings.exactMatch, effectiveFilters.mediaType)
+                }.getOrDefault(emptyList())
+                val filtered = SearchFilterEngine.applyClientFiltersAndSort(raw, effectiveFilters, hasQuery = true)
+                prefetchPosters(filtered, maxItems = 30)
+                _ui.update { cur ->
+                    if (cur.searchQuery.trim() == query && cur.searchFilters == effectiveFilters) {
+                        cur.copy(
+                            rawSearchResults = raw,
+                            searchResults = filtered,
+                            isSearching = false,
+                            completedSearchQuery = query,
+                            completedSearchFilter = effectiveFilters.mediaType,
+                            searchDiscoverHasMore = false
+                        )
+                    } else cur
+                }
+            }
+        }
+    }
+
+    fun clearFiltersSearchTitleOnly() {
+        updateSearchFilters(debounceMs = 0L) { cur ->
+            val hasQ = _ui.value.searchQuery.trim().isNotEmpty()
+            cur.clearNarrowingFilters(hasQ)
+        }
+    }
+
+    fun resetAllSearchFilters() {
+        updateSearchFilters(debounceMs = 0L) { cur ->
+            val hasQ = _ui.value.searchQuery.trim().isNotEmpty()
+            cur.resetAll(hasQ)
+        }
+    }
+
+    fun loadMoreFilteredDiscover() {
+        val cur = _ui.value
+        if (cur.searchQuery.isNotBlank() || !cur.searchDiscoverHasMore || cur.searchDiscoverLoadingMore || cur.isSearching) {
+            return
+        }
+        val filters = cur.searchFilters
+        val cursor = cur.searchDiscoverCursor
+        _ui.update { it.copy(searchDiscoverLoadingMore = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val batch = runCatching {
+                discoverFilteredUnified(filters, cursor)
+            }.getOrElse { DiscoverBatchResult(emptyList(), cursor, false) }
+            prefetchPosters(batch.items, maxItems = 30)
+            _ui.update { st ->
+                if (st.searchFilters == filters && st.searchQuery.isBlank()) {
+                    val seen = st.rawSearchResults.map { it.anilistId }.toHashSet()
+                    val mergedRaw = st.rawSearchResults + batch.items.filter { seen.add(it.anilistId) }
+                    val sorted = if (filters.effectiveSort(hasQuery = false) in listOf(SearchSort.TopRated, SearchSort.Newest)) {
+                        SearchFilterEngine.applyClientFiltersAndSort(mergedRaw, filters, hasQuery = false)
+                    } else mergedRaw
+                    st.copy(
+                        rawSearchResults = mergedRaw,
+                        searchResults = sorted,
+                        searchDiscoverCursor = batch.nextCursor,
+                        searchDiscoverHasMore = batch.hasMore,
+                        searchDiscoverLoadingMore = false
+                    )
+                } else {
+                    st.copy(searchDiscoverLoadingMore = false)
+                }
+            }
+        }
+    }
+
+    fun openGenreDiscover(kind: MediaKind, rawGenre: String) {
+        autocompleteJob?.cancel()
+        searchJob?.cancel()
+        val targetFilters = SearchFilters.forGenre(kind, rawGenre)
+        _ui.update { cur ->
+            cur.copy(
+                navBackStack = pushTabOntoBackStack(cur, NavTab.Search),
+                currentTab = NavTab.Search,
+                searchQuery = "",
+                autocompleteResults = emptyList(),
+                showAutocomplete = false,
+                expandedDiscovery = null,
+                searchFilters = targetFilters,
+                mediaFilter = targetFilters.mediaType,
+                discoverKind = kind,
+                searchOpenedFromDetails = true,
+                rawSearchResults = emptyList(),
+                searchResults = emptyList(),
+                searchDiscoverCursor = DiscoverCursor(),
+                searchDiscoverHasMore = false,
+                searchDiscoverLoadingMore = false,
+                completedSearchQuery = "",
+                isSearching = true
+            )
+        }
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            val batch = runCatching {
+                discoverFilteredUnified(targetFilters, DiscoverCursor())
+            }.getOrElse { DiscoverBatchResult(emptyList(), DiscoverCursor(), false) }
+            prefetchPosters(batch.items, maxItems = 30)
+            _ui.update { cur ->
+                if (cur.searchFilters == targetFilters && cur.searchQuery.isBlank()) {
+                    cur.copy(
+                        rawSearchResults = batch.items,
+                        searchResults = batch.items,
+                        searchDiscoverCursor = batch.nextCursor,
+                        searchDiscoverHasMore = batch.hasMore,
+                        isSearching = false
+                    )
+                } else cur
+            }
+        }
+    }
+
+    fun setMediaFilter(filter: MediaFilter) {
+        updateSearchFilters(debounceMs = 350L) { it.withMediaType(filter) }
     }
 
     fun setDiscoverKind(kind: MediaKind) {
@@ -1211,6 +1911,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 discoverKind = kind,
                 mediaFilter = nextFilter,
+                searchFilters = it.searchFilters.withMediaType(nextFilter),
                 expandedDiscovery = null,
                 discoveryFeed = cached ?: DiscoveryFeed()
             )
@@ -1300,36 +2001,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         autocompleteJob?.cancel()
         searchJob?.cancel()
         if (trimmed.isEmpty()) {
+            val curFilters = _ui.value.searchFilters
+            val nextFilters = if (curFilters.sort == SearchSort.Relevance) {
+                curFilters.copy(sort = SearchSort.MostPopular)
+            } else curFilters
             _ui.update {
                 it.copy(
                     searchQuery = q,
+                    searchFilters = nextFilters,
                     autocompleteResults = emptyList(),
                     showAutocomplete = false,
                     searchResults = emptyList(),
-                    isSearching = false,
+                    rawSearchResults = emptyList(),
+                    searchDiscoverHasMore = false,
+                    searchDiscoverLoadingMore = false,
+                    isSearching = nextFilters.hasActiveDiscoverMode() && it.currentTab == NavTab.Search,
                     completedSearchQuery = ""
                 )
             }
-            if (_ui.value.discoveryFeed.trending.isEmpty()) refreshDiscoveryFeed()
+            if (_ui.value.currentTab == NavTab.Search && nextFilters.hasActiveDiscoverMode()) {
+                updateSearchFilters(debounceMs = 0L) { nextFilters }
+            } else {
+                if (_ui.value.mediaFilter == MediaFilter.All) ensureAllDiscoveryFeedsLoaded()
+                else if (_ui.value.discoveryFeed.trending.isEmpty()) refreshDiscoveryFeed()
+            }
             return
         }
+        val curFilters = _ui.value.searchFilters
+        val nextFilters = if (!curFilters.hasActiveDiscoverMode() && curFilters.sort == SearchSort.MostPopular) {
+            curFilters.copy(sort = SearchSort.Relevance)
+        } else curFilters
         val onSearchTab = _ui.value.currentTab == NavTab.Search
-        _ui.update { it.copy(searchQuery = q, isSearching = onSearchTab) }
+        _ui.update { it.copy(searchQuery = q, searchFilters = nextFilters, isSearching = onSearchTab) }
         if (onSearchTab) {
-            val activeFilter = _ui.value.mediaFilter
             val exact = _ui.value.settings.exactMatch
             searchJob = viewModelScope.launch(Dispatchers.IO) {
-                delay(360L)
+                delay(350L)
                 try {
-                    val res = unifiedSearch(trimmed, exact, activeFilter)
-                    prefetchPosters(res, maxItems = 30)
+                    val res = unifiedSearch(trimmed, exact, nextFilters.mediaType)
+                    val filtered = SearchFilterEngine.applyClientFiltersAndSort(res, nextFilters, hasQuery = true)
+                    prefetchPosters(filtered, maxItems = 30)
                     _ui.update { cur ->
                         if (cur.searchQuery.trim() == trimmed) {
                             cur.copy(
-                                searchResults = res,
+                                rawSearchResults = res,
+                                searchResults = filtered,
                                 isSearching = false,
                                 completedSearchQuery = trimmed,
-                                completedSearchFilter = activeFilter,
+                                completedSearchFilter = nextFilters.mediaType,
+                                searchDiscoverHasMore = false,
                                 showAutocomplete = false
                             )
                         } else {
@@ -1340,10 +2060,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _ui.update { cur ->
                         if (cur.searchQuery.trim() == trimmed) {
                             cur.copy(
+                                rawSearchResults = emptyList(),
                                 searchResults = emptyList(),
                                 isSearching = false,
                                 completedSearchQuery = trimmed,
-                                completedSearchFilter = activeFilter
+                                completedSearchFilter = nextFilters.mediaType
                             )
                         } else {
                             cur
@@ -1360,7 +2081,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         autocompleteJob = viewModelScope.launch(Dispatchers.IO) {
             delay(320L)
             val res = runCatching {
-                unifiedSearch(trimmed, exactMatch = false, filter = _ui.value.mediaFilter, limitPerSource = 5).take(8)
+                unifiedSearch(trimmed, exactMatch = false, filter = _ui.value.searchFilters.mediaType, limitPerSource = 5).take(8)
             }.getOrDefault(emptyList())
             prefetchPosters(res, maxItems = 8)
             _ui.update { cur ->
@@ -1382,19 +2103,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         searchJob?.cancel()
         _ui.update { it.copy(showAutocomplete = false, expandedDiscovery = null) }
         if (q.isBlank()) {
+            val curFilters = _ui.value.searchFilters
+            val nextFilters = if (curFilters.sort == SearchSort.Relevance) {
+                curFilters.copy(sort = SearchSort.MostPopular)
+            } else curFilters
             _ui.update {
                 it.copy(
+                    searchFilters = nextFilters,
                     searchResults = emptyList(),
-                    isSearching = false,
+                    rawSearchResults = emptyList(),
+                    isSearching = nextFilters.hasActiveDiscoverMode(),
                     completedSearchQuery = "",
                     navBackStack = pushTabOntoBackStack(it, NavTab.Search),
                     currentTab = NavTab.Search
                 )
             }
-            refreshDiscoveryFeed()
+            if (nextFilters.hasActiveDiscoverMode()) {
+                updateSearchFilters(debounceMs = 0L) { nextFilters }
+            } else {
+                ensureAllDiscoveryFeedsLoaded()
+            }
             return
         }
-        val activeFilter = _ui.value.mediaFilter
+        val activeFilters = _ui.value.searchFilters
         searchJob = viewModelScope.launch(Dispatchers.IO) {
             _ui.update {
                 it.copy(
@@ -1405,15 +2136,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             try {
-                val enriched = unifiedSearch(q, _ui.value.settings.exactMatch, activeFilter)
-                prefetchPosters(enriched, maxItems = 30)
+                val raw = unifiedSearch(q, _ui.value.settings.exactMatch, activeFilters.mediaType)
+                val filtered = SearchFilterEngine.applyClientFiltersAndSort(raw, activeFilters, hasQuery = true)
+                prefetchPosters(filtered, maxItems = 30)
                 _ui.update { cur ->
                     if (cur.searchQuery.trim() == q) {
                         cur.copy(
-                            searchResults = enriched,
+                            rawSearchResults = raw,
+                            searchResults = filtered,
                             isSearching = false,
                             completedSearchQuery = q,
-                            completedSearchFilter = activeFilter,
+                            completedSearchFilter = activeFilters.mediaType,
+                            searchDiscoverHasMore = false,
                             busyMessage = null
                         )
                     } else {
@@ -1427,7 +2161,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             busyMessage = null,
                             isSearching = false,
                             completedSearchQuery = q,
-                            completedSearchFilter = activeFilter,
+                            completedSearchFilter = activeFilters.mediaType,
+                            rawSearchResults = emptyList(),
                             searchResults = emptyList()
                         )
                     } else {
@@ -1635,28 +2370,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setStatusList(anime: AnimeSearchResult, listId: String?) {
         val prof = _ui.value.activeProfile ?: return
-        val now = nowUnix()
         val lib = _ui.value.library
         val alId = anime.anilistId
-        val nextCatalog = lib.catalog + (alId to (lib.catalog[alId]?.mergeWith(anime) ?: anime))
+        var prevTs = 0L
         val tombs = lib.statusTombstones.toMutableMap()
+        val now = nowUnix()
+        val nextCatalog = lib.catalog + (alId to (lib.catalog[alId]?.mergeWith(anime) ?: anime))
         val nextLists = lib.statusLists.map { sl ->
+            val prevItemTs = sl.itemUpdatedAt[alId] ?: 0L
+            if (alId in sl.items) {
+                prevTs = maxOf(prevTs, prevItemTs, sl.updatedAt)
+            }
             val filtered = sl.items.filterNot { it == alId }
             val iua = sl.itemUpdatedAt.toMutableMap()
             iua.remove(alId)
             if (sl.id == listId) {
                 tombs.remove(alId)
                 iua[alId] = now
-                sl.copy(items = listOf(alId) + filtered, updatedAt = now, itemUpdatedAt = iua)
+                sl.copy(items = listOf(alId) + filtered, itemUpdatedAt = iua)
             } else {
                 sl.copy(items = filtered, itemUpdatedAt = iua)
             }
         }
-        if (listId == null) tombs[alId] = now
+        if (listId == null) tombs[alId] = maxOf(now, prevTs + 1L, 1L)
         val next = lib.copy(statusLists = nextLists, catalog = nextCatalog, statusTombstones = tombs)
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
-        scheduleDebouncedSync()
+        if (listId == null) {
+            debouncedSyncJob?.cancel()
+            syncNow(silent = true, force = true)
+        } else {
+            scheduleDebouncedSync()
+        }
         refreshLatestEpisodes()
     }
 
@@ -1667,7 +2415,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val lib = _ui.value.library
         val id = slugify(trimmed, "custom", lib.statusLists.map { it.id }.toSet())
         val next = lib.copy(statusLists = lib.statusLists + StatusList(id, trimmed, isDefault = false, updatedAt = nowUnix()))
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
     }
@@ -1680,7 +2431,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = lib.copy(statusLists = lib.statusLists.map {
             if (it.id == listId) it.copy(name = trimmed, updatedAt = nowUnix()) else it
         })
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
     }
@@ -1692,15 +2446,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val lib = _ui.value.library
         val target = lib.statusLists.firstOrNull { it.id == listId } ?: return
         val tombs = lib.statusTombstones.toMutableMap()
-        target.items.forEach { tombs[it] = now }
+        target.items.forEach { id ->
+            val prevTs = target.itemUpdatedAt[id] ?: target.updatedAt
+            tombs[id] = maxOf(now, prevTs + 1L, 1L)
+        }
         val next = lib.copy(
             statusLists = lib.statusLists.filterNot { it.id == listId },
             statusTombstones = tombs,
-            deletedListIds = lib.deletedListIds + (listId to now)
+            deletedListIds = lib.deletedListIds + (listId to maxOf(now, target.updatedAt + 1L, 1L))
         )
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
-        scheduleDebouncedSync()
+        debouncedSyncJob?.cancel()
+        syncNow(silent = true, force = true)
         refreshLatestEpisodes()
     }
 
@@ -1715,10 +2476,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val nextCols = lib.collections.map { col ->
             if (col.id != collectionId) col
             else if (alId in col.items) {
-                removals.getOrPut(collectionId) { mutableMapOf() }[alId] = now
+                val prevTs = col.itemUpdatedAt[alId] ?: col.updatedAt
+                removals.getOrPut(collectionId) { mutableMapOf() }[alId] = maxOf(now, prevTs + 1L, 1L)
                 col.copy(
                     items = col.items.filterNot { it == alId },
-                    updatedAt = now,
                     itemUpdatedAt = col.itemUpdatedAt - alId
                 )
             } else {
@@ -1726,15 +2487,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 removals[collectionId]?.remove(alId)
                 col.copy(
                     items = listOf(alId) + col.items,
-                    updatedAt = now,
                     itemUpdatedAt = col.itemUpdatedAt + (alId to now)
                 )
             }
         }
         val next = lib.copy(collections = nextCols, catalog = nextCatalog, collectionRemovals = removals)
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
-        scheduleDebouncedSync()
+        if (!added) {
+            debouncedSyncJob?.cancel()
+            syncNow(silent = true, force = true)
+        } else {
+            scheduleDebouncedSync()
+        }
         refreshLatestEpisodes()
     }
 
@@ -1745,7 +2513,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val lib = _ui.value.library
         val id = slugify(trimmed, "col", lib.collections.map { it.id }.toSet())
         val next = lib.copy(collections = lib.collections + AnimeCollection(id, trimmed, updatedAt = nowUnix()))
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
     }
@@ -1758,7 +2529,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = lib.copy(collections = lib.collections.map {
             if (it.id == colId) it.copy(name = trimmed, updatedAt = nowUnix()) else it
         })
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
         scheduleDebouncedSync()
     }
@@ -1767,14 +2541,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prof = _ui.value.activeProfile ?: return
         val now = nowUnix()
         val lib = _ui.value.library
+        val target = lib.collections.firstOrNull { it.id == colId }
+        val maxAlive = maxOf(
+            target?.updatedAt ?: 0L,
+            target?.itemUpdatedAt?.values?.maxOrNull() ?: 0L
+        )
         val next = lib.copy(
             collections = lib.collections.filterNot { it.id == colId },
-            deletedCollectionIds = lib.deletedCollectionIds + (colId to now)
+            deletedCollectionIds = lib.deletedCollectionIds + (colId to maxOf(now, maxAlive + 1L, 1L))
         )
-        store.saveLibrary(prof.id, next)
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
         _ui.update { it.copy(library = next) }
-        scheduleDebouncedSync()
+        debouncedSyncJob?.cancel()
+        syncNow(silent = true, force = true)
         refreshLatestEpisodes()
+    }
+
+    private inline fun updateLibraryPrivacy(transform: (LibraryState, Long) -> LibraryState?) {
+        val prof = _ui.value.activeProfile ?: return
+        val next = transform(_ui.value.library, nowUnix()) ?: return
+        localMutationGen.incrementAndGet()
+        synchronized(SyncBackend.diskLock) {
+            store.saveLibrary(prof.id, next)
+        }
+        _ui.update { it.copy(library = next) }
+        debouncedSyncJob?.cancel()
+        syncNow(silent = true, force = true)
+    }
+
+    fun setListVisibleToFriends(listId: String, visible: Boolean) {
+        updateLibraryPrivacy { lib, now ->
+            var changed = false
+            val nextLists = lib.statusLists.map { sl ->
+                if (sl.id == listId && sl.visibleToFriends != visible) {
+                    changed = true
+                    sl.copy(
+                        visibleToFriends = visible,
+                        privacyUpdatedAt = maxOf(now, sl.privacyUpdatedAt + 1L, 1L)
+                    )
+                } else sl
+            }
+            if (changed) lib.copy(statusLists = nextLists) else null
+        }
+    }
+
+    fun setCollectionVisibleToFriends(colId: String, visible: Boolean) {
+        updateLibraryPrivacy { lib, now ->
+            var changed = false
+            val nextCols = lib.collections.map { col ->
+                if (col.id == colId && col.visibleToFriends != visible) {
+                    changed = true
+                    col.copy(
+                        visibleToFriends = visible,
+                        privacyUpdatedAt = maxOf(now, col.privacyUpdatedAt + 1L, 1L)
+                    )
+                } else col
+            }
+            if (changed) lib.copy(collections = nextCols) else null
+        }
+    }
+
+    fun setAllLibraryVisibleToFriends(visible: Boolean) {
+        updateLibraryPrivacy { lib, now ->
+            var changed = false
+            val nextLists = lib.statusLists.map { sl ->
+                if (sl.visibleToFriends != visible) {
+                    changed = true
+                    sl.copy(
+                        visibleToFriends = visible,
+                        privacyUpdatedAt = maxOf(now, sl.privacyUpdatedAt + 1L, 1L)
+                    )
+                } else sl
+            }
+            val nextCols = lib.collections.map { col ->
+                if (col.visibleToFriends != visible) {
+                    changed = true
+                    col.copy(
+                        visibleToFriends = visible,
+                        privacyUpdatedAt = maxOf(now, col.privacyUpdatedAt + 1L, 1L)
+                    )
+                } else col
+            }
+            if (changed) lib.copy(statusLists = nextLists, collections = nextCols) else null
+        }
     }
 
     // --- Episode Range Parser (matches history.rs::resolve_episode_selection) ---
@@ -1916,8 +2768,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val skipSegs = MiruroClient.parseSkipSegments(resolvedSaved.skipTimes)
             if (prof != null && anime.anilistId.isNotBlank()) {
+                deletedCwSessionGuard.remove(anime.anilistId.removePrefix("al:").trim())
+                localMutationGen.incrementAndGet()
                 store.updateHistory(prof.id, anime.anilistId, resolvedSaved.episode, anime.title)
-                _ui.update { it.copy(history = store.loadHistory(prof.id)) }
+                _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
                 scheduleDebouncedSync()
             }
             val session = PlaybackSession(
@@ -2017,6 +2871,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                 // Update watch history immediately
                 if (prof != null && resolved.anilistId.isNotBlank()) {
+                    deletedCwSessionGuard.remove(resolved.anilistId.removePrefix("al:").trim())
+                    localMutationGen.incrementAndGet()
                     store.updateHistory(prof.id, resolved.anilistId, epNo, resolved.title)
                     _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
                     scheduleDebouncedSync()
@@ -2105,6 +2961,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (index !in s.candidates.indices) return
         val cand = s.candidates[index]
         _ui.update { it.copy(activeSession = s.copy(selectedIndex = index, subtitleLoading = true, subOptions = emptyList())) }
+        val room = _ui.value.watchPartyRoom
+        val isHost = room != null && room.hostUid == _ui.value.watchPartyMyUid
+        if (room != null && isHost) {
+            val updatedMedia = buildWatchPartyMedia(s.copy(selectedIndex = index))
+            lastSyncedRemoteMediaKey = watchPartyMediaKey(updatedMedia)
+            val curPosSec = if (s.initialSeekMs > 0L) {
+                s.initialSeekMs / 1000.0
+            } else {
+                room.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+            }
+            _ui.update { cur ->
+                val curRoom = cur.watchPartyRoom ?: return@update cur
+                if (curRoom.roomId != room.roomId) return@update cur
+                cur.copy(
+                    watchPartyRoom = curRoom.copy(
+                        media = updatedMedia,
+                        state = WatchPartyPlaybackState(
+                            isPlaying = curRoom.state.isPlaying,
+                            positionSec = curPosSec,
+                            updatedAtMs = WatchPartyClient.nowServerMs()
+                        )
+                    )
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    WatchPartyClient.writeMediaAndResetState(
+                        store = store,
+                        roomId = room.roomId,
+                        media = updatedMedia,
+                        isPlaying = room.state.isPlaying,
+                        positionSec = curPosSec
+                    )
+                } catch (e: Exception) {
+                    showWatchPartyToast("Watch Party sync error: ${e.message ?: "source update failed"}")
+                }
+            }
+        }
         subtitleBgJob?.cancel()
         subtitleBgJob = viewModelScope.launch(Dispatchers.IO) {
             val fullSub = SubtitleEngine.resolveFull(
@@ -2265,9 +3159,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchSessionEpisode(delta: Int) {
         val s = _ui.value.activeSession ?: return
+        val room = _ui.value.watchPartyRoom
+        val isHost = room != null && room.hostUid == _ui.value.watchPartyMyUid
+        if (room != null && !isHost) {
+            val strings = stringsFor(_ui.value.settings.language)
+            showWatchPartyToast(strings.watchPartyHostControlsOnly)
+            return
+        }
         val idx = s.allEpisodes.indexOf(s.episode)
         val target = s.allEpisodes.getOrNull(idx + delta) ?: return
-        playEpisode(s.anime, target, s.allEpisodes)
+        if (room != null) {
+            val nextMedia = WatchPartyMedia(
+                mediaId = s.anime.anilistId.ifBlank { s.anime.animeId },
+                mediaType = WatchPartyClient.mediaTypeFor(s.anime.inferredMediaKind()),
+                title = s.anime.title,
+                episodeLabel = target,
+                episodeNumber = WatchPartyClient.parseEpisodeNumber(target) ?: 1,
+                sourceId = s.activeCandidate?.let {
+                    WatchPartyClient.encodeSourceId(s.mode, it.server, it.quality)
+                }.orEmpty(),
+                posterUrl = s.anime.thumbnailUrl().orEmpty()
+            )
+            lastSyncedRemoteMediaKey = watchPartyMediaKey(nextMedia)
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    WatchPartyClient.writeMediaAndResetState(
+                        store = store,
+                        roomId = room.roomId,
+                        media = nextMedia,
+                        isPlaying = true,
+                        positionSec = 0.0
+                    )
+                } catch (e: Exception) {
+                    showWatchPartyToast("Watch Party sync error: ${e.message ?: "episode update failed"}")
+                }
+            }
+            playWatchPartyMedia(nextMedia, startPlaying = true, startPosSec = 0.0, knownEpisodes = s.allEpisodes)
+        } else {
+            playEpisode(s.anime, target, s.allEpisodes)
+        }
     }
 
     fun adjustSubDelay(deltaMs: Long) {
@@ -2319,6 +3249,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissMiniPlayer() {
+        leaveWatchParty(silent = true)
         _ui.update { it.copy(activeSession = null, miniPlayerActive = false, isPlayerFullscreen = false) }
     }
 
@@ -2331,6 +3262,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prof = _ui.value.activeProfile ?: return
         val s = _ui.value.activeSession ?: return
         if (s.anime.anilistId.isBlank()) return
+        val cleanAl = s.anime.anilistId.removePrefix("al:").trim()
+        if (deletedCwSessionGuard.containsKey(cleanAl)) return
         val safePosSecs = if (posSecs.isFinite() && posSecs > 0.0) posSecs else 0.0
         val safeDurSecs = if (durSecs.isFinite() && durSecs > 0.0) durSecs else 0.0
         val isCompleted = ended || (safeDurSecs > 0.0 && (safePosSecs / safeDurSecs) >= 0.90)
@@ -2348,6 +3281,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             withContext(NonCancellable) {
+                if (deletedCwSessionGuard.containsKey(cleanAl)) return@withContext
+                localMutationGen.incrementAndGet()
                 if (isCompleted) {
                     store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
                     // Auto-hide if it was the final episode
@@ -2714,9 +3649,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val oldAdminPinHash = _ui.value.activePinHash
             store.saveAccounts(current)
             val url = _ui.value.syncServerUrl
+            var finalAccounts = current
             if (url.isNotBlank()) {
                 try {
-                    SyncBackend.pushAdminAccounts(url, oldAdminPinHash, current, active.id)
+                    val returned = SyncBackend.pushAdminAccounts(url, oldAdminPinHash, current, active.id)
+                    if (returned.isNotEmpty()) {
+                        val localMap = current.associateBy { normalizeUsername(it.id) }
+                        finalAccounts = returned.map { pub ->
+                            val prev = localMap[normalizeUsername(pub.id)]
+                            AccountProfile(
+                                id = pub.id,
+                                name = pub.name,
+                                isAdmin = pub.isAdmin,
+                                pinHash = prev?.pinHash?.takeIf { it.isNotBlank() } ?: "",
+                                usingDefaultPin = pub.usingDefaultPin,
+                                avatar = pub.avatar,
+                                updatedAt = pub.updatedAt
+                            )
+                        }
+                        store.saveAccounts(finalAccounts)
+                    }
                 } catch (e: Exception) {
                     showError("Saved locally, server sync failed: ${e.message}")
                     return@launch
@@ -2729,8 +3681,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             _ui.update { cur ->
                 cur.copy(
-                    localAccounts = current,
-                    profiles = current.map { PublicProfile.fromAccount(it) },
+                    localAccounts = finalAccounts,
+                    profiles = finalAccounts.map { PublicProfile.fromAccount(it) },
                     activePinHash = if (userId == active.id) newHash else cur.activePinHash,
                     activeProfile = if (userId == active.id) cur.activeProfile?.copy(usingDefaultPin = false) else cur.activeProfile
                 )
@@ -2744,7 +3696,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!active.isAdmin || userId == ADMIN_USER_ID) return
         viewModelScope.launch(Dispatchers.IO) {
             val current = store.loadAccounts().filterNot { it.id == userId }
-            persistAndPushAdminAccounts(current, "User deleted")
+            persistAndPushAdminAccounts(current, "User deleted", deleteIds = listOf(userId))
         }
     }
 
@@ -2756,13 +3708,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun persistAndPushAdminAccounts(accounts: List<AccountProfile>, successMsg: String) {
+    private fun persistAndPushAdminAccounts(
+        accounts: List<AccountProfile>,
+        successMsg: String,
+        deleteIds: List<String> = emptyList()
+    ) {
         store.saveAccounts(accounts)
         val url = _ui.value.syncServerUrl
         val activeIdForAuth = _ui.value.activeProfile?.id ?: ADMIN_USER_ID
+        var finalAccounts = accounts
         if (url.isNotBlank()) {
             try {
-                SyncBackend.pushAdminAccounts(url, _ui.value.activePinHash, accounts, activeIdForAuth)
+                val returned = SyncBackend.pushAdminAccounts(
+                    url,
+                    _ui.value.activePinHash,
+                    accounts,
+                    activeIdForAuth,
+                    deleteIds
+                )
+                if (returned.isNotEmpty()) {
+                    val localMap = accounts.associateBy { normalizeUsername(it.id) }
+                    finalAccounts = returned.map { pub ->
+                        val prev = localMap[normalizeUsername(pub.id)]
+                        AccountProfile(
+                            id = pub.id,
+                            name = pub.name,
+                            isAdmin = pub.isAdmin,
+                            pinHash = prev?.pinHash?.takeIf { it.isNotBlank() } ?: "",
+                            usingDefaultPin = pub.usingDefaultPin,
+                            avatar = pub.avatar,
+                            updatedAt = pub.updatedAt
+                        )
+                    }
+                    store.saveAccounts(finalAccounts)
+                }
             } catch (e: Exception) {
                 showError("Saved locally, cloud push failed: ${e.message}")
                 _ui.update { it.copy(localAccounts = accounts, profiles = accounts.map { a -> PublicProfile.fromAccount(a) }) }
@@ -2771,9 +3750,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val activeId = _ui.value.activeProfile?.id
         _ui.update { cur ->
-            val pubs = accounts.map { PublicProfile.fromAccount(it) }
+            val pubs = finalAccounts.map { PublicProfile.fromAccount(it) }
             cur.copy(
-                localAccounts = accounts,
+                localAccounts = finalAccounts,
                 profiles = pubs,
                 activeProfile = pubs.firstOrNull { it.id == activeId } ?: cur.activeProfile
             )
@@ -2819,22 +3798,165 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(socialLoading = true) }
             try {
-                val inbox = SyncBackend.fetchSocialInbox(url, prof.id, pinHash)
-                _ui.update {
-                    it.copy(
+                val rawInbox = SyncBackend.fetchSocialInbox(url, prof.id, pinHash)
+                val now = nowUnix()
+                val activeInvites = rawInbox.watchInvites.filter { it.expiresAt == 0L || it.expiresAt > now }
+                val inbox = rawInbox.copy(
+                    watchInvites = activeInvites,
+                    pendingWatchInvitesCount = activeInvites.size
+                )
+                val activeRoomId = _ui.value.watchPartyRoom?.roomId
+                val newInviteForBanner = activeInvites.firstOrNull { inv ->
+                    inv.id !in seenWatchInviteIds && inv.roomId != activeRoomId
+                }
+                activeInvites.forEach { seenWatchInviteIds.add(it.id) }
+
+                val eval = synchronized(SocialNotificationTracker.LOCK) {
+                    val prev = store.loadNotifiedSocial(prof.id)
+                    val e = SocialNotificationTracker.evaluate(
+                        previous = prev,
+                        inbox = inbox,
+                        activeRoomId = activeRoomId,
+                        nowUnix = now
+                    )
+                    store.saveNotifiedSocial(prof.id, e.nextState)
+                    e
+                }
+                val curSettings = _ui.value.settings
+                var promotedBanner: SocialBannerAlert? = null
+                if (curSettings.notifySocial && eval.hasAnyNotifications) {
+                    AppNotificationHelper.notifySocialEvents(
+                        getApplication(),
+                        eval,
+                        curSettings.language
+                    )
+                    synchronized(socialBannerLock) {
+                        eval.newFriendRequests.forEach { req ->
+                            val duplicate = socialBannerQueue.any {
+                                it is SocialBannerAlert.FriendRequest && it.request.friendshipId == req.friendshipId
+                            }
+                            if (!duplicate) socialBannerQueue.addLast(SocialBannerAlert.FriendRequest(req))
+                        }
+                        eval.acceptedFriends.forEach { friend ->
+                            val duplicate = socialBannerQueue.any {
+                                it is SocialBannerAlert.FriendAccepted && it.friend.id.equals(friend.id, ignoreCase = true)
+                            }
+                            if (!duplicate) socialBannerQueue.addLast(SocialBannerAlert.FriendAccepted(friend))
+                        }
+                        eval.newRecommendations.forEach { rec ->
+                            val duplicate = socialBannerQueue.any {
+                                it is SocialBannerAlert.Recommendation && it.recommendation.id == rec.id
+                            }
+                            if (!duplicate) socialBannerQueue.addLast(SocialBannerAlert.Recommendation(rec))
+                        }
+                        if (_ui.value.socialNotificationBanner == null && socialBannerQueue.isNotEmpty()) {
+                            promotedBanner = socialBannerQueue.removeFirst()
+                        }
+                    }
+                }
+
+                _ui.update { cur ->
+                    val existingBannerStillValid = cur.watchPartyBannerInvite?.let { b ->
+                        activeInvites.any { it.id == b.id && it.roomId != activeRoomId }
+                    } == true
+                    cur.copy(
                         socialLoading = false,
                         socialLoadedOnce = true,
                         recommendations = inbox.recommendations,
+                        watchInvites = activeInvites,
                         friends = inbox.friends,
                         incomingFriendRequests = inbox.incomingRequests,
                         outgoingFriendRequests = inbox.outgoingRequests,
                         unreadRecommendationsCount = inbox.unreadRecommendationsCount,
-                        pendingFriendRequestsCount = inbox.pendingFriendRequestsCount
+                        pendingFriendRequestsCount = inbox.pendingFriendRequestsCount,
+                        pendingWatchInvitesCount = activeInvites.size,
+                        watchPartyBannerInvite = newInviteForBanner ?: if (existingBannerStillValid) cur.watchPartyBannerInvite else null,
+                        socialNotificationBanner = cur.socialNotificationBanner ?: promotedBanner
                     )
                 }
             } catch (e: Exception) {
                 _ui.update { it.copy(socialLoading = false) }
                 if (!silent) showError(e.message ?: "Failed loading friends & inbox")
+            }
+        }
+    }
+
+    private fun popNextSocialBannerLocked(): SocialBannerAlert? = synchronized(socialBannerLock) {
+        if (socialBannerQueue.isEmpty()) null else socialBannerQueue.removeFirst()
+    }
+
+    fun dismissSocialNotificationBanner() {
+        val next = popNextSocialBannerLocked()
+        _ui.update { it.copy(socialNotificationBanner = next) }
+    }
+
+    fun acceptFriendRequestFromBanner(req: FriendRequestItem) {
+        dismissSocialNotificationBanner()
+        respondFriendRequest(req.friendshipId, accept = true)
+    }
+
+    fun openRecommendationFromBanner(rec: RecommendationItem) {
+        dismissSocialNotificationBanner()
+        if (rec.id > 0L) markRecommendationRead(rec.id)
+        openAnimeDetails(rec.toAnimeSearchResult(), NavTab.Friends)
+    }
+
+    fun openFriendsSubTabFromBanner(subTab: Int) {
+        dismissSocialNotificationBanner()
+        setFriendsSubTab(subTab)
+        navigate(NavTab.Friends)
+        refreshSocialInbox(silent = true)
+    }
+
+    fun handleSocialNotificationTap(
+        action: String,
+        mediaId: String = "",
+        mediaType: String = "",
+        title: String = "",
+        posterUrl: String? = null,
+        recId: Long = 0L
+    ) {
+        if (_ui.value.activeProfile == null) {
+            pendingSocialNotification = PendingSocialNotification(
+                action = action,
+                mediaId = mediaId,
+                mediaType = mediaType,
+                title = title,
+                posterUrl = posterUrl,
+                recId = recId
+            )
+            return
+        }
+        when (action) {
+            AppNotificationHelper.ACTION_OPEN_FRIENDS_REQUESTS -> {
+                setFriendsSubTab(1)
+                navigate(NavTab.Friends)
+                refreshSocialInbox(silent = true)
+            }
+            AppNotificationHelper.ACTION_OPEN_RECOMMENDATION -> {
+                if (recId > 0L) markRecommendationRead(recId)
+                if (mediaId.isNotBlank()) {
+                    val rec = _ui.value.recommendations.firstOrNull { it.id == recId }
+                        ?: RecommendationItem(
+                            id = recId,
+                            senderId = "",
+                            senderName = "",
+                            mediaId = mediaId,
+                            mediaType = mediaType.ifBlank { "anime" },
+                            title = title.ifBlank { mediaId },
+                            posterUrl = posterUrl
+                        )
+                    openAnimeDetails(rec.toAnimeSearchResult(), NavTab.Friends)
+                } else {
+                    setFriendsSubTab(0)
+                    navigate(NavTab.Friends)
+                    refreshSocialInbox(silent = true)
+                }
+            }
+            else -> {
+                setFriendsSubTab(0)
+                navigate(NavTab.Friends)
+                refreshSocialInbox(silent = true)
             }
         }
     }
@@ -2895,6 +4017,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 SyncBackend.removeFriend(url, prof.id, pinHash, friendId)
                 showInfo("Friend removed.")
+                if (_ui.value.viewingFriend?.id.equals(friendId, ignoreCase = true)) {
+                    closeFriendLibrary()
+                }
                 refreshSocialInbox(silent = true)
                 _ui.update { it.copy(socialActionBusy = false) }
             } catch (e: Exception) {
@@ -2904,11 +4029,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setFriendsSubTab(tab: Int) {
+        _ui.update { it.copy(friendsSubTab = tab.coerceIn(0, 1)) }
+    }
+
+    fun openFriendLibrary(friend: FriendUser) {
+        _ui.update {
+            it.copy(
+                friendsSubTab = 1,
+                viewingFriend = friend,
+                viewingFriendLibrary = null,
+                friendLibraryLoading = false,
+                friendLibraryError = null
+            )
+        }
+        refreshViewingFriendLibrary()
+    }
+
+    fun refreshViewingFriendLibrary() {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        val targetFriend = _ui.value.viewingFriend ?: return
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(friendLibraryLoading = true, friendLibraryError = null) }
+            try {
+                val payload = SyncBackend.fetchFriendLibrary(url, prof.id, pinHash, targetFriend.id)
+                _ui.update { cur ->
+                    if (!cur.viewingFriend?.id.equals(targetFriend.id, ignoreCase = true)) {
+                        cur
+                    } else {
+                        cur.copy(
+                            viewingFriend = payload.friend,
+                            viewingFriendLibrary = payload.library,
+                            friendLibraryLoading = false,
+                            friendLibraryError = null
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.update { cur ->
+                    if (!cur.viewingFriend?.id.equals(targetFriend.id, ignoreCase = true)) {
+                        cur
+                    } else {
+                        cur.copy(
+                            friendLibraryLoading = false,
+                            friendLibraryError = e.message ?: "Failed loading friend's lists & collections"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeFriendLibrary() {
+        _ui.update {
+            it.copy(
+                viewingFriend = null,
+                viewingFriendLibrary = null,
+                friendLibraryLoading = false,
+                friendLibraryError = null
+            )
+        }
+    }
+
     fun openShareSheet(anime: AnimeSearchResult) {
         _ui.update { it.copy(shareTargetAnime = anime) }
-        if (!_ui.value.socialLoadedOnce) {
-            refreshSocialInbox(silent = true)
-        }
+        refreshSocialInbox(silent = true)
     }
 
     fun closeShareSheet() {
@@ -2998,7 +4186,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun addRecommendationToList(rec: RecommendationItem, listId: String) {
         markRecommendationRead(rec.id)
         setStatusList(rec.toAnimeSearchResult(), listId)
-        val listName = _ui.value.library.statusLists.firstOrNull { it.id == listId }?.name ?: listId
+        val rawName = _ui.value.library.statusLists.firstOrNull { it.id == listId }?.name ?: listId
+        val listName = stringsFor(_ui.value.settings.language).localizeListName(listId, rawName)
         showInfo("Added ${rec.title} to $listName")
     }
 
@@ -3062,5 +4251,635 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 showError(e.message ?: "Failed clearing broadcast")
             }
         }
+    }
+
+    // --- Watch Party (المشاهدة المشتركة) ---
+
+    private fun buildWatchPartyMedia(
+        anime: AnimeSearchResult,
+        episode: String,
+        mode: WatchMode,
+        candidate: StreamCandidate? = null
+    ): WatchPartyMedia {
+        val epLabel = episode.trim().ifBlank { "1" }
+        return WatchPartyMedia(
+            mediaId = anime.anilistId.ifBlank { anime.animeId },
+            mediaType = WatchPartyClient.mediaTypeFor(anime.inferredMediaKind()),
+            title = anime.title,
+            episodeLabel = epLabel,
+            episodeNumber = WatchPartyClient.parseEpisodeNumber(epLabel) ?: 1,
+            sourceId = if (candidate != null) WatchPartyClient.encodeSourceId(mode, candidate.server, candidate.quality) else "",
+            posterUrl = anime.thumbnailUrl().orEmpty()
+        )
+    }
+
+    private fun buildWatchPartyMedia(session: PlaybackSession): WatchPartyMedia =
+        buildWatchPartyMedia(session.anime, session.episode, session.mode, session.activeCandidate)
+
+    private fun watchPartyMediaKey(media: WatchPartyMedia): String =
+        "${media.mediaId.trim()}|${media.mediaType.trim().lowercase()}|${media.episodeLabel.trim()}|${media.sourceId.trim().lowercase()}"
+
+    fun showWatchPartyToast(msg: String) {
+        watchPartyToastJob?.cancel()
+        _ui.update { it.copy(watchPartyToast = msg) }
+        watchPartyToastJob = viewModelScope.launch {
+            delay(4_000L)
+            _ui.update { cur -> if (cur.watchPartyToast == msg) cur.copy(watchPartyToast = null) else cur }
+        }
+    }
+
+    fun dismissWatchPartyBanner() {
+        _ui.update { it.copy(watchPartyBannerInvite = null) }
+    }
+
+    fun openWatchPartyLaunchSheet(
+        anime: AnimeSearchResult,
+        episode: String,
+        knownEpisodes: List<String> = emptyList()
+    ) {
+        if (_ui.value.activeProfile == null) {
+            showError("Sign in first to start a Watch Party.")
+            return
+        }
+        val epClean = episode.trim().ifBlank { "1" }
+        _ui.update {
+            it.copy(
+                watchPartyLaunchTarget = WatchPartyLaunchTarget(
+                    anime = anime,
+                    episode = epClean,
+                    knownEpisodes = knownEpisodes
+                )
+            )
+        }
+        refreshSocialInbox(silent = true)
+    }
+
+    fun closeWatchPartyLaunchSheet() {
+        _ui.update { it.copy(watchPartyLaunchTarget = null) }
+    }
+
+    fun confirmLaunchWatchParty(receiverIds: List<String>) {
+        val target = _ui.value.watchPartyLaunchTarget ?: return
+        val prof = _ui.value.activeProfile ?: return
+        if (_ui.value.watchPartyBusy) return
+
+        val settings = _ui.value.settings
+        val url = _ui.value.syncServerUrl
+        val pinHash = _ui.value.activePinHash
+        val inviteTargets = receiverIds.distinct().take(MAX_WATCH_PARTY_INVITE_RECEIVERS)
+        val initialMedia = buildWatchPartyMedia(target.anime, target.episode, settings.mode, candidate = null)
+
+        _ui.update {
+            it.copy(
+                watchPartyLaunchTarget = null,
+                watchPartyBusy = true,
+                busyMessage = "Creating Watch Party..."
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            // Leave any prior room cleanly before creating a new one
+            val prevRoom = _ui.value.watchPartyRoom
+            val prevUid = _ui.value.watchPartyMyUid
+            if (prevRoom != null) {
+                watchPartyStreamJob?.cancel()
+                watchPartyWriteJob?.cancel()
+                WatchPartyClient.leaveOrCleanupRoom(store, prevRoom.roomId, prevUid, prevRoom.hostUid == prevUid)
+            }
+
+            try {
+                val (auth, snap) = WatchPartyClient.createRoom(store, prof, initialMedia, isPlaying = true, positionSec = 0.0)
+                seenPingTimestamps.clear()
+                watchPartyStreamInitialized = false
+                lastSyncedRemoteMediaKey = watchPartyMediaKey(snap.media)
+                _ui.update {
+                    it.copy(
+                        watchPartyBusy = false,
+                        watchPartyRoom = snap,
+                        watchPartyMyUid = auth.uid,
+                        watchPartyBannerInvite = null
+                    )
+                }
+                startWatchPartyStream(snap.roomId, auth.uid)
+
+                if (inviteTargets.isNotEmpty() && url.isNotBlank() && pinHash.isNotBlank()) {
+                    launch {
+                        try {
+                            val (sent, _) = SyncBackend.sendWatchPartyInvites(
+                                serverUrl = url,
+                                id = prof.id,
+                                pinHash = pinHash,
+                                roomId = snap.roomId,
+                                receiverIds = inviteTargets,
+                                media = snap.media
+                            )
+                            if (sent > 0) {
+                                showWatchPartyToast("Room ${snap.roomId} · Invite sent to $sent friend(s).")
+                            } else {
+                                showWatchPartyToast("Room ${snap.roomId} ready (no new invites sent).")
+                            }
+                        } catch (e: Exception) {
+                            showError("Room ${snap.roomId} created, invite failed: ${e.message ?: "unknown error"}")
+                        }
+                    }
+                } else {
+                    showWatchPartyToast("Watch Party Room: ${snap.roomId}")
+                }
+
+                playWatchPartyMedia(
+                    media = snap.media,
+                    startPlaying = true,
+                    startPosSec = 0.0,
+                    knownEpisodes = target.knownEpisodes,
+                    overrideAnime = target.anime,
+                    isHostInitialLaunch = true
+                )
+            } catch (e: Exception) {
+                _ui.update { it.copy(watchPartyBusy = false, busyMessage = null) }
+                showError(e.message ?: "Failed to create Watch Party room")
+            }
+        }
+    }
+
+    fun joinWatchPartyFromInvite(invite: WatchInviteItem) {
+        dismissWatchPartyInvite(invite.id, invite.roomId, silent = true)
+        joinWatchPartyByCode(invite.roomId)
+    }
+
+    fun joinWatchPartyByCode(rawCode: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val cleanCode = WatchPartyClient.sanitizeRoomId(rawCode)
+        if (cleanCode.isBlank()) {
+            showError("Enter a valid Watch Party room code.")
+            return
+        }
+        if (_ui.value.watchPartyBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            // Leave any prior room cleanly before joining another
+            val prevRoom = _ui.value.watchPartyRoom
+            val prevUid = _ui.value.watchPartyMyUid
+            if (prevRoom != null && prevRoom.roomId != cleanCode) {
+                watchPartyStreamJob?.cancel()
+                watchPartyWriteJob?.cancel()
+                WatchPartyClient.leaveOrCleanupRoom(store, prevRoom.roomId, prevUid, prevRoom.hostUid == prevUid)
+            }
+            _ui.update { it.copy(watchPartyBusy = true, busyMessage = "Joining Watch Party $cleanCode...") }
+            try {
+                val (auth, snap) = WatchPartyClient.joinRoom(store, cleanCode, prof)
+                seenPingTimestamps.clear()
+                snap.pings.forEach { (uid, ping) -> seenPingTimestamps[uid] = ping.tsMs }
+                watchPartyStreamInitialized = true
+                lastSyncedRemoteMediaKey = watchPartyMediaKey(snap.media)
+                _ui.update {
+                    it.copy(
+                        watchPartyBusy = false,
+                        watchPartyRoom = snap,
+                        watchPartyMyUid = auth.uid,
+                        watchPartyBannerInvite = null
+                    )
+                }
+                startWatchPartyStream(snap.roomId, auth.uid)
+                val targetPosSec = snap.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+                playWatchPartyMedia(snap.media, startPlaying = snap.state.isPlaying, startPosSec = targetPosSec)
+            } catch (e: Exception) {
+                _ui.update { it.copy(watchPartyBusy = false, busyMessage = null) }
+                showError(e.message ?: "Could not join Watch Party")
+            }
+        }
+    }
+
+    fun dismissWatchPartyInvite(inviteId: Long?, roomId: String? = null, silent: Boolean = false) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        _ui.update { cur ->
+            val filtered = cur.watchInvites.filterNot {
+                (inviteId != null && it.id == inviteId) || (!roomId.isNullOrBlank() && it.roomId == roomId)
+            }
+            val nextBanner = cur.watchPartyBannerInvite?.takeIf { b ->
+                !((inviteId != null && b.id == inviteId) || (!roomId.isNullOrBlank() && b.roomId == roomId))
+            }
+            cur.copy(
+                watchInvites = filtered,
+                pendingWatchInvitesCount = filtered.size,
+                watchPartyBannerInvite = nextBanner
+            )
+        }
+        if (url.isBlank() || pinHash.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val remaining = SyncBackend.dismissWatchPartyInvite(url, prof.id, pinHash, inviteId, roomId)
+                _ui.update { it.copy(pendingWatchInvitesCount = remaining) }
+            } catch (e: Exception) {
+                if (!silent) showError(e.message ?: "Failed dismissing invite")
+            }
+        }
+    }
+
+    fun sendWatchPartyInvites(receiverIds: List<String>, onDone: () -> Unit = {}) {
+        val prof = _ui.value.activeProfile ?: return
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        val room = _ui.value.watchPartyRoom ?: return
+        val targets = receiverIds.distinct().take(MAX_WATCH_PARTY_INVITE_RECEIVERS)
+        if (url.isBlank() || pinHash.isBlank() || targets.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.update { it.copy(watchPartySendingInvites = true) }
+            try {
+                val (sent, _) = SyncBackend.sendWatchPartyInvites(
+                    serverUrl = url,
+                    id = prof.id,
+                    pinHash = pinHash,
+                    roomId = room.roomId,
+                    receiverIds = targets,
+                    media = room.media
+                )
+                _ui.update { it.copy(watchPartySendingInvites = false) }
+                showWatchPartyToast(if (sent > 0) "Invite sent to $sent friend(s)." else "No invites sent.")
+                withContext(Dispatchers.Main) { onDone() }
+            } catch (e: Exception) {
+                _ui.update { it.copy(watchPartySendingInvites = false) }
+                showError(e.message ?: "Failed sending Watch Party invites")
+            }
+        }
+    }
+
+    fun toggleWatchPartyGuestsControl(allow: Boolean) {
+        val room = _ui.value.watchPartyRoom ?: return
+        if (!_ui.value.isWatchPartyHost) return
+        _ui.update { cur ->
+            cur.copy(watchPartyRoom = cur.watchPartyRoom?.copy(allowGuestsControl = allow))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                WatchPartyClient.setAllowGuestsControl(store, room.roomId, allow)
+            } catch (e: Exception) {
+                _ui.update { cur ->
+                    cur.copy(watchPartyRoom = cur.watchPartyRoom?.copy(allowGuestsControl = !allow))
+                }
+                showError(e.message ?: "Failed updating room permissions")
+            }
+        }
+    }
+
+    fun sendWatchPartyWaitPing() {
+        val room = _ui.value.watchPartyRoom ?: return
+        val prof = _ui.value.activeProfile ?: return
+        val strings = stringsFor(_ui.value.settings.language)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                WatchPartyClient.sendWaitPing(store, room.roomId, prof.name)
+                showWatchPartyToast(strings.watchPartyPingSent)
+            } catch (e: Exception) {
+                showError(e.message ?: "Failed sending ping")
+            }
+        }
+    }
+
+    fun onLocalWatchPartyPlaybackChange(isPlaying: Boolean, positionSec: Double) {
+        val room = _ui.value.watchPartyRoom ?: return
+        if (!_ui.value.canControlWatchParty) return
+        val safePos = if (positionSec.isFinite() && positionSec >= 0.0) positionSec else 0.0
+        val roomId = room.roomId
+        val mySeq = watchPartyWriteSeq.incrementAndGet()
+        _ui.update { cur ->
+            val curRoom = cur.watchPartyRoom ?: return@update cur
+            if (curRoom.roomId != roomId) return@update cur
+            cur.copy(
+                watchPartyRoom = curRoom.copy(
+                    state = WatchPartyPlaybackState(
+                        isPlaying = isPlaying,
+                        positionSec = safePos,
+                        updatedAtMs = WatchPartyClient.nowServerMs()
+                    )
+                )
+            )
+        }
+        watchPartyWriteJob?.cancel()
+        watchPartyWriteJob = viewModelScope.launch(Dispatchers.IO) {
+            if (watchPartyWriteSeq.get() != mySeq) return@launch
+            try {
+                WatchPartyClient.writePlaybackState(store, roomId, isPlaying, safePos)
+            } catch (e: Exception) {
+                if (watchPartyWriteSeq.get() == mySeq) {
+                    showWatchPartyToast("Watch Party sync error: ${e.message ?: "playback sync failed"}")
+                }
+            }
+        }
+    }
+
+    fun leaveWatchParty(silent: Boolean = false) {
+        val room = _ui.value.watchPartyRoom ?: return
+        val myUid = _ui.value.watchPartyMyUid
+        val isHost = room.hostUid == myUid
+        val prof = _ui.value.activeProfile
+        val pinHash = _ui.value.activePinHash
+        val url = _ui.value.syncServerUrl
+        watchPartyStreamJob?.cancel()
+        watchPartyStreamJob = null
+        watchPartyWriteJob?.cancel()
+        watchPartyWriteJob = null
+        seenPingTimestamps.clear()
+        lastSyncedRemoteMediaKey = ""
+        watchPartyStreamInitialized = false
+        _ui.update {
+            it.copy(
+                watchPartyRoom = null,
+                watchPartyMyUid = "",
+                watchPartyBusy = false,
+                watchPartySendingInvites = false
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                WatchPartyClient.leaveOrCleanupRoom(store, room.roomId, myUid, isHost)
+                if (isHost && prof != null && url.isNotBlank() && pinHash.isNotBlank()) {
+                    runCatching {
+                        SyncBackend.dismissWatchPartyInvite(
+                            serverUrl = url,
+                            id = prof.id,
+                            pinHash = pinHash,
+                            roomId = room.roomId,
+                            cleanupRoom = true
+                        )
+                    }
+                }
+            }
+        }
+        if (!silent) {
+            showInfo(stringsFor(_ui.value.settings.language).watchPartyEnded)
+        }
+    }
+
+    private fun startWatchPartyStream(roomId: String, myUid: String) {
+        watchPartyStreamJob?.cancel()
+        var lastStreamErrAt = 0L
+        watchPartyStreamJob = viewModelScope.launch(Dispatchers.IO) {
+            WatchPartyClient.streamRoomBlocking(
+                store = store,
+                roomId = roomId,
+                shouldStop = { !coroutineContext[Job]!!.isActive || _ui.value.watchPartyRoom?.roomId != roomId },
+                onSnapshot = { snap ->
+                    if (snap == null) {
+                        if (_ui.value.watchPartyRoom?.roomId == roomId) {
+                            watchPartyStreamJob?.cancel()
+                            lastSyncedRemoteMediaKey = ""
+                            seenPingTimestamps.clear()
+                            _ui.update {
+                                it.copy(
+                                    watchPartyRoom = null,
+                                    watchPartyMyUid = "",
+                                    watchPartyBusy = false
+                                )
+                            }
+                            showWatchPartyToast(stringsFor(_ui.value.settings.language).watchPartyEnded)
+                        }
+                        return@streamRoomBlocking
+                    }
+
+                    // Surface guest "انتظروني" pings to the host (ignore stale historical pings on first attach)
+                    if (!watchPartyStreamInitialized) {
+                        watchPartyStreamInitialized = true
+                        val nowSrv = WatchPartyClient.nowServerMs()
+                        snap.pings.forEach { (uid, ping) ->
+                            if (ping.tsMs < nowSrv - 10_000L) {
+                                seenPingTimestamps[uid] = ping.tsMs
+                            }
+                        }
+                    }
+                    if (snap.hostUid == myUid) {
+                        val nowSrv = WatchPartyClient.nowServerMs()
+                        for ((uid, ping) in snap.pings) {
+                            if (uid == myUid) continue
+                            val prevTs = seenPingTimestamps[uid] ?: 0L
+                            if (ping.tsMs > prevTs && ping.tsMs >= nowSrv - 90_000L) {
+                                seenPingTimestamps[uid] = ping.tsMs
+                                showWatchPartyToast("«${ping.name}»: ${ping.message}")
+                            }
+                        }
+                    }
+
+                    _ui.update { cur ->
+                        if (cur.watchPartyRoom?.roomId == roomId) cur.copy(watchPartyRoom = snap) else cur
+                    }
+
+                    // If host/controller changed episode or source, load the exact matching stream
+                    val newKey = watchPartyMediaKey(snap.media)
+                    val mediaPrefix = "${snap.media.mediaId.trim()}|${snap.media.mediaType.trim().lowercase()}|${snap.media.episodeLabel.trim()}|"
+                    val isStaleHostBlankSource = snap.hostUid == myUid &&
+                        snap.media.sourceId.isBlank() &&
+                        lastSyncedRemoteMediaKey.startsWith(mediaPrefix)
+                    if (snap.media.mediaId.isNotBlank() && newKey != lastSyncedRemoteMediaKey && !isStaleHostBlankSource) {
+                        lastSyncedRemoteMediaKey = newKey
+                        val livePos = snap.state.liveTargetPositionSec(WatchPartyClient.nowServerMs())
+                        playWatchPartyMedia(snap.media, startPlaying = snap.state.isPlaying, startPosSec = livePos)
+                    }
+                },
+                onStreamError = { err ->
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastStreamErrAt >= 10_000L && _ui.value.watchPartyRoom?.roomId == roomId) {
+                        lastStreamErrAt = nowMs
+                        showWatchPartyToast("Watch Party stream: $err")
+                    }
+                }
+            )
+        }
+    }
+
+    private fun playWatchPartyMedia(
+        media: WatchPartyMedia,
+        startPlaying: Boolean,
+        startPosSec: Double,
+        knownEpisodes: List<String> = emptyList(),
+        overrideAnime: AnimeSearchResult? = null,
+        isHostInitialLaunch: Boolean = false
+    ) {
+        subtitleBgJob?.cancel()
+        val settings = _ui.value.settings
+        val prof = _ui.value.activeProfile
+        val epNo = media.episodeLabel.ifBlank { (media.episodeNumber ?: 1).toString() }
+        val resolvedMode = WatchPartyClient.parseWatchModeFromSource(media.sourceId, settings.mode)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val parsedAnime = media.toAnimeSearchResult()
+            val baseAnime = overrideAnime
+                ?: _ui.value.library.catalog[parsedAnime.anilistId]?.mergeWith(parsedAnime)
+                ?: _ui.value.library.catalog[media.mediaId]?.mergeWith(parsedAnime)
+                ?: parsedAnime
+            _ui.update {
+                it.copy(
+                    busyMessage = when {
+                        baseAnime.isMovieDisplay() -> "Syncing ${baseAnime.title}..."
+                        baseAnime.isSeries() -> "Syncing ${baseAnime.title} $epNo..."
+                        else -> "Syncing ${baseAnime.title} Ep $epNo..."
+                    }
+                )
+            }
+            try {
+                var resolved = baseAnime
+                val allEps: List<String>
+                val candidates: List<StreamCandidate>
+                val skipStr: String
+
+                if (resolved.isCinema()) {
+                    var fetchedSeriesEps: List<String> = emptyList()
+                    if (resolved.tmdbId.isNullOrBlank()) {
+                        val imdb = CinemaClient.extractImdbId(resolved)
+                        val meta = if (imdb != null) runCatching { CinemaClient.fetchMeta(imdb, resolved.inferredMediaKind()) }.getOrNull() else null
+                        if (meta != null) {
+                            resolved = resolved.mergeWith(meta.first)
+                            fetchedSeriesEps = meta.second.map { it.token }
+                        }
+                    }
+                    upsertCatalog(resolved)
+                    allEps = knownEpisodes.ifEmpty {
+                        if (resolved.isMovie()) listOf("1")
+                        else fetchedSeriesEps.ifEmpty { listOf(epNo) }
+                    }
+                    candidates = CinemaClient.fetchStreams(resolved, epNo)
+                    skipStr = ""
+                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for ${resolved.title}")
+                } else {
+                    if (resolved.miruroId.isBlank()) {
+                        val found = MiruroClient.search(settings.miruroBase, resolved.title, false)
+                        val match = found.firstOrNull { it.anilistId == resolved.anilistId } ?: found.firstOrNull()
+                            ?: throw IllegalStateException("Show not found on Miruro")
+                        resolved = resolved.mergeWith(match)
+                    }
+                    upsertCatalog(resolved)
+                    allEps = knownEpisodes.ifEmpty {
+                        runCatching { MiruroClient.fetchEpisodes(settings.miruroBase, resolved.miruroId) }.getOrDefault(listOf(epNo))
+                    }
+                    val fetched = MiruroClient.fetchStreams(settings.miruroBase, resolved.miruroId, epNo, resolvedMode)
+                    candidates = fetched.first
+                    skipStr = fetched.second
+                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for Episode $epNo")
+                }
+
+                val chosenIdx = WatchPartyClient.matchCandidateIndex(candidates, media.sourceId, settings.quality)
+                val chosen = candidates[chosenIdx]
+
+                if (prof != null && resolved.anilistId.isNotBlank()) {
+                    deletedCwSessionGuard.remove(resolved.anilistId.removePrefix("al:").trim())
+                    localMutationGen.incrementAndGet()
+                    store.updateHistory(prof.id, resolved.anilistId, epNo, resolved.title)
+                    _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                }
+
+                if (isHostInitialLaunch) {
+                    val activeRoom = _ui.value.watchPartyRoom
+                    if (activeRoom != null && activeRoom.hostUid == _ui.value.watchPartyMyUid) {
+                        val resolvedMedia = buildWatchPartyMedia(resolved, epNo, resolvedMode, chosen)
+                        lastSyncedRemoteMediaKey = watchPartyMediaKey(resolvedMedia)
+                        _ui.update { cur ->
+                            val curRoom = cur.watchPartyRoom ?: return@update cur
+                            if (curRoom.roomId != activeRoom.roomId) return@update cur
+                            cur.copy(
+                                watchPartyRoom = curRoom.copy(
+                                    media = resolvedMedia,
+                                    state = WatchPartyPlaybackState(
+                                        isPlaying = true,
+                                        positionSec = 0.0,
+                                        updatedAtMs = WatchPartyClient.nowServerMs()
+                                    )
+                                )
+                            )
+                        }
+                        try {
+                            WatchPartyClient.writeMediaAndResetState(
+                                store = store,
+                                roomId = activeRoom.roomId,
+                                media = resolvedMedia,
+                                isPlaying = true,
+                                positionSec = 0.0
+                            )
+                        } catch (e: Exception) {
+                            showWatchPartyToast("Watch Party sync error: ${e.message ?: "media init failed"}")
+                        }
+                    }
+                }
+
+                // Recompute live target position right before launching ExoPlayer so stream fetch latency is compensated!
+                val latestRoom = _ui.value.watchPartyRoom
+                val finalPlaying = if (isHostInitialLaunch) true else (latestRoom?.state?.isPlaying ?: startPlaying)
+                val finalSeekSec = if (isHostInitialLaunch) 0.0 else (latestRoom?.state?.liveTargetPositionSec(WatchPartyClient.nowServerMs()) ?: startPosSec)
+
+                val mediaKind = resolved.inferredMediaKind()
+                val imdbId = CinemaClient.extractImdbId(resolved)
+                val (fastSub, needsBg) = SubtitleEngine.resolveFast(store, resolved.title, epNo, resolvedMode, chosen, candidates, settings, mediaKind)
+                val initialCues = SubtitleEngine.loadCuesForResolved(fastSub, chosen.referer, chosen.origin)
+                val initialSkips = MiruroClient.parseSkipSegments(skipStr)
+
+                val session = PlaybackSession(
+                    anime = resolved,
+                    episode = epNo,
+                    allEpisodes = allEps,
+                    mode = resolvedMode,
+                    candidates = candidates,
+                    selectedIndex = chosenIdx,
+                    resolvedSubtitle = fastSub,
+                    subtitleCues = initialCues,
+                    subtitleLoading = needsBg,
+                    skipSegments = initialSkips,
+                    isOffline = false,
+                    initialSeekMs = (finalSeekSec.coerceAtLeast(0.0) * 1000.0).toLong(),
+                    initialPlayWhenReady = finalPlaying,
+                    subDelayMs = store.loadSavedSubDelayMs(resolved.anilistId)
+                        ?: if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
+                )
+                _ui.update {
+                    it.copy(
+                        activeSession = session,
+                        miniPlayerActive = false,
+                        navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying),
+                        currentTab = NavTab.NowPlaying,
+                        busyMessage = null
+                    )
+                }
+
+                if (needsBg) {
+                    subtitleBgJob = launch {
+                        val fullSub = SubtitleEngine.resolveFull(
+                            store,
+                            resolved.title,
+                            epNo,
+                            resolvedMode,
+                            chosen,
+                            candidates,
+                            settings,
+                            mediaKind,
+                            imdbId,
+                            SubtitleEngine.buildTitleAliases(resolved)
+                        )
+                        val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
+                        _ui.update { cur ->
+                            val s = cur.activeSession ?: return@update cur
+                            if (s.anime.anilistId != resolved.anilistId || s.episode != epNo) return@update cur
+                            cur.copy(activeSession = s.copy(resolvedSubtitle = fullSub, subtitleCues = fullCues, subtitleLoading = false))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (isHostInitialLaunch) {
+                    leaveWatchParty(silent = true)
+                }
+                _ui.update { it.copy(busyMessage = null) }
+                showError(e.message ?: "Failed syncing Watch Party stream")
+            }
+        }
+    }
+
+    override fun onCleared() {
+        val room = _ui.value.watchPartyRoom
+        val myUid = _ui.value.watchPartyMyUid
+        watchPartyStreamJob?.cancel()
+        watchPartyWriteJob?.cancel()
+        if (room != null && myUid.isNotBlank()) {
+            val isHost = room.hostUid == myUid
+            Thread {
+                WatchPartyClient.leaveOrCleanupRoom(store, room.roomId, myUid, isHost)
+            }.start()
+        }
+        super.onCleared()
     }
 }

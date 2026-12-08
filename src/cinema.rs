@@ -1,3 +1,8 @@
+use crate::discovery::{
+    ItemFilterMeta, MediaStatusFilter, SearchFilters, SearchSort, YearFilter,
+    apply_client_filters_and_sort, cinemeta_genre_for_key, matches_item_filters,
+    normalize_media_status,
+};
 use crate::http::http_get_text;
 use crate::miruro::{encode_query, parse_miruro_m3u8, resolve_m3u8_url, select_quality_index};
 use crate::models::{
@@ -7,7 +12,7 @@ use crate::models::{
 use anyhow::{Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
@@ -273,7 +278,153 @@ pub fn cinemeta_discovery_feed(kind: MediaKind) -> Result<DiscoveryFeed> {
     })
 }
 
-fn cinemeta_search_type(query: &str, kind: MediaKind) -> Result<Vec<AnimeSearchResult>> {
+pub fn infer_cinemeta_status(m: &serde_json::Value, kind: MediaKind) -> Option<MediaStatusFilter> {
+    if kind != MediaKind::Series {
+        return None;
+    }
+    if let Some(raw_status) = m.get("status").and_then(|v| v.as_str()) {
+        if let Some(st) = normalize_media_status(Some(raw_status)) {
+            return Some(st);
+        }
+    }
+    let rel = m
+        .get("releaseInfo")
+        .and_then(|v| v.as_str())
+        .or_else(|| m.get("year").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .unwrap_or("");
+    if rel.is_empty() {
+        return None;
+    }
+    if rel.ends_with('-') || rel.ends_with('–') || rel.ends_with("Present") {
+        return Some(MediaStatusFilter::Ongoing);
+    }
+    let years: Vec<u32> = rel
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| tok.len() == 4)
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|&y| (1900..=2100).contains(&y))
+        .collect();
+    if years.len() >= 2 {
+        return Some(MediaStatusFilter::Completed);
+    }
+    if let Some(&single_y) = years.first() {
+        if single_y < 2026 {
+            return Some(MediaStatusFilter::Completed);
+        }
+    }
+    None
+}
+
+pub fn cinemeta_filtered_discover_url(
+    kind: MediaKind,
+    filters: &SearchFilters,
+    skip: usize,
+) -> String {
+    let type_str = cinemeta_type_str(kind);
+    let primary_genre = filters
+        .genres
+        .first()
+        .and_then(|k| cinemeta_genre_for_key(k));
+    let sort = filters.effective_sort(false);
+
+    let (cat_id, genre_param): (&str, Option<String>) = match (filters.year, primary_genre, sort) {
+        (YearFilter::Exact(y), None, _) => ("year", Some(y.to_string())),
+        (_, Some(g), SearchSort::TopRated) => ("imdbRating", Some(g.to_string())),
+        (_, None, SearchSort::TopRated) => ("imdbRating", None),
+        (YearFilter::Any, None, SearchSort::Newest) => ("year", None),
+        (_, Some(g), _) => ("top", Some(g.to_string())),
+        (_, None, _) => ("top", None),
+    };
+
+    let mut params = Vec::new();
+    if let Some(gp) = genre_param {
+        params.push(format!("genre={}", encode_query(&gp).replace("%2D", "-")));
+    }
+    if skip > 0 {
+        params.push(format!("skip={skip}"));
+    }
+
+    if params.is_empty() {
+        format!("{CINEMETA_BASE}/catalog/{type_str}/{cat_id}.json")
+    } else {
+        format!("{CINEMETA_BASE}/catalog/{type_str}/{cat_id}/{}.json", params.join("&"))
+    }
+}
+
+pub fn cinemeta_filtered_discover(
+    kind: MediaKind,
+    filters: &SearchFilters,
+    start_skip: usize,
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>, usize, bool)> {
+    if kind == MediaKind::Anime {
+        return Ok((Vec::new(), HashMap::new(), start_skip, false));
+    }
+    if kind == MediaKind::Movie && filters.status != MediaStatusFilter::Any {
+        return Ok((Vec::new(), HashMap::new(), start_skip, false));
+    }
+    let mut mapped_genres = Vec::new();
+    for g in &filters.genres {
+        if let Some(cg) = cinemeta_genre_for_key(g) {
+            mapped_genres.push(cg);
+        } else {
+            return Ok((Vec::new(), HashMap::new(), start_skip, false));
+        }
+    }
+
+    let mut collected = Vec::new();
+    let mut meta_map: HashMap<String, ItemFilterMeta> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut cur_skip = start_skip;
+    let mut has_more = false;
+
+    for _ in 0..3 {
+        let url = cinemeta_filtered_discover_url(kind, filters, cur_skip);
+        let text = http_get_text(&url, &[], 12)?;
+        let json: serde_json::Value = serde_json::from_str(&text)?;
+        let metas = json
+            .get("metas")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let raw_len = metas.len();
+        cur_skip += 50;
+
+        for (idx, m) in metas.iter().enumerate() {
+            if let Some(item) = parse_cinemeta_meta_item(m, kind) {
+                let status = infer_cinemeta_status(m, item.inferred_media_kind());
+                let pop = if matches!(filters.effective_sort(false), SearchSort::MostPopular) {
+                    Some((1_000_000usize.saturating_sub(start_skip + idx)) as u32)
+                } else {
+                    None
+                };
+                let item_meta = ItemFilterMeta {
+                    status,
+                    popularity: pop,
+                };
+                if matches_item_filters(&item, Some(&item_meta), filters)
+                    && seen.insert(item.anilist_id.clone())
+                {
+                    meta_map.insert(item.anilist_id.clone(), item_meta);
+                    collected.push(item);
+                }
+            }
+        }
+
+        has_more = raw_len >= 20;
+        if !has_more || collected.len() >= 20 {
+            break;
+        }
+    }
+
+    let sorted = apply_client_filters_and_sort(&collected, &meta_map, filters, false);
+    Ok((sorted, meta_map, cur_skip, has_more))
+}
+
+fn cinemeta_search_type_with_meta(
+    query: &str,
+    kind: MediaKind,
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>)> {
     let type_str = cinemeta_type_str(kind);
     let url = format!(
         "{CINEMETA_BASE}/catalog/{type_str}/top/search={}.json",
@@ -287,15 +438,27 @@ fn cinemeta_search_type(query: &str, kind: MediaKind) -> Result<Vec<AnimeSearchR
         .cloned()
         .unwrap_or_default();
     let mut out = Vec::new();
+    let mut meta_map = HashMap::new();
     for m in &metas {
         if let Some(item) = parse_cinemeta_meta_item(m, kind) {
+            let status = infer_cinemeta_status(m, item.inferred_media_kind());
+            meta_map.insert(
+                item.anilist_id.clone(),
+                ItemFilterMeta {
+                    status,
+                    popularity: None,
+                },
+            );
             out.push(item);
         }
     }
-    Ok(out)
+    Ok((out, meta_map))
 }
 
-pub fn cinemeta_search(query: &str, filter: MediaFilter) -> Result<Vec<AnimeSearchResult>> {
+pub fn cinemeta_search_with_meta(
+    query: &str,
+    filter: MediaFilter,
+) -> Result<(Vec<AnimeSearchResult>, HashMap<String, ItemFilterMeta>)> {
     let clean = query.trim();
     if clean.is_empty() {
         bail!("Search query cannot be empty");
@@ -304,18 +467,25 @@ pub fn cinemeta_search(query: &str, filter: MediaFilter) -> Result<Vec<AnimeSear
     let want_series = matches!(filter, MediaFilter::All | MediaFilter::Series);
 
     let (movies, series) = std::thread::scope(|s| {
-        let hm = want_movie.then(|| s.spawn(|| cinemeta_search_type(clean, MediaKind::Movie)));
-        let hs = want_series.then(|| s.spawn(|| cinemeta_search_type(clean, MediaKind::Series)));
-        let m_res = hm.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new()))).unwrap_or_else(|| Ok(Vec::new()));
-        let s_res = hs.map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new()))).unwrap_or_else(|| Ok(Vec::new()));
+        let hm = want_movie.then(|| s.spawn(|| cinemeta_search_type_with_meta(clean, MediaKind::Movie)));
+        let hs = want_series.then(|| s.spawn(|| cinemeta_search_type_with_meta(clean, MediaKind::Series)));
+        let m_res = hm
+            .map(|h| h.join().unwrap_or_else(|_| Ok((Vec::new(), HashMap::new()))))
+            .unwrap_or_else(|| Ok((Vec::new(), HashMap::new())));
+        let s_res = hs
+            .map(|h| h.join().unwrap_or_else(|_| Ok((Vec::new(), HashMap::new()))))
+            .unwrap_or_else(|| Ok((Vec::new(), HashMap::new())));
         (m_res, s_res)
     });
 
     let mut out = Vec::new();
+    let mut meta_map = HashMap::new();
     let mut seen = HashSet::new();
-    let m_list = movies.unwrap_or_default();
-    let s_list = series.unwrap_or_default();
-    // Interleave movies and series when searching All so top matches of both appear near the top
+    let (m_list, m_meta) = movies.unwrap_or_default();
+    let (s_list, s_meta) = series.unwrap_or_default();
+    meta_map.extend(m_meta);
+    meta_map.extend(s_meta);
+
     let max_len = m_list.len().max(s_list.len());
     for i in 0..max_len {
         if let Some(m) = m_list.get(i) {
@@ -329,7 +499,11 @@ pub fn cinemeta_search(query: &str, filter: MediaFilter) -> Result<Vec<AnimeSear
             }
         }
     }
-    Ok(out)
+    Ok((out, meta_map))
+}
+
+pub fn cinemeta_search(query: &str, filter: MediaFilter) -> Result<Vec<AnimeSearchResult>> {
+    cinemeta_search_with_meta(query, filter).map(|(items, _)| items)
 }
 
 fn resolve_tmdb_id_via_imdb(imdb_id: &str, kind: MediaKind) -> Option<String> {
@@ -953,5 +1127,38 @@ mod tests {
 
         let buzz_tv_no_type = serde_json::json!({"id":"tt0903747","t":"tok456"});
         assert_eq!(vidsrc_buzz_subs_type(&buzz_tv_no_type, MediaKind::Series), "tv");
+    }
+
+    #[test]
+    fn infers_cinemeta_series_status_and_builds_filter_urls() {
+        let ongoing = serde_json::json!({"type": "series", "releaseInfo": "2022-"});
+        assert_eq!(
+            infer_cinemeta_status(&ongoing, MediaKind::Series),
+            Some(MediaStatusFilter::Ongoing)
+        );
+        let ended = serde_json::json!({"type": "series", "releaseInfo": "2008-2013"});
+        assert_eq!(
+            infer_cinemeta_status(&ended, MediaKind::Series),
+            Some(MediaStatusFilter::Completed)
+        );
+        let movie = serde_json::json!({"type": "movie", "releaseInfo": "2024"});
+        assert_eq!(infer_cinemeta_status(&movie, MediaKind::Movie), None);
+
+        let mut f = SearchFilters::default();
+        f.set_media_type(MediaFilter::Movie);
+        f.toggle_genre("Sci-Fi");
+        f.sort = SearchSort::TopRated;
+        assert_eq!(
+            cinemeta_filtered_discover_url(MediaKind::Movie, &f, 50),
+            "https://v3-cinemeta.strem.io/catalog/movie/imdbRating/genre=Sci-Fi&skip=50.json"
+        );
+
+        let mut f_year = SearchFilters::default();
+        f_year.set_media_type(MediaFilter::Series);
+        f_year.year = YearFilter::Exact(2025);
+        assert_eq!(
+            cinemeta_filtered_discover_url(MediaKind::Series, &f_year, 0),
+            "https://v3-cinemeta.strem.io/catalog/series/year/genre=2025.json"
+        );
     }
 }

@@ -190,6 +190,7 @@ fun HomeScreen(
                     Text(s.continueWatching, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     Text(s.emptyCwDesc, color = AniColors.TextSecondary, fontSize = 13.sp)
                     Button(
+                        shape = AniButtonShape,
                         onClick = onBrowseAnime,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AniColors.Accent,
@@ -304,6 +305,7 @@ fun HomeScreen(
             },
             confirmButton = {
                 Button(
+                    shape = AniButtonShape,
                     onClick = onConfirmRemoveCw,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AniColors.Accent,
@@ -312,7 +314,7 @@ fun HomeScreen(
                 ) { Text(s.remove) }
             },
             dismissButton = {
-                OutlinedButton(onClick = onDismissRemoveCw) { Text(s.cancel, color = AniColors.TextPrimary) }
+                OutlinedButton(onClick = onDismissRemoveCw, shape = AniButtonShape) { Text(s.cancel, color = AniColors.TextPrimary) }
             }
         )
     }
@@ -544,6 +546,7 @@ private fun LatestEpisodeCard(
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(
+                shape = AniButtonShape,
                 onClick = onPlay,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AniColors.Accent,
@@ -557,6 +560,7 @@ private fun LatestEpisodeCard(
                 Text("${s.playEp} ${alert.latestEp}", fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
+                shape = AniButtonShape,
                 onClick = onInfo,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 modifier = Modifier.height(34.dp)

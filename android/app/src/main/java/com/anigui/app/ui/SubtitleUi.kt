@@ -375,6 +375,7 @@ fun SubtitleSettingsBody(
     }
 
     OutlinedButton(
+        shape = AniButtonShape,
         onClick = {
             onUpdateSettings(
                 settings.copy(

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +64,8 @@ import com.anigui.app.data.CinemaClient
 import com.anigui.app.data.DownloadJob
 import com.anigui.app.data.DownloadStatus
 import com.anigui.app.data.FranchiseEntry
+import com.anigui.app.data.GenreCatalog
+import com.anigui.app.data.MediaKind
 import com.anigui.app.data.SavedDownload
 import com.anigui.app.state.UiState
 
@@ -80,7 +83,9 @@ fun DetailsScreen(
     onSetStatusList: (AnimeSearchResult, String?) -> Unit,
     onToggleCollection: (AnimeSearchResult, String) -> Unit,
     onResolveRange: (String, List<String>) -> List<String>,
-    onShareMedia: (AnimeSearchResult) -> Unit = {}
+    onShareMedia: (AnimeSearchResult) -> Unit = {},
+    onStartWatchParty: (AnimeSearchResult, String) -> Unit = { _, _ -> },
+    onClickGenre: (MediaKind, String) -> Unit = { _, _ -> }
 ) {
     val s = LocalStrings.current
     val anime = ui.detailsAnime
@@ -229,14 +234,21 @@ fun DetailsScreen(
                     if (anime.genres.isNotEmpty()) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             anime.genres.take(5).forEach { g ->
+                                val label = GenreCatalog.displayLabel(g, s.isArabic)
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(AniColors.BgElevated)
-                                        .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(12.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .clip(RoundedCornerShape(AniRadii.Pill))
+                                        .background(AniColors.AccentSubtle.copy(alpha = 0.55f))
+                                        .border(1.dp, AniColors.Accent.copy(alpha = 0.45f), RoundedCornerShape(AniRadii.Pill))
+                                        .clickable { onClickGenre(anime.inferredMediaKind(), g) }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
-                                    Text(g, color = AniColors.TextSecondary, fontSize = 10.5.sp)
+                                    Text(
+                                        text = label,
+                                        color = AniColors.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp
+                                    )
                                 }
                             }
                         }
@@ -361,6 +373,7 @@ fun DetailsScreen(
             // Primary CTA Bar
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
+                    shape = AniButtonShape,
                     onClick = { onPlayEpisode(anime, primaryEp) },
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                     modifier = Modifier.weight(1f)
@@ -370,25 +383,69 @@ fun DetailsScreen(
                     Text(primaryLabel, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
+                    shape = AniButtonShape,
                     onClick = { onDownloadEpisodes(anime, listOf(primaryEp)) }
                 ) {
                     Icon(Icons.Default.Download, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp))
                 }
                 if (ui.syncServerUrl.isNotBlank()) {
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = { onShareMedia(anime) }
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, s.shareWithFriends, tint = AniColors.AccentHover, modifier = Modifier.size(18.dp))
                     }
                 }
             }
-            if (latestEp != null && latestEp != primaryEp) {
+            if (isMovieView) {
                 OutlinedButton(
-                    onClick = { onPlayEpisode(anime, latestEp) },
+                    shape = AniButtonShape,
+                    onClick = { onStartWatchParty(anime, "1") },
+                    border = androidx.compose.foundation.BorderStroke(1.dp, AniColors.Accent.copy(alpha = 0.7f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    val latestTag = if (anime.isSeries()) latestEp else "${s.episodeShort} $latestEp"
-                    Text("${s.latest} ($latestTag)", color = AniColors.TextPrimary)
+                    Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(s.watchParty, color = AniColors.AccentHover, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else {
+                val wpTargetTag = if (anime.isSeries()) primaryEp else "${s.episodeShort} $primaryEp"
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        shape = AniButtonShape,
+                        onClick = { onStartWatchParty(anime, primaryEp) },
+                        border = androidx.compose.foundation.BorderStroke(1.dp, AniColors.Accent.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            "${s.watchParty} ($wpTargetTag)",
+                            color = AniColors.AccentHover,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (latestEp != null && latestEp != primaryEp) {
+                        OutlinedButton(
+                            shape = AniButtonShape,
+                            onClick = { onPlayEpisode(anime, latestEp) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val latestTag = if (anime.isSeries()) latestEp else "${s.episodeShort} $latestEp"
+                            Text(
+                                "${s.latest} ($latestTag)",
+                                color = AniColors.TextPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
@@ -416,13 +473,13 @@ fun DetailsScreen(
                         val active = activeStatus?.id == sl.id
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(AniRadii.Pill))
                                 .background(if (active) AniColors.NetflixRed else AniColors.BgElevated)
-                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(AniRadii.Pill))
                                 .clickable { onSetStatusList(anime, if (active) null else sl.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text(sl.name, color = if (active) AniColors.OnAccent else AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            Text(s.localizeListName(sl.id, sl.name), color = if (active) AniColors.OnAccent else AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                         }
                     }
                 }
@@ -436,14 +493,14 @@ fun DetailsScreen(
                         val active = col.id in activeColIds
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(AniRadii.Pill))
                                 .background(if (active) AniColors.BadgeArabic.copy(alpha = 0.25f) else AniColors.BgElevated)
-                                .border(1.dp, if (active) AniColors.BadgeArabic else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .border(1.dp, if (active) AniColors.BadgeArabic else AniColors.BorderStrong, RoundedCornerShape(AniRadii.Pill))
                                 .clickable { onToggleCollection(anime, col.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                col.name,
+                                s.localizeCollectionName(col.id, col.name),
                                 color = if (active) AniColors.BadgeArabic else AniColors.TextPrimary,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 12.sp
@@ -514,9 +571,9 @@ fun DetailsScreen(
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                             fontSize = 12.sp,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(AniRadii.Pill))
                                 .background(if (active) AniColors.NetflixRed else AniColors.BgElevated)
-                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(14.dp))
+                                .border(1.dp, if (active) AniColors.NetflixRedHover else AniColors.BorderStrong, RoundedCornerShape(AniRadii.Pill))
                                 .clickable { onSelectSeriesSeason(seasonNum) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -531,14 +588,15 @@ fun DetailsScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(onClick = { showBatchDrawer = !showBatchDrawer }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                OutlinedButton(onClick = { showBatchDrawer = !showBatchDrawer }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
                     Text(s.batchRange, color = AniColors.TextPrimary, fontSize = 12.sp)
                 }
                 if (activeSeasonEps.isNotEmpty()) {
-                    OutlinedButton(onClick = { onDownloadEpisodes(anime, activeSeasonEps) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    OutlinedButton(onClick = { onDownloadEpisodes(anime, activeSeasonEps) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
                         Text(s.downloadSeason, color = AniColors.TextPrimary, fontSize = 12.sp)
                     }
                     OutlinedButton(
+                        shape = AniButtonShape,
                         onClick = {
                             selectMode = !selectMode
                             if (!selectMode) selectedEps = emptySet()
@@ -570,6 +628,7 @@ fun DetailsScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
+                            shape = AniButtonShape,
                             onClick = {
                                 val resolved = onResolveRange(batchSpec, episodes)
                                 if (resolved.isNotEmpty()) onPlayEpisode(anime, resolved.first())
@@ -581,6 +640,7 @@ fun DetailsScreen(
                             modifier = Modifier.weight(1f)
                         ) { Text(s.playRange, fontSize = 12.sp) }
                         OutlinedButton(
+                            shape = AniButtonShape,
                             onClick = {
                                 val resolved = onResolveRange(batchSpec, episodes)
                                 if (resolved.isNotEmpty()) onDownloadEpisodes(anime, resolved)
@@ -620,6 +680,7 @@ fun DetailsScreen(
                         )
                     }
                     Button(
+                        shape = AniButtonShape,
                         onClick = {
                             val scopeEps = activeSeasonEps.ifEmpty { episodes }
                             val list = scopeEps.filter { it in selectedEps }
@@ -793,18 +854,42 @@ fun DetailsScreen(
                                             isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
                                             else -> epTitleMap[ep]?.takeIf { it.isNotBlank() } ?: s.play
                                         }
-                                        Text(
-                                            sub,
-                                            color = when {
-                                                isSaved -> AniColors.BadgeArabic
-                                                isDownloading -> AniColors.AccentHover
-                                                isResumed -> AniColors.BadgeWarn
-                                                else -> AniColors.TextSecondary
-                                            },
-                                            fontSize = 10.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                sub,
+                                                color = when {
+                                                    isSaved -> AniColors.BadgeArabic
+                                                    isDownloading -> AniColors.AccentHover
+                                                    isResumed -> AniColors.BadgeWarn
+                                                    else -> AniColors.TextSecondary
+                                                },
+                                                fontSize = 10.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!selectMode) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(22.dp)
+                                                        .clip(CircleShape)
+                                                        .background(AniColors.AccentSubtle)
+                                                        .clickable { onStartWatchParty(anime, ep) },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.Group,
+                                                        contentDescription = s.watchParty,
+                                                        tint = AniColors.AccentHover,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if (isResumed) {

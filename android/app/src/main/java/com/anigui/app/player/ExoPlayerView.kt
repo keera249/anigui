@@ -3,9 +3,17 @@ package com.anigui.app.player
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -19,30 +27,43 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,15 +86,18 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -81,19 +105,25 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -106,6 +136,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -116,11 +147,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -139,20 +173,25 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.anigui.app.data.AnimeFillerMap
 import com.anigui.app.data.AppSettings
 import com.anigui.app.data.ArabicSubOption
+import com.anigui.app.data.CinemaClient
+import com.anigui.app.data.EpisodeFillerKind
 import com.anigui.app.data.FriendUser
 import com.anigui.app.data.HttpClient
 import com.anigui.app.data.MAX_WATCH_PARTY_INVITE_RECEIVERS
@@ -168,14 +207,16 @@ import com.anigui.app.ui.AniButtonShape
 import com.anigui.app.ui.AniColors
 import com.anigui.app.ui.AniRadii
 import com.anigui.app.ui.AvatarCircle
-import com.anigui.app.ui.FrostedChromeBackdrop
 import com.anigui.app.ui.GlassTier
+import com.anigui.app.ui.LocalAppTheme
 import com.anigui.app.ui.LocalFloatingNavBottomPadding
 import com.anigui.app.ui.LocalLiquidGlassEnabled
+import com.anigui.app.ui.LocalLiquidGlassMotionEnabled
 import com.anigui.app.ui.LocalStrings
 import com.anigui.app.ui.StatusPill
 import com.anigui.app.ui.SubtitleOverlayText
 import com.anigui.app.ui.SubtitleSettingsBody
+import com.anigui.app.ui.liquidClickable
 import com.anigui.app.ui.liquidGlassSurface
 import com.anigui.app.ui.screenCanvasBackground
 import kotlinx.coroutines.Job
@@ -188,7 +229,10 @@ private enum class PlayerSheet {
     Subtitles,
     Speed,
     Sources,
-    WatchParty
+    WatchParty,
+    Episodes,
+    BookmarkSave,
+    DisplayAudio
 }
 
 private enum class DragGestureMode {
@@ -210,12 +254,16 @@ fun NowPlayingScreen(
     session: PlaybackSession,
     settings: AppSettings,
     isFullscreen: Boolean,
+    isInPipMode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
     onUpdateSettings: (AppSettings) -> Unit,
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit,
     onPrevEpisode: () -> Unit,
     onNextEpisode: () -> Unit,
+    onSelectEpisode: (String) -> Unit = {},
     onSelectCandidate: (Int) -> Unit,
+    onRetryPlayback: () -> Unit = {},
     onAdjustSubDelay: (Long) -> Unit,
     onResetSubDelay: () -> Unit,
     onToggleCaptions: () -> Unit,
@@ -229,6 +277,7 @@ fun NowPlayingScreen(
     onApplySubOption: (ArabicSubOption) -> Unit,
     onRefetchSub: () -> Unit,
     onForceAutoTranslate: () -> Unit,
+    onToggleHideFiller: (Boolean) -> Unit = {},
     watchPartyRoom: WatchPartyRoomSnapshot? = null,
     isWatchPartyHost: Boolean = false,
     canControlWatchParty: Boolean = true,
@@ -242,7 +291,8 @@ fun NowPlayingScreen(
     onLeaveWatchParty: () -> Unit = {},
     onLocalWatchPartyStateChanged: (isPlaying: Boolean, posSec: Double) -> Unit = { _, _ -> },
     onOpenFriends: () -> Unit = {},
-    onRefreshFriends: () -> Unit = {}
+    onRefreshFriends: () -> Unit = {},
+    onSaveBookmark: (timestampSec: Long, note: String, thumbTempId: String?) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -299,10 +349,128 @@ fun NowPlayingScreen(
         label = "next_ep_flash"
     )
     var activeSheet by remember { mutableStateOf<PlayerSheet?>(null) }
-    var showSourceDrawer by remember { mutableStateOf(false) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var bmTimestampSec by remember { mutableLongStateOf(0L) }
+    var bmNoteDraft by remember { mutableStateOf("") }
+    var bmWasPlaying by remember { mutableStateOf(false) }
+    var bmThumbTempId by remember { mutableStateOf<String?>(null) }
+    var showPortraitMoreMenu by remember { mutableStateOf(false) }
+    var showEpisodesInline by remember { mutableStateOf(true) }
+
+    fun closeActiveSheet() {
+        val resumeAfterBm = activeSheet == PlayerSheet.BookmarkSave && bmWasPlaying
+        activeSheet = null
+        bmWasPlaying = false
+        if (resumeAfterBm) {
+            exoPlayer.play()
+        }
+    }
+
+    fun openBookmarkQuickSave() {
+        bmWasPlaying = exoPlayer.isPlaying
+        exoPlayer.pause()
+        bmTimestampSec = (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
+        bmNoteDraft = ""
+        bmThumbTempId = null
+        val tempId = "tmp_${System.currentTimeMillis()}"
+        activeSheet = PlayerSheet.BookmarkSave
+        val sv = playerViewRef?.videoSurfaceView as? SurfaceView
+        val outFile = File(File(context.cacheDir, "bookmark_thumbs").apply { mkdirs() }, "$tempId.jpg")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && sv != null && sv.holder.surface.isValid && sv.width > 0 && sv.height > 0) {
+            runCatching {
+                val tw = sv.width.coerceAtMost(320).coerceAtLeast(64)
+                val th = ((tw.toFloat() / sv.width.coerceAtLeast(1)) * sv.height).toInt().coerceIn(36, 180)
+                val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                PixelCopy.request(sv, bmp, { result ->
+                    if (result == PixelCopy.SUCCESS) {
+                        uiScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val ok = runCatching {
+                                outFile.outputStream().use { os ->
+                                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, os)
+                                }
+                                true
+                            }.getOrDefault(false)
+                            bmp.recycle()
+                            if (ok) bmThumbTempId = tempId
+                        }
+                    } else {
+                        bmp.recycle()
+                    }
+                }, Handler(Looper.getMainLooper()))
+            }
+        } else if (session.isOffline) {
+            val localPath = session.activeCandidate?.videoUrl.orEmpty()
+            val posUs = exoPlayer.currentPosition.coerceAtLeast(0L) * 1000L
+            if (localPath.isNotBlank() && File(localPath).isFile) {
+                uiScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    val mmr = MediaMetadataRetriever()
+                    val ok = runCatching {
+                        mmr.setDataSource(localPath)
+                        val frame = mmr.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (frame != null) {
+                            val tw = 320.coerceAtMost(frame.width.coerceAtLeast(1))
+                            val th = ((tw.toFloat() / frame.width.coerceAtLeast(1)) * frame.height).toInt().coerceIn(36, 180)
+                            val scaled = Bitmap.createScaledBitmap(frame, tw, th, true)
+                            outFile.outputStream().use { os ->
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 80, os)
+                            }
+                            if (scaled !== frame) scaled.recycle()
+                            frame.recycle()
+                            true
+                        } else false
+                    }.getOrDefault(false)
+                    runCatching { mmr.release() }
+                    if (ok) bmThumbTempId = tempId
+                }
+            }
+        }
+    }
     var showDebug by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
+    var lastErrorDetail by remember(exoPlayer, candidate?.videoUrl) { mutableStateOf<String?>(null) }
+    var fallbackNotice by remember { mutableStateOf<String?>(null) }
+    var reachedReadyForCandidate by remember(exoPlayer, candidate?.videoUrl) { mutableStateOf(false) }
+    val failedIndices = remember(session.anime.anilistId, session.episode, session.candidates.size) {
+        mutableStateListOf<Int>()
+    }
+    var playbackEnded by remember(session.anime.anilistId, session.episode) { mutableStateOf(false) }
     var embeddedCueText by remember(exoPlayer) { mutableStateOf("") }
+
+    val currentSession by rememberUpdatedState(session)
+    val currentOnSelectCandidate by rememberUpdatedState(onSelectCandidate)
+    val currentStrings by rememberUpdatedState(s)
+
+    fun tryNextCandidateOrShowError(reason: String) {
+        val sess = currentSession
+        val st = currentStrings
+        val curIdx = sess.selectedIndex
+        val curCand = sess.activeCandidate
+        lastErrorDetail = reason
+        if (sess.isOffline) {
+            fallbackNotice = null
+            playerError = "${st.movieNoWorkingSources.takeIf { sess.anime.isMovieDisplay() } ?: st.episodeNoWorkingSources} ($reason)"
+            onPlaybackStateActive(false)
+            return
+        }
+        if (curIdx !in failedIndices) {
+            failedIndices.add(curIdx)
+        }
+        if (curCand != null) {
+            CinemaClient.recordHostFailure(curCand.videoUrl)
+        }
+        val order = CinemaClient.prioritizeFailoverOrder(sess.candidates, curIdx)
+        val nextIdx = order.firstOrNull { it !in failedIndices && it != curIdx }
+        if (nextIdx != null) {
+            Log.w("ExoPlayerView", "Source $curIdx failed ($reason); failing over to source $nextIdx")
+            fallbackNotice = st.tryingAltSource
+            playerError = null
+            currentOnSelectCandidate(nextIdx)
+        } else {
+            fallbackNotice = null
+            playerError = if (sess.anime.isMovieDisplay()) st.movieNoWorkingSources else st.episodeNoWorkingSources
+            onPlaybackStateActive(false)
+        }
+    }
 
     // MX Player gesture HUD states
     var brightnessHud by remember { mutableStateOf<Float?>(null) }
@@ -365,7 +533,7 @@ fun NowPlayingScreen(
     // Handle Android Back button inside player (close active sheet / unlock first)
     BackHandler(enabled = activeSheet != null || isLocked) {
         when {
-            activeSheet != null -> activeSheet = null
+            activeSheet != null -> closeActiveSheet()
             isLocked -> {
                 isLocked = false
                 showUnlockButton = false
@@ -375,31 +543,52 @@ fun NowPlayingScreen(
     }
 
     // Configure media source when candidate changes
-    LaunchedEffect(exoPlayer, candidate?.videoUrl, candidate?.audioUrl) {
+    LaunchedEffect(exoPlayer, candidate?.videoUrl, candidate?.audioUrl, candidate?.cookie) {
         playerError = null
+        lastErrorDetail = null
+        reachedReadyForCandidate = false
         if (candidate == null) return@LaunchedEffect
         val reqHeaders = buildMap {
             if (candidate.referer.isNotBlank()) put("Referer", candidate.referer)
             if (candidate.origin.isNotBlank()) put("Origin", candidate.origin)
+            if (candidate.cookie.isNotBlank()) put("Cookie", candidate.cookie)
         }
-        val okFactory = OkHttpDataSource.Factory(HttpClient.client)
-            .setUserAgent(HttpClient.CHROME_UA)
+        val ua = HttpClient.sanitizeUserAgent(candidate.userAgent)
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setUserAgent(ua)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
             .setDefaultRequestProperties(reqHeaders)
-        val dataSourceFactory = DefaultDataSource.Factory(context, okFactory)
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
         fun buildSource(urlOrPath: String, forceHls: Boolean): androidx.media3.exoplayer.source.MediaSource {
+            val isRemote = urlOrPath.startsWith("http://", ignoreCase = true) ||
+                urlOrPath.startsWith("https://", ignoreCase = true)
             val uri = if (
-                urlOrPath.startsWith("http://") ||
-                urlOrPath.startsWith("https://") ||
-                urlOrPath.startsWith("content://") ||
-                urlOrPath.startsWith("file://")
+                isRemote ||
+                urlOrPath.startsWith("content://", ignoreCase = true) ||
+                urlOrPath.startsWith("file://", ignoreCase = true)
             ) {
                 Uri.parse(urlOrPath)
             } else {
                 Uri.fromFile(File(urlOrPath))
             }
-            val item = MediaItem.fromUri(uri)
-            return if (forceHls || urlOrPath.contains(".m3u8", ignoreCase = true)) {
+            val useHls = isRemote && (forceHls || CinemaClient.isLikelyHlsUrl(urlOrPath))
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (useHls) {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            } else if (isRemote) {
+                val pathLower = urlOrPath.substringBefore('?').substringBefore('#').lowercase()
+                val mime = when {
+                    pathLower.endsWith(".mkv") -> MimeTypes.VIDEO_MATROSKA
+                    pathLower.endsWith(".webm") -> MimeTypes.VIDEO_WEBM
+                    else -> MimeTypes.APPLICATION_MP4
+                }
+                itemBuilder.setMimeType(mime)
+            }
+            val item = itemBuilder.build()
+            return if (useHls) {
                 HlsMediaSource.Factory(dataSourceFactory).setAllowChunklessPreparation(true).createMediaSource(item)
             } else {
                 ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(item)
@@ -409,7 +598,7 @@ fun NowPlayingScreen(
         val vSource = buildSource(candidate.videoUrl, candidate.isHls && !session.isOffline)
         val finalSource = if (candidate.audioUrl.isNotBlank()) {
             val aSource = buildSource(candidate.audioUrl, candidate.isHls && !session.isOffline)
-            MergingMediaSource(vSource, aSource)
+            MergingMediaSource(true, true, vSource, aSource)
         } else vSource
 
         exoPlayer.setMediaSource(finalSource)
@@ -420,6 +609,21 @@ fun NowPlayingScreen(
         }
         exoPlayer.playWhenReady = session.initialPlayWhenReady
         exoPlayer.prepare()
+    }
+
+    // 16-second first-frame stall watchdog: auto-failover only if stream genuinely stalls before READY
+    LaunchedEffect(exoPlayer, candidate?.videoUrl, session.isOffline) {
+        if (session.isOffline || candidate == null) return@LaunchedEffect
+        delay(16_000L)
+        val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (
+            exoPlayer.playbackState != Player.STATE_READY &&
+            exoPlayer.bufferedPosition <= posMs + 500L &&
+            !reachedReadyForCandidate &&
+            playerError == null
+        ) {
+            tryNextCandidateOrShowError("timeout")
+        }
     }
 
     // Watch Party Smooth Sync Engine: apply remote state with 2.0s drift tolerance & feedback guard
@@ -586,6 +790,11 @@ fun NowPlayingScreen(
                 }
                 when (state) {
                     Player.STATE_READY -> {
+                        reachedReadyForCandidate = true
+                        fallbackNotice = null
+                        playerError = null
+                        lastErrorDetail = null
+                        currentSession.activeCandidate?.let { CinemaClient.recordHostSuccess(it.videoUrl) }
                         durationMs = exoPlayer.duration.coerceAtLeast(0L)
                         positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         onPlaybackStateActive(true)
@@ -608,6 +817,7 @@ fun NowPlayingScreen(
                     }
                     Player.STATE_ENDED -> {
                         onPlaybackStateActive(false)
+                        playbackEnded = true
                         if (!completionSynced && exoPlayer.duration > 0L) {
                             completionSynced = true
                             onSaveResume(exoPlayer.duration / 1000.0, exoPlayer.duration / 1000.0, true, PlaybackSyncReason.COMPLETED)
@@ -615,6 +825,14 @@ fun NowPlayingScreen(
                     }
                     Player.STATE_IDLE -> onPlaybackStateActive(false)
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                reachedReadyForCandidate = true
+                fallbackNotice = null
+                playerError = null
+                lastErrorDetail = null
+                currentSession.activeCandidate?.let { CinemaClient.recordHostSuccess(it.videoUrl) }
             }
 
             override fun onCues(cueGroup: CueGroup) {
@@ -628,8 +846,14 @@ fun NowPlayingScreen(
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e("ExoPlayerView", "Playback error [${error.errorCodeName}]: ${error.message}", error)
-                playerError = "${error.localizedMessage ?: "Stream playback error"} (${error.errorCodeName})"
-                onPlaybackStateActive(false)
+                val detail = "${error.errorCodeName}: ${error.localizedMessage ?: error.message ?: "unknown"}"
+                lastErrorDetail = detail
+                if (!currentSession.isOffline) {
+                    tryNextCandidateOrShowError(detail)
+                } else {
+                    playerError = "${error.localizedMessage ?: "Stream playback error"} (${error.errorCodeName})"
+                    onPlaybackStateActive(false)
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -771,15 +995,49 @@ fun NowPlayingScreen(
     }
 
     val epIndex = session.allEpisodes.indexOf(session.episode)
-    val hasPrev = !isMoviePlayer && epIndex > 0
-    val hasNext = !isMoviePlayer && epIndex >= 0 && epIndex < session.allEpisodes.lastIndex
-    val nextEpLabel = if (hasNext) session.allEpisodes[epIndex + 1] else null
+    val skipFillerInPlayer = session.hideFiller && session.fillerKinds.values.any {
+        it == EpisodeFillerKind.Filler || it == EpisodeFillerKind.Recap
+    }
+    fun findSteppedEpisode(step: Int): String? {
+        if (epIndex < 0) return null
+        var i = epIndex + step
+        while (i in session.allEpisodes.indices) {
+            val tok = session.allEpisodes[i]
+            val kind = if (skipFillerInPlayer) AnimeFillerMap.parseEpInt(tok)?.let { session.fillerKinds[it] } else null
+            if (kind == EpisodeFillerKind.Filler || kind == EpisodeFillerKind.Recap) {
+                i += step
+            } else {
+                return tok
+            }
+        }
+        return null
+    }
+    val prevEpLabel = if (!isMoviePlayer) findSteppedEpisode(-1) else null
+    val nextEpLabel = if (!isMoviePlayer) findSteppedEpisode(1) else null
+    val hasPrev = prevEpLabel != null
+    val hasNext = nextEpLabel != null
     val triggerNextWithAnim: () -> Unit = {
         if (nextEpLabel != null) {
             switchingToEp = nextEpLabel
             startedEpisodeBanner = null
             edgeFlashTarget = 0.55f
             onNextEpisode()
+        }
+    }
+
+    // Auto-Next: works identically for local and online episodes (VM resolves local-first, online fallback).
+    LaunchedEffect(playbackEnded) {
+        if (playbackEnded && hasNext && playbackControlsAllowed) {
+            delay(600L)
+            triggerNextWithAnim()
+        }
+    }
+    // Clean pause when an offline->online fallback was blocked (no internet).
+    LaunchedEffect(session.pauseNonce) {
+        if (session.pauseNonce > 0) {
+            switchingToEp = null
+            edgeFlashTarget = 0f
+            exoPlayer.pause()
         }
     }
 
@@ -803,6 +1061,11 @@ fun NowPlayingScreen(
             embeddedCueText
         }
     }
+
+    val cfg = LocalConfiguration.current
+    val glassOn = LocalLiquidGlassEnabled.current
+    val isTabletLandscape = cfg.screenWidthDp >= 600 && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val controlBtnSize = if (isFullscreen || isTabletLandscape) 44.dp else 38.dp
 
     // MX Player-Inspired Video Viewport
     @Composable
@@ -961,13 +1224,15 @@ fun NowPlayingScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         player = exoPlayer
-                    }
+                    }.also { playerViewRef = it }
                 },
                 update = { pv ->
+                    playerViewRef = pv
                     if (pv.player !== exoPlayer) pv.player = exoPlayer
                     if (pv.resizeMode != currentResizeMode) pv.resizeMode = currentResizeMode
                 },
                 onRelease = { pv ->
+                    if (playerViewRef === pv) playerViewRef = null
                     pv.player = null
                 },
                 modifier = Modifier.fillMaxSize()
@@ -990,6 +1255,7 @@ fun NowPlayingScreen(
             }
 
             // MX Player Brightness Vertical HUD (appears on right side during left-side vertical drag)
+            if (!isInPipMode) {
             brightnessHud?.let { level ->
                 MxVerticalMeterHud(
                     icon = Icons.Default.Brightness6,
@@ -1042,6 +1308,7 @@ fun NowPlayingScreen(
                         fontSize = 14.sp
                     )
                 }
+            }
             }
 
             // Hold-2x Speed indicator
@@ -1242,15 +1509,30 @@ fun NowPlayingScreen(
                 }
             }
 
-            // Buffering spinner
-            if (isBuffering) {
-                CircularProgressIndicator(
-                    color = AniColors.AccentHover,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(44.dp)
-                )
+            // Buffering spinner + subtle failover notice
+            if (isBuffering && playerError == null) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = AniColors.AccentHover,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    if (!fallbackNotice.isNullOrBlank()) {
+                        Text(
+                            fallbackNotice!!,
+                            color = AniColors.TextPrimary,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .background(AniColors.BgSurface.copy(alpha = 0.88f), RoundedCornerShape(AniRadii.Pill))
+                                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(AniRadii.Pill))
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
 
             // Error overlay
@@ -1258,28 +1540,67 @@ fun NowPlayingScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
+                        .widthIn(max = 360.dp)
+                        .padding(horizontal = 20.dp)
                         .background(AniColors.BgSurface.copy(alpha = 0.94f), RoundedCornerShape(AniRadii.Card))
                         .border(1.dp, AniColors.Accent, RoundedCornerShape(AniRadii.Card))
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(playerError!!, color = AniColors.ErrorText, fontSize = 13.sp, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        s.switchServer,
-                        color = AniColors.OnAccent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(AniColors.Accent)
-                            .clickable { activeSheet = PlayerSheet.Sources }
-                            .padding(horizontal = 14.dp, vertical = 7.dp)
-                    )
+                    if (!lastErrorDetail.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            lastErrorDetail!!,
+                            color = AniColors.TextSecondary,
+                            fontSize = 11.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            s.retryPlayback,
+                            color = AniColors.OnAccent,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AniColors.Accent)
+                                .clickable {
+                                    failedIndices.clear()
+                                    playerError = null
+                                    lastErrorDetail = null
+                                    fallbackNotice = null
+                                    onRetryPlayback()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                        if (session.candidates.size > 1) {
+                            Text(
+                                s.switchServer,
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(AniColors.BgElevated)
+                                    .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable { activeSheet = PlayerSheet.Sources }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                 }
             }
 
             // Floating Skip Intro / Recap / Outro / Next Episode Pill
-            if (!isLocked && playbackControlsAllowed && (activeSkip != null || nearEnd)) {
+            if (!isInPipMode && !isLocked && playbackControlsAllowed && (activeSkip != null || nearEnd)) {
                 val isNextAction = (activeSkip?.kind == "ed" && hasNext) || (activeSkip == null)
                 val (pillLabel, pillAction) = when {
                     activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
@@ -1314,11 +1635,12 @@ fun NowPlayingScreen(
 
             // MX Player Screen-Lock Floating Unlock Button
             AnimatedVisibility(
-                visible = isLocked && showUnlockButton,
+                visible = !isInPipMode && isLocked && showUnlockButton,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .then(if (isFullscreen) Modifier.windowInsetsPadding(WindowInsets.displayCutout) else Modifier)
                     .padding(16.dp)
             ) {
                 Row(
@@ -1340,31 +1662,43 @@ fun NowPlayingScreen(
                 }
             }
 
-            // MX Player-Inspired Controls Overlay
+            // Sleek Gradient-Based Player Controls Overlay
             AnimatedVisibility(
-                visible = showControls && !isLocked && activeSheet == null,
+                visible = !isInPipMode && showControls && !isLocked && activeSheet == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.fillMaxSize()
             ) {
+                val theme = LocalAppTheme.current
+                val safeControlsMod = if (isFullscreen) {
+                    Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                } else {
+                    Modifier
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                0.0f to Color(0xC8000000),
-                                0.25f to Color.Transparent,
-                                0.72f to Color.Transparent,
-                                1.0f to Color(0xD9000000)
+                                0.0f to Color(0xBA000000),
+                                0.24f to Color(0x3D000000),
+                                0.34f to Color.Transparent,
+                                0.66f to Color.Transparent,
+                                0.78f to Color(0x52000000),
+                                1.0f to Color(0xCF000000)
                             )
                         )
                 ) {
-                    // MX Top Bar
+                    // Clean Top Bar (Unboxed, breathes with edge vignette)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.TopCenter)
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .then(safeControlsMod)
+                            .padding(
+                                horizontal = if (isFullscreen) 14.dp else 6.dp,
+                                vertical = if (isFullscreen) 10.dp else 4.dp
+                            ),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
@@ -1377,20 +1711,22 @@ fun NowPlayingScreen(
                                         curPos / 1000.0,
                                         curDur / 1000.0,
                                         completionSynced,
-                                        if (isFullscreen) PlaybackSyncReason.LOCAL_ONLY else PlaybackSyncReason.LEAVE_OR_BG
+                                        PlaybackSyncReason.LEAVE_OR_BG
                                     )
                                 }
-                                if (isFullscreen) onToggleFullscreen() else onBack()
-                            }
+                                onBack()
+                            },
+                            modifier = Modifier.size(controlBtnSize)
                         ) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = Color.White)
                         }
+                        Spacer(Modifier.width(4.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 session.anime.title,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = if (isFullscreen) 15.sp else 13.5.sp,
+                                fontSize = if (isFullscreen) 15.5.sp else 13.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1399,65 +1735,151 @@ fun NowPlayingScreen(
                                 session.anime.isSeries() -> session.episode
                                 else -> "${s.episodeShort} ${session.episode}"
                             }
+                            val qTag = candidate?.quality?.takeIf { it.isNotBlank() }
+                            val offTag = if (session.isOffline) s.offlineReady else null
+                            val subTitleLine = listOfNotNull(headerEpTag, qTag, offTag).joinToString(" · ")
                             Text(
-                                "$headerEpTag · ${candidate?.quality ?: ""} ${if (session.isOffline) "· ${s.offlineReady}" else ""}",
-                                color = Color(0xFFCBD5E1),
-                                fontSize = 11.sp,
-                                maxLines = 1
+                                subTitleLine,
+                                color = Color(0xFFD1D5DB),
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        // MX Quick Top-Right Pills: Speed, HD Sources, CC Subtitle Settings, Download
-                        if (playbackControlsAllowed) {
-                            MxTopPill(label = "${session.playbackSpeed}×") {
-                                activeSheet = PlayerSheet.Speed
+                        Spacer(Modifier.width(6.dp))
+                        if (isFullscreen) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (!isMoviePlayer && session.allEpisodes.size > 1 && playbackControlsAllowed) {
+                                    IconButton(
+                                        onClick = { activeSheet = PlayerSheet.Episodes },
+                                        modifier = Modifier.size(controlBtnSize)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.VideoLibrary,
+                                            contentDescription = s.episodesShort,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { openBookmarkQuickSave() },
+                                    modifier = Modifier.size(controlBtnSize)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.BookmarkAdd,
+                                        contentDescription = s.saveMoment,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+                                if (!session.isOffline) {
+                                    IconButton(
+                                        onClick = onDownloadCurrent,
+                                        modifier = Modifier.size(controlBtnSize)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Download,
+                                            contentDescription = s.download,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
                             }
-                            Spacer(Modifier.width(4.dp))
-                        }
-                        if (!session.isOffline && session.candidates.isNotEmpty()) {
-                            IconButton(onClick = { activeSheet = PlayerSheet.Sources }, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Default.Hd, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                        } else {
+                            IconButton(
+                                onClick = { activeSheet = PlayerSheet.Subtitles },
+                                modifier = Modifier.size(controlBtnSize)
+                            ) {
+                                Icon(
+                                    if (session.captionsVisible) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionDisabled,
+                                    contentDescription = s.subtitlesShort,
+                                    tint = if (session.captionsVisible) AniColors.AccentHover else Color(0xFFCBD5E1),
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
-                        }
-                        IconButton(onClick = { activeSheet = PlayerSheet.Subtitles }, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                if (session.captionsVisible) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionDisabled,
-                                contentDescription = null,
-                                tint = if (session.captionsVisible) AniColors.AccentHover else Color(0xFF94A3B8),
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        if (!session.isOffline) {
-                            IconButton(onClick = onDownloadCurrent, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Box {
+                                IconButton(
+                                    onClick = { showPortraitMoreMenu = true },
+                                    modifier = Modifier.size(controlBtnSize)
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = s.moreOptions, tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = showPortraitMoreMenu,
+                                    onDismissRequest = { showPortraitMoreMenu = false },
+                                    containerColor = AniColors.BgElevated
+                                ) {
+                                    if (playbackControlsAllowed) {
+                                        DropdownMenuItem(
+                                            text = { Text("${s.playbackSpeed} (${session.playbackSpeed}×)", color = AniColors.TextPrimary, fontSize = 13.sp) },
+                                            leadingIcon = { Icon(Icons.Default.Speed, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
+                                            onClick = { showPortraitMoreMenu = false; activeSheet = PlayerSheet.Speed }
+                                        )
+                                    }
+                                    if (!session.isOffline && session.candidates.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("${s.sourcesShort} (${session.candidates.size})", color = AniColors.TextPrimary, fontSize = 13.sp) },
+                                            leadingIcon = { Icon(Icons.Default.Hd, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
+                                            onClick = { showPortraitMoreMenu = false; activeSheet = PlayerSheet.Sources }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(s.displayAndAudio, color = AniColors.TextPrimary, fontSize = 13.sp) },
+                                        leadingIcon = { Icon(Icons.Default.AspectRatio, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
+                                        onClick = { showPortraitMoreMenu = false; activeSheet = PlayerSheet.DisplayAudio }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(s.saveMoment, color = AniColors.TextPrimary, fontSize = 13.sp) },
+                                        leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
+                                        onClick = { showPortraitMoreMenu = false; openBookmarkQuickSave() }
+                                    )
+                                    if (!session.isOffline) {
+                                        DropdownMenuItem(
+                                            text = { Text(s.download, color = AniColors.TextPrimary, fontSize = 13.sp) },
+                                            leadingIcon = { Icon(Icons.Default.Download, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
+                                            onClick = { showPortraitMoreMenu = false; onDownloadCurrent() }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // MX Center Transport Row (Prev, -10s, Big Play/Pause, +10s, Next)
+                    // Symmetrical Center Controls: Rewind 10s | Sleek Translucent Play/Pause | Forward 10s
                     if (playbackControlsAllowed) {
                         Row(
                             modifier = Modifier.align(Alignment.Center),
-                            horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 32.dp else 22.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (hasPrev) {
-                                IconButton(onClick = onPrevEpisode, modifier = Modifier.size(40.dp)) {
-                                    Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(30.dp))
-                                }
-                            }
-                            IconButton(
-                                onClick = { seekByDelta(-10_000L) },
-                                modifier = Modifier.size(44.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isFullscreen) 48.dp else 42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.28f))
+                                    .liquidClickable { seekByDelta(-10_000L) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.FastRewind, null, tint = Color.White, modifier = Modifier.size(32.dp))
+                                Icon(
+                                    Icons.Rounded.Replay10,
+                                    contentDescription = "-10s",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (isFullscreen) 28.dp else 24.dp)
+                                )
                             }
                             Box(
                                 modifier = Modifier
-                                    .size(if (isFullscreen) 64.dp else 56.dp)
+                                    .size(if (isFullscreen) 60.dp else 52.dp)
                                     .clip(CircleShape)
-                                    .background(AniColors.Accent.copy(alpha = 0.85f))
-                                    .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-                                    .clickable {
+                                    .background(Color(0x6E0B101C))
+                                    .background(theme.primaryAccent.copy(alpha = if (glassOn) 0.24f else 0.30f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                    .liquidClickable {
                                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                     },
                                 contentAlignment = Alignment.Center
@@ -1465,20 +1887,24 @@ fun NowPlayingScreen(
                                 Icon(
                                     if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                     contentDescription = null,
-                                    tint = AniColors.OnAccent,
-                                    modifier = Modifier.size(if (isFullscreen) 38.dp else 34.dp)
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (isFullscreen) 34.dp else 30.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = { seekByDelta(10_000L) },
-                                modifier = Modifier.size(44.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isFullscreen) 48.dp else 42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.28f))
+                                    .liquidClickable { seekByDelta(10_000L) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.FastForward, null, tint = Color.White, modifier = Modifier.size(32.dp))
-                            }
-                            if (hasNext) {
-                                IconButton(onClick = triggerNextWithAnim, modifier = Modifier.size(40.dp)) {
-                                    Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(30.dp))
-                                }
+                                Icon(
+                                    Icons.Rounded.Forward10,
+                                    contentDescription = "+10s",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (isFullscreen) 28.dp else 24.dp)
+                                )
                             }
                         }
                     } else {
@@ -1505,7 +1931,7 @@ fun NowPlayingScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(AniRadii.Card))
                                     .background(AniColors.Accent)
-                                    .border(1.5.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(AniRadii.Card))
+                                    .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(AniRadii.Card))
                                     .clickable { onSendWaitPing() }
                                     .padding(horizontal = 18.dp, vertical = 9.dp)
                             ) {
@@ -1515,12 +1941,16 @@ fun NowPlayingScreen(
                         }
                     }
 
-                    // MX Bottom Bar: Time + Seekbar + Bottom Utility Row (Lock, Subtitles, Aspect Ratio, Rotate/Fullscreen)
+                    // Streamlined Bottom Bar (Unboxed, gradient scrim, zero duplicate subtitle controls)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .then(safeControlsMod)
+                            .padding(
+                                horizontal = if (isFullscreen) 16.dp else 10.dp,
+                                vertical = if (isFullscreen) 10.dp else 6.dp
+                            )
                     ) {
                         var dragging by remember(exoPlayer, session.episode) { mutableStateOf(false) }
                         var dragFrac by remember(exoPlayer, session.episode) { mutableFloatStateOf(0f) }
@@ -1535,7 +1965,8 @@ fun NowPlayingScreen(
                                 formatTimeMmSs(if (dragging) dragFrac * durSecs else posSecs),
                                 color = Color.White,
                                 fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum")
                             )
                             Slider(
                                 value = frac,
@@ -1554,7 +1985,7 @@ fun NowPlayingScreen(
                                 colors = SliderDefaults.colors(
                                     thumbColor = AniColors.AccentHover,
                                     activeTrackColor = AniColors.Accent,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.26f)
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
@@ -1570,11 +2001,12 @@ fun NowPlayingScreen(
                                 color = Color(0xFFCBD5E1),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
                                 modifier = Modifier.clickable { showRemainingTime = !showRemainingTime }
                             )
                         }
 
-                        // MX Bottom Tool Strip
+                        // Single Unified Bottom Action Row
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1582,30 +2014,50 @@ fun NowPlayingScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                // Lock screen button (signature MX Player bottom-left button)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .horizontalScroll(rememberScrollState())
+                            ) {
+                                // Lock Screen
                                 IconButton(
                                     onClick = {
                                         isLocked = true
                                         showControls = false
                                         showUnlockButton = true
                                     },
-                                    modifier = Modifier.size(34.dp)
+                                    modifier = Modifier.size(controlBtnSize)
                                 ) {
-                                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
+                                    Icon(Icons.Default.Lock, contentDescription = s.screenLocked, tint = Color.White, modifier = Modifier.size(19.dp))
                                 }
-                                // Quick Subtitle Settings pill
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(AniRadii.Card))
-                                        .background(Color.White.copy(alpha = 0.14f))
-                                        .clickable { activeSheet = PlayerSheet.Subtitles }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(Icons.Default.Subtitles, null, tint = AniColors.AccentHover, modifier = Modifier.size(15.dp))
-                                    Text(s.subtitleSettings, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                if (isFullscreen) {
+                                    // Speed (1.0x)
+                                    if (playbackControlsAllowed) {
+                                        PlayerBottomActionText(
+                                            label = "${session.playbackSpeed}×",
+                                            highlighted = abs(session.playbackSpeed - 1.0f) > 0.05f,
+                                            onClick = { activeSheet = PlayerSheet.Speed }
+                                        )
+                                    }
+                                    // Quality (HD / 1080p)
+                                    if (!session.isOffline && session.candidates.isNotEmpty()) {
+                                        val qLabel = candidate?.quality?.takeIf { it.isNotBlank() } ?: "HD"
+                                        PlayerBottomActionText(
+                                            label = qLabel,
+                                            highlighted = false,
+                                            icon = Icons.Default.Hd,
+                                            onClick = { activeSheet = PlayerSheet.Sources }
+                                        )
+                                    }
+                                    // ONE Single Subtitles (CC) button -> opens Subtitle Settings & Sync
+                                    PlayerBottomActionText(
+                                        label = "CC",
+                                        highlighted = session.captionsVisible,
+                                        icon = if (session.captionsVisible) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionDisabled,
+                                        onClick = { activeSheet = PlayerSheet.Subtitles }
+                                    )
                                 }
                                 // Active Watch Party ("مشاهدة مشتركة") session pill + quick guest "انتظروني" pill
                                 val wpRoom = watchPartyRoom
@@ -1616,16 +2068,11 @@ fun NowPlayingScreen(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(AniRadii.Card))
-                                            .background(AniColors.Accent.copy(alpha = 0.90f))
-                                            .border(
-                                                width = 1.dp,
-                                                color = Color.White.copy(alpha = 0.45f),
-                                                shape = RoundedCornerShape(AniRadii.Card)
-                                            )
-                                            .clickable(enabled = !watchPartyBusy) {
+                                            .background(AniColors.Accent.copy(alpha = 0.85f))
+                                            .liquidClickable(enabled = !watchPartyBusy) {
                                                 activeSheet = PlayerSheet.WatchParty
                                             }
-                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                            .padding(horizontal = 9.dp, vertical = 5.dp)
                                     ) {
                                         if (watchPartyBusy) {
                                             CircularProgressIndicator(color = Color.White, strokeWidth = 1.6.dp, modifier = Modifier.size(13.dp))
@@ -1645,7 +2092,6 @@ fun NowPlayingScreen(
                                             maxLines = 1
                                         )
                                     }
-                                    // Quick Guest "انتظروني" pill when host-only control is active
                                     if (!isWatchPartyHost && !canControlWatchParty) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1654,7 +2100,7 @@ fun NowPlayingScreen(
                                                 .clip(RoundedCornerShape(AniRadii.Card))
                                                 .background(AniColors.BadgeWarn.copy(alpha = 0.92f))
                                                 .clickable { onSendWaitPing() }
-                                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
                                         ) {
                                             Icon(Icons.Rounded.NotificationsActive, null, tint = Color(0xFF0F172A), modifier = Modifier.size(14.dp))
                                             Text(s.watchPartyWaitForMe, color = Color(0xFF0F172A), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
@@ -1663,19 +2109,32 @@ fun NowPlayingScreen(
                                 }
                             }
 
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                // Aspect Ratio / Zoom toggle (MX Player bottom-right)
-                                IconButton(
-                                    onClick = {
-                                        resizeModeIdx = (resizeModeIdx + 1) % resizeModes.size
-                                        feedbackBadge = PlayerFeedbackBadge.AspectRatio(resizeModes[resizeModeIdx].second)
-                                        feedbackBadgeSeq++
-                                    },
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(Icons.Default.AspectRatio, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                if (isFullscreen && hasNext && playbackControlsAllowed && !isMoviePlayer) {
+                                    IconButton(
+                                        onClick = triggerNextWithAnim,
+                                        modifier = Modifier.size(controlBtnSize)
+                                    ) {
+                                        Icon(Icons.Default.SkipNext, contentDescription = s.nextEp, tint = Color.White, modifier = Modifier.size(22.dp))
+                                    }
                                 }
-                                // Rotate / Fullscreen toggle
+                                if (onEnterPip != null) {
+                                    IconButton(
+                                        onClick = onEnterPip,
+                                        modifier = Modifier.size(controlBtnSize)
+                                    ) {
+                                        Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = s.pictureInPicture, tint = Color.White, modifier = Modifier.size(19.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { activeSheet = PlayerSheet.DisplayAudio },
+                                    modifier = Modifier.size(controlBtnSize)
+                                ) {
+                                    Icon(Icons.Default.AspectRatio, contentDescription = s.displayAndAudio, tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
                                 IconButton(
                                     onClick = {
                                         val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -1686,13 +2145,13 @@ fun NowPlayingScreen(
                                         }
                                         onToggleFullscreen()
                                     },
-                                    modifier = Modifier.size(34.dp)
+                                    modifier = Modifier.size(controlBtnSize)
                                 ) {
                                     Icon(
-                                        if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation,
+                                        if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                                         contentDescription = null,
                                         tint = Color.White,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(21.dp)
                                     )
                                 }
                             }
@@ -1714,8 +2173,6 @@ fun NowPlayingScreen(
         onToggleFullscreen()
     }
 
-    val glassOn = LocalLiquidGlassEnabled.current
-
     // Keep MxVideoViewport at the same slot in both Fullscreen & Portrait so the ExoPlayer surface never recreates or loses position
     Box(modifier = Modifier.fillMaxSize()) {
     Column(
@@ -1733,6 +2190,10 @@ fun NowPlayingScreen(
         MxVideoViewport(
             modifier = if (isFullscreen) {
                 Modifier.fillMaxSize()
+            } else if (isTabletLandscape) {
+                Modifier
+                    .fillMaxWidth()
+                    .height((cfg.screenHeightDp * 0.62f).dp.coerceAtLeast(240.dp))
             } else {
                 Modifier
                     .fillMaxWidth()
@@ -1800,7 +2261,7 @@ fun NowPlayingScreen(
                     StatusPill(subLabel, subColor)
                 }
 
-                // Transport / Quick Actions Row
+                // Transport / Episode Switcher Row (clean, zero truncation)
                 if (!isMoviePlayer) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1812,21 +2273,10 @@ fun NowPlayingScreen(
                         }
                         ActionChip(s.nextEp, Icons.Default.SkipNext, enabled = hasNext && playbackControlsAllowed, modifier = Modifier.weight(1f), onClick = triggerNextWithAnim)
                     }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (isMoviePlayer) {
-                        ActionChip(s.replay, Icons.Default.Replay, enabled = playbackControlsAllowed, modifier = Modifier.weight(1f)) {
-                            exoPlayer.seekTo(0L); exoPlayer.play()
-                        }
+                } else {
+                    ActionChip(s.replay, Icons.Default.Replay, enabled = playbackControlsAllowed, modifier = Modifier.fillMaxWidth()) {
+                        exoPlayer.seekTo(0L); exoPlayer.play()
                     }
-                    ActionChip(s.subtitleSettings, Icons.Default.Subtitles, modifier = Modifier.weight(1f)) {
-                        activeSheet = PlayerSheet.Subtitles
-                    }
-                    ActionChip(s.download, Icons.Default.Download, modifier = Modifier.weight(1f), onClick = onDownloadCurrent)
-                    ActionChip(if (isMoviePlayer) s.details else s.episodes, Icons.Default.Tune, modifier = Modifier.weight(1f), onClick = onOpenDetails)
                 }
                 val wpRoom = watchPartyRoom
                 if (wpRoom != null) {
@@ -1854,61 +2304,60 @@ fun NowPlayingScreen(
                 }
             }
 
-            // Live Caption Sync Card
-            Column(
+            // Single-Row Horizontally Scrollable Action Pills (ZERO truncated "..." labels!)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlassSurface(
-                        tier = GlassTier.Card,
-                        shape = RoundedCornerShape(AniRadii.Card),
-                        solidFill = AniColors.BgSurface,
-                        solidBorder = AniColors.BorderSubtle
-                    )
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                ActionChip(s.subtitlesShort, Icons.Default.Subtitles, softWrap = false) {
+                    activeSheet = PlayerSheet.Subtitles
+                }
+                ActionChip(s.saveMoment, Icons.Rounded.BookmarkAdd, softWrap = false) {
+                    openBookmarkQuickSave()
+                }
+                if (!session.isOffline) {
+                    ActionChip(s.download, Icons.Default.Download, softWrap = false, onClick = onDownloadCurrent)
+                }
+                ActionChip(
+                    label = if (isMoviePlayer) s.details else s.episodesShort,
+                    icon = Icons.Default.VideoLibrary,
+                    softWrap = false
                 ) {
-                    Text(s.liveCaptionSync, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text(
-                        "%+.2fs".format(java.util.Locale.US, session.subDelayMs / 1000.0),
-                        color = if (session.subDelayMs == 0L) AniColors.BadgeArabic else AniColors.BadgeWarn,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SmallSyncBtn("-1.0s", Modifier.weight(1f)) { onAdjustSubDelay(-1000L) }
-                        SmallSyncBtn("-0.25s", Modifier.weight(1f)) { onAdjustSubDelay(-250L) }
-                        SmallSyncBtn("-0.1s", Modifier.weight(1f)) { onAdjustSubDelay(-100L) }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SmallSyncBtn("+0.1s", Modifier.weight(1f)) { onAdjustSubDelay(100L) }
-                        SmallSyncBtn("+0.25s", Modifier.weight(1f)) { onAdjustSubDelay(250L) }
-                        SmallSyncBtn("+1.0s", Modifier.weight(1f)) { onAdjustSubDelay(1000L) }
-                        SmallSyncBtn("0s", Modifier.weight(0.9f), highlight = true) { onResetSubDelay() }
+                    if (!isMoviePlayer && session.allEpisodes.size > 1 && playbackControlsAllowed) {
+                        activeSheet = PlayerSheet.Episodes
+                    } else {
+                        onOpenDetails()
                     }
                 }
-                val hasEnTrack = !session.isOffline && session.candidates.any { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }
-                if (hasEnTrack) {
-                    ActionChip(s.useAutoEnAr, Icons.Default.Subtitles, modifier = Modifier.fillMaxWidth()) {
-                        onForceAutoTranslate()
+                if (!session.isOffline && session.candidates.isNotEmpty()) {
+                    ActionChip("${s.sourcesShort} (${session.candidates.size})", Icons.Default.Hd, softWrap = false) {
+                        activeSheet = PlayerSheet.Sources
+                    }
+                }
+                if (playbackControlsAllowed) {
+                    ActionChip("${session.playbackSpeed}×", Icons.Default.Speed, softWrap = false) {
+                        activeSheet = PlayerSheet.Speed
                     }
                 }
             }
 
-            // Source / Quality Switcher Drawer
-            if (!session.isOffline && session.candidates.isNotEmpty()) {
+            // Clean Collapsible Inline Episode List (with Filler Badges & Hide Filler Toggle)
+            if (!isMoviePlayer && session.allEpisodes.size > 1) {
+                val hasFillerData = session.fillerKinds.values.any {
+                    it == EpisodeFillerKind.Filler || it == EpisodeFillerKind.Recap
+                }
+                val visibleInlineEps = if (session.hideFiller && hasFillerData) {
+                    session.allEpisodes.filter { ep ->
+                        if (ep == session.episode) return@filter true
+                        val kind = AnimeFillerMap.parseEpInt(ep)?.let { session.fillerKinds[it] }
+                        kind != EpisodeFillerKind.Filler && kind != EpisodeFillerKind.Recap
+                    }
+                } else {
+                    session.allEpisodes
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1924,454 +2373,272 @@ fun NowPlayingScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showSourceDrawer = !showSourceDrawer },
+                            .clickable { showEpisodesInline = !showEpisodesInline },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "${s.changeSourceQuality} (${session.candidates.size})",
-                            color = AniColors.TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                "${s.episodesShort} (${visibleInlineEps.size})",
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            if (hasFillerData) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(AniRadii.Pill))
+                                        .background(if (session.hideFiller) AniColors.AccentSubtle else AniColors.BgElevated)
+                                        .border(
+                                            1.dp,
+                                            if (session.hideFiller) AniColors.Accent else AniColors.BorderSubtle,
+                                            RoundedCornerShape(AniRadii.Pill)
+                                        )
+                                        .clickable { onToggleHideFiller(!session.hideFiller) }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        s.hideFillerLabel,
+                                        color = if (session.hideFiller) AniColors.AccentHover else AniColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
                         Icon(
-                            if (showSourceDrawer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            if (showEpisodesInline) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             contentDescription = null,
                             tint = AniColors.TextSecondary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    if (showSourceDrawer) {
-                        session.candidates.forEachIndexed { idx, cand ->
-                            val isActive = idx == session.selectedIndex
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassSurface(
-                                        tier = GlassTier.Elevated,
-                                        shape = RoundedCornerShape(AniRadii.Tile),
-                                        accentBorder = if (isActive) AniColors.Accent else null,
-                                        solidFill = if (isActive) AniColors.AccentSubtle else AniColors.BgElevated,
-                                        solidBorder = if (isActive) AniColors.Accent else AniColors.BorderSubtle
-                                    )
-                                    .clickable { onSelectCandidate(idx) }
-                                    .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${cand.quality} · ${cand.server}", color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 3.dp)) {
-                                        val (st, sc) = when (cand.subtitle) {
-                                            is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
-                                            is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
-                                            RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
+                    if (showEpisodesInline) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            visibleInlineEps.forEach { ep ->
+                                val isCurrent = ep == session.episode
+                                val isLocal = ep in session.downloadedEpisodes
+                                val fillerKind = if (hasFillerData) {
+                                    AnimeFillerMap.parseEpInt(ep)?.let { session.fillerKinds[it] }
+                                } else null
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .liquidGlassSurface(
+                                            tier = GlassTier.Elevated,
+                                            shape = RoundedCornerShape(AniRadii.Tile),
+                                            accentBorder = if (isCurrent) AniColors.Accent else null,
+                                            solidFill = if (isCurrent) AniColors.AccentSubtle else AniColors.BgElevated,
+                                            solidBorder = if (isCurrent) AniColors.Accent else AniColors.BorderSubtle
+                                        )
+                                        .clickable(enabled = playbackControlsAllowed && !isCurrent) {
+                                            onSelectEpisode(ep)
                                         }
-                                        StatusPill(st, sc)
-                                        if (cand.isHls) StatusPill("HLS", AniColors.TextSecondary)
+                                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            if (ep.toDoubleOrNull() != null) "${s.episodeShort} $ep" else ep,
+                                            color = if (isCurrent) AniColors.AccentHover else AniColors.TextPrimary,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (fillerKind != null) {
+                                            val (fLbl, fCol) = when (fillerKind) {
+                                                EpisodeFillerKind.Filler -> s.fillerBadge to Color(0xFFF59E0B)
+                                                EpisodeFillerKind.Recap -> s.recapBadge to Color(0xFFA855F7)
+                                                EpisodeFillerKind.Canon -> s.canonBadge to Color(0xFF10B981)
+                                            }
+                                            StatusPill(fLbl, fCol)
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        StatusPill(
+                                            if (isLocal) s.downloadedBadge else s.onlineBadge,
+                                            if (isLocal) Color(0xFF10B981) else AniColors.TextSecondary
+                                        )
+                                        if (isCurrent) {
+                                            StatusPill(s.active, AniColors.Accent, textColor = AniColors.OnAccent, solid = true)
+                                        }
                                     }
                                 }
-                                Text(
-                                    if (isActive) s.active else s.switchPlay,
-                                    color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
                             }
                         }
                     }
                 }
             }
 
-            // Stream Debug Inspector
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .liquidGlassSurface(
-                        tier = GlassTier.Card,
-                        shape = RoundedCornerShape(AniRadii.Card),
-                        solidFill = AniColors.BgSurface,
-                        solidBorder = AniColors.BorderSubtle
-                    )
-                    .padding(12.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { showDebug = !showDebug }
-                ) {
-                    Checkbox(
-                        checked = showDebug,
-                        onCheckedChange = { showDebug = it },
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = AniColors.Accent,
-                            checkmarkColor = AniColors.OnAccent,
-                            uncheckedColor = AniColors.BorderStrong
+            // Stream Debug Inspector: Hidden by default unless Developer / Debug Mode is enabled in Settings
+            if (settings.developerDebugMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
                         )
-                    )
-                    Icon(Icons.Default.BugReport, null, tint = AniColors.TextSecondary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(s.streamDebugInspector, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                }
-                if (showDebug) {
-                    val report = buildString {
-                        appendLine("Title: ${session.anime.title} (AL:${session.anime.anilistId} MAL:${session.anime.malId})")
-                        if (!isMoviePlayer) append("Episode: ${session.episode} | ")
-                        appendLine("Mode: ${session.mode.wire} | Offline: ${session.isOffline}")
-                        appendLine("Server: ${candidate?.server} | Quality: ${candidate?.quality} | HLS: ${candidate?.isHls}")
-                        appendLine("Video URL: ${candidate?.videoUrl}")
-                        if (!candidate?.audioUrl.isNullOrBlank()) appendLine("Audio URL: ${candidate?.audioUrl}")
-                        if (!candidate?.referer.isNullOrBlank()) appendLine("Referer: ${candidate?.referer}")
-                        appendLine("Subtitle: ${session.resolvedSubtitle}")
-                        appendLine("Cues loaded: ${session.subtitleCues.size} | Delay: ${session.subDelayMs}ms")
-                        appendLine("Skip segments: ${session.skipSegments.joinToString { "${it.kind}:${it.startSecs}-${it.endSecs}" }}")
+                        .padding(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { showDebug = !showDebug }
+                    ) {
+                        Checkbox(
+                            checked = showDebug,
+                            onCheckedChange = { showDebug = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = AniColors.Accent,
+                                checkmarkColor = AniColors.OnAccent,
+                                uncheckedColor = AniColors.BorderStrong
+                            )
+                        )
+                        Icon(Icons.Default.BugReport, null, tint = AniColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(s.streamDebugInspector, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     }
-                    Text(
-                        report,
-                        color = AniColors.TextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(AniColors.ExtremeBg, RoundedCornerShape(6.dp))
-                            .padding(8.dp)
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActionChip(s.copyReport, Icons.Default.ContentCopy, modifier = Modifier.weight(1f)) {
-                            clipboard.setText(AnnotatedString(report))
+                    if (showDebug) {
+                        val report = buildString {
+                            appendLine("Title: ${session.anime.title} (AL:${session.anime.anilistId} MAL:${session.anime.malId})")
+                            if (!isMoviePlayer) append("Episode: ${session.episode} | ")
+                            appendLine("Mode: ${session.mode.wire} | Offline: ${session.isOffline}")
+                            appendLine("Server: ${candidate?.server} | Quality: ${candidate?.quality} | HLS: ${candidate?.isHls}")
+                            appendLine("Video URL: ${candidate?.videoUrl}")
+                            if (!candidate?.audioUrl.isNullOrBlank()) appendLine("Audio URL: ${candidate?.audioUrl}")
+                            if (!candidate?.referer.isNullOrBlank()) appendLine("Referer: ${candidate?.referer}")
+                            appendLine("Subtitle: ${session.resolvedSubtitle}")
+                            appendLine("Cues loaded: ${session.subtitleCues.size} | Delay: ${session.subDelayMs}ms")
+                            appendLine("Skip segments: ${session.skipSegments.joinToString { "${it.kind}:${it.startSecs}-${it.endSecs}" }}")
                         }
-                        ActionChip(s.copyStreamUrl, Icons.Default.ContentCopy, modifier = Modifier.weight(1f)) {
-                            clipboard.setText(AnnotatedString(candidate?.videoUrl.orEmpty()))
+                        Text(
+                            report,
+                            color = AniColors.TextSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(AniColors.ExtremeBg, RoundedCornerShape(6.dp))
+                                .padding(8.dp)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionChip(s.copyReport, Icons.Default.ContentCopy, modifier = Modifier.weight(1f)) {
+                                clipboard.setText(AnnotatedString(report))
+                            }
+                            ActionChip(s.copyStreamUrl, Icons.Default.ContentCopy, modifier = Modifier.weight(1f)) {
+                                clipboard.setText(AnnotatedString(candidate?.videoUrl.orEmpty()))
+                            }
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+            Spacer(Modifier.navigationBarsPadding().height(20.dp))
         }
         }
     }
 
-    // Hoisted In-Player Modal Overlays rendered in a top-level Dialog above SurfaceView/TextureView & fullscreen chrome
+    // Hoisted In-Player Modal Overlays rendered in ONE shared responsive container above SurfaceView/TextureView & fullscreen chrome
     LaunchedEffect(activeSheet) {
         if (activeSheet == PlayerSheet.WatchParty) {
             onRefreshFriends()
         }
     }
     activeSheet?.let { sheet ->
-        Dialog(
-            onDismissRequest = { activeSheet = null },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false
-            )
+        val sheetTitle = when (sheet) {
+            PlayerSheet.Subtitles -> s.subtitleSettings
+            PlayerSheet.Speed -> s.playbackSpeed
+            PlayerSheet.Sources -> s.changeSourceQuality
+            PlayerSheet.WatchParty -> s.watchParty
+            PlayerSheet.Episodes -> s.episodes
+            PlayerSheet.BookmarkSave -> s.saveMoment
+            PlayerSheet.DisplayAudio -> s.displayAndAudio
+        }
+        ResponsivePlayerOverlay(
+            title = sheetTitle,
+            isFullscreen = isFullscreen,
+            sheetKey = sheet,
+            onDismiss = { closeActiveSheet() }
         ) {
-            val dialogView = LocalView.current
-            LaunchedEffect(isFullscreen) {
-                val window = (dialogView.parent as? DialogWindowProvider)?.window
-                if (window != null) {
-                    WindowCompat.setDecorFitsSystemWindows(window, false)
-                    window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                    val ctrl = WindowInsetsControllerCompat(window, dialogView)
-                    if (isFullscreen) {
-                        ctrl.hide(WindowInsetsCompat.Type.systemBars())
-                        ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    } else {
-                        ctrl.show(WindowInsetsCompat.Type.systemBars())
-                    }
-                }
-            }
-            val sheetShape = RoundedCornerShape(AniRadii.Modal)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x99000000))
-                    .clickable { activeSheet = null },
-                contentAlignment = if (isFullscreen) Alignment.CenterEnd else Alignment.Center
-            ) {
-            Box(
-                modifier = Modifier
-                    .padding(14.dp)
-                    .widthIn(max = if (isFullscreen) 400.dp else 420.dp)
-                    .fillMaxWidth(if (isFullscreen) 0.56f else 0.94f)
-                    .heightIn(max = if (isFullscreen) 620.dp else 560.dp)
-            ) {
-                if (glassOn) {
-                    FrostedChromeBackdrop(
-                        shape = sheetShape,
-                        modifier = Modifier.matchParentSize()
+            when (sheet) {
+                PlayerSheet.Subtitles -> {
+                    val hasEnTrack = !session.isOffline && session.candidates.any { it.subtitle is RawSubtitleRef.AutoTranslateEnglish }
+                    SubtitleSettingsBody(
+                        settings = settings,
+                        onUpdateSettings = onUpdateSettings,
+                        showCaptionToggle = true,
+                        captionsVisible = session.captionsVisible,
+                        onToggleCaptions = onToggleCaptions,
+                        showLiveSync = true,
+                        subDelayMs = session.subDelayMs,
+                        onAdjustSubDelay = onAdjustSubDelay,
+                        onResetSubDelay = onResetSubDelay,
+                        onForceAutoTranslate = if (hasEnTrack) {
+                            {
+                                onForceAutoTranslate()
+                                closeActiveSheet()
+                            }
+                        } else null,
+                        autoTranslateLabel = s.useAutoEnAr
                     )
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidGlassSurface(
-                            tier = GlassTier.Modal,
-                            shape = sheetShape,
-                            solidFill = Color(0xF0111622),
-                            solidBorder = Color.White.copy(alpha = 0.16f)
-                        )
-                        .clickable(enabled = false) {}
-                        .verticalScroll(rememberScrollState())
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val title = when (sheet) {
-                            PlayerSheet.Subtitles -> s.subtitleSettings
-                            PlayerSheet.Speed -> s.playbackSpeed
-                            PlayerSheet.Sources -> s.changeSourceQuality
-                            PlayerSheet.WatchParty -> s.watchParty
+                    if (!session.isOffline) {
+                        LaunchedEffect(session.episode, session.selectedIndex) {
+                            onLoadSubOptions(false)
                         }
-                        Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        IconButton(onClick = { activeSheet = null }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.Close, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(18.dp))
-                        }
-                    }
-
-                    when (sheet) {
-                        PlayerSheet.Subtitles -> {
-                            SubtitleSettingsBody(
-                                settings = settings,
-                                onUpdateSettings = onUpdateSettings,
-                                showCaptionToggle = true,
-                                captionsVisible = session.captionsVisible,
-                                onToggleCaptions = onToggleCaptions,
-                                showLiveSync = true,
-                                subDelayMs = session.subDelayMs,
-                                onAdjustSubDelay = onAdjustSubDelay,
-                                onResetSubDelay = onResetSubDelay
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                s.changeSubtitle,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
                             )
-                            if (!session.isOffline) {
-                                LaunchedEffect(session.episode, session.selectedIndex) {
-                                    onLoadSubOptions(false)
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        s.changeSubtitle,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        ActionChip(s.refreshSubtitle, Icons.Default.Replay) {
-                                            onRefetchSub()
-                                            onLoadSubOptions(true)
-                                        }
-                                    }
-                                }
-                                if (session.subOptionsLoading) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.padding(vertical = 6.dp)
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = AniColors.AccentHover
-                                        )
-                                        Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
-                                    }
-                                } else if (session.subOptions.isEmpty()) {
-                                    Text(s.noSubOptions, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        session.subOptions.forEach { opt ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .liquidGlassSurface(
-                                                        tier = GlassTier.Elevated,
-                                                        shape = RoundedCornerShape(AniRadii.Tile),
-                                                        solidFill = AniColors.BgElevated,
-                                                        solidBorder = AniColors.BorderSubtle
-                                                    )
-                                                    .clickable {
-                                                        onApplySubOption(opt)
-                                                    }
-                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column(
-                                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                                ) {
-                                                    Text(
-                                                        opt.provider,
-                                                        color = AniColors.BadgeArabic,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 11.sp
-                                                    )
-                                                    Text(
-                                                        opt.label,
-                                                        color = Color.White,
-                                                        fontSize = 12.sp,
-                                                        maxLines = 2,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                                Text(
-                                                    s.applySub,
-                                                    color = AniColors.AccentHover,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 12.sp
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                            ActionChip(s.refreshSubtitle, Icons.Default.Replay) {
+                                onRefetchSub()
+                                onLoadSubOptions(true)
                             }
                         }
-                        PlayerSheet.Speed -> {
-                            val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                        if (session.subOptionsLoading) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = AniColors.AccentHover
+                                )
+                                Text(s.loadingSubOptions, color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                            }
+                        } else if (session.subOptions.isEmpty()) {
+                            Text(s.noSubOptions, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                        } else {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                speeds.chunked(4).forEach { rowSpeeds ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        rowSpeeds.forEach { spd ->
-                                            val selected = abs(session.playbackSpeed - spd) < 0.01f
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(if (selected) AniColors.Accent else AniColors.BgElevated)
-                                                    .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-                                                    .clickable {
-                                                        onSetSpeed(spd)
-                                                        activeSheet = null
-                                                    }
-                                                    .padding(vertical = 10.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text("${spd}×", color = if (selected) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                            }
-                                        }
-                                        repeat(4 - rowSpeeds.size) {
-                                            Spacer(Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        PlayerSheet.Sources -> {
-                            session.candidates.forEachIndexed { idx, cand ->
-                                val isActive = idx == session.selectedIndex
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .liquidGlassSurface(
-                                            tier = GlassTier.Elevated,
-                                            shape = RoundedCornerShape(AniRadii.Tile),
-                                            accentBorder = if (isActive) AniColors.AccentHover else null,
-                                            solidFill = if (isActive) AniColors.AccentSoftTint else AniColors.BgElevated,
-                                            solidBorder = if (isActive) AniColors.AccentHover else AniColors.BorderSubtle
-                                        )
-                                        .clickable {
-                                            onUpdatePositionMs(exoPlayer.currentPosition.coerceAtLeast(0L))
-                                            onSelectCandidate(idx)
-                                            activeSheet = null
-                                        }
-                                        .padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${cand.quality} · ${cand.server}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 3.dp)) {
-                                            val (st, sc) = when (cand.subtitle) {
-                                                is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
-                                                is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
-                                                RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
-                                            }
-                                            StatusPill(st, sc)
-                                            if (cand.isHls) StatusPill("HLS", AniColors.TextSecondary)
-                                        }
-                                    }
-                                    Text(
-                                        if (isActive) s.active else s.switchPlay,
-                                        color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                            }
-                        }
-                        PlayerSheet.WatchParty -> {
-                            val room = watchPartyRoom
-                            if (room == null) {
-                                Text(s.watchPartyEnded, color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                            } else {
-                                var selectedInviteIds by remember(room.roomId) { mutableStateOf<Set<String>>(emptySet()) }
-                                var copiedCode by remember(room.roomId) { mutableStateOf(false) }
-                                LaunchedEffect(copiedCode) {
-                                    if (copiedCode) {
-                                        delay(2000L)
-                                        copiedCode = false
-                                    }
-                                }
-
-                                // Copyable Short Room Code Card
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .liquidGlassSurface(
-                                            tier = GlassTier.Elevated,
-                                            shape = RoundedCornerShape(AniRadii.Tile),
-                                            accentBorder = AniColors.Accent.copy(alpha = 0.55f),
-                                            solidFill = AniColors.BgElevated,
-                                            solidBorder = AniColors.Accent.copy(alpha = 0.55f)
-                                        )
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column {
-                                        Text(s.watchPartyRoomCode, color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                        Text(
-                                            room.roomId,
-                                            color = Color.White,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            fontSize = 20.sp,
-                                            letterSpacing = 2.sp
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(AniRadii.Tile))
-                                            .background(AniColors.Accent)
-                                            .clickable {
-                                                clipboard.setText(AnnotatedString(room.roomId))
-                                                copiedCode = true
-                                            }
-                                            .padding(horizontal = 11.dp, vertical = 7.dp)
-                                    ) {
-                                        Icon(Icons.Default.ContentCopy, null, tint = AniColors.OnAccent, modifier = Modifier.size(15.dp))
-                                        Text(
-                                            if (copiedCode) s.watchPartyCodeCopied else s.watchPartyCopyCode,
-                                            color = AniColors.OnAccent,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 11.5.sp
-                                        )
-                                    }
-                                }
-
-                                // Host-Only Toggle: "السماح للأصدقاء بالتحكم"
-                                if (isWatchPartyHost) {
+                                session.subOptions.forEach { opt ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2381,169 +2648,668 @@ fun NowPlayingScreen(
                                                 solidFill = AniColors.BgElevated,
                                                 solidBorder = AniColors.BorderSubtle
                                             )
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                            .clickable {
+                                                onApplySubOption(opt)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            s.watchPartyAllowGuestsControl,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 13.sp,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Switch(
-                                            checked = room.allowGuestsControl,
-                                            onCheckedChange = { onToggleAllowGuestsControl(it) },
-                                            colors = SwitchDefaults.colors(
-                                                checkedThumbColor = AniColors.OnAccent,
-                                                checkedTrackColor = AniColors.Accent
+                                        Column(
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                opt.provider,
+                                                color = AniColors.BadgeArabic,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp
                                             )
+                                            Text(
+                                                opt.label,
+                                                color = Color.White,
+                                                fontSize = 12.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            s.applySub,
+                                            color = AniColors.AccentHover,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp
                                         )
-                                    }
-                                } else {
-                                    // Guest "انتظروني" ping button
-                                    Button(
-                                        shape = AniButtonShape,
-                                        onClick = { onSendWaitPing() },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = AniColors.BadgeWarn,
-                                            contentColor = Color(0xFF0F172A)
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Icon(Icons.Rounded.NotificationsActive, null, modifier = Modifier.size(17.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(s.watchPartyWaitForMe, fontWeight = FontWeight.ExtraBold)
                                     }
                                 }
-
-                                // Connected Members
+                            }
+                        }
+                    }
+                }
+                PlayerSheet.Speed -> {
+                    val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        speeds.forEach { spd ->
+                            val selected = abs(session.playbackSpeed - spd) < 0.01f
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(min = 66.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) AniColors.Accent else AniColors.BgElevated)
+                                    .border(1.dp, if (selected) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSetSpeed(spd)
+                                        activeSheet = null
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("${spd}×", color = if (selected) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+                PlayerSheet.Sources -> {
+                    session.candidates.forEachIndexed { idx, cand ->
+                        val isActive = idx == session.selectedIndex
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlassSurface(
+                                    tier = GlassTier.Elevated,
+                                    shape = RoundedCornerShape(AniRadii.Tile),
+                                    accentBorder = if (isActive) AniColors.AccentHover else null,
+                                    solidFill = if (isActive) AniColors.AccentSoftTint else AniColors.BgElevated,
+                                    solidBorder = if (isActive) AniColors.AccentHover else AniColors.BorderSubtle
+                                )
+                                .clickable {
+                                    val hadError = playerError != null
+                                    failedIndices.remove(idx)
+                                    playerError = null
+                                    lastErrorDetail = null
+                                    fallbackNotice = null
+                                    onUpdatePositionMs(exoPlayer.currentPosition.coerceAtLeast(0L))
+                                    if (isActive && hadError) {
+                                        exoPlayer.prepare()
+                                    }
+                                    onSelectCandidate(idx)
+                                    activeSheet = null
+                                }
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                 Text(
-                                    "${s.watchPartyMembers} (${room.members.size.coerceAtLeast(1)})",
-                                    color = Color(0xFFCBD5E1),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.5.sp
+                                    "${cand.quality} · ${cand.server}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(top = 4.dp)
                                 ) {
-                                    room.members.values.forEach { m ->
-                                        val isMemberHost = m.uid == room.hostUid
-                                        val label = if (isMemberHost) "${m.name} · ${s.watchPartyHostBadge}" else m.name
-                                        StatusPill(label, if (isMemberHost) AniColors.AccentHover else AniColors.BadgeArabic)
+                                    val (st, sc) = when (cand.subtitle) {
+                                        is RawSubtitleRef.NativeArabic -> "AR Native" to AniColors.BadgeArabic
+                                        is RawSubtitleRef.AutoTranslateEnglish -> "EN → AR Auto" to AniColors.BadgeWarn
+                                        RawSubtitleRef.None -> "No Stream Sub" to AniColors.TextMuted
                                     }
+                                    StatusPill(st, sc)
+                                    if (cand.isHls) StatusPill("HLS", AniColors.TextSecondary)
                                 }
-
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
-
-                                // Friend-Picker Sheet (Accepted Friends -> POST /watchparty/invite)
+                            }
+                            Text(
+                                if (isActive) s.active else s.switchPlay,
+                                color = if (isActive) AniColors.BadgeArabic else AniColors.AccentHover,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+                PlayerSheet.Episodes -> {
+                    val hasFillerData = session.fillerKinds.values.any {
+                        it == EpisodeFillerKind.Filler || it == EpisodeFillerKind.Recap
+                    }
+                    val visibleEps = if (session.hideFiller && hasFillerData) {
+                        session.allEpisodes.filter { ep ->
+                            if (ep == session.episode) return@filter true
+                            val kind = AnimeFillerMap.parseEpInt(ep)?.let { session.fillerKinds[it] }
+                            kind != EpisodeFillerKind.Filler && kind != EpisodeFillerKind.Recap
+                        }
+                    } else {
+                        session.allEpisodes
+                    }
+                    if (hasFillerData) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${visibleEps.size} ${s.episodesShort}",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Pill))
+                                    .background(if (session.hideFiller) AniColors.AccentSubtle else AniColors.BgElevated)
+                                    .border(
+                                        1.dp,
+                                        if (session.hideFiller) AniColors.Accent else AniColors.BorderSubtle,
+                                        RoundedCornerShape(AniRadii.Pill)
+                                    )
+                                    .clickable { onToggleHideFiller(!session.hideFiller) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
                                 Text(
-                                    s.watchPartyInviteFriends,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
+                                    s.hideFillerLabel,
+                                    color = if (session.hideFiller) AniColors.AccentHover else AniColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
                                 )
-                                if (friends.isEmpty()) {
-                                    Text(s.watchPartyNoFriendsHint, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                    OutlinedButton(
-                                        shape = AniButtonShape,
-                                        onClick = {
-                                            activeSheet = null
-                                            onOpenFriends()
-                                        },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(s.friendsAndInbox, color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        visibleEps.forEach { ep ->
+                            val isCurrent = ep == session.episode
+                            val isLocal = ep in session.downloadedEpisodes
+                            val fillerKind = if (hasFillerData) {
+                                AnimeFillerMap.parseEpInt(ep)?.let { session.fillerKinds[it] }
+                            } else null
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isCurrent) AniColors.Accent.copy(alpha = 0.22f) else AniColors.BgElevated)
+                                    .border(1.dp, if (isCurrent) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        activeSheet = null
+                                        if (!isCurrent) onSelectEpisode(ep)
                                     }
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        friends.forEach { f ->
-                                            val isSelected = f.id in selectedInviteIds
-                                            val canAddMore = isSelected || selectedInviteIds.size < MAX_WATCH_PARTY_INVITE_RECEIVERS
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .liquidGlassSurface(
-                                                        tier = GlassTier.Elevated,
-                                                        shape = RoundedCornerShape(AniRadii.Tile),
-                                                        accentBorder = if (isSelected) AniColors.Accent else null,
-                                                        solidFill = if (isSelected) AniColors.AccentSubtle else AniColors.BgElevated,
-                                                        solidBorder = if (isSelected) AniColors.Accent else AniColors.BorderSubtle
-                                                    )
-                                                    .clickable(enabled = canAddMore) {
-                                                        selectedInviteIds = if (isSelected) selectedInviteIds - f.id else selectedInviteIds + f.id
-                                                    }
-                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(9.dp)
-                                            ) {
-                                                AvatarCircle(avatar = f.avatar, name = f.name, isAdmin = false, size = 30.dp)
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(f.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text("@${f.id}", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
-                                                }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(20.dp)
-                                                        .clip(CircleShape)
-                                                        .background(if (isSelected) AniColors.Accent else Color.Transparent)
-                                                        .border(1.5.dp, if (isSelected) AniColors.Accent else Color.White.copy(alpha = 0.35f), CircleShape),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    if (isSelected) {
-                                                        Icon(Icons.Rounded.Check, null, tint = AniColors.OnAccent, modifier = Modifier.size(13.dp))
-                                                    }
-                                                }
-                                            }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                ) {
+                                    Text(
+                                        if (ep.toDoubleOrNull() != null) "${s.episodeShort} $ep" else ep,
+                                        color = if (isCurrent) AniColors.AccentHover else Color.White,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (fillerKind != null) {
+                                        val (fLbl, fCol) = when (fillerKind) {
+                                            EpisodeFillerKind.Filler -> s.fillerBadge to Color(0xFFF59E0B)
+                                            EpisodeFillerKind.Recap -> s.recapBadge to Color(0xFFA855F7)
+                                            EpisodeFillerKind.Canon -> s.canonBadge to Color(0xFF10B981)
                                         }
+                                        StatusPill(fLbl, fCol)
                                     }
-                                    Button(
-                                        shape = AniButtonShape,
-                                        onClick = {
-                                            onSendWatchPartyInvites(selectedInviteIds.toList()) {
-                                                selectedInviteIds = emptySet()
+                                }
+                                if (isLocal) StatusPill(s.downloadedBadge, AniColors.BadgeArabic)
+                                else StatusPill(s.onlineBadge, AniColors.TextMuted)
+                            }
+                        }
+                    }
+                }
+                PlayerSheet.WatchParty -> {
+                    val room = watchPartyRoom
+                    if (room == null) {
+                        Text(s.watchPartyEnded, color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                    } else {
+                        var selectedInviteIds by remember(room.roomId) { mutableStateOf<Set<String>>(emptySet()) }
+                        var copiedCode by remember(room.roomId) { mutableStateOf(false) }
+                        LaunchedEffect(copiedCode) {
+                            if (copiedCode) {
+                                delay(2000L)
+                                copiedCode = false
+                            }
+                        }
+
+                        // Copyable Short Room Code Card
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidGlassSurface(
+                                    tier = GlassTier.Elevated,
+                                    shape = RoundedCornerShape(AniRadii.Tile),
+                                    accentBorder = AniColors.Accent.copy(alpha = 0.55f),
+                                    solidFill = AniColors.BgElevated,
+                                    solidBorder = AniColors.Accent.copy(alpha = 0.55f)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(s.watchPartyRoomCode, color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                Text(
+                                    room.roomId,
+                                    color = Color.White,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 20.sp,
+                                    letterSpacing = 2.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Tile))
+                                    .background(AniColors.Accent)
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(room.roomId))
+                                        copiedCode = true
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, null, tint = AniColors.OnAccent, modifier = Modifier.size(15.dp))
+                                Text(
+                                    if (copiedCode) s.watchPartyCodeCopied else s.watchPartyCopyCode,
+                                    color = AniColors.OnAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+
+                        // Host-Only Toggle: "السماح للأصدقاء بالتحكم"
+                        if (isWatchPartyHost) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .liquidGlassSurface(
+                                        tier = GlassTier.Elevated,
+                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                        solidFill = AniColors.BgElevated,
+                                        solidBorder = AniColors.BorderSubtle
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    s.watchPartyAllowGuestsControl,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                Switch(
+                                    checked = room.allowGuestsControl,
+                                    onCheckedChange = { onToggleAllowGuestsControl(it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = AniColors.OnAccent,
+                                        checkedTrackColor = AniColors.Accent
+                                    )
+                                )
+                            }
+                        } else {
+                            // Guest "انتظروني" ping button
+                            Button(
+                                shape = AniButtonShape,
+                                onClick = { onSendWaitPing() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AniColors.BadgeWarn,
+                                    contentColor = Color(0xFF0F172A)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.NotificationsActive, null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(s.watchPartyWaitForMe, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+
+                        // Connected Members
+                        Text(
+                            "${s.watchPartyMembers} (${room.members.size.coerceAtLeast(1)})",
+                            color = Color(0xFFCBD5E1),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            room.members.values.forEach { m ->
+                                val isMemberHost = m.uid == room.hostUid
+                                val label = if (isMemberHost) "${m.name} · ${s.watchPartyHostBadge}" else m.name
+                                StatusPill(label, if (isMemberHost) AniColors.AccentHover else AniColors.BadgeArabic)
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                        // Friend-Picker Sheet (Accepted Friends -> POST /watchparty/invite)
+                        Text(
+                            s.watchPartyInviteFriends,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        if (friends.isEmpty()) {
+                            Text(s.watchPartyNoFriendsHint, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                            OutlinedButton(
+                                shape = AniButtonShape,
+                                onClick = {
+                                    activeSheet = null
+                                    onOpenFriends()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.Group, null, tint = AniColors.AccentHover, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(s.friendsAndInbox, color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                friends.forEach { f ->
+                                    val isSelected = f.id in selectedInviteIds
+                                    val canAddMore = isSelected || selectedInviteIds.size < MAX_WATCH_PARTY_INVITE_RECEIVERS
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .liquidGlassSurface(
+                                                tier = GlassTier.Elevated,
+                                                shape = RoundedCornerShape(AniRadii.Tile),
+                                                accentBorder = if (isSelected) AniColors.Accent else null,
+                                                solidFill = if (isSelected) AniColors.AccentSubtle else AniColors.BgElevated,
+                                                solidBorder = if (isSelected) AniColors.Accent else AniColors.BorderSubtle
+                                            )
+                                            .clickable(enabled = canAddMore) {
+                                                selectedInviteIds = if (isSelected) selectedInviteIds - f.id else selectedInviteIds + f.id
                                             }
-                                        },
-                                        enabled = !watchPartySendingInvites && selectedInviteIds.isNotEmpty(),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = AniColors.Accent,
-                                            contentColor = AniColors.OnAccent
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                                     ) {
-                                        if (watchPartySendingInvites) {
-                                            CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                                        } else {
-                                            Icon(Icons.AutoMirrored.Rounded.Send, null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("${s.watchPartySendInvites} (${selectedInviteIds.size})", fontWeight = FontWeight.Bold)
+                                        AvatarCircle(avatar = f.avatar, name = f.name, isAdmin = false, size = 30.dp)
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(f.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("@${f.id}", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isSelected) AniColors.Accent else Color.Transparent)
+                                                .border(1.5.dp, if (isSelected) AniColors.Accent else Color.White.copy(alpha = 0.35f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(Icons.Rounded.Check, null, tint = AniColors.OnAccent, modifier = Modifier.size(13.dp))
+                                            }
                                         }
                                     }
                                 }
-
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
-
-                                // Leave / End Room Button
-                                Button(
-                                    shape = AniButtonShape,
-                                    onClick = {
-                                        activeSheet = null
-                                        onLeaveWatchParty()
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = AniColors.DestructiveFill,
-                                        contentColor = AniColors.ErrorText
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Icon(Icons.AutoMirrored.Rounded.ExitToApp, null, modifier = Modifier.size(17.dp))
+                            }
+                            Button(
+                                shape = AniButtonShape,
+                                onClick = {
+                                    onSendWatchPartyInvites(selectedInviteIds.toList()) {
+                                        selectedInviteIds = emptySet()
+                                    }
+                                },
+                                enabled = !watchPartySendingInvites && selectedInviteIds.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AniColors.Accent,
+                                    contentColor = AniColors.OnAccent
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (watchPartySendingInvites) {
+                                    CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                } else {
+                                    Icon(Icons.AutoMirrored.Rounded.Send, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (isWatchPartyHost) s.watchPartyEndRoom else s.watchPartyLeaveRoom, fontWeight = FontWeight.Bold)
+                                    Text("${s.watchPartySendInvites} (${selectedInviteIds.size})", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                        // Leave / End Room Button
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = {
+                                activeSheet = null
+                                onLeaveWatchParty()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.DestructiveFill,
+                                contentColor = AniColors.ErrorText
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ExitToApp, null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isWatchPartyHost) s.watchPartyEndRoom else s.watchPartyLeaveRoom, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                PlayerSheet.BookmarkSave -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AniColors.Accent)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = com.anigui.app.ui.formatBookmarkTimestamp(bmTimestampSec),
+                                color = AniColors.OnAccent,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.5.sp
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = session.anime.title,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val epCaption = when {
+                                isMoviePlayer -> s.fullMovie
+                                session.anime.isSeries() -> session.episode
+                                else -> "${s.episodeShort} ${session.episode}"
+                            }
+                            Text(
+                                text = epCaption,
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = bmNoteDraft,
+                        onValueChange = { bmNoteDraft = it },
+                        placeholder = { Text(s.momentNoteHint, color = Color(0xFF94A3B8), fontSize = 12.5.sp) },
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AniColors.Accent,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            cursorColor = AniColors.AccentHover
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            shape = AniButtonShape,
+                            onClick = { closeActiveSheet() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.cancelLabel, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = {
+                                onSaveBookmark(bmTimestampSec, bmNoteDraft, bmThumbTempId)
+                                closeActiveSheet()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
+                            modifier = Modifier.weight(1.3f)
+                        ) {
+                            Icon(Icons.Rounded.BookmarkAdd, null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(s.saveLabel, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+                PlayerSheet.DisplayAudio -> {
+                    Text(
+                        s.aspectRatioLabel,
+                        color = Color(0xFFCBD5E1),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        resizeModes.forEachIndexed { idx, (_, label) ->
+                            val selected = (resizeModeIdx % resizeModes.size) == idx
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(min = 82.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) AniColors.Accent else AniColors.BgElevated)
+                                    .border(
+                                        1.dp,
+                                        if (selected) AniColors.AccentHover else AniColors.BorderSubtle,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        resizeModeIdx = idx
+                                        feedbackBadge = PlayerFeedbackBadge.AspectRatio(label)
+                                        feedbackBadgeSeq++
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (selected) AniColors.OnAccent else Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                    Text(
+                        s.audioTrackLabel,
+                        color = Color(0xFFCBD5E1),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                    val audioGroups = remember(exoPlayer.currentTracks) {
+                        exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+                    }
+                    if (audioGroups.isEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AniColors.Accent.copy(alpha = 0.22f))
+                                .border(1.dp, AniColors.AccentHover, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(s.defaultAudioLabel, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(s.active, color = AniColors.BadgeArabic, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            audioGroups.forEachIndexed { gIdx, group ->
+                                for (tIdx in 0 until group.length) {
+                                    val fmt = group.getTrackFormat(tIdx)
+                                    val isSel = group.isTrackSelected(tIdx)
+                                    val trackName = listOfNotNull(
+                                        fmt.label?.takeIf { it.isNotBlank() },
+                                        fmt.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(),
+                                        fmt.codecs?.takeIf { it.isNotBlank() }
+                                    ).distinct().joinToString(" · ").ifBlank { "${s.audioTrackLabel} ${gIdx + 1}" }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isSel) AniColors.Accent.copy(alpha = 0.22f) else AniColors.BgElevated)
+                                            .border(
+                                                1.dp,
+                                                if (isSel) AniColors.AccentHover else AniColors.BorderSubtle,
+                                                RoundedCornerShape(8.dp)
+                                            )
+                                            .clickable {
+                                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                    .buildUpon()
+                                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                                                    .build()
+                                                activeSheet = null
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            trackName,
+                                            color = if (isSel) AniColors.AccentHover else Color.White,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                        )
+                                        if (isSel) {
+                                            Text(s.active, color = AniColors.BadgeArabic, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2551,23 +3317,184 @@ fun NowPlayingScreen(
                 }
             }
         }
+    }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ResponsivePlayerOverlay(
+    title: String,
+    isFullscreen: Boolean,
+    sheetKey: Any,
+    onDismiss: () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
+) {
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val dialogView = LocalView.current
+        var entered by remember(sheetKey) { mutableStateOf(!motionEnabled) }
+        LaunchedEffect(sheetKey) { entered = true }
+        val sheetAlpha by animateFloatAsState(
+            targetValue = if (entered) 1f else 0f,
+            animationSpec = tween(if (motionEnabled) 180 else 0),
+            label = "resp_player_sheet_alpha"
+        )
+        LaunchedEffect(isFullscreen) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                val ctrl = WindowInsetsControllerCompat(window, dialogView)
+                if (isFullscreen) {
+                    ctrl.hide(WindowInsetsCompat.Type.systemBars())
+                    ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    ctrl.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.58f * sheetAlpha))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        ) {
+            val isLandscapeOrShort = maxHeight < 520.dp || (isFullscreen && maxWidth > maxHeight && maxWidth < 900.dp)
+            val isPortraitPhone = !isLandscapeOrShort && maxWidth < 600.dp
+
+            val containerAlign = when {
+                isLandscapeOrShort -> Alignment.CenterEnd
+                isPortraitPhone -> Alignment.BottomCenter
+                isFullscreen -> Alignment.CenterEnd
+                else -> Alignment.Center
+            }
+            val containerShape = when {
+                isLandscapeOrShort -> RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp, topEnd = 10.dp, bottomEnd = 10.dp)
+                isPortraitPhone -> RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+                else -> RoundedCornerShape(AniRadii.Modal)
+            }
+            val panelModifier = when {
+                isLandscapeOrShort -> {
+                    val drawerW = (maxWidth * 0.85f).coerceIn(260.dp.coerceAtMost((maxWidth - 20.dp).coerceAtLeast(200.dp)), 380.dp)
+                    Modifier
+                        .align(containerAlign)
+                        .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.ime))
+                        .padding(top = 8.dp, bottom = 8.dp, end = 8.dp)
+                        .width(drawerW)
+                        .fillMaxHeight()
+                }
+                isPortraitPhone -> {
+                    Modifier
+                        .align(containerAlign)
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime).union(WindowInsets.displayCutout))
+                        .fillMaxWidth()
+                        .heightIn(max = maxHeight * 0.78f)
+                }
+                else -> {
+                    Modifier
+                        .align(containerAlign)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
+                        .padding(16.dp)
+                        .widthIn(max = 440.dp)
+                        .fillMaxWidth()
+                        .heightIn(max = maxHeight * 0.82f)
+                }
+            }
+
+            Column(
+                modifier = panelModifier
+                    .graphicsLayer { alpha = sheetAlpha }
+                    .liquidGlassSurface(
+                        tier = GlassTier.Modal,
+                        shape = containerShape,
+                        solidFill = Color(0xF0111622),
+                        solidBorder = Color.White.copy(alpha = 0.14f)
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                // Sticky Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(19.dp))
+                    }
+                }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+                // Internally Scrollable Body
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content
+                )
             }
         }
     }
 }
 
 @Composable
-private fun MxTopPill(label: String, onClick: () -> Unit) {
-    Box(
+private fun PlayerBottomActionText(
+    label: String,
+    highlighted: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier
-            .clip(RoundedCornerShape(AniRadii.Tile))
-            .background(Color.White.copy(alpha = 0.16f))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(AniRadii.Tile))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
+            .clip(RoundedCornerShape(8.dp))
+            .liquidClickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp)
     ) {
-        Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (highlighted) AniColors.AccentHover else Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Text(
+            text = label,
+            color = if (highlighted) AniColors.AccentHover else Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
     }
 }
 
@@ -2615,50 +3542,33 @@ private fun ActionChip(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     enabled: Boolean = true,
+    softWrap: Boolean = true,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (enabled) AniColors.BgElevated else AniColors.BgCanvas)
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .liquidGlassSurface(
+                tier = GlassTier.Chip,
+                shape = RoundedCornerShape(AniRadii.Tile),
+                solidFill = if (enabled) AniColors.BgElevated else AniColors.BgCanvas,
+                solidBorder = AniColors.BorderSubtle
+            )
+            .liquidClickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = if (softWrap) 8.dp else 13.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(icon, null, tint = if (enabled) AniColors.TextPrimary else AniColors.TextMuted, modifier = Modifier.size(15.dp))
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(5.dp))
         Text(
             label,
             color = if (enabled) AniColors.TextPrimary else AniColors.TextMuted,
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun SmallSyncBtn(label: String, modifier: Modifier = Modifier, highlight: Boolean = false, onClick: () -> Unit) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (highlight) AniColors.AccentSoftTint else AniColors.BgElevated)
-            .border(1.dp, if (highlight) AniColors.AccentHover else AniColors.BorderSubtle, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            label,
-            color = if (highlight) AniColors.AccentHover else AniColors.TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false
+            softWrap = softWrap,
+            overflow = if (softWrap) TextOverflow.Ellipsis else TextOverflow.Clip
         )
     }
 }

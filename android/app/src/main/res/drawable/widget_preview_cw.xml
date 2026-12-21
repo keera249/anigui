@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#FF0B0D12" />
+            <stroke
+                android:width="1.5dp"
+                android:color="#FF242836" />
+            <corners android:radius="18dp" />
+        </shape>
+    </item>
+    <!-- Poster 1 -->
+    <item
+        android:left="12dp"
+        android:top="12dp"
+        android:right="204dp"
+        android:bottom="12dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#FF1E2230" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <!-- Poster 2 -->
+    <item
+        android:left="108dp"
+        android:top="12dp"
+        android:right="108dp"
+        android:bottom="12dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#FF252A3B" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <!-- Poster 3 -->
+    <item
+        android:left="204dp"
+        android:top="12dp"
+        android:right="12dp"
+        android:bottom="12dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#FF1A1E2B" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+</layer-list>

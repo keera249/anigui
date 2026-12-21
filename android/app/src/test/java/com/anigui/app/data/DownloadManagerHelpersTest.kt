@@ -72,4 +72,40 @@ class DownloadManagerHelpersTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun autoCleanRespectsStrict90Percent24HoursPinAndPlayingGuards() {
+        val base = 1_700_000_000L
+        val item = SavedDownload(
+            id = "21:5",
+            animeId = "21::",
+            anilistId = "21",
+            malId = "21",
+            title = "Show",
+            seasonName = "Season 1",
+            episode = "5",
+            videoPath = "/tmp/ep5.mp4"
+        )
+
+        // Exact 90.0% must NOT reach >90% threshold
+        val at90 = DownloadManager.updateProgressState(item.copy(lastOpenedAt = base), 0.90f, base)
+        assertEquals(null, at90.reached90At)
+        assertFalse(DownloadManager.shouldAutoClean(at90, autoCleanEnabled = true, isCurrentlyPlaying = false, nowSec = base + 90_000L))
+
+        // 90.1% triggers reached90At; at 23h59m59s must NOT delete; at 24h00m00s DOES delete
+        val past90 = DownloadManager.updateProgressState(item.copy(lastOpenedAt = base), 0.901f, base)
+        assertEquals(base, past90.reached90At)
+        assertFalse(DownloadManager.shouldAutoClean(past90, autoCleanEnabled = true, isCurrentlyPlaying = false, nowSec = base + 86_399L))
+        assertTrue(DownloadManager.shouldAutoClean(past90, autoCleanEnabled = true, isCurrentlyPlaying = false, nowSec = base + 86_400L))
+
+        // Pinned / playing / setting OFF all block deletion
+        assertFalse(DownloadManager.shouldAutoClean(past90.copy(pinned = true), autoCleanEnabled = true, isCurrentlyPlaying = false, nowSec = base + 100_000L))
+        assertFalse(DownloadManager.shouldAutoClean(past90, autoCleanEnabled = true, isCurrentlyPlaying = true, nowSec = base + 100_000L))
+        assertFalse(DownloadManager.shouldAutoClean(past90, autoCleanEnabled = false, isCurrentlyPlaying = false, nowSec = base + 100_000L))
+
+        // Rewatching from earlier (< 90%) resets reached90At
+        val rewatched = DownloadManager.updateProgressState(past90.copy(lastOpenedAt = base + 90_000L), 0.45f, base + 90_000L)
+        assertEquals(null, rewatched.reached90At)
+        assertFalse(DownloadManager.shouldAutoClean(rewatched, autoCleanEnabled = true, isCurrentlyPlaying = false, nowSec = base + 300_000L))
+    }
 }

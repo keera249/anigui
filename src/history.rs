@@ -898,7 +898,7 @@ mod tests {
 
     #[test]
     fn updates_and_loads_history_reverse_chronological() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_hist_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_hist_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let hf = tmp.join("ani-hsts");
@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn hide_cw_preserves_backend_history_and_unhides_on_new_play() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_cwhide_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_cwhide_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let hf = tmp.join("ani-hsts");

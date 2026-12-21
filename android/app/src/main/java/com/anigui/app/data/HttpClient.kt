@@ -14,7 +14,17 @@ import java.util.concurrent.TimeUnit
 object HttpClient {
     const val CHROME_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    const val SYNC_UA = "ani-gui-sync/1.0"
+    const val SYNC_UA = "e-ma-sync/1.0"
+
+    fun sanitizeUserAgent(ua: String?): String {
+        val trimmed = ua?.trim().orEmpty()
+        val lower = trimmed.lowercase()
+        return if (trimmed.isEmpty() || lower.startsWith("okhttp/") || lower.startsWith("dalvik/")) {
+            CHROME_UA
+        } else {
+            trimmed
+        }
+    }
 
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
@@ -28,6 +38,16 @@ object HttpClient {
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val curUa = req.header("User-Agent")
+            val safeUa = sanitizeUserAgent(curUa)
+            if (safeUa == curUa) {
+                chain.proceed(req)
+            } else {
+                chain.proceed(req.newBuilder().header("User-Agent", safeUa).build())
+            }
+        }
         .build()
 
     fun clientWithTimeout(connectSec: Long, readSec: Long): OkHttpClient =
@@ -112,7 +132,7 @@ object HttpClient {
     ): ByteArray {
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", userAgent)
+            .header("User-Agent", sanitizeUserAgent(userAgent))
         if (!rangeHeader.isNullOrBlank()) {
             reqBuilder.header("Range", rangeHeader)
         }
@@ -122,11 +142,12 @@ object HttpClient {
                 throw IOException("HTTP ${resp.code} for $url")
             }
             val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+            val hasEncoding = !resp.header("Content-Encoding").isNullOrBlank()
             val bytes = resp.body?.bytes() ?: ByteArray(0)
             if (bytes.size > 64 * 1024 * 1024) {
                 throw IOException("Response exceeds 64 MiB cap")
             }
-            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+            if (expectedLen != null && !hasEncoding && bytes.size.toLong() != expectedLen) {
                 throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
             }
             val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()
@@ -152,18 +173,19 @@ object HttpClient {
     ): Pair<String, String> {
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", userAgent)
+            .header("User-Agent", sanitizeUserAgent(userAgent))
         headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
         clientWithTimeout(minOf(timeoutSec, 12L), timeoutSec).newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code} for $url")
             }
             val expectedLen = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+            val hasEncoding = !resp.header("Content-Encoding").isNullOrBlank()
             val bytes = resp.body?.bytes() ?: ByteArray(0)
             if (bytes.size > 64 * 1024 * 1024) {
                 throw IOException("Response exceeds 64 MiB cap")
             }
-            if (expectedLen != null && bytes.size.toLong() != expectedLen) {
+            if (expectedLen != null && !hasEncoding && bytes.size.toLong() != expectedLen) {
                 throw IOException("Truncated response (${bytes.size}/$expectedLen bytes) for $url")
             }
             val preview = String(bytes, 0, minOf(bytes.size, 4096), Charsets.UTF_8).lowercase()

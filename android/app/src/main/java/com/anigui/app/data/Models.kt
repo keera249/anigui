@@ -41,9 +41,26 @@ enum class NavTab {
     Friends,
     Downloads,
     Schedule,
+    Upcoming,
     Users,
+    Profile,
     Settings,
     NowPlaying
+}
+
+private fun JSONObject.optCleanString(key: String): String =
+    if (isNull(key)) "" else optString(key, "").trim()
+
+private fun JSONObject.optNullableInt(vararg keys: String): Int? {
+    for (key in keys) {
+        if (!has(key) || isNull(key)) continue
+        val raw = opt(key) ?: continue
+        when (raw) {
+            is Number -> return raw.toInt()
+            is String -> raw.trim().toIntOrNull()?.let { return it }
+        }
+    }
+    return null
 }
 
 data class FriendUser(
@@ -52,11 +69,16 @@ data class FriendUser(
     val avatar: String? = null
 ) {
     companion object {
-        fun fromJson(o: JSONObject): FriendUser = FriendUser(
-            id = o.optString("id", ""),
-            name = o.optString("name", o.optString("id", "")),
-            avatar = if (o.isNull("avatar")) null else o.optString("avatar").ifBlank { null }
-        )
+        fun fromJson(o: JSONObject): FriendUser {
+            val id = o.optCleanString("id")
+            val name = o.optCleanString("name").ifBlank { id }
+            val avatar = o.optCleanString("avatar").ifBlank { null }
+            return FriendUser(
+                id = id,
+                name = name,
+                avatar = avatar
+            )
+        }
     }
 }
 
@@ -179,25 +201,101 @@ data class SocialInboxPayload(
     val pendingWatchInvitesCount: Int = 0
 )
 
+data class FriendHistoryItem(
+    val id: String,
+    val ep: String,
+    val title: String,
+    val ts: Long = 0L
+) {
+    companion object {
+        fun fromJson(o: JSONObject): FriendHistoryItem? {
+            val rawId = o.optCleanString("id").removePrefix("al:").trim()
+            val ep = o.optCleanString("ep")
+            if (rawId.isBlank() || ep.isBlank()) return null
+            val rawTs = if (o.isNull("ts")) 0L else o.optLong("ts", 0L)
+            return FriendHistoryItem(
+                id = rawId,
+                ep = ep,
+                title = o.optCleanString("title"),
+                ts = rawTs.coerceAtLeast(0L)
+            )
+        }
+    }
+}
+
 data class FriendLibraryPayload(
     val friend: FriendUser,
+    val locked: Boolean = false,
     val updatedAt: Long = 0L,
-    val library: LibraryState = LibraryState(collections = emptyList())
+    val library: LibraryState = LibraryState(collections = emptyList()),
+    val history: List<FriendHistoryItem> = emptyList()
 ) {
     companion object {
         fun fromJson(o: JSONObject): FriendLibraryPayload {
+            val locked = o.optBoolean("locked", false)
             val friendObj = o.optJSONObject("friend")
-            val friend = if (friendObj != null) FriendUser.fromJson(friendObj) else FriendUser("", "")
-            val libObj = o.optJSONObject("library")
-            val lib = if (libObj != null) {
-                LibraryState.fromJsonString(libObj.toString(), ensureDefaults = false)
+            val profileObj = o.optJSONObject("profile")
+            val friend = when {
+                friendObj != null -> {
+                    val parsed = FriendUser.fromJson(friendObj)
+                    if (parsed.name.isBlank() && profileObj != null) {
+                        parsed.copy(
+                            name = profileObj.optCleanString("display_name")
+                                .ifBlank { profileObj.optCleanString("username") }
+                                .ifBlank { parsed.id },
+                            avatar = parsed.avatar ?: profileObj.optCleanString("avatar_url").ifBlank { null }
+                        )
+                    } else parsed
+                }
+                profileObj != null -> {
+                    val id = profileObj.optCleanString("id").ifBlank { profileObj.optCleanString("username") }
+                    val name = profileObj.optCleanString("display_name")
+                        .ifBlank { profileObj.optCleanString("username") }
+                        .ifBlank { id }
+                    FriendUser(
+                        id = id,
+                        name = name,
+                        avatar = profileObj.optCleanString("avatar_url").ifBlank { null }
+                    )
+                }
+                else -> FriendUser("", "")
+            }
+            if (locked) {
+                return FriendLibraryPayload(
+                    friend = friend,
+                    locked = true,
+                    updatedAt = 0L,
+                    library = LibraryState(statusLists = emptyList(), collections = emptyList()),
+                    history = emptyList()
+                )
+            }
+            val libObj = if (!o.isNull("library")) o.optJSONObject("library") else null
+            val libRaw = when {
+                libObj != null -> libObj.toString()
+                !o.isNull("library") -> o.optString("library", "").trim().takeIf { it.startsWith("{") }
+                else -> null
+            }
+            val lib = if (libRaw != null) {
+                LibraryState.fromJsonString(libRaw, ensureDefaults = false)
             } else {
                 LibraryState(statusLists = emptyList(), collections = emptyList())
             }
+            val hist = buildList {
+                val arr = if (!o.isNull("history")) o.optJSONArray("history") else null
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { obj ->
+                            FriendHistoryItem.fromJson(obj)?.let { add(it) }
+                        }
+                    }
+                }
+            }
             return FriendLibraryPayload(
                 friend = friend,
-                updatedAt = o.optLong("updated_at", 0L),
-                library = lib
+                locked = false,
+                updatedAt = if (o.isNull("updated_at")) 0L else o.optLong("updated_at", 0L),
+                library = lib,
+                history = hist
             )
         }
     }
@@ -259,12 +357,31 @@ enum class MediaKind(val wire: String) {
     fun isCinema(): Boolean = this != Anime
 
     companion object {
-        fun fromWire(v: String?): MediaKind = when {
-            v.equals("Movie", ignoreCase = true) -> Movie
-            v.equals("Series", ignoreCase = true) -> Series
+        fun fromWire(v: String?): MediaKind = when (v?.trim()?.uppercase()) {
+            "MOVIE" -> Movie
+            "SERIES", "TV" -> Series
+            "ANIME", "OVA", "ONA", "SPECIAL", "TV_SHORT" -> Anime
             else -> Anime
         }
     }
+}
+
+fun resolveMediaKindForFilter(rawId: String, item: AnimeSearchResult?): MediaKind {
+    val cleanId = rawId.trim().removePrefix("al:").substringBefore("::").trim().lowercase()
+    if (cleanId.startsWith("mv_")) return MediaKind.Movie
+    if (cleanId.startsWith("tv_")) return MediaKind.Series
+    if (item != null) {
+        if (item.mediaKind != MediaKind.Anime) return item.mediaKind
+        val fmt = item.format.trim().uppercase()
+        if (fmt == "SERIES") return MediaKind.Series
+        val isNonAnimeEntry = !item.imdbId.isNullOrBlank() ||
+            (cleanId.isNotEmpty() && !cleanId.all { it.isDigit() } && item.miruroId.isBlank() && item.malId.isBlank())
+        if (isNonAnimeEntry) {
+            if (fmt == "MOVIE") return MediaKind.Movie
+            if (fmt == "TV" || fmt == "SERIES") return MediaKind.Series
+        }
+    }
+    return MediaKind.Anime
 }
 
 enum class MediaFilter {
@@ -335,7 +452,9 @@ data class AppSettings(
     val downloadsViewMode: DownloadsViewMode = DownloadsViewMode.Grid,
     val notifyNewEpisodes: Boolean = true,
     val notifyAppUpdates: Boolean = true,
-    val notifySocial: Boolean = true
+    val notifySocial: Boolean = true,
+    val autoCleanDownloads: Boolean = true,
+    val developerDebugMode: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("miruro_base", miruroBase)
@@ -358,6 +477,8 @@ data class AppSettings(
         put("notify_new_episodes", notifyNewEpisodes)
         put("notify_app_updates", notifyAppUpdates)
         put("notify_social", notifySocial)
+        put("auto_clean_downloads", autoCleanDownloads)
+        put("developer_debug_mode", developerDebugMode)
     }
 
     companion object {
@@ -381,7 +502,9 @@ data class AppSettings(
             downloadsViewMode = DownloadsViewMode.fromWire(o.optString("downloads_view_mode", "grid")),
             notifyNewEpisodes = o.optBoolean("notify_new_episodes", true),
             notifyAppUpdates = o.optBoolean("notify_app_updates", true),
-            notifySocial = o.optBoolean("notify_social", true)
+            notifySocial = o.optBoolean("notify_social", true),
+            autoCleanDownloads = o.optBoolean("auto_clean_downloads", true),
+            developerDebugMode = o.optBoolean("developer_debug_mode", false)
         )
     }
 }
@@ -458,17 +581,22 @@ data class ProfileSyncBundle(
     val resumeFiles: Map<String, String> = emptyMap(),
     val resumeTombstones: Map<String, Long> = emptyMap(),
     val deletedContinueWatching: Map<String, Long> = emptyMap(),
-    val historyTombstones: Map<String, Long> = emptyMap()
+    val historyTombstones: Map<String, Long> = emptyMap(),
+    val bookmarksJson: String? = null,
+    val bookmarkTombstones: Map<String, Long> = emptyMap()
 ) {
     fun hasAnyData(): Boolean {
         if (!aniHsts.isNullOrBlank()) return true
         if (resumeFiles.isNotEmpty() || resumeTombstones.isNotEmpty() || deletedContinueWatching.isNotEmpty() || historyTombstones.isNotEmpty()) return true
+        if (bookmarkTombstones.isNotEmpty() || TimestampBookmark.listFromJsonString(bookmarksJson).isNotEmpty()) return true
         if (!cwHiddenJson.isNullOrBlank() && cwHiddenJson.trim() != "{}") return true
         if (!libraryJson.isNullOrBlank()) {
             val lib = LibraryState.fromJsonString(libraryJson)
             if (lib.catalog.isNotEmpty() ||
                 lib.statusLists.any { it.items.isNotEmpty() || !it.isDefault || !it.visibleToFriends || it.privacyUpdatedAt > 0L } ||
                 lib.collections.any { it.items.isNotEmpty() || it.id !in DEFAULT_COLLECTION_IDS || !it.visibleToFriends || it.privacyUpdatedAt > 0L } ||
+                lib.profileLocked ||
+                lib.profileLockedUpdatedAt > 0L ||
                 lib.statusTombstones.isNotEmpty() ||
                 lib.deletedListIds.isNotEmpty() ||
                 lib.deletedCollectionIds.isNotEmpty() ||
@@ -498,6 +626,10 @@ data class ProfileSyncBundle(
         val ht = JSONObject()
         historyTombstones.forEach { (k, v) -> ht.put(k, v) }
         put("history_tombstones", ht)
+        put("bookmarks_json", bookmarksJson ?: JSONObject.NULL)
+        val bt = JSONObject()
+        bookmarkTombstones.forEach { (k, v) -> bt.put(k, v) }
+        put("bookmark_tombstones", bt)
     }
 
     companion object {
@@ -518,6 +650,10 @@ data class ProfileSyncBundle(
             o.optJSONObject("history_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> ht[k] = obj.optLong(k, 0L) }
             }
+            val bt = mutableMapOf<String, Long>()
+            o.optJSONObject("bookmark_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> bt[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncBundle(
                 profileId = o.optString("profile_id", ""),
                 schemaVersion = o.optInt("schema_version", 1),
@@ -529,7 +665,9 @@ data class ProfileSyncBundle(
                 resumeFiles = rf,
                 resumeTombstones = rt,
                 deletedContinueWatching = dcw,
-                historyTombstones = ht
+                historyTombstones = ht,
+                bookmarksJson = if (o.isNull("bookmarks_json")) null else o.optString("bookmarks_json"),
+                bookmarkTombstones = bt
             )
         }
     }
@@ -540,7 +678,8 @@ data class ProfileSyncSnapshot(
     val knownResumeFiles: Map<String, Long> = emptyMap(),
     val resumeTombstones: Map<String, Long> = emptyMap(),
     val deletedContinueWatching: Map<String, Long> = emptyMap(),
-    val historyTombstones: Map<String, Long> = emptyMap()
+    val historyTombstones: Map<String, Long> = emptyMap(),
+    val bookmarkTombstones: Map<String, Long> = emptyMap()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("rev", rev)
@@ -548,6 +687,7 @@ data class ProfileSyncSnapshot(
         put("resume_tombstones", JSONObject().apply { resumeTombstones.forEach { (k, v) -> put(k, v) } })
         put("deleted_continue_watching", JSONObject().apply { deletedContinueWatching.forEach { (k, v) -> put(k, v) } })
         put("history_tombstones", JSONObject().apply { historyTombstones.forEach { (k, v) -> put(k, v) } })
+        put("bookmark_tombstones", JSONObject().apply { bookmarkTombstones.forEach { (k, v) -> put(k, v) } })
     }
 
     companion object {
@@ -568,13 +708,92 @@ data class ProfileSyncSnapshot(
             o.optJSONObject("history_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> ht[k] = obj.optLong(k, 0L) }
             }
+            val bt = mutableMapOf<String, Long>()
+            o.optJSONObject("bookmark_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> bt[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncSnapshot(
                 rev = o.optLong("rev", 0L),
                 knownResumeFiles = kr,
                 resumeTombstones = rt,
                 deletedContinueWatching = dcw,
-                historyTombstones = ht
+                historyTombstones = ht,
+                bookmarkTombstones = bt
             )
+        }
+    }
+}
+
+data class TimestampBookmark(
+    val id: String,
+    val mediaId: String,
+    val animeId: String = "",
+    val mediaType: String = "anime",
+    val title: String,
+    val episodeLabel: String = "",
+    val episodeNumber: String = "",
+    val timestampSec: Long = 0L,
+    val posterUrl: String? = null,
+    val note: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("media_id", mediaId)
+        put("anime_id", animeId)
+        put("media_type", mediaType)
+        put("title", title)
+        put("episode_label", episodeLabel)
+        put("episode_number", episodeNumber)
+        put("timestamp_sec", timestampSec)
+        put("poster_url", posterUrl ?: JSONObject.NULL)
+        put("note", note)
+        put("created_at", createdAt)
+        put("updated_at", updatedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): TimestampBookmark? {
+            val id = o.optString("id", "").trim()
+            val mediaId = o.optString("media_id", "").trim()
+            val title = o.optString("title", "").trim()
+            if (id.isBlank() || mediaId.isBlank() || title.isBlank()) return null
+            val poster = if (o.isNull("poster_url")) null else o.optString("poster_url", "").trim().ifBlank { null }
+            val createdAt = o.optLong("created_at", 0L)
+            val updatedAt = o.optLong("updated_at", createdAt).let { if (it > 0L) it else createdAt }
+            return TimestampBookmark(
+                id = id,
+                mediaId = mediaId,
+                animeId = o.optString("anime_id", "").trim(),
+                mediaType = o.optString("media_type", "anime").trim().ifBlank { "anime" },
+                title = title,
+                episodeLabel = o.optString("episode_label", "").trim(),
+                episodeNumber = o.optString("episode_number", "").trim(),
+                timestampSec = o.optLong("timestamp_sec", 0L).coerceAtLeast(0L),
+                posterUrl = poster,
+                note = o.optString("note", "").trim(),
+                createdAt = createdAt,
+                updatedAt = updatedAt
+            )
+        }
+
+        fun listToJsonString(items: List<TimestampBookmark>): String = JSONArray().apply {
+            items.sortedWith(compareByDescending<TimestampBookmark> { it.createdAt }.thenBy { it.id }).forEach {
+                put(it.toJson())
+            }
+        }.toString()
+
+        fun listFromJsonString(raw: String?): List<TimestampBookmark> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw.trim())
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { fromJson(it)?.let(::add) }
+                    }
+                }
+            }.getOrDefault(emptyList())
         }
     }
 }
@@ -600,7 +819,8 @@ data class AnimeSearchResult(
     val imdbId: String? = null,
     val tmdbId: String? = null,
     val mediaStatus: String = "",
-    val popularity: Int? = null
+    val popularity: Int? = null,
+    val releaseDate: String? = null
 ) {
     fun inferredMediaKind(): MediaKind = when {
         mediaKind != MediaKind.Anime -> mediaKind
@@ -642,7 +862,8 @@ data class AnimeSearchResult(
         imdbId = imdbId?.ifBlank { null } ?: other.imdbId?.ifBlank { null },
         tmdbId = tmdbId?.ifBlank { null } ?: other.tmdbId?.ifBlank { null },
         mediaStatus = mediaStatus.ifBlank { other.mediaStatus },
-        popularity = popularity ?: other.popularity
+        popularity = popularity ?: other.popularity,
+        releaseDate = releaseDate?.ifBlank { null } ?: other.releaseDate?.ifBlank { null }
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -673,53 +894,46 @@ data class AnimeSearchResult(
             val genres = mutableListOf<String>()
             if (gArr != null) {
                 for (i in 0 until gArr.length()) {
-                    val s = gArr.optString(i, "")
+                    if (gArr.isNull(i)) continue
+                    val s = gArr.optString(i, "").trim()
                     if (s.isNotBlank()) genres.add(s)
                 }
             }
-            val alId = o.optString("anilist_id", "").removePrefix("al:")
-            val mId = o.optString("miruro_id", "")
-            val mal = o.optString("mal_id", "")
-            val rawId = o.optString("anime_id", "").ifBlank { "$alId:$mId:$mal" }
+            val alId = o.optCleanString("anilist_id").removePrefix("al:")
+            val mId = o.optCleanString("miruro_id")
+            val mal = o.optCleanString("mal_id")
+            val rawId = o.optCleanString("anime_id").ifBlank { "$alId:$mId:$mal" }
             val resolvedAl = alId.ifBlank { extractAnilistId(rawId) }
             val parsedKind = MediaKind.fromWire(
-                if (o.isNull("media_kind")) null else o.optString("media_kind", "")
+                o.optCleanString("media_kind").ifBlank { null }
             ).let { k ->
                 if (k != MediaKind.Anime) k
                 else if (resolvedAl.startsWith("mv_")) MediaKind.Movie
                 else if (resolvedAl.startsWith("tv_")) MediaKind.Series
                 else MediaKind.Anime
             }
-            val parsedScore = when {
-                o.has("score") && !o.isNull("score") -> o.optInt("score")
-                o.has("average_score") && !o.isNull("average_score") -> o.optInt("average_score")
-                else -> null
-            }
-            val parsedEpisodes = when {
-                o.has("total_episodes") && !o.isNull("total_episodes") -> o.optInt("total_episodes")
-                o.has("episodes_count") && !o.isNull("episodes_count") -> o.optInt("episodes_count")
-                else -> null
-            }
+            val parsedScore = o.optNullableInt("score", "average_score")
+            val parsedEpisodes = o.optNullableInt("total_episodes", "episodes_count")
             return AnimeSearchResult(
                 animeId = rawId,
                 anilistId = resolvedAl,
                 miruroId = mId.ifBlank { extractMiruroShowId(rawId) },
                 malId = mal.ifBlank { extractMalId(rawId) },
-                title = o.optString("title", ""),
-                englishTitle = if (o.isNull("english_title")) "" else o.optString("english_title", ""),
-                romajiTitle = if (o.isNull("romaji_title")) "" else o.optString("romaji_title", ""),
-                format = if (o.isNull("format")) "" else o.optString("format", ""),
-                coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
-                mediumCoverUrl = if (o.isNull("medium_cover_url")) null else o.optString("medium_cover_url").ifBlank { null },
-                bannerUrl = if (o.isNull("banner_url")) null else o.optString("banner_url").ifBlank { null },
+                title = o.optCleanString("title"),
+                englishTitle = o.optCleanString("english_title"),
+                romajiTitle = o.optCleanString("romaji_title"),
+                format = o.optCleanString("format"),
+                coverUrl = o.optCleanString("cover_url").ifBlank { null },
+                mediumCoverUrl = o.optCleanString("medium_cover_url").ifBlank { null },
+                bannerUrl = o.optCleanString("banner_url").ifBlank { null },
                 averageScore = parsedScore,
                 episodesCount = parsedEpisodes,
-                seasonYear = if (o.isNull("season_year")) null else o.optInt("season_year"),
+                seasonYear = o.optNullableInt("season_year"),
                 genres = genres,
-                description = if (o.isNull("description")) "" else o.optString("description", ""),
+                description = o.optCleanString("description"),
                 mediaKind = parsedKind,
-                imdbId = if (o.isNull("imdb_id")) null else o.optString("imdb_id").ifBlank { null },
-                tmdbId = if (o.isNull("tmdb_id")) null else o.optString("tmdb_id").ifBlank { null }
+                imdbId = o.optCleanString("imdb_id").ifBlank { null },
+                tmdbId = o.optCleanString("tmdb_id").ifBlank { null }
             )
         }
     }
@@ -747,7 +961,9 @@ data class StreamCandidate(
     val origin: String = "",
     val isHls: Boolean = false,
     val subtitle: RawSubtitleRef = RawSubtitleRef.None,
-    val skipTimes: String = ""
+    val skipTimes: String = "",
+    val userAgent: String = "",
+    val cookie: String = ""
 ) {
     fun qualityRank(): Int {
         val m = Regex("""(\d+)p""", RegexOption.IGNORE_CASE).find(quality)
@@ -844,6 +1060,46 @@ data class StatusList(
             nameL.contains("dropped") || nameL.contains("متروك") || nameL.contains("محذوف")
     }
 
+    fun isPlanToWatchList(): Boolean {
+        val idNorm = id.trim().lowercase()
+        val nameNorm = name.trim().lowercase()
+        return idNorm in setOf(
+            "plan_to_watch",
+            "planning",
+            "ptw",
+            "planned",
+            "plan-to-watch",
+            "plantowatch",
+            "want_to_watch",
+            "want-to-watch",
+            "wanttowatch"
+        ) || nameNorm in setOf(
+            "plan to watch",
+            "planning",
+            "ptw",
+            "planned",
+            "أنوي مشاهدته",
+            "أنوي مشاهدتها",
+            "سأشاهدها",
+            "سأشاهده",
+            "أريد مشاهدته",
+            "للمشاهدة لاحقاً",
+            "قائمة الانتظار"
+        ) || nameNorm.contains("plan to watch") ||
+            nameNorm.contains("أنوي مشاهد") ||
+            nameNorm.contains("سأشاهد")
+    }
+
+    fun isWatchingList(): Boolean {
+        val idNorm = id.trim().lowercase()
+        val nameNorm = name.trim().lowercase()
+        return idNorm == "watching" ||
+            nameNorm == "watching" ||
+            nameNorm.contains("أشاهدها") ||
+            nameNorm.contains("أشاهده") ||
+            nameNorm.contains("قيد المشاهدة")
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
@@ -857,23 +1113,24 @@ data class StatusList(
 
     companion object {
         fun fromJson(o: JSONObject): StatusList {
-            val items = mutableListOf<String>()
+            val itemsSet = linkedSetOf<String>()
             o.optJSONArray("items")?.let { arr ->
                 for (i in 0 until arr.length()) {
-                    val s = arr.optString(i, "")
-                    if (s.isNotBlank()) items.add(s)
+                    if (arr.isNull(i)) continue
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank()) itemsSet.add(s)
                 }
             }
             val iua = mutableMapOf<String, Long>()
             o.optJSONObject("item_updated_at")?.let { obj ->
                 obj.keys().forEach { k -> iua[k] = obj.optLong(k, 0L) }
             }
-            val id = o.optString("id", "")
+            val id = o.optCleanString("id")
             return StatusList(
                 id = id,
-                name = o.optString("name", id),
+                name = o.optCleanString("name").ifBlank { id },
                 isDefault = o.optBoolean("is_default", id in DEFAULT_STATUS_LIST_IDS),
-                items = items,
+                items = itemsSet.toList(),
                 updatedAt = o.optLong("updated_at", 0L),
                 itemUpdatedAt = iua,
                 visibleToFriends = o.optBoolean("visible_to_friends", true),
@@ -904,22 +1161,23 @@ data class AnimeCollection(
 
     companion object {
         fun fromJson(o: JSONObject): AnimeCollection {
-            val items = mutableListOf<String>()
+            val itemsSet = linkedSetOf<String>()
             o.optJSONArray("items")?.let { arr ->
                 for (i in 0 until arr.length()) {
-                    val s = arr.optString(i, "")
-                    if (s.isNotBlank()) items.add(s)
+                    if (arr.isNull(i)) continue
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank()) itemsSet.add(s)
                 }
             }
             val iua = mutableMapOf<String, Long>()
             o.optJSONObject("item_updated_at")?.let { obj ->
                 obj.keys().forEach { k -> iua[k] = obj.optLong(k, 0L) }
             }
-            val id = o.optString("id", "")
+            val id = o.optCleanString("id")
             return AnimeCollection(
                 id = id,
-                name = o.optString("name", id),
-                items = items,
+                name = o.optCleanString("name").ifBlank { id },
+                items = itemsSet.toList(),
                 updatedAt = o.optLong("updated_at", 0L),
                 itemUpdatedAt = iua,
                 visibleToFriends = o.optBoolean("visible_to_friends", true),
@@ -937,7 +1195,9 @@ data class LibraryState(
     val statusTombstones: Map<String, Long> = emptyMap(),
     val deletedListIds: Map<String, Long> = emptyMap(),
     val collectionRemovals: Map<String, Map<String, Long>> = emptyMap(),
-    val deletedCollectionIds: Map<String, Long> = emptyMap()
+    val deletedCollectionIds: Map<String, Long> = emptyMap(),
+    val profileLocked: Boolean = false,
+    val profileLockedUpdatedAt: Long = 0L
 ) {
     fun ensureDefaults(): LibraryState {
         val existingSl = statusLists.associateBy { it.id }.toMutableMap()
@@ -965,33 +1225,47 @@ data class LibraryState(
         statusLists
             .filter { it.isDroppedList() }
             .flatMap { it.items }
-            .map { it.removePrefix("al:").trim() }
+            .map { it.trim().removePrefix("al:").substringBefore("::").trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    fun planToWatchAnimeIds(): Set<String> =
+        statusLists
+            .filter { it.isPlanToWatchList() }
+            .flatMap { it.items }
+            .map { it.trim().removePrefix("al:").substringBefore("::").trim() }
             .filter { it.isNotBlank() }
             .toSet()
 
     /**
-     * Strict library seed IDs for Latest Episodes:
-     * includes Watching, Completed, Plan to Watch, On Hold, and any other non-Dropped status list
-     * plus all Collections; explicitly excludes Dropped lists and Movies/Series (`mv_`/`tv_`).
+     * Personal Latest Episodes seed IDs:
+     * includes ONLY actively watched titles (`Watching` status list + active Continue Watching),
+     * strictly excluding `Plan to Watch`, `Dropped`, `Completed`, and Movies/Series (`mv_`/`tv_`).
      */
-    fun trackedLatestSeedIds(): List<String> {
+    fun trackedLatestSeedIds(activeContinueWatchingIds: Collection<String> = emptyList()): List<String> {
         val dropped = droppedAnimeIds()
+        val ptw = planToWatchAnimeIds()
+        val completed = statusLists
+            .filter { it.id.trim().equals("completed", ignoreCase = true) }
+            .flatMap { it.items }
+            .map { it.trim().removePrefix("al:").substringBefore("::").trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val excluded = dropped + ptw + completed
         val seen = linkedSetOf<String>()
         for (sl in statusLists) {
-            if (sl.isDroppedList()) continue
+            if (!sl.isWatchingList()) continue
             for (raw in sl.items) {
-                val clean = raw.removePrefix("al:").trim()
-                if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in dropped) {
+                val clean = raw.trim().removePrefix("al:").substringBefore("::").trim()
+                if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in excluded) {
                     seen.add(clean)
                 }
             }
         }
-        for (col in collections) {
-            for (raw in col.items) {
-                val clean = raw.removePrefix("al:").trim()
-                if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in dropped) {
-                    seen.add(clean)
-                }
+        for (raw in activeContinueWatchingIds) {
+            val clean = raw.trim().removePrefix("al:").substringBefore("::").trim()
+            if (clean.isNotBlank() && !clean.startsWith("mv_") && !clean.startsWith("tv_") && clean !in excluded) {
+                seen.add(clean)
             }
         }
         return seen.toList()
@@ -1011,6 +1285,9 @@ data class LibraryState(
             }
         })
         o.put("deleted_collection_ids", JSONObject().apply { deletedCollectionIds.toSortedMap().forEach { (k, v) -> put(k, v) } })
+        o.put("profile_locked", profileLocked)
+        o.put("profile_locked_updated_at", profileLockedUpdatedAt)
+        o.put("privacy", JSONObject().apply { put("profileLocked", profileLocked) })
         return o.toString(2)
     }
 
@@ -1032,16 +1309,35 @@ data class LibraryState(
             return try {
                 val o = JSONObject(raw)
                 val sls = mutableListOf<StatusList>()
+                val seenListIds = mutableSetOf<String>()
                 o.optJSONArray("status_lists")?.let { arr ->
-                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { sls.add(StatusList.fromJson(it)) }
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val parsed = runCatching { StatusList.fromJson(obj) }.getOrNull() ?: continue
+                        if (parsed.id.isNotBlank() && seenListIds.add(parsed.id)) {
+                            sls.add(parsed)
+                        }
+                    }
                 }
                 val cols = mutableListOf<AnimeCollection>()
+                val seenColIds = mutableSetOf<String>()
                 o.optJSONArray("collections")?.let { arr ->
-                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { cols.add(AnimeCollection.fromJson(it)) }
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val parsed = runCatching { AnimeCollection.fromJson(obj) }.getOrNull() ?: continue
+                        if (parsed.id.isNotBlank() && seenColIds.add(parsed.id)) {
+                            cols.add(parsed)
+                        }
+                    }
                 }
                 val cat = mutableMapOf<String, AnimeSearchResult>()
                 o.optJSONObject("catalog")?.let { obj ->
-                    obj.keys().forEach { k -> obj.optJSONObject(k)?.let { cat[k] = AnimeSearchResult.fromJson(it) } }
+                    obj.keys().forEach { k ->
+                        val entryObj = obj.optJSONObject(k) ?: return@forEach
+                        runCatching { AnimeSearchResult.fromJson(entryObj) }.getOrNull()?.let { parsed ->
+                            cat[k] = parsed
+                        }
+                    }
                 }
                 val st = mutableMapOf<String, Long>()
                 o.optJSONObject("status_tombstones")?.let { obj ->
@@ -1063,6 +1359,12 @@ data class LibraryState(
                 o.optJSONObject("deleted_collection_ids")?.let { obj ->
                     obj.keys().forEach { k -> dc[k] = obj.optLong(k, 0L) }
                 }
+                val privLocked = if (o.has("profile_locked")) {
+                    o.optBoolean("profile_locked", false)
+                } else {
+                    o.optJSONObject("privacy")?.optBoolean("profileLocked", false) ?: false
+                }
+                val privLockedUpdatedAt = o.optLong("profile_locked_updated_at", 0L)
                 val parsed = LibraryState(
                     version = o.optInt("version", 1),
                     statusLists = sls,
@@ -1071,7 +1373,9 @@ data class LibraryState(
                     statusTombstones = st,
                     deletedListIds = dl,
                     collectionRemovals = cr,
-                    deletedCollectionIds = dc
+                    deletedCollectionIds = dc,
+                    profileLocked = privLocked,
+                    profileLockedUpdatedAt = privLockedUpdatedAt
                 )
                 if (ensureDefaults) parsed.ensureDefaults() else parsed
             } catch (_: Exception) {
@@ -1093,9 +1397,217 @@ data class FranchiseEntry(
     val episodesCount: Int? = null,
     val coverUrl: String? = null,
     val averageScore: Int? = null,
-    val relationType: String = ""
+    val relationType: String = "",
+    val malId: String = "",
+    val mediaKind: MediaKind = MediaKind.Anime,
+    val imdbId: String? = null,
+    val tmdbId: String? = null
 ) {
-    fun isMovieDisplay(): Boolean = format.equals("MOVIE", ignoreCase = true) && (episodesCount ?: 1) <= 1
+    fun isMovieDisplay(): Boolean =
+        mediaKind == MediaKind.Movie ||
+            (format.equals("MOVIE", ignoreCase = true) && (episodesCount ?: 1) <= 1)
+}
+
+data class FranchiseEdge(
+    val fromId: String,
+    val toId: String,
+    val relationType: String
+)
+
+data class FranchiseGraph(
+    val entries: List<FranchiseEntry> = emptyList(),
+    val edges: List<FranchiseEdge> = emptyList()
+)
+
+enum class WatchOrderMode {
+    WATCH_ORDER,
+    RELEASE_ORDER
+}
+
+data class WatchOrderNode(
+    val entry: FranchiseEntry,
+    val orderNumber: Int = 0,
+    val relationTag: String = ""
+)
+
+data class WatchOrderResult(
+    val mainStory: List<WatchOrderNode> = emptyList(),
+    val sideStories: List<WatchOrderNode> = emptyList(),
+    val releaseOrder: List<FranchiseEntry> = emptyList()
+)
+
+object WatchOrderBuilder {
+    private val RECAP_REGEX = Regex(
+        """\b(recaps?|summar(y|ies)|digest|compilation|soushuuhen|soshuhen|omnibus)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun formatRank(fmt: String): Int = when (fmt.uppercase()) {
+        "TV" -> 0
+        "TV_SHORT" -> 1
+        "MOVIE" -> 2
+        "OVA" -> 3
+        "ONA" -> 4
+        "SPECIAL" -> 5
+        else -> 6
+    }
+
+    private fun chronoKey(e: FranchiseEntry): List<Comparable<*>> = listOf(
+        if (e.seasonYear == null) 1 else 0,
+        e.seasonYear ?: Int.MAX_VALUE,
+        e.startMonth.takeIf { it in 1..12 } ?: 99,
+        e.startDay.takeIf { it in 1..31 } ?: 99,
+        formatRank(e.format),
+        e.anilistId.toIntOrNull() ?: Int.MAX_VALUE
+    )
+
+    private val chronoComparator = Comparator<FranchiseEntry> { a, b ->
+        val ka = chronoKey(a)
+        val kb = chronoKey(b)
+        for (i in ka.indices) {
+            @Suppress("UNCHECKED_CAST")
+            val c = (ka[i] as Comparable<Any>).compareTo(kb[i])
+            if (c != 0) return@Comparator c
+        }
+        a.anilistId.compareTo(b.anilistId)
+    }
+
+    fun isHeuristicSide(entry: FranchiseEntry): Boolean {
+        val fmt = entry.format.trim().uppercase()
+        if (fmt in setOf("OVA", "ONA", "SPECIAL", "TV_SPECIAL", "MUSIC", "RECAP")) return true
+        val rel = entry.relationType.trim().uppercase().replace(' ', '_').replace('-', '_')
+        if (rel in setOf("SUMMARY", "SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "OTHER", "COMPILATION", "RECAP")) return true
+        return RECAP_REGEX.containsMatchIn("${entry.title} ${entry.englishTitle} ${entry.romajiTitle}")
+    }
+
+    private fun isRecapOrAltRelation(rel: String): Boolean {
+        val up = rel.trim().uppercase()
+        return up in setOf("SUMMARY", "ALTERNATIVE", "COMPILATION", "RECAP")
+    }
+
+    fun build(graph: FranchiseGraph, currentId: String): WatchOrderResult {
+        val uniqueEntries = LinkedHashMap<String, FranchiseEntry>()
+        for (e in graph.entries) {
+            uniqueEntries.putIfAbsent(e.anilistId, e)
+        }
+        if (uniqueEntries.isEmpty()) return WatchOrderResult()
+
+        val releaseOrder = uniqueEntries.values.sortedWith(chronoComparator)
+        val validIds = uniqueEntries.keys
+
+        // Directed narrative adjacency: u precedes v (u -> v)
+        val seqOut = HashMap<String, MutableSet<String>>()
+        val seqUndirected = HashMap<String, MutableSet<String>>()
+        val parentsOf = HashMap<String, MutableList<String>>()
+        val incomingSideRel = HashMap<String, String>()
+
+        for (edge in graph.edges) {
+            if (edge.fromId !in validIds || edge.toId !in validIds || edge.fromId == edge.toId) continue
+            val rel = edge.relationType.trim().uppercase()
+            when (rel) {
+                "SEQUEL" -> {
+                    seqOut.getOrPut(edge.fromId) { linkedSetOf() }.add(edge.toId)
+                    seqUndirected.getOrPut(edge.fromId) { linkedSetOf() }.add(edge.toId)
+                    seqUndirected.getOrPut(edge.toId) { linkedSetOf() }.add(edge.fromId)
+                }
+                "PREQUEL" -> {
+                    seqOut.getOrPut(edge.toId) { linkedSetOf() }.add(edge.fromId)
+                    seqUndirected.getOrPut(edge.fromId) { linkedSetOf() }.add(edge.toId)
+                    seqUndirected.getOrPut(edge.toId) { linkedSetOf() }.add(edge.fromId)
+                }
+                "PARENT" -> {
+                    parentsOf.getOrPut(edge.fromId) { mutableListOf() }.add(edge.toId)
+                }
+                "SIDE_STORY", "SPIN_OFF", "SUMMARY", "ALTERNATIVE", "COMPILATION" -> {
+                    incomingSideRel.putIfAbsent(edge.toId, rel)
+                }
+            }
+        }
+
+        val mainIdSet = linkedSetOf<String>()
+        if (seqUndirected.isNotEmpty() && currentId in validIds) {
+            var anchor = currentId
+            // If current is a side story/spin-off pointing to a PARENT outside the main edge set, walk up to parent
+            var hops = 0
+            while (anchor !in seqUndirected && hops < 5) {
+                val p = parentsOf[anchor]?.firstOrNull() ?: break
+                anchor = p
+                hops++
+            }
+            val queue = ArrayDeque<String>()
+            queue.add(anchor)
+            mainIdSet.add(anchor)
+            while (queue.isNotEmpty()) {
+                val u = queue.removeFirst()
+                for (v in seqUndirected[u].orEmpty()) {
+                    val ve = uniqueEntries[v] ?: continue
+                    val relUp = ve.relationType.trim().uppercase()
+                    val fmtUp = ve.format.trim().uppercase().replace('-', '_')
+                    val isSideFmt = fmtUp in setOf("OVA", "ONA", "SPECIAL", "TV_SPECIAL", "MUSIC", "RECAP")
+                    val recapMatch = RECAP_REGEX.containsMatchIn("${ve.title} ${ve.englishTitle} ${ve.romajiTitle}")
+                    if (!isRecapOrAltRelation(relUp) && !isSideFmt && !recapMatch && mainIdSet.add(v)) {
+                        queue.add(v)
+                    }
+                }
+            }
+        }
+
+        val mainOrderedIds: List<String> = if (mainIdSet.size > 1) {
+            val inDegree = HashMap<String, Int>()
+            for (id in mainIdSet) inDegree[id] = 0
+            for (u in mainIdSet) {
+                for (v in seqOut[u].orEmpty()) {
+                    if (v in mainIdSet) {
+                        inDegree[v] = (inDegree[v] ?: 0) + 1
+                    }
+                }
+            }
+            val ready = mainIdSet.filter { (inDegree[it] ?: 0) == 0 }.toMutableList()
+            val result = mutableListOf<String>()
+            val done = hashSetOf<String>()
+            while (ready.isNotEmpty()) {
+                ready.sortWith { a, b -> chronoComparator.compare(uniqueEntries[a]!!, uniqueEntries[b]!!) }
+                val u = ready.removeAt(0)
+                if (!done.add(u)) continue
+                result.add(u)
+                for (v in seqOut[u].orEmpty()) {
+                    if (v in mainIdSet && v !in done) {
+                        val nextDeg = (inDegree[v] ?: 1) - 1
+                        inDegree[v] = nextDeg
+                        if (nextDeg == 0) ready.add(v)
+                    }
+                }
+            }
+            if (result.size < mainIdSet.size) {
+                val remaining = mainIdSet.filter { it !in done }
+                    .sortedWith { a, b -> chronoComparator.compare(uniqueEntries[a]!!, uniqueEntries[b]!!) }
+                result.addAll(remaining)
+            }
+            result
+        } else {
+            // Heuristic fallback if graph edges aren't present
+            val mains = releaseOrder.filterNot { isHeuristicSide(it) }
+            if (mains.isNotEmpty()) mains.map { it.anilistId } else releaseOrder.map { it.anilistId }
+        }
+
+        val mainLookup = mainOrderedIds.toHashSet()
+        val mainStory = mainOrderedIds.mapIndexedNotNull { idx, id ->
+            uniqueEntries[id]?.let { WatchOrderNode(entry = it, orderNumber = idx + 1, relationTag = "") }
+        }
+        val sideStories = releaseOrder
+            .filter { it.anilistId !in mainLookup }
+            .map { e ->
+                val rel = incomingSideRel[e.anilistId]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: e.relationType.ifBlank { e.format }
+                WatchOrderNode(entry = e, orderNumber = 0, relationTag = rel)
+            }
+        return WatchOrderResult(
+            mainStory = mainStory,
+            sideStories = sideStories,
+            releaseOrder = releaseOrder
+        )
+    }
 }
 
 data class DiscoveryFeed(
@@ -1178,7 +1690,11 @@ data class EpisodeSidecarMeta(
     val episode: String,
     val skipTimes: String = "",
     val durationSecs: Double = 0.0,
-    val hasEmbeddedSubtitle: Boolean = false
+    val hasEmbeddedSubtitle: Boolean = false,
+    val progressPercent: Float = 0f,
+    val lastOpenedAt: Long = 0L,
+    val reached90At: Long? = null,
+    val pinned: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("anime_id", animeId)
@@ -1190,6 +1706,10 @@ data class EpisodeSidecarMeta(
         put("skip_times", skipTimes)
         put("duration_secs", durationSecs)
         put("has_embedded_subtitle", hasEmbeddedSubtitle)
+        put("progress_percent", progressPercent.toDouble())
+        put("last_opened_at", lastOpenedAt)
+        put("reached_90_at", reached90At ?: JSONObject.NULL)
+        put("pinned", pinned)
     }
 
     companion object {
@@ -1202,7 +1722,11 @@ data class EpisodeSidecarMeta(
             episode = o.optString("episode", "1"),
             skipTimes = o.optString("skip_times", ""),
             durationSecs = o.optDouble("duration_secs", 0.0),
-            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false)
+            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false),
+            progressPercent = o.optDouble("progress_percent", 0.0).toFloat().coerceIn(0f, 1f),
+            lastOpenedAt = o.optLong("last_opened_at", 0L),
+            reached90At = if (o.isNull("reached_90_at")) null else o.optLong("reached_90_at", 0L).takeIf { it > 0L },
+            pinned = o.optBoolean("pinned", false)
         )
     }
 }
@@ -1223,7 +1747,11 @@ data class SavedDownload(
     val skipTimes: String = "",
     val durationSecs: Double = 0.0,
     val coverUrl: String? = null,
-    val hasEmbeddedSubtitle: Boolean = false
+    val hasEmbeddedSubtitle: Boolean = false,
+    val progressPercent: Float = 0f,
+    val lastOpenedAt: Long = 0L,
+    val reached90At: Long? = null,
+    val pinned: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -1242,6 +1770,10 @@ data class SavedDownload(
         put("duration_secs", durationSecs)
         put("cover_url", coverUrl ?: JSONObject.NULL)
         put("has_embedded_subtitle", hasEmbeddedSubtitle)
+        put("progress_percent", progressPercent.toDouble())
+        put("last_opened_at", lastOpenedAt)
+        put("reached_90_at", reached90At ?: JSONObject.NULL)
+        put("pinned", pinned)
     }
 
     companion object {
@@ -1261,7 +1793,11 @@ data class SavedDownload(
             skipTimes = o.optString("skip_times", ""),
             durationSecs = o.optDouble("duration_secs", 0.0),
             coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").ifBlank { null },
-            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false)
+            hasEmbeddedSubtitle = o.optBoolean("has_embedded_subtitle", false),
+            progressPercent = o.optDouble("progress_percent", 0.0).toFloat().coerceIn(0f, 1f),
+            lastOpenedAt = o.optLong("last_opened_at", 0L),
+            reached90At = if (o.isNull("reached_90_at")) null else o.optLong("reached_90_at", 0L).takeIf { it > 0L },
+            pinned = o.optBoolean("pinned", false)
         )
     }
 }
@@ -1289,6 +1825,13 @@ data class PlaybackSession(
     val subOptionsLoading: Boolean = false,
     val skipSegments: List<SkipSegment> = emptyList(),
     val isOffline: Boolean = false,
+    /** Episode tokens that exist as local downloads (shown with a badge in the in-player episode list). */
+    val downloadedEpisodes: Set<String> = emptySet(),
+    /** Filler / Recap classification keyed by integer episode number when available. */
+    val fillerKinds: Map<Int, EpisodeFillerKind> = emptyMap(),
+    val hideFiller: Boolean = false,
+    /** Bumped to request a clean pause of the running player (e.g. offline fallback failed). */
+    val pauseNonce: Int = 0,
     val initialSeekMs: Long = 0L,
     val initialPlayWhenReady: Boolean = true,
     val subDelayMs: Long = 0L,

@@ -1,6 +1,6 @@
-# Ani-GUI
+# E-MA
 
-Native Rust Linux Desktop GUI copy of your edited `~/.local/bin/ani-cli` and `~/.local/bin/ani-sub-ar`, built with `eframe`/`egui` (Wayland + X11) and verified with **REA** (`rea-agents`).
+Native Rust Desktop (Linux & Windows) and Android streamer & downloader built with `eframe`/`egui` (Wayland + X11) on Desktop and Kotlin + Jetpack Compose + Media3 on Android.
 
 ## Features Replicated from Edited `ani-cli` + `ani-sub-ar`
 
@@ -27,15 +27,15 @@ Native Rust Linux Desktop GUI copy of your edited `~/.local/bin/ani-cli` and `~/
 
 ```bash
 # Launch the Linux Desktop GUI
-./target/release/ani-gui
+./target/release/e-ma
 
 # Launch GUI directly with an initial search query or episode
-./target/release/ani-gui cyberpunk edgerunners
-./target/release/ani-gui -q 1080p --skip one piece -e 2
+./target/release/e-ma cyberpunk edgerunners
+./target/release/e-ma -q 1080p --skip one piece -e 2
 
 # CLI-compatible utility flags
-./target/release/ani-gui -V
-./target/release/ani-gui -D
-./target/release/ani-gui -N solo leveling
-./target/release/ani-gui --translate-sub input.en.srt output.ar.srt
+./target/release/e-ma -V
+./target/release/e-ma -D
+./target/release/e-ma -N solo leveling
+./target/release/e-ma --translate-sub input.en.srt output.ar.srt
 ```

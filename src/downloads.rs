@@ -1,14 +1,16 @@
-use crate::history::state_home_dir;
+use crate::history::{state_home_dir, unix_now};
 use crate::models::AnimeSearchResult;
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub const AUTO_CLEAN_UNOPENED_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedDownload {
     pub anime_id: String,
     pub anilist_id: String,
@@ -31,6 +33,14 @@ pub struct SavedDownload {
     pub mal_id: String,
     #[serde(default)]
     pub has_embedded_subtitle: bool,
+    #[serde(default)]
+    pub progress_percent: f32,
+    #[serde(default)]
+    pub last_opened_at: i64,
+    #[serde(default)]
+    pub reached_90_at: Option<i64>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,6 +63,14 @@ pub struct EpisodeSidecarMeta {
     pub duration_secs: Option<f64>,
     #[serde(default)]
     pub has_embedded_subtitle: bool,
+    #[serde(default)]
+    pub progress_percent: f32,
+    #[serde(default)]
+    pub last_opened_at: i64,
+    #[serde(default)]
+    pub reached_90_at: Option<i64>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -633,6 +651,18 @@ pub fn load_and_scan_saved_downloads_at(
             if sidecar.has_embedded_subtitle {
                 item.has_embedded_subtitle = true;
             }
+            if sidecar.progress_percent > item.progress_percent {
+                item.progress_percent = sidecar.progress_percent;
+            }
+            if sidecar.last_opened_at > item.last_opened_at {
+                item.last_opened_at = sidecar.last_opened_at;
+            }
+            if item.reached_90_at.is_none() {
+                item.reached_90_at = sidecar.reached_90_at;
+            }
+            if sidecar.pinned {
+                item.pinned = true;
+            }
         }
         out.push(item);
     }
@@ -749,6 +779,10 @@ pub fn load_and_scan_saved_downloads_at(
             duration_secs: sidecar.as_ref().and_then(|s| s.duration_secs),
             mal_id,
             has_embedded_subtitle: sidecar.as_ref().is_some_and(|s| s.has_embedded_subtitle),
+            progress_percent: sidecar.as_ref().map(|s| s.progress_percent).unwrap_or(0.0),
+            last_opened_at: sidecar.as_ref().map(|s| s.last_opened_at).unwrap_or(0),
+            reached_90_at: sidecar.as_ref().and_then(|s| s.reached_90_at),
+            pinned: sidecar.as_ref().is_some_and(|s| s.pinned),
             video_path: path,
         });
     }
@@ -816,6 +850,25 @@ pub fn cleanup_empty_download_parents(dl_dir: &Path, start_dir: Option<&Path>) {
     }
 }
 
+fn remove_companion_subtitles_for_video(video_path: &Path) {
+    if let Some(sub) = find_companion_subtitle(video_path) {
+        if sub.is_file() {
+            let _ = std::fs::remove_file(sub);
+        }
+    }
+    if let (Some(parent), Some(stem)) = (
+        video_path.parent(),
+        video_path.file_stem().and_then(|s| s.to_str()),
+    ) {
+        for ext in ["vtt", "srt", "ass", "ssa", "sub"] {
+            let cand = parent.join(format!("{stem}.{ext}"));
+            if cand.is_file() {
+                let _ = std::fs::remove_file(cand);
+            }
+        }
+    }
+}
+
 pub fn remove_download_folder(
     items: &mut Vec<SavedDownload>,
     dl_dir: &Path,
@@ -823,11 +876,7 @@ pub fn remove_download_folder(
     target_paths: &[PathBuf],
 ) -> Result<()> {
     for video_path in target_paths {
-        if let Some(sub) = find_companion_subtitle(video_path) {
-            if sub.is_file() {
-                let _ = std::fs::remove_file(sub);
-            }
-        }
+        remove_companion_subtitles_for_video(video_path);
         let sidecar = sidecar_meta_path(video_path);
         if sidecar.is_file() {
             let _ = std::fs::remove_file(sidecar);
@@ -871,11 +920,7 @@ pub fn remove_download_folder(
 }
 
 pub fn remove_saved_download(items: &mut Vec<SavedDownload>, video_path: &Path) -> Result<()> {
-    if let Some(sub) = find_companion_subtitle(video_path) {
-        if sub.is_file() {
-            let _ = std::fs::remove_file(sub);
-        }
-    }
+    remove_companion_subtitles_for_video(video_path);
     let sidecar = sidecar_meta_path(video_path);
     if sidecar.is_file() {
         let _ = std::fs::remove_file(sidecar);
@@ -886,6 +931,268 @@ pub fn remove_saved_download(items: &mut Vec<SavedDownload>, video_path: &Path) 
     items.retain(|item| item.video_path != video_path);
     save_saved_downloads_at(&downloads_manifest_path(), items)?;
     Ok(())
+}
+
+pub fn dl_watch_progress_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("ani-cli").join("dl_watch_progress.tsv")
+}
+
+pub fn load_dl_watch_progress() -> HashMap<String, (f32, i64)> {
+    let Ok(raw) = std::fs::read_to_string(dl_watch_progress_path()) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let Some(k) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(r) = parts.next().and_then(|s| s.trim().parse::<f32>().ok()) else {
+            continue;
+        };
+        let ts = parts
+            .next()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        out.insert(k.to_string(), (r.clamp(0.0, 1.0), ts));
+    }
+    out
+}
+
+fn persist_item_sidecar_state(item: &SavedDownload) {
+    let mut meta = read_episode_sidecar(&item.video_path).unwrap_or_else(|| EpisodeSidecarMeta {
+        anime_id: item.anime_id.clone(),
+        anilist_id: item.anilist_id.clone(),
+        mal_id: item.mal_id.clone(),
+        title: item.title.clone(),
+        season_name: item.season_name.clone(),
+        episode: item.episode.clone(),
+        skip_times: item.skip_times.clone(),
+        duration_secs: item.duration_secs,
+        has_embedded_subtitle: item.has_embedded_subtitle,
+        ..Default::default()
+    });
+    meta.progress_percent = item.progress_percent;
+    meta.last_opened_at = item.last_opened_at;
+    meta.reached_90_at = item.reached_90_at;
+    meta.pinned = item.pinned;
+    write_episode_sidecar(&item.video_path, &meta);
+}
+
+pub fn update_progress_state(
+    item: &mut SavedDownload,
+    progress_fraction: f32,
+    now_sec: i64,
+) -> bool {
+    let clamped = progress_fraction.clamp(0.0, 1.0);
+    let next_r90 = if clamped > 0.90 {
+        Some(item.reached_90_at.unwrap_or(now_sec))
+    } else if clamped < 0.90 {
+        None
+    } else {
+        item.reached_90_at
+    };
+    let changed = (item.progress_percent - clamped).abs() > 0.0005 || item.reached_90_at != next_r90;
+    item.progress_percent = clamped;
+    item.reached_90_at = next_r90;
+    changed
+}
+
+pub fn should_auto_clean(
+    item: &SavedDownload,
+    auto_clean_enabled: bool,
+    is_currently_playing: bool,
+    now_sec: i64,
+) -> bool {
+    if !auto_clean_enabled || is_currently_playing || item.pinned {
+        return false;
+    }
+    if item.progress_percent <= 0.90 {
+        return false;
+    }
+    let Some(r90) = item.reached_90_at else {
+        return false;
+    };
+    let idle_since = r90.max(item.last_opened_at);
+    now_sec.saturating_sub(idle_since) >= AUTO_CLEAN_UNOPENED_SECS
+}
+
+pub fn mark_download_opened(items: &mut [SavedDownload], video_path: &Path, now_sec: i64) {
+    let mut updated = false;
+    for item in items.iter_mut() {
+        if item.video_path == video_path {
+            item.last_opened_at = now_sec;
+            persist_item_sidecar_state(item);
+            updated = true;
+            break;
+        }
+    }
+    if updated {
+        let _ = save_saved_downloads_at(&downloads_manifest_path(), items);
+    }
+}
+
+pub fn mark_download_opened_on_disk(dl_dir: &Path, video_path: &Path) {
+    let now = unix_now() as i64;
+    let empty_cat = BTreeMap::new();
+    let mut items = load_and_scan_saved_downloads_at(&downloads_manifest_path(), dl_dir, &empty_cat);
+    mark_download_opened(&mut items, video_path, now);
+}
+
+pub fn sync_watch_progress_from_local_state(items: &mut [SavedDownload], now_sec: i64) -> bool {
+    let progress_map = load_dl_watch_progress();
+    if progress_map.is_empty() {
+        return false;
+    }
+    let mut any_changed = false;
+    for item in items.iter_mut() {
+        let al = crate::miruro::extract_anilist_id(&item.anime_id).trim();
+        let al_fallback = crate::miruro::extract_anilist_id(&item.anilist_id).trim();
+        let clean_al = if !al.is_empty() { al } else { al_fallback };
+        let candidate_keys = [
+            format!("al_{clean_al}_ep_{}", item.episode),
+            format!("local_{}_ep_{}", sanitize_filename(&item.title), item.episode),
+        ];
+        let matched = candidate_keys
+            .iter()
+            .find_map(|k| progress_map.get(k).copied());
+        if let Some((ratio, ts)) = matched {
+            let eff_ts = if ts > 0 { ts } else { now_sec };
+            let r_changed = update_progress_state(item, ratio, eff_ts);
+            let ts_changed = eff_ts > item.last_opened_at;
+            if ts_changed {
+                item.last_opened_at = eff_ts;
+            }
+            if r_changed || ts_changed {
+                persist_item_sidecar_state(item);
+                any_changed = true;
+            }
+        }
+    }
+    if any_changed {
+        let _ = save_saved_downloads_at(&downloads_manifest_path(), items);
+    }
+    any_changed
+}
+
+pub fn toggle_download_pinned(items: &mut [SavedDownload], video_path: &Path) -> Option<bool> {
+    let mut new_state = None;
+    for item in items.iter_mut() {
+        if item.video_path == video_path {
+            item.pinned = !item.pinned;
+            new_state = Some(item.pinned);
+            persist_item_sidecar_state(item);
+            break;
+        }
+    }
+    if new_state.is_some() {
+        let _ = save_saved_downloads_at(&downloads_manifest_path(), items);
+    }
+    new_state
+}
+
+fn delete_items_and_cleanup(
+    items: &mut Vec<SavedDownload>,
+    dl_dir: &Path,
+    targets: &[PathBuf],
+) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut deleted = 0usize;
+    let mut parents = Vec::new();
+    for vp in targets {
+        if let Some(p) = vp.parent() {
+            parents.push(p.to_path_buf());
+        }
+        remove_companion_subtitles_for_video(vp);
+        let sidecar = sidecar_meta_path(vp);
+        if sidecar.is_file() {
+            let _ = std::fs::remove_file(sidecar);
+        }
+        if !vp.exists() || std::fs::remove_file(vp).is_ok() {
+            deleted += 1;
+        }
+    }
+    for parent in parents {
+        cleanup_empty_download_parents(dl_dir, Some(&parent));
+    }
+    let target_set: HashSet<&PathBuf> = targets.iter().collect();
+    items.retain(|i| !target_set.contains(&i.video_path));
+    let _ = save_saved_downloads_at(&downloads_manifest_path(), items);
+    deleted
+}
+
+pub fn run_auto_clean(
+    items: &mut Vec<SavedDownload>,
+    dl_dir: &Path,
+    auto_clean_enabled: bool,
+    active_playing: Option<(&str, &str)>,
+    now_sec: i64,
+) -> usize {
+    if !auto_clean_enabled {
+        return 0;
+    }
+    let targets: Vec<PathBuf> = items
+        .iter()
+        .filter(|item| {
+            let playing = active_playing.is_some_and(|(aid, ep)| {
+                item.episode == ep
+                    && (item.anilist_id == aid
+                        || crate::miruro::extract_anilist_id(&item.anime_id) == aid)
+            });
+            should_auto_clean(item, true, playing, now_sec)
+        })
+        .map(|i| i.video_path.clone())
+        .collect();
+    delete_items_and_cleanup(items, dl_dir, &targets)
+}
+
+pub fn clean_completed_downloads_now(
+    items: &mut Vec<SavedDownload>,
+    dl_dir: &Path,
+    active_playing: Option<(&str, &str)>,
+) -> usize {
+    let targets: Vec<PathBuf> = items
+        .iter()
+        .filter(|item| {
+            let playing = active_playing.is_some_and(|(aid, ep)| {
+                item.episode == ep
+                    && (item.anilist_id == aid
+                        || crate::miruro::extract_anilist_id(&item.anime_id) == aid)
+            });
+            !playing && !item.pinned && item.progress_percent > 0.90
+        })
+        .map(|i| i.video_path.clone())
+        .collect();
+    delete_items_and_cleanup(items, dl_dir, &targets)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadStorageSummary {
+    pub total_bytes: u64,
+    pub episode_count: usize,
+    pub per_series: Vec<(String, u64)>,
+}
+
+pub fn compute_storage_summary(items: &[SavedDownload]) -> DownloadStorageSummary {
+    let mut total = 0u64;
+    let mut by_title: BTreeMap<String, u64> = BTreeMap::new();
+    for item in items {
+        total = total.saturating_add(item.file_size_bytes);
+        *by_title.entry(item.title.clone()).or_insert(0) += item.file_size_bytes;
+    }
+    let mut per_series: Vec<(String, u64)> = by_title.into_iter().collect();
+    per_series.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    DownloadStorageSummary {
+        total_bytes: total,
+        episode_count: items.len(),
+        per_series,
+    }
 }
 
 pub fn find_saved_episode<'a>(
@@ -1053,7 +1360,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ani_gui_dl_test_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("e_ma_dl_test_{nanos}"));
         let dl_dir = tmp.join("downloads");
         std::fs::create_dir_all(&dl_dir).unwrap();
         let manifest = tmp.join("downloads.json");
@@ -1118,7 +1425,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ani_gui_nested_dl_test_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("e_ma_nested_dl_test_{nanos}"));
         let dl_dir = tmp.join("downloads");
         let manifest = tmp.join("downloads.json");
 
@@ -1168,6 +1475,7 @@ mod tests {
                 skip_times: "op:90.0-180.0,ed:1320.0-1410.0".to_string(),
                 duration_secs: Some(1440.0),
                 has_embedded_subtitle: false,
+                ..Default::default()
             },
         );
 
@@ -1191,7 +1499,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ani_gui_flat_legacy_test_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("e_ma_flat_legacy_test_{nanos}"));
         let dl_dir = tmp.join("downloads");
         let manifest = tmp.join("downloads.json");
         std::fs::create_dir_all(&dl_dir).unwrap();
@@ -1283,7 +1591,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ani_gui_mux_test_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("e_ma_mux_test_{nanos}"));
         std::fs::create_dir_all(&tmp).unwrap();
 
         let raw_v = tmp.join("raw_video.mp4");
@@ -1337,7 +1645,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("ani_gui_orphan_stage_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("e_ma_orphan_stage_{nanos}"));
         let dl_dir = tmp.join("downloads");
         let root = active_staging_root(&dl_dir);
         let stale1 = root.join("job_1");
@@ -1358,5 +1666,43 @@ mod tests {
         assert!(current.join("live.part").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_clean_enforces_strict_90_percent_24h_pin_playing_and_rewatch_reset() {
+        let base = 1_700_000_000_i64;
+        let mut item = SavedDownload {
+            anime_id: "21::".into(),
+            anilist_id: "21".into(),
+            title: "One Piece".into(),
+            episode: "5".into(),
+            video_path: PathBuf::from("/tmp/ep5.mp4"),
+            last_opened_at: base,
+            ..Default::default()
+        };
+
+        // Exactly 90.0% must NOT set reached_90_at or auto-clean
+        update_progress_state(&mut item, 0.90, base);
+        assert_eq!(item.reached_90_at, None);
+        assert!(!should_auto_clean(&item, true, false, base + 100_000));
+
+        // 90.1% triggers reached_90_at; 23h59m59s keeps; 24h00m00s deletes
+        update_progress_state(&mut item, 0.901, base);
+        assert_eq!(item.reached_90_at, Some(base));
+        assert!(!should_auto_clean(&item, true, false, base + 86_399));
+        assert!(should_auto_clean(&item, true, false, base + 86_400));
+
+        // Pinned / playing / disabled all block
+        let mut pinned_item = item.clone();
+        pinned_item.pinned = true;
+        assert!(!should_auto_clean(&pinned_item, true, false, base + 120_000));
+        assert!(!should_auto_clean(&item, true, true, base + 120_000));
+        assert!(!should_auto_clean(&item, false, false, base + 120_000));
+
+        // Rewatching from <90% resets reached_90_at
+        item.last_opened_at = base + 90_000;
+        update_progress_state(&mut item, 0.40, base + 90_000);
+        assert_eq!(item.reached_90_at, None);
+        assert!(!should_auto_clean(&item, true, false, base + 250_000));
     }
 }

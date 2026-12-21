@@ -121,11 +121,11 @@ impl AppTheme {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn icon_ico_bytes(self) -> &'static [u8] {
         match self {
-            AppTheme::Crimson => include_bytes!("../assets/ani-gui-crimson.ico"),
-            AppTheme::Cyan => include_bytes!("../assets/ani-gui-cyan.ico"),
-            AppTheme::Purple => include_bytes!("../assets/ani-gui-purple.ico"),
-            AppTheme::Gold => include_bytes!("../assets/ani-gui-gold.ico"),
-            AppTheme::Emerald => include_bytes!("../assets/ani-gui-emerald.ico"),
+            AppTheme::Crimson => include_bytes!("../assets/e-ma-crimson.ico"),
+            AppTheme::Cyan => include_bytes!("../assets/e-ma-cyan.ico"),
+            AppTheme::Purple => include_bytes!("../assets/e-ma-purple.ico"),
+            AppTheme::Gold => include_bytes!("../assets/e-ma-gold.ico"),
+            AppTheme::Emerald => include_bytes!("../assets/e-ma-emerald.ico"),
         }
     }
 
@@ -441,6 +441,17 @@ pub fn draw_ambient_backdrop(painter: &egui::Painter, rect: Rect) {
         primary,
         30,
     );
+}
+
+pub fn paint_glass_modal_rim(painter: &egui::Painter, rect: Rect, radius: f32) {
+    if !is_liquid_glass() || rect.width() < 16.0 || rect.height() < 16.0 {
+        return;
+    }
+    paint_glass_sheen(painter, rect, radius, false);
+}
+
+pub fn ass_bgr(c: Color32) -> String {
+    format!("{:02X}{:02X}{:02X}", c.b(), c.g(), c.r())
 }
 
 /// Paints a delicate top inner gloss sheen + specular top/left rim on a glass container.

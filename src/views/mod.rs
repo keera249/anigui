@@ -6,4 +6,5 @@ pub mod friends;
 pub mod home;
 pub mod lists;
 pub mod search;
+pub mod stats;
 pub mod utility;

@@ -6,7 +6,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
-import com.anigui.app.AniGuiApp
+import com.anigui.app.EmaApp
 import com.anigui.app.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +58,7 @@ class BackgroundCheckJobService : JobService() {
     }
 
     private suspend fun runChecks() {
-        val store = (application as? AniGuiApp)?.store ?: Store(applicationContext)
+        val store = (application as? EmaApp)?.store ?: Store(applicationContext)
         val settings = store.loadSettings()
 
         // 1. Personal "Latest Episodes" check for the active signed-in profile
@@ -66,8 +66,9 @@ class BackgroundCheckJobService : JobService() {
         if (session != null && settings.notifyNewEpisodes) {
             val lib = store.loadLibrary(session.profileId)
             val hist = store.loadHistory(session.profileId)
+            val cwHidden = store.loadCwHidden(session.profileId)
             val alerts = runCatching {
-                LatestEpisodesChecker.fetchAlerts(lib, hist, settings.miruroBase)
+                LatestEpisodesChecker.fetchAlerts(lib, hist, settings.miruroBase, cwHidden = cwHidden)
             }.getOrNull()
             if (alerts != null) {
                 val prev = store.loadNotifiedEpisodes(session.profileId)

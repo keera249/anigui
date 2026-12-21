@@ -7,12 +7,13 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.anigui.app.data.AppNotificationHelper
 import com.anigui.app.data.BackgroundCheckScheduler
+import com.anigui.app.data.DownloadAutoCleanScheduler
 import com.anigui.app.data.DownloadManager
 import com.anigui.app.data.HttpClient
 import com.anigui.app.data.Store
 import okhttp3.Cache
 
-class AniGuiApp : Application(), ImageLoaderFactory {
+class EmaApp : Application(), ImageLoaderFactory {
     val store: Store by lazy { Store(this) }
     val downloadManager: DownloadManager by lazy { DownloadManager(this, store) }
 
@@ -21,6 +22,7 @@ class AniGuiApp : Application(), ImageLoaderFactory {
         val settings = store.loadSettings()
         AppNotificationHelper.ensureChannels(this, settings.language)
         BackgroundCheckScheduler.syncSchedule(this, settings)
+        DownloadAutoCleanScheduler.sync(this, settings.autoCleanDownloads)
     }
 
     override fun newImageLoader(): ImageLoader {

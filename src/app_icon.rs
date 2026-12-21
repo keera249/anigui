@@ -14,7 +14,7 @@ pub fn sync_external_app_icon_async(theme: AppTheme) {
     let tx = ICON_SYNC_TX.get_or_init(|| {
         let (tx, rx) = crossbeam_channel::unbounded::<AppTheme>();
         std::thread::Builder::new()
-            .name("ani-gui-icon-sync".to_string())
+            .name("e-ma-icon-sync".to_string())
             .spawn(move || {
                 while let Ok(mut latest) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
@@ -49,7 +49,7 @@ pub fn sync_external_app_icon(theme: AppTheme) {
     }
 }
 
-/// Writes `ani-gui-{theme.id()}.{ext}` inside `icons_dir` if missing or changed,
+/// Writes `e-ma-{theme.id()}.{ext}` inside `icons_dir` if missing or changed,
 /// using an atomic temp-file + rename write, and returns its absolute path.
 pub fn ensure_theme_icon_file(
     icons_dir: &Path,
@@ -59,7 +59,7 @@ pub fn ensure_theme_icon_file(
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(icons_dir)?;
     let ext_clean = ext.trim_start_matches('.');
-    let file_name = format!("ani-gui-{}.{}", theme.id(), ext_clean);
+    let file_name = format!("e-ma-{}.{}", theme.id(), ext_clean);
     let target = icons_dir.join(&file_name);
 
     let already_matches = match fs::read(&target) {
@@ -98,7 +98,7 @@ pub fn update_linux_desktop_entry(
             let template = system_template_path
                 .and_then(|p| fs::read_to_string(p).ok())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| include_str!("../assets/ani-gui.desktop").to_string());
+                .unwrap_or_else(|| include_str!("../assets/e-ma.desktop").to_string());
             replace_default_exec_line(&template, exec_cmd)
         }
     };
@@ -123,7 +123,7 @@ fn replace_default_exec_line(template: &str, exec_cmd: &str) -> String {
             out.push(line.to_string());
             continue;
         }
-        if in_desktop_entry && trimmed == "Exec=ani-gui" {
+        if in_desktop_entry && (trimmed == "Exec=e-ma" || trimmed == "Exec=ani-gui") {
             out.push(format!("Exec={exec_cmd}"));
         } else {
             out.push(line.to_string());
@@ -219,8 +219,8 @@ fn collect_lnk_in_dir(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<P
     }
 }
 
-/// Checks whether a Windows shortcut target path refers to this app (`ani-gui.exe`
-/// or `current_exe`), explicitly excluding `Uninstall.exe`.
+/// Checks whether a Windows shortcut target path refers to this app (`e-ma.exe`,
+/// legacy `ani-gui.exe`, or `current_exe`), explicitly excluding `Uninstall.exe`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn shortcut_target_matches_app(target_path: &str, current_exe: Option<&Path>) -> bool {
     let trimmed = target_path.trim().trim_matches('"');
@@ -238,7 +238,7 @@ pub fn shortcut_target_matches_app(target_path: &str, current_exe: Option<&Path>
         return false;
     }
 
-    if file_name == "ani-gui.exe" {
+    if file_name == "e-ma.exe" || file_name == "ani-gui.exe" {
         return true;
     }
 
@@ -273,7 +273,7 @@ fn resolve_linux_exec_cmd() -> String {
                 s.into_owned()
             }
         }
-        Err(_) => "ani-gui".to_string(),
+        Err(_) => "e-ma".to_string(),
     }
 }
 
@@ -282,26 +282,27 @@ fn sync_linux_icon(theme: AppTheme) {
     let Some(data_dir) = linux_data_local_dir() else {
         return;
     };
-    let icons_dir = data_dir.join("ani-gui").join("icons");
+    let icons_dir = data_dir.join("e-ma").join("icons");
     let Ok(icon_path) = ensure_theme_icon_file(&icons_dir, theme, "png", theme.logo_png_bytes())
     else {
         return;
     };
 
     let apps_dir = data_dir.join("applications");
-    let desktop_path = apps_dir.join("ani-gui.desktop");
+    let desktop_path = apps_dir.join("e-ma.desktop");
     let exec_cmd = resolve_linux_exec_cmd();
 
     if update_linux_desktop_entry(
         &desktop_path,
         &icon_path,
         &exec_cmd,
-        Some(Path::new("/usr/share/applications/ani-gui.desktop")),
+        Some(Path::new("/usr/share/applications/e-ma.desktop")),
     )
     .is_err()
     {
         return;
     }
+    let _ = fs::remove_file(apps_dir.join("ani-gui.desktop"));
 
     let _ = std::process::Command::new("update-desktop-database")
         .arg(&apps_dir)
@@ -612,7 +613,7 @@ mod win_shell {
     pub fn sync_windows_icon(theme: AppTheme) {
         let current_exe = std::env::current_exe().ok();
         let icons_dir = dirs::data_local_dir()
-            .map(|d| d.join("ani-gui").join("icons"))
+            .map(|d| d.join("e-ma").join("icons"))
             .or_else(|| {
                 current_exe
                     .as_deref()
@@ -706,7 +707,7 @@ mod tests {
 
     fn temp_test_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "ani_gui_app_icon_test_{}_{}_{}",
+            "e_ma_app_icon_test_{}_{}_{}",
             label,
             std::process::id(),
             SystemTime::now()
@@ -749,16 +750,16 @@ mod tests {
     #[test]
     fn creates_and_updates_linux_desktop_entry_with_mtime_refresh() {
         let dir = temp_test_dir("desktop");
-        let desktop_path = dir.join("applications").join("ani-gui.desktop");
-        let crimson_icon = dir.join("icons").join("ani-gui-crimson.png");
-        let cyan_icon = dir.join("icons").join("ani-gui-cyan.png");
+        let desktop_path = dir.join("applications").join("e-ma.desktop");
+        let crimson_icon = dir.join("icons").join("e-ma-crimson.png");
+        let cyan_icon = dir.join("icons").join("e-ma-cyan.png");
 
-        update_linux_desktop_entry(&desktop_path, &crimson_icon, "/usr/bin/ani-gui", None)
+        update_linux_desktop_entry(&desktop_path, &crimson_icon, "/usr/bin/e-ma", None)
             .expect("create desktop file");
         let created = fs::read_to_string(&desktop_path).expect("read created desktop file");
-        assert!(created.contains("Exec=/usr/bin/ani-gui"));
+        assert!(created.contains("Exec=/usr/bin/e-ma"));
         assert!(created.contains(&format!("Icon={}", crimson_icon.display())));
-        assert!(created.contains("StartupWMClass=ani-gui"));
+        assert!(created.contains("StartupWMClass=e-ma"));
 
         // Backdate mtime so touch is observable on coarse filesystems too.
         let past = SystemTime::now() - Duration::from_secs(120);
@@ -770,7 +771,7 @@ mod tests {
             .unwrap();
         let before_mtime = fs::metadata(&desktop_path).unwrap().modified().unwrap();
 
-        update_linux_desktop_entry(&desktop_path, &cyan_icon, "/usr/bin/ani-gui", None)
+        update_linux_desktop_entry(&desktop_path, &cyan_icon, "/usr/bin/e-ma", None)
             .expect("update desktop file");
         let updated = fs::read_to_string(&desktop_path).expect("read updated desktop file");
         assert!(updated.contains(&format!("Icon={}", cyan_icon.display())));
@@ -784,16 +785,16 @@ mod tests {
     #[test]
     fn inserts_missing_icon_key_and_preserves_extra_sections() {
         let dir = temp_test_dir("desktop_insert");
-        let desktop_path = dir.join("ani-gui.desktop");
-        let icon = dir.join("ani-gui-purple.png");
+        let desktop_path = dir.join("e-ma.desktop");
+        let icon = dir.join("e-ma-purple.png");
 
         fs::write(
             &desktop_path,
-            "[Desktop Entry]\nType=Application\nName=E-MA\nExec=ani-gui\n\n[Desktop Action Watch]\nName=Watch\nIcon=keep-action-icon\n",
+            "[Desktop Entry]\nType=Application\nName=E-MA\nExec=e-ma\n\n[Desktop Action Watch]\nName=Watch\nIcon=keep-action-icon\n",
         )
         .unwrap();
 
-        update_linux_desktop_entry(&desktop_path, &icon, "ani-gui", None).unwrap();
+        update_linux_desktop_entry(&desktop_path, &icon, "e-ma", None).unwrap();
         let out = fs::read_to_string(&desktop_path).unwrap();
         assert!(out.contains(&format!("Icon={}", icon.display())));
         assert!(out.contains("Icon=keep-action-icon"));
@@ -807,12 +808,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_test_dir("readonly");
-        let desktop_path = dir.join("ani-gui.desktop");
-        let icon = dir.join("ani-gui-gold.png");
+        let desktop_path = dir.join("e-ma.desktop");
+        let icon = dir.join("e-ma-gold.png");
         fs::write(&desktop_path, "[Desktop Entry]\nName=E-MA\nIcon=old\n").unwrap();
         fs::set_permissions(&desktop_path, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let res = update_linux_desktop_entry(&desktop_path, &icon, "ani-gui", None);
+        let res = update_linux_desktop_entry(&desktop_path, &icon, "e-ma", None);
         // Either returns Err cleanly (normal user) or succeeds (root); must never panic.
         if res.is_err() {
             let content = fs::read_to_string(&desktop_path).unwrap();
@@ -854,10 +855,14 @@ mod tests {
 
     #[test]
     fn matches_app_shortcut_targets_safely() {
-        let current = PathBuf::from(r"C:\Program Files\E-MA\ani-gui.exe");
+        let current = PathBuf::from(r"C:\Program Files\E-MA\e-ma.exe");
         assert!(shortcut_target_matches_app(
-            r"C:\Program Files\E-MA\ANI-GUI.EXE",
+            r"C:\Program Files\E-MA\E-MA.EXE",
             Some(&current)
+        ));
+        assert!(shortcut_target_matches_app(
+            r"D:\Portable\e-ma.exe",
+            None
         ));
         assert!(shortcut_target_matches_app(
             r"D:\Portable\ani-gui.exe",

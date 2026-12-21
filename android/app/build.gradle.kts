@@ -8,6 +8,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+base {
+    archivesName.set("e-ma")
+}
+
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) {
@@ -57,8 +61,8 @@ android {
         applicationId = "com.anigui.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 108
-        versionName = "2.1.0"
+        versionCode = 109
+        versionName = "2.2.0"
 
         buildConfigField("String", "SUBDL_API_KEY", quoteForBuildConfig(secretProp("SUBDL_API_KEY")))
         buildConfigField("String", "SUBSOURCE_API_KEY", quoteForBuildConfig(secretProp("SUBSOURCE_API_KEY")))
@@ -161,6 +165,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

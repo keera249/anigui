@@ -1,12 +1,13 @@
 use crate::arabic_text::shape_for_egui;
 use crate::i18n::{icon_label, localize_list_name, t, t_raw, ui_text, ui_wrapped};
+use crate::models::{MediaFilter, resolve_media_kind_for_filter};
 use crate::posters::draw_poster_2_3;
 use crate::theme;
-use crate::ui::AniGuiApp;
+use crate::ui::EmaApp;
 use egui::{RichText, Sense, Vec2};
 use egui_phosphor::regular as icons;
 
-pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     theme::section_title_dir(ui, rtl, &t(lang, "lists.kicker"), &t(lang, "lists.title"));
@@ -120,6 +121,39 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     };
 
+    if active_list.id == "watching" || active_list.id == "plan_to_watch" {
+        crate::views::home::render_upcoming_watchlist_strip(app, ui, ctx, None);
+    }
+
+    let counts = crate::views::search::MediaFilterCounts::from_items(
+        active_list.items.iter().map(|s| s.as_str()),
+        |id| resolve_media_kind_for_filter(id, app.library.get_anime(id)),
+    );
+    crate::views::search::render_media_filter_pills(
+        ui,
+        lang,
+        rtl,
+        ctx,
+        &mut app.lists_media_filter,
+        Some(counts),
+    );
+    ui.add_space(8.0);
+
+    let filtered_items: Vec<String> = if app.lists_media_filter == MediaFilter::All {
+        active_list.items.clone()
+    } else {
+        active_list
+            .items
+            .iter()
+            .filter(|id| {
+                let cat = app.library.get_anime(id);
+                app.lists_media_filter
+                    .matches(resolve_media_kind_for_filter(id, cat))
+            })
+            .cloned()
+            .collect()
+    };
+
     if active_list.items.is_empty() {
         let active_name = localize_list_name(lang, &active_list.id, &active_list.name);
         let msg = if rtl {
@@ -141,6 +175,19 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
 
+    if filtered_items.is_empty() {
+        let key = match app.lists_media_filter {
+            MediaFilter::Anime => "lists.filter_empty_anime",
+            MediaFilter::Movie => "lists.filter_empty_movies",
+            MediaFilter::Series => "lists.filter_empty_series",
+            MediaFilter::All => "friends.empty_list",
+        };
+        theme::surface_card().show(ui, |ui| {
+            ui.label(RichText::new(t(lang, key)).color(theme::TEXT_SECONDARY));
+        });
+        return;
+    }
+
     let all_lists = app.library.status_lists.clone();
     let avail_w = ui.available_width().max(200.0);
     let (cols, card_w) = theme::responsive_grid_metrics(avail_w, 136.0, 178.0, 22.0, 14.0);
@@ -148,7 +195,7 @@ pub fn render(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::ScrollArea::vertical()
         .id_salt("status_list_grid_scroll")
         .show(ui, |ui| {
-            for row in active_list.items.chunks(cols) {
+            for row in filtered_items.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
                     let row_iter: Box<dyn Iterator<Item = _>> = if rtl {

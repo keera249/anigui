@@ -87,20 +87,62 @@ object SubtitleEngine {
         return null
     }
 
+    internal data class ParsedMediaTitle(
+        val baseTitle: String,
+        val seasonNumber: Int?,
+        val partNumber: Int?,
+        val isFinalSeason: Boolean,
+        val seasonPartContext: String?
+    )
+
+    internal data class ResolvedTitleMeta(
+        val cleanTitle: String,
+        val season: Int?,
+        val partNumber: Int?,
+        val isFinalSeason: Boolean,
+        val seasonPartContext: String?,
+        val extKey: String
+    )
+
+    private fun resolveTitleMeta(
+        animeTitle: String,
+        epNo: String,
+        mediaKind: MediaKind = MediaKind.Anime,
+        titleAliases: List<String> = emptyList()
+    ): ResolvedTitleMeta {
+        val primary = parseTitleSeasonPart(animeTitle)
+        var season = when (mediaKind) {
+            MediaKind.Movie -> null
+            MediaKind.Series -> CinemaClient.parseSeasonEpisodeToken(epNo)?.first ?: primary.seasonNumber
+            MediaKind.Anime -> primary.seasonNumber
+        }
+        var part = if (mediaKind == MediaKind.Movie) null else primary.partNumber
+        var isFinal = if (mediaKind == MediaKind.Movie) false else primary.isFinalSeason
+        var ctx = if (mediaKind == MediaKind.Movie) null else primary.seasonPartContext
+
+        if (mediaKind != MediaKind.Movie && (season == null || part == null || !isFinal)) {
+            for (alias in titleAliases) {
+                val parsed = parseTitleSeasonPart(alias)
+                if (season == null && parsed.seasonNumber != null) season = parsed.seasonNumber
+                if (part == null && parsed.partNumber != null) part = parsed.partNumber
+                if (!isFinal && parsed.isFinalSeason) isFinal = true
+                if (ctx.isNullOrBlank() && !parsed.seasonPartContext.isNullOrBlank()) ctx = parsed.seasonPartContext
+            }
+        }
+        val seasonTag = if (mediaKind == MediaKind.Movie) "Movie" else (season?.toString() ?: if (isFinal) "Final" else "None")
+        val partTag = if (mediaKind == MediaKind.Movie) "None" else (part?.let { "P$it" } ?: "None")
+        val extKey = sha256Hex("${primary.baseTitle}|$seasonTag|$partTag|$epNo").take(24)
+        return ResolvedTitleMeta(primary.baseTitle, season, part, isFinal, ctx, extKey)
+    }
+
     private fun extSubCacheKey(
         animeTitle: String,
         epNo: String,
-        mediaKind: MediaKind = MediaKind.Anime
+        mediaKind: MediaKind = MediaKind.Anime,
+        titleAliases: List<String> = emptyList()
     ): Triple<String, Int?, String> {
-        val (cleanTitle, titleSeason) = parseTitleSeason(animeTitle)
-        val season = when (mediaKind) {
-            MediaKind.Movie -> null
-            MediaKind.Series -> CinemaClient.parseSeasonEpisodeToken(epNo)?.first ?: titleSeason
-            MediaKind.Anime -> titleSeason
-        }
-        val seasonTag = if (mediaKind == MediaKind.Movie) "Movie" else (season?.toString() ?: "None")
-        val extKey = sha256Hex("$cleanTitle|$seasonTag|$epNo").take(24)
-        return Triple(cleanTitle, season, extKey)
+        val m = resolveTitleMeta(animeTitle, epNo, mediaKind, titleAliases)
+        return Triple(m.cleanTitle, m.season, m.extKey)
     }
 
     private fun findNativeSubCache(store: Store, subUrl: String): File? {
@@ -250,13 +292,12 @@ object SubtitleEngine {
 
     private fun fetchVerifiedExternalSubAr(
         store: Store,
-        cleanTitle: String,
+        meta: ResolvedTitleMeta,
         titleAliases: List<String>,
-        season: Int?,
         epNo: String,
         isMovie: Boolean,
         imdbId: String?,
-        extKey: String,
+        tmdbId: String?,
         refUrl: String,
         refCues: List<Pair<Long, Long>>
     ): VerifiedSubFetchResult? {
@@ -291,38 +332,77 @@ object SubtitleEngine {
         }
 
         var strongFound = false
-        val subdlEntries = runCatching { querySubdlRanked(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrDefault(emptyList())
+        val subdlEntries = runCatching {
+            querySubdlRanked(
+                title = meta.cleanTitle,
+                season = meta.season,
+                epNo = epNo,
+                isMovie = isMovie,
+                imdbId = imdbId,
+                titleAliases = titleAliases,
+                partNumber = meta.partNumber,
+                isFinalSeason = meta.isFinalSeason,
+                seasonPartContext = meta.seasonPartContext,
+                tmdbId = tmdbId
+            )
+        }.getOrDefault(emptyList())
         for ((_, dlUrl) in subdlEntries.take(4)) {
             val bytes = runCatching { HttpClient.getBytes(dlUrl, timeoutSec = 15) }.getOrNull() ?: continue
-            val payload = extractSubPayload(bytes, epNum, season) ?: continue
-            if (consider(payload.first, payload.second, "SubDL")) {
-                strongFound = true
-                break
-            }
-        }
-
-        if (!strongFound && SUBSOURCE_API_KEY.isNotBlank()) {
-            val ssHeaders = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
-            val ssEntries = runCatching { querySubsourceRanked(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrDefault(emptyList())
-            for ((_, dlUrl) in ssEntries.take(3)) {
-                val bytes = runCatching { HttpClient.getBytes(dlUrl, ssHeaders, timeoutSec = 15) }.getOrNull() ?: continue
-                val payload = extractSubPayload(bytes, epNum, season) ?: continue
-                if (consider(payload.first, payload.second, "SubSource")) {
+            for (payload in extractSubPayloadCandidates(bytes, epNum, meta.season, meta.partNumber)) {
+                if (consider(payload.first, payload.second, "SubDL")) {
                     strongFound = true
                     break
                 }
             }
+            if (strongFound) break
+        }
+
+        if (!strongFound && SUBSOURCE_API_KEY.isNotBlank()) {
+            val ssHeaders = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
+            val ssEntries = runCatching {
+                querySubsourceRanked(
+                    title = meta.cleanTitle,
+                    season = meta.season,
+                    epNo = epNo,
+                    isMovie = isMovie,
+                    imdbId = imdbId,
+                    titleAliases = titleAliases,
+                    partNumber = meta.partNumber,
+                    isFinalSeason = meta.isFinalSeason
+                )
+            }.getOrDefault(emptyList())
+            for ((_, dlUrl) in ssEntries.take(3)) {
+                val bytes = runCatching { HttpClient.getBytes(dlUrl, ssHeaders, timeoutSec = 15) }.getOrNull() ?: continue
+                for (payload in extractSubPayloadCandidates(bytes, epNum, meta.season, meta.partNumber)) {
+                    if (consider(payload.first, payload.second, "SubSource")) {
+                        strongFound = true
+                        break
+                    }
+                }
+                if (strongFound) break
+            }
         }
 
         if (!strongFound && OPENSUBTITLES_API_KEY.isNotBlank()) {
-            val osPayload = runCatching { fetchOpenSubtitles(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            val osPayload = runCatching {
+                fetchOpenSubtitles(
+                    title = meta.cleanTitle,
+                    season = meta.season,
+                    epNo = epNo,
+                    isMovie = isMovie,
+                    imdbId = imdbId,
+                    titleAliases = titleAliases,
+                    partNumber = meta.partNumber,
+                    isFinalSeason = meta.isFinalSeason
+                )
+            }.getOrNull()
             if (osPayload != null) {
                 consider(osPayload.first, osPayload.second, "OpenSubtitles")
             }
         }
 
         val chosen = best ?: return null
-        val rawFile = File(store.subsCacheDir, "ext3_$extKey.${chosen.ext}")
+        val rawFile = File(store.subsCacheDir, "ext3_${meta.extKey}.${chosen.ext}")
         store.writeAtomic(rawFile, chosen.text)
         if (chosen.assessment.verifiedMatch) {
             val (finalPath, note) = applyAndCacheSyncWithAssessment(store, rawFile, chosen.ext, chosen.text, refUrl, chosen.assessment)
@@ -342,7 +422,8 @@ object SubtitleEngine {
         settings: AppSettings,
         mediaKind: MediaKind = MediaKind.Anime,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        tmdbId: String? = null
     ): ResolvedSubtitle {
         val enSource = findEnglishSubSource(candidate, allCandidates)
         val refSyncSource = findReferenceSyncSource(candidate, allCandidates)
@@ -371,7 +452,10 @@ object SubtitleEngine {
             }
         }
 
-        val (cleanTitle, season, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val titleMeta = resolveTitleMeta(animeTitle, epNo, mediaKind, titleAliases)
+        val cleanTitle = titleMeta.cleanTitle
+        val season = titleMeta.season
+        val extKey = titleMeta.extKey
         val isMovie = mediaKind == MediaKind.Movie
 
         suspend fun translateEnglishSource(): ResolvedSubtitle? {
@@ -427,7 +511,7 @@ object SubtitleEngine {
                 if (unverifiedFallback == null) {
                     externalApiQueried = true
                     val verifiedRes = fetchVerifiedExternalSubAr(
-                        store, cleanTitle, titleAliases, season, epNo, isMovie, imdbId, extKey, refUrl, refCues
+                        store, titleMeta, titleAliases, epNo, isMovie, imdbId, tmdbId, refUrl, refCues
                     )
                     if (verifiedRes != null) {
                         if (verifiedRes.verifiedMatch) {
@@ -459,7 +543,12 @@ object SubtitleEngine {
 
         // 2. External providers: SubDL (#1) -> SubSource -> OpenSubtitles (only if not already queried in this resolution pass)
         if (cachedExtFile == null && !externalApiQueried) {
-            val subdl = runCatching { fetchSubdl(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            val subdl = runCatching {
+                fetchSubdl(
+                    cleanTitle, season, epNo, isMovie, imdbId, titleAliases,
+                    titleMeta.partNumber, titleMeta.isFinalSeason, titleMeta.seasonPartContext, tmdbId
+                )
+            }.getOrNull()
             if (subdl != null) {
                 val f = File(store.subsCacheDir, "ext3_$extKey.${subdl.first}")
                 store.writeAtomic(f, subdl.second)
@@ -468,7 +557,12 @@ object SubtitleEngine {
             }
         }
         if (cachedExtFile == null && !externalApiQueried) {
-            val subsource = runCatching { fetchSubsource(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            val subsource = runCatching {
+                fetchSubsource(
+                    cleanTitle, season, epNo, isMovie, imdbId, titleAliases,
+                    titleMeta.partNumber, titleMeta.isFinalSeason
+                )
+            }.getOrNull()
             if (subsource != null) {
                 val f = File(store.subsCacheDir, "ext3_$extKey.${subsource.first}")
                 store.writeAtomic(f, subsource.second)
@@ -477,7 +571,12 @@ object SubtitleEngine {
             }
         }
         if (cachedExtFile == null && !externalApiQueried) {
-            val os = runCatching { fetchOpenSubtitles(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrNull()
+            val os = runCatching {
+                fetchOpenSubtitles(
+                    cleanTitle, season, epNo, isMovie, imdbId, titleAliases,
+                    titleMeta.partNumber, titleMeta.isFinalSeason
+                )
+            }.getOrNull()
             if (os != null) {
                 val f = File(store.subsCacheDir, "ext3_$extKey.${os.first}")
                 store.writeAtomic(f, os.second)
@@ -563,25 +662,95 @@ object SubtitleEngine {
         return txt
     }
 
-    // --- Title / Season parser ---
-    fun parseTitleSeason(rawTitle: String): Pair<String, Int?> {
+    // --- Title / Season / Part parser ---
+    private fun wordToOrdinal(word: String): Int? = when (word.trim().lowercase()) {
+        "first", "1st", "i", "1" -> 1
+        "second", "2nd", "ii", "2" -> 2
+        "third", "3rd", "iii", "3" -> 3
+        "fourth", "4th", "iv", "4" -> 4
+        "fifth", "5th", "v", "5" -> 5
+        else -> word.trim().toIntOrNull()
+    }
+
+    internal fun parseTitleSeasonPart(rawTitle: String): ParsedMediaTitle {
         var t = rawTitle.replace(Regex("""\s*\(\s*\d+\s*episodes?\s*\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
         var season: Int? = null
-        val patterns = listOf(
+        var part: Int? = null
+        var isFinalSeason = false
+        val ctxTokens = mutableListOf<String>()
+
+        val seasonPatterns = listOf(
             Regex("""(?i)\bSeason\s+(\d+)\b"""),
             Regex("""(?i)\b(\d+)(?:st|nd|rd|th)\s+Season\b"""),
+            Regex("""(?i)\b(First|Second|Third|Fourth|Fifth)\s+Season\b"""),
             Regex("""(?i)\bS(\d{1,2})\b""")
         )
-        for (p in patterns) {
+        for (p in seasonPatterns) {
             val m = p.find(t)
             if (m != null) {
-                season = m.groupValues[1].toIntOrNull()
+                season = wordToOrdinal(m.groupValues[1])
                 t = (t.substring(0, m.range.first) + " " + t.substring(m.range.last + 1)).trim()
+                if (season != null) ctxTokens.add("Season $season")
                 break
             }
         }
+
+        val finalSeasonRe = Regex("""(?i)\b(?:The\s+)?Final\s+Season\b""")
+        finalSeasonRe.find(t)?.let { m ->
+            isFinalSeason = true
+            t = (t.substring(0, m.range.first) + " " + t.substring(m.range.last + 1)).trim()
+            ctxTokens.add("Final Season")
+        }
+
+        val finalChaptersRe = Regex("""(?i)\b(?:The\s+)?Final\s+Chapters?\b""")
+        finalChaptersRe.find(t)?.let { m ->
+            isFinalSeason = true
+            if (part == null) part = 3
+            t = (t.substring(0, m.range.first) + " " + t.substring(m.range.last + 1)).trim()
+            ctxTokens.add("Final Chapters")
+        }
+
+        val partPatterns = listOf(
+            Regex("""(?i)\b(?:Part|Pt\.?)\s*(\d+|I{1,3}|IV)\b"""),
+            Regex("""(?i)\bCour\s*(\d+)\b"""),
+            Regex("""(?i)\b(\d+)(?:st|nd|rd|th)\s+Cour\b"""),
+            Regex("""(?i)\b(First|Second|Third)\s+Cour\b"""),
+            Regex("""(?i)\bP([1-4])\b""")
+        )
+        for (p in partPatterns) {
+            val m = p.find(t)
+            if (m != null) {
+                part = wordToOrdinal(m.groupValues[1])
+                t = (t.substring(0, m.range.first) + " " + t.substring(m.range.last + 1)).trim()
+                if (part != null) ctxTokens.add("Part $part")
+                break
+            }
+        }
+
+        if (season == null && !isFinalSeason) {
+            val romanEndRe = Regex("""\s+(II|III|IV|V)$""")
+            romanEndRe.find(t.trim())?.let { m ->
+                season = wordToOrdinal(m.groupValues[1])
+                val trimmed = t.trim()
+                t = trimmed.substring(0, m.range.first).trim()
+                if (season != null) ctxTokens.add("Season $season")
+            }
+        }
+
         t = t.trim(':', '-', '–', '—', ' ', '\t', '\r', '\n').replace(Regex("""\s+"""), " ").trim()
-        return t to season
+        val ctx = ctxTokens.joinToString(" ").takeIf { it.isNotBlank() }
+        return ParsedMediaTitle(
+            baseTitle = t,
+            seasonNumber = season,
+            partNumber = part,
+            isFinalSeason = isFinalSeason,
+            seasonPartContext = ctx
+        )
+    }
+
+    fun parseTitleSeason(rawTitle: String): Pair<String, Int?> {
+        val p = parseTitleSeasonPart(rawTitle)
+        return p.baseTitle to p.seasonNumber
     }
 
     internal fun parseEpNum(epNo: String): Int? =
@@ -671,13 +840,17 @@ object SubtitleEngine {
     private fun subsourceDownloadsScore(o: JSONObject): Long = jsonDoubleScaled(o, "downloads", "downloadCount")
 
     // --- SubDL ---
-    private fun querySubdlRanked(
+    internal fun querySubdlRanked(
         title: String,
         season: Int?,
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        partNumber: Int? = null,
+        isFinalSeason: Boolean = false,
+        seasonPartContext: String? = null,
+        tmdbId: String? = null
     ): List<Pair<String, String>> {
         if (SUBDL_API_KEY.isBlank()) return emptyList()
         val epNum = if (isMovie) null else parseEpNum(epNo)
@@ -690,19 +863,28 @@ object SubtitleEngine {
             if (isEmpty() && title.isNotBlank()) add(title.trim())
         }
 
-        fun buildUrl(qName: String, withSeason: Boolean, typeTv: Boolean, useImdb: Boolean): String = buildString {
+        fun buildUrl(
+            qName: String,
+            withSeason: Boolean,
+            typeTv: Boolean,
+            useImdb: Boolean,
+            useTmdb: Boolean = false,
+            withEpisode: Boolean = true
+        ): String = buildString {
             val encTitle = URLEncoder.encode(qName, "UTF-8").replace("+", "%20")
             val encKey = URLEncoder.encode(SUBDL_API_KEY, "UTF-8")
             append("https://api.subdl.com/api/v1/subtitles?api_key=$encKey")
             if (useImdb && !imdbId.isNullOrBlank()) {
                 append("&imdb_id=${URLEncoder.encode(imdbId, "UTF-8")}")
+            } else if (useTmdb && !tmdbId.isNullOrBlank()) {
+                append("&tmdb_id=${URLEncoder.encode(tmdbId, "UTF-8")}")
             } else {
                 append("&film_name=$encTitle")
             }
             append("&languages=AR&subs_per_page=30")
             if (isMovie) append("&type=movie") else if (typeTv) append("&type=tv")
             if (!isMovie && withSeason && season != null) append("&season_number=$season")
-            if (!isMovie && epNum != null) append("&episode_number=$epNum")
+            if (!isMovie && withEpisode && epNum != null) append("&episode_number=$epNum")
         }
 
         fun querySubsAndResults(url: String): Pair<List<JSONObject>, Map<Long, Pair<String, String>>> {
@@ -723,43 +905,64 @@ object SubtitleEngine {
             return subs to resMap
         }
 
-        fun filterAndSort(subs: List<JSONObject>, resMap: Map<Long, Pair<String, String>>): List<JSONObject> {
-            return subs.filter { e ->
-                if (!subdlMatchesEp(e, epNum)) return@filter false
-                if (subdlSeasonRankStrict(e, season, epNum, isMovie) < 0) return@filter false
-                val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
-                val (showName, showImdb) = resMap[sdId] ?: ("" to "")
-                val imdbMatched = !imdbId.isNullOrBlank() && showImdb.equals(imdbId, ignoreCase = true)
-                imdbMatched || subdlTitleScoreWithAliases(e, showName, allAliases) > 0
-            }.sortedWith(
-                compareByDescending<JSONObject> { e ->
-                    val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
-                    val showName = resMap[sdId]?.first.orEmpty()
-                    subdlTitleScoreWithAliases(e, showName, allAliases)
-                }
-                    .thenByDescending { subdlSeasonRankStrict(it, season, epNum, isMovie) }
-                    .thenByDescending { subdlExactEp(it, epNum) }
-                    .thenByDescending { subdlRatingScore(it) }
-                    .thenByDescending { subdlVotesScore(it) }
-                    .thenByDescending { subdlDownloadsScore(it) }
-                    .thenByDescending { !it.optBoolean("hi", false) }
-                    .thenByDescending {
-                        streamingReleaseScore(it.optCleanString("release_name").ifBlank { it.optCleanString("name") })
-                    }
+        fun filterAndSort(subs: List<JSONObject>, resMap: Map<Long, Pair<String, String>>): List<JSONObject> =
+            filterAndSortSubdlEntries(
+                subs = subs,
+                resMap = resMap,
+                allAliases = allAliases,
+                season = season,
+                partNumber = partNumber,
+                isFinalSeason = isFinalSeason,
+                epNum = epNum,
+                isMovie = isMovie,
+                imdbId = imdbId
             )
-        }
 
         val primaryQ = allAliases.firstOrNull() ?: title
         val hasImdb = !imdbId.isNullOrBlank()
-        var pair = querySubsAndResults(buildUrl(primaryQ, !isMovie, !isMovie, hasImdb))
-        if (pair.first.isEmpty() && hasImdb) pair = querySubsAndResults(buildUrl(primaryQ, !isMovie, !isMovie, false))
-        if (pair.first.isEmpty() && !isMovie && season != null) pair = querySubsAndResults(buildUrl(primaryQ, false, true, false))
-        if (pair.first.isEmpty() && !isMovie && season == null) pair = querySubsAndResults(buildUrl(primaryQ, false, false, false))
+        val hasTmdb = !tmdbId.isNullOrBlank()
+        val mergedSubs = mutableListOf<JSONObject>()
+        val mergedRes = mutableMapOf<Long, Pair<String, String>>()
+        val seenSubUrls = hashSetOf<String>()
+        fun absorb(pair: Pair<List<JSONObject>, Map<Long, Pair<String, String>>>) {
+            mergedRes.putAll(pair.second)
+            for (s in pair.first) {
+                val key = s.optCleanString("url").ifBlank { s.toString() }
+                if (seenSubUrls.add(key)) mergedSubs.add(s)
+            }
+        }
 
-        var ranked = filterAndSort(pair.first, pair.second)
+        if (hasImdb) {
+            absorb(querySubsAndResults(buildUrl(primaryQ, !isMovie, !isMovie, useImdb = true)))
+        }
+        if (mergedSubs.isEmpty() && hasTmdb) {
+            absorb(querySubsAndResults(buildUrl(primaryQ, !isMovie, !isMovie, useImdb = false, useTmdb = true)))
+        }
+        if (mergedSubs.isEmpty()) {
+            absorb(querySubsAndResults(buildUrl(primaryQ, !isMovie, !isMovie, useImdb = false)))
+        }
+        if (!isMovie && (partNumber != null && partNumber >= 2 || isFinalSeason)) {
+            // Multi-part anime seasons often use continuous episode numbers (13..24) or full-season packs,
+            // so also query without episode_number lock and merge.
+            absorb(querySubsAndResults(buildUrl(primaryQ, season != null, true, useImdb = hasImdb, useTmdb = !hasImdb && hasTmdb, withEpisode = false)))
+            if (isFinalSeason && season == null) {
+                val ctxQ = "$primaryQ ${seasonPartContext ?: "Final Season"}".trim()
+                absorb(querySubsAndResults(buildUrl(ctxQ, false, true, useImdb = false, withEpisode = false)))
+            }
+        }
+
+        var ranked = filterAndSort(mergedSubs, mergedRes)
+        if (ranked.isEmpty() && !isMovie && season != null) {
+            absorb(querySubsAndResults(buildUrl(primaryQ, false, true, useImdb = false)))
+            ranked = filterAndSort(mergedSubs, mergedRes)
+        }
+        if (ranked.isEmpty() && !isMovie && season == null) {
+            absorb(querySubsAndResults(buildUrl(primaryQ, false, false, useImdb = false)))
+            ranked = filterAndSort(mergedSubs, mergedRes)
+        }
         if (ranked.isEmpty() && allAliases.size > 1) {
-            val altPair = querySubsAndResults(buildUrl(allAliases[1], !isMovie, !isMovie, false))
-            ranked = filterAndSort(altPair.first, altPair.second)
+            absorb(querySubsAndResults(buildUrl(allAliases[1], !isMovie, !isMovie, useImdb = false, withEpisode = partNumber == null || partNumber < 2)))
+            ranked = filterAndSort(mergedSubs, mergedRes)
         }
 
         return ranked.mapNotNull { e ->
@@ -770,11 +973,62 @@ object SubtitleEngine {
                 rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
                 else -> "https://dl.subdl.com/$rawUrl"
             }
-            val label = e.optCleanString("release_name")
+            var label = e.optCleanString("release_name")
                 .ifBlank { e.optCleanString("name") }
                 .ifBlank { "Arabic Subtitle" }
+            if (partNumber != null) {
+                val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
+                val showName = mergedRes[sdId]?.first.orEmpty()
+                val relText = "${e.optCleanString("release_name")} ${e.optCleanString("name")} $showName"
+                val entryPart = extractExplicitPart(relText)
+                val epFrom = if (e.isNull("episode_from")) null else e.optInt("episode_from", -1).takeIf { it > 0 }
+                val epTo = if (e.isNull("episode_to")) null else e.optInt("episode_to", -1).takeIf { it > 0 }
+                if (entryPart == null && isCompleteSeasonPack(relText, epFrom, epTo) && !label.contains("pack", ignoreCase = true)) {
+                    label = "$label · Full Season Pack"
+                }
+            }
             label to dlUrl
         }
+    }
+
+    internal fun filterAndSortSubdlEntries(
+        subs: List<JSONObject>,
+        resMap: Map<Long, Pair<String, String>>,
+        allAliases: List<String>,
+        season: Int?,
+        partNumber: Int?,
+        isFinalSeason: Boolean,
+        epNum: Int?,
+        isMovie: Boolean,
+        imdbId: String?
+    ): List<JSONObject> {
+        return subs.filter { e ->
+            if (!subdlMatchesEp(e, epNum, partNumber)) return@filter false
+            val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
+            val (showName, showImdb) = resMap[sdId] ?: ("" to "")
+            if (subdlSeasonPartRankStrict(e, showName, season, partNumber, isFinalSeason, epNum, isMovie) < 0) return@filter false
+            val imdbMatched = !imdbId.isNullOrBlank() && showImdb.equals(imdbId, ignoreCase = true)
+            imdbMatched || subdlTitleScoreWithAliases(e, showName, allAliases) > 0
+        }.sortedWith(
+            compareByDescending<JSONObject> { e ->
+                val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
+                val showName = resMap[sdId]?.first.orEmpty()
+                subdlTitleScoreWithAliases(e, showName, allAliases)
+            }
+                .thenByDescending { e ->
+                    val sdId = if (e.has("sd_id") && !e.isNull("sd_id")) e.optLong("sd_id", -1L) else -1L
+                    val showName = resMap[sdId]?.first.orEmpty()
+                    subdlSeasonPartRankStrict(e, showName, season, partNumber, isFinalSeason, epNum, isMovie)
+                }
+                .thenByDescending { subdlExactEp(it, epNum) }
+                .thenByDescending { subdlRatingScore(it) }
+                .thenByDescending { subdlVotesScore(it) }
+                .thenByDescending { subdlDownloadsScore(it) }
+                .thenByDescending { !it.optBoolean("hi", false) }
+                .thenByDescending {
+                    streamingReleaseScore(it.optCleanString("release_name").ifBlank { it.optCleanString("name") })
+                }
+        )
     }
 
     private fun fetchSubdl(
@@ -783,44 +1037,86 @@ object SubtitleEngine {
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        partNumber: Int? = null,
+        isFinalSeason: Boolean = false,
+        seasonPartContext: String? = null,
+        tmdbId: String? = null
     ): Pair<String, String>? {
         val epNum = if (isMovie) null else parseEpNum(epNo)
-        for ((_, dlUrl) in querySubdlRanked(title, season, epNo, isMovie, imdbId, titleAliases).take(5)) {
+        for ((_, dlUrl) in querySubdlRanked(title, season, epNo, isMovie, imdbId, titleAliases, partNumber, isFinalSeason, seasonPartContext, tmdbId).take(5)) {
             val bytes = runCatching { HttpClient.getBytes(dlUrl, timeoutSec = 15) }.getOrNull() ?: continue
-            val payload = extractSubPayload(bytes, epNum, season)
+            val payload = extractSubPayload(bytes, epNum, season, partNumber)
             if (payload != null) return payload
         }
         return null
     }
 
-    private fun subdlSeasonRankStrict(o: JSONObject, season: Int?, epNum: Int?, isMovie: Boolean): Int {
-        val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
+    private fun subdlSeasonPartRankStrict(
+        o: JSONObject,
+        showName: String,
+        season: Int?,
+        partNumber: Int?,
+        isFinalSeason: Boolean,
+        epNum: Int?,
+        isMovie: Boolean
+    ): Int {
+        val rel = "${o.optCleanString("release_name")} ${o.optCleanString("name")} ${o.optCleanString("commentary")}".trim()
+        val combined = "$rel $showName".trim()
         val jsonS = if (o.isNull("season")) null else o.optInt("season", -1).takeIf { it > 0 }
-        val nameS = extractExplicitSeason(rel)?.takeIf { it > 0 }
+        val textS = extractExplicitSeasonFromRelease(rel) ?: extractExplicitSeasonFromRelease(showName)
+
+        var seasonScore = 0
         if (season != null) {
             if (jsonS != null && jsonS != season) return -1
-            if (nameS != null && nameS != season) return -1
-            return when {
-                jsonS == season || nameS == season -> 2
-                season == 1 -> 1
+            if (textS != null && textS != season) return -1
+            seasonScore = when {
+                jsonS == season || textS == season -> 30
+                season == 1 -> 10
+                else -> 0
+            }
+        } else if (isFinalSeason) {
+            if (jsonS == 1 || textS == 1) return -1
+            val finalHit = isFinalSeasonText(combined)
+            seasonScore = when {
+                finalHit -> 30
+                (jsonS ?: textS ?: 0) > 1 -> 20
+                else -> 0
+            }
+        } else if (!isMovie && epNum != null && epNum <= 26) {
+            if ((jsonS != null && jsonS > 1) || (textS != null && textS > 1)) return -1
+        }
+
+        var partScore = 0
+        if (partNumber != null) {
+            val entryPart = extractExplicitPart(rel) ?: extractExplicitPart(showName)
+            if (entryPart != null && entryPart != partNumber) return -1
+            val epFrom = if (o.isNull("episode_from")) null else o.optInt("episode_from", -1).takeIf { it > 0 }
+            val epTo = if (o.isNull("episode_to")) null else o.optInt("episode_to", -1).takeIf { it > 0 }
+            val fullPack = isCompleteSeasonPack(combined, epFrom, epTo)
+            partScore = when {
+                entryPart == partNumber -> 30
+                fullPack -> 10
+                partNumber == 1 -> 15
                 else -> 0
             }
         }
-        if (!isMovie && epNum != null && epNum <= 26) {
-            if ((jsonS != null && jsonS > 1) || (nameS != null && nameS > 1)) return -1
-        }
-        return 0
+        return seasonScore + partScore
     }
 
-    private fun subdlMatchesEp(o: JSONObject, epNum: Int?): Boolean {
+    private fun subdlMatchesEp(o: JSONObject, epNum: Int?, partNumber: Int? = null): Boolean {
         if (epNum == null) return true
         val from = if (o.isNull("episode_from")) null else o.optInt("episode_from", -1).takeIf { it > 0 }
         val to = if (o.isNull("episode_to")) null else o.optInt("episode_to", -1).takeIf { it > 0 }
         val ep = if (o.isNull("episode")) null else o.optInt("episode", -1).takeIf { it > 0 }
         val rel = o.optCleanString("release_name") + " " + o.optCleanString("name")
         if (from != null && to != null && to >= from) {
-            return epNum in from..to && !filenameExplicitlyOtherEpisode(rel, epNum)
+            if (epNum in from..to && !filenameExplicitlyOtherEpisode(rel, epNum)) return true
+            if (partNumber != null && partNumber >= 2) {
+                if (from > 1 && (from + epNum - 1) in from..to) return true
+                if (from == 1 && to >= 20 && epNum <= 15) return true
+            }
+            return false
         }
         if (ep != null) return ep == epNum
         if (from != null) return from == epNum
@@ -845,7 +1141,9 @@ object SubtitleEngine {
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        partNumber: Int? = null,
+        isFinalSeason: Boolean = false
     ): List<Pair<String, String>> {
         if (SUBSOURCE_API_KEY.isBlank()) return emptyList()
         val epNum = if (isMovie) null else parseEpNum(epNo)
@@ -853,7 +1151,7 @@ object SubtitleEngine {
         val allAliases = buildList {
             val seen = hashSetOf<String>()
             for (cand in listOf(title) + titleAliases) {
-                val clean = parseTitleSeason(cand).first.trim()
+                val clean = parseTitleSeasonPart(cand).baseTitle.trim()
                 if (clean.isNotEmpty() && seen.add(clean.lowercase())) add(clean)
             }
             if (isEmpty() && title.isNotBlank()) add(title.trim())
@@ -903,9 +1201,21 @@ object SubtitleEngine {
                 if (isMovie && type == "movie") score += 5
                 else if (!isMovie && type in setOf("tvseries", "tv", "series", "anime")) {
                     score += 5
-                    if (season != null && !m.isNull("season")) {
-                        val ms = m.optInt("season", 0)
-                        if (ms == season) score += 12 else if (ms > 0) continue
+                    val ms = if (!m.isNull("season")) m.optInt("season", 0) else 0
+                    val textS = extractExplicitSeasonFromRelease(mTitle)
+                    if (season != null) {
+                        val effectiveS = ms.takeIf { it > 0 } ?: textS
+                        if (effectiveS != null) {
+                            if (effectiveS == season) score += 12 else continue
+                        }
+                    } else if (isFinalSeason) {
+                        if (ms == 1 || textS == 1) continue
+                        if (isFinalSeasonText(mTitle)) score += 12
+                    }
+                    if (partNumber != null) {
+                        val mp = extractExplicitPart(mTitle)
+                        if (mp != null && mp != partNumber) continue
+                        if (mp == partNumber) score += 10
                     }
                 }
                 val id = m.optCleanString("movieId").ifBlank { m.optCleanString("id") }
@@ -939,6 +1249,33 @@ object SubtitleEngine {
                 .ifBlank { o.optCleanString("title") }
         }
 
+        fun subsourceSeasonPartRank(rn: String): Int {
+            val textS = extractExplicitSeasonFromRelease(rn)
+            var score = 0
+            if (season != null) {
+                if (textS != null && textS != season) return -1
+                score += if (textS == season) 20 else if (season == 1) 8 else 0
+            } else if (isFinalSeason) {
+                if (textS == 1) return -1
+                if (isFinalSeasonText(rn)) score += 20
+                else if ((textS ?: 0) > 1) score += 12
+            } else if (!isMovie && epNum != null && epNum <= 26) {
+                if (textS != null && textS > 1) return -1
+            }
+            if (partNumber != null) {
+                val entryPart = extractExplicitPart(rn)
+                if (entryPart != null && entryPart != partNumber) return -1
+                val fullPack = isCompleteSeasonPack(rn, null, null)
+                score += when {
+                    entryPart == partNumber -> 25
+                    fullPack -> 8
+                    partNumber == 1 -> 12
+                    else -> 0
+                }
+            }
+            return score
+        }
+
         fun resolveFromRankedMovies(rankedMovies: List<Pair<Int, String>>): List<Pair<String, String>> {
             for ((_, mid) in rankedMovies.take(3)) {
                 var subs = querySubs(mid, true)
@@ -947,18 +1284,14 @@ object SubtitleEngine {
 
                 val ranked = subs.filter { s ->
                     val rn = entryRel(s) + " " + s.optCleanString("commentary")
-                    if (filenameExplicitlyOtherSeason(rn, season)) return@filter false
-                    if (season == null && !isMovie && epNum != null && epNum <= 26) {
-                        val es = extractExplicitSeason(rn)
-                        if (es != null && es > 1) return@filter false
-                    }
+                    if (subsourceSeasonPartRank(rn) < 0) return@filter false
                     if (epNum == null) true else {
                         val lower = rn.lowercase()
-                        val looksLikePack = "complete" in lower || "batch" in lower || "season" in lower
+                        val looksLikePack = isCompleteSeasonPack(lower, null, null) || (partNumber != null && partNumber >= 2)
                         looksLikePack || !filenameExplicitlyOtherEpisode(rn, epNum)
                     }
                 }.sortedWith(
-                    compareByDescending<JSONObject> { if (season != null && filenameMatchesSeason(entryRel(it), season)) 1 else 0 }
+                    compareByDescending<JSONObject> { subsourceSeasonPartRank(entryRel(it) + " " + it.optCleanString("commentary")) }
                         .thenByDescending { if (epNum != null && filenameExplicitEpisodeMatch(entryRel(it), epNum)) 1 else 0 }
                         .thenByDescending { if (epNum != null && filenameMatchesEpisode(entryRel(it), epNum)) 1 else 0 }
                         .thenByDescending { subsourceRatingNet(it) }
@@ -970,7 +1303,11 @@ object SubtitleEngine {
                 val mapped = ranked.mapNotNull { s ->
                     val sid = s.optCleanString("subtitleId").ifBlank { s.optCleanString("id") }
                     if (sid.isBlank()) return@mapNotNull null
-                    val lbl = entryRel(s).ifBlank { "SubSource #$sid" }
+                    val rel = entryRel(s)
+                    var lbl = rel.ifBlank { "SubSource #$sid" }
+                    if (partNumber != null && extractExplicitPart(rel) == null && isCompleteSeasonPack(rel, null, null) && !lbl.contains("pack", ignoreCase = true)) {
+                        lbl = "$lbl · Full Season Pack"
+                    }
                     lbl to "https://api.subsource.net/api/v1/subtitles/$sid/download"
                 }
                 if (mapped.isNotEmpty()) return mapped
@@ -992,16 +1329,18 @@ object SubtitleEngine {
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        partNumber: Int? = null,
+        isFinalSeason: Boolean = false
     ): Pair<String, String>? {
         if (SUBSOURCE_API_KEY.isBlank()) return null
         val epNum = if (isMovie) null else parseEpNum(epNo)
         val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
-        for ((_, dlUrl) in querySubsourceRanked(title, season, epNo, isMovie, imdbId, titleAliases).take(5)) {
+        for ((_, dlUrl) in querySubsourceRanked(title, season, epNo, isMovie, imdbId, titleAliases, partNumber, isFinalSeason).take(5)) {
             val bytes = runCatching {
                 HttpClient.getBytes(dlUrl, headers, timeoutSec = 15)
             }.getOrNull() ?: continue
-            val payload = extractSubPayload(bytes, epNum, season)
+            val payload = extractSubPayload(bytes, epNum, season, partNumber)
             if (payload != null) return payload
         }
         return null
@@ -1014,14 +1353,16 @@ object SubtitleEngine {
         epNo: String,
         isMovie: Boolean = false,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        partNumber: Int? = null,
+        isFinalSeason: Boolean = false
     ): Pair<String, String>? {
         if (OPENSUBTITLES_API_KEY.isBlank()) return null
         val epNum = if (isMovie) null else parseEpNum(epNo)
         val allAliases = buildList {
             val seen = hashSetOf<String>()
             for (cand in listOf(title) + titleAliases) {
-                val clean = parseTitleSeason(cand).first.trim()
+                val clean = parseTitleSeasonPart(cand).baseTitle.trim()
                 if (clean.isNotEmpty() && seen.add(clean.lowercase())) add(clean)
             }
             if (isEmpty() && title.isNotBlank()) add(title.trim())
@@ -1063,15 +1404,24 @@ object SubtitleEngine {
                 val rel = attrs?.optCleanString("release").orEmpty()
                 val feat = attrs?.optJSONObject("feature_details")
                 val featTitle = feat?.optCleanString("title")?.ifBlank { feat.optCleanString("movie_name") }.orEmpty()
+                val combined = "$rel $featTitle".trim()
                 if (imdbDigits == null) {
-                    val combined = "$rel $featTitle"
                     val tScore = allAliases.maxOfOrNull { titleMatchScoreText(combined, it) } ?: 0
                     if (tScore == 0) return@filter false
                 }
+                val featS = feat?.takeIf { !it.isNull("season_number") }?.optInt("season_number", -1)?.takeIf { it > 0 }
+                val textS = extractExplicitSeasonFromRelease(combined)
                 if (season != null) {
-                    val featS = feat?.takeIf { !it.isNull("season_number") }?.optInt("season_number", -1)?.takeIf { it > 0 }
                     if (featS != null && featS != season) return@filter false
-                    if (filenameExplicitlyOtherSeason(rel, season)) return@filter false
+                    if (textS != null && textS != season) return@filter false
+                } else if (isFinalSeason) {
+                    if (featS == 1 || textS == 1) return@filter false
+                } else if (!isMovie && epNum != null && epNum <= 26) {
+                    if ((featS ?: textS ?: 0) > 1) return@filter false
+                }
+                if (partNumber != null) {
+                    val entryPart = extractExplicitPart(combined)
+                    if (entryPart != null && entryPart != partNumber) return@filter false
                 }
                 if (epNum != null) {
                     val featEp = feat?.takeIf { !it.isNull("episode_number") }?.optInt("episode_number", -1)?.takeIf { it >= 0 }
@@ -1089,12 +1439,15 @@ object SubtitleEngine {
                     allAliases.maxOfOrNull { titleMatchScoreText(combined, it) } ?: 0
                 }
                     .thenByDescending { item ->
-                        if (season == null) false else {
-                            val attrs = item.optJSONObject("attributes")
-                            val rel = attrs?.optCleanString("release").orEmpty()
-                            val featS = attrs?.optJSONObject("feature_details")?.optInt("season_number", -1)
-                            featS == season || filenameMatchesSeason(rel, season)
-                        }
+                        val attrs = item.optJSONObject("attributes")
+                        val feat = attrs?.optJSONObject("feature_details")
+                        val rel = attrs?.optCleanString("release").orEmpty()
+                        val featTitle = feat?.optCleanString("title")?.ifBlank { feat.optCleanString("movie_name") }.orEmpty()
+                        val combined = "$rel $featTitle"
+                        val featS = feat?.optInt("season_number", -1)
+                        val sMatch = if (season != null && (featS == season || extractExplicitSeasonFromRelease(combined) == season)) 2 else if (isFinalSeason && isFinalSeasonText(combined)) 2 else 0
+                        val pMatch = if (partNumber != null && extractExplicitPart(combined) == partNumber) 2 else 0
+                        sMatch + pMatch
                     }
                     .thenByDescending { item ->
                         if (epNum == null) false else {
@@ -1183,7 +1536,7 @@ object SubtitleEngine {
             val link = runCatching { JSONObject(dlResp.second).optCleanString("link") }.getOrNull().orEmpty()
             if (link.isBlank()) continue
             val bytes = runCatching { HttpClient.getBytes(link, timeoutSec = 15) }.getOrNull() ?: continue
-            val payload = extractSubPayload(bytes, epNum, season)
+            val payload = extractSubPayload(bytes, epNum, season, partNumber)
             if (payload != null) return payload
         }
         return null
@@ -1196,7 +1549,8 @@ object SubtitleEngine {
         selectedIdx: Int,
         mediaKind: MediaKind = MediaKind.Anime,
         imdbId: String? = null,
-        titleAliases: List<String> = emptyList()
+        titleAliases: List<String> = emptyList(),
+        tmdbId: String? = null
     ): List<ArabicSubOption> = coroutineScope {
         val out = mutableListOf<ArabicSubOption>()
         val seenUrls = hashSetOf<String>()
@@ -1211,13 +1565,37 @@ object SubtitleEngine {
             }
         }
 
-        val (cleanTitle, season, _) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val meta = resolveTitleMeta(animeTitle, epNo, mediaKind)
         val isMovie = mediaKind == MediaKind.Movie
         val subdlJob = async(Dispatchers.IO) {
-            runCatching { querySubdlRanked(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrDefault(emptyList())
+            runCatching {
+                querySubdlRanked(
+                    title = meta.cleanTitle,
+                    season = meta.season,
+                    epNo = epNo,
+                    isMovie = isMovie,
+                    imdbId = imdbId,
+                    titleAliases = titleAliases,
+                    partNumber = meta.partNumber,
+                    isFinalSeason = meta.isFinalSeason,
+                    seasonPartContext = meta.seasonPartContext,
+                    tmdbId = tmdbId
+                )
+            }.getOrDefault(emptyList())
         }
         val subsourceJob = async(Dispatchers.IO) {
-            runCatching { querySubsourceRanked(cleanTitle, season, epNo, isMovie, imdbId, titleAliases) }.getOrDefault(emptyList())
+            runCatching {
+                querySubsourceRanked(
+                    title = meta.cleanTitle,
+                    season = meta.season,
+                    epNo = epNo,
+                    isMovie = isMovie,
+                    imdbId = imdbId,
+                    titleAliases = titleAliases,
+                    partNumber = meta.partNumber,
+                    isFinalSeason = meta.isFinalSeason
+                )
+            }.getOrDefault(emptyList())
         }
         for ((lbl, url) in subdlJob.await().take(10)) {
             out.add(ArabicSubOption("SubDL", lbl, ArabicSubOrigin.Subdl(url)))
@@ -1249,7 +1627,10 @@ object SubtitleEngine {
         settings: AppSettings,
         mediaKind: MediaKind = MediaKind.Anime
     ): ResolvedSubtitle {
-        val (_, season, extKey) = extSubCacheKey(animeTitle, epNo, mediaKind)
+        val meta = resolveTitleMeta(animeTitle, epNo, mediaKind)
+        val season = meta.season
+        val extKey = meta.extKey
+        val partNumber = meta.partNumber
         val isMovie = mediaKind == MediaKind.Movie
         val epNum = if (isMovie) null else parseEpNum(epNo)
         val refSyncSource = findReferenceSyncSource(candidate, allCandidates)
@@ -1271,7 +1652,7 @@ object SubtitleEngine {
             }
             is ArabicSubOrigin.Subdl -> {
                 val raw = HttpClient.getBytes(origin.dlUrl, timeoutSec = 15)
-                val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
+                val (ext, text) = extractSubPayload(raw, epNum, season, partNumber) ?: return ResolvedSubtitle.None
                 clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
                 val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
                 store.writeAtomic(f, text)
@@ -1287,7 +1668,7 @@ object SubtitleEngine {
                 if (SUBSOURCE_API_KEY.isBlank()) return ResolvedSubtitle.None
                 val headers = mapOf("X-API-Key" to SUBSOURCE_API_KEY, "Accept" to "application/json")
                 val raw = HttpClient.getBytes(origin.dlUrl, headers, timeoutSec = 15)
-                val (ext, text) = extractSubPayload(raw, epNum, season) ?: return ResolvedSubtitle.None
+                val (ext, text) = extractSubPayload(raw, epNum, season, partNumber) ?: return ResolvedSubtitle.None
                 clearCachedSubtitles(store, animeTitle, epNo, mediaKind)
                 val f = File(store.subsCacheDir, "ext3_$extKey.$ext")
                 store.writeAtomic(f, text)
@@ -1323,7 +1704,16 @@ object SubtitleEngine {
     }
 
     // --- ZIP extraction & Windows-1256 / UTF decoding ---
-    internal fun extractSubPayload(bytes: ByteArray, epNum: Int?, season: Int? = null): Pair<String, String>? {
+    private fun extractExplicitSeasonFromZipPath(path: String): Int? =
+        extractExplicitSeason(path.substringAfterLast('/')) ?: extractExplicitSeasonFromRelease(path)
+
+    internal fun extractSubPayloadCandidates(
+        bytes: ByteArray,
+        epNum: Int?,
+        season: Int? = null,
+        partNumber: Int? = null,
+        limit: Int = 3
+    ): List<Pair<String, String>> {
         if (bytes.size >= 2 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
             val files = mutableListOf<Triple<String, Int, ByteArray>>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
@@ -1345,52 +1735,166 @@ object SubtitleEngine {
                     entry = zis.nextEntry
                 }
             }
-            if (files.isEmpty()) return null
-            val chosen = if (epNum == null) {
-                files.filter { !filenameExplicitlyOtherSeason(it.first, season) }
-                    .maxWithOrNull(
-                        compareBy<Triple<String, Int, ByteArray>> { if (filenameMatchesSeason(it.first, season)) 1 else 0 }
-                            .thenBy { it.second }
-                    )
-                    ?: return null
-            } else if (files.size == 1) {
-                val only = files[0]
-                if (filenameExplicitlyOtherEpisode(only.first, epNum) || filenameExplicitlyOtherSeason(only.first, season)) {
-                    return null
-                }
-                only
-            } else {
-                files.filter { filenameMatchesEpisode(it.first, epNum) && !filenameExplicitlyOtherSeason(it.first, season) }
-                    .maxWithOrNull(
-                        compareBy<Triple<String, Int, ByteArray>> { if (filenameMatchesSeason(it.first, season)) 1 else 0 }
-                            .thenBy { if (filenameExplicitEpisodeMatch(it.first, epNum)) 1 else 0 }
-                            .thenBy { it.second }
-                    )
-                    ?: return null
+            if (files.isEmpty()) return emptyList()
+
+            fun seasonAllowed(name: String): Boolean {
+                val found = extractExplicitSeasonFromZipPath(name) ?: return true
+                return season == null || found == season
             }
-            val ext = chosen.first.substringAfterLast('.', "srt").lowercase()
-            return ext to decodeSubtitleBytes(chosen.third)
+
+            fun partAllowed(name: String): Boolean {
+                if (partNumber == null) return true
+                val found = extractExplicitPart(name) ?: return true
+                return found == partNumber
+            }
+
+            fun partMatchScore(name: String): Int {
+                if (partNumber == null) return 0
+                val p = extractExplicitPart(name) ?: return 0
+                return if (p == partNumber) 2 else -1
+            }
+
+            fun seasonMatchScore(name: String): Int =
+                if (season != null && extractExplicitSeasonFromZipPath(name) == season) 1 else 0
+
+            val ranked: List<Triple<String, Int, ByteArray>> = when {
+                epNum == null -> {
+                    files.filter { seasonAllowed(it.first) && partAllowed(it.first) }
+                        .sortedWith(
+                            compareByDescending<Triple<String, Int, ByteArray>> { seasonMatchScore(it.first) }
+                                .thenByDescending { partMatchScore(it.first) }
+                                .thenByDescending { it.second }
+                        )
+                }
+                files.size == 1 -> {
+                    val only = files[0]
+                    if (filenameExplicitlyOtherEpisode(only.first, epNum) || !seasonAllowed(only.first) || !partAllowed(only.first)) {
+                        emptyList()
+                    } else {
+                        listOf(only)
+                    }
+                }
+                else -> {
+                    val candidateTargets = linkedListOfForZipTargets(files.map { it.first }, epNum, partNumber)
+                    var resolved: List<Triple<String, Int, ByteArray>> = emptyList()
+                    for (targetEp in candidateTargets) {
+                        val hits = files.filter {
+                            filenameMatchesEpisode(it.first, targetEp) && seasonAllowed(it.first) && partAllowed(it.first)
+                        }.sortedWith(
+                            compareByDescending<Triple<String, Int, ByteArray>> { if (targetEp == epNum) 1 else 0 }
+                                .thenByDescending { partMatchScore(it.first) }
+                                .thenByDescending { seasonMatchScore(it.first) }
+                                .thenByDescending { if (filenameExplicitEpisodeMatch(it.first, targetEp)) 1 else 0 }
+                                .thenByDescending { it.second }
+                        )
+                        if (hits.isNotEmpty()) {
+                            resolved = hits
+                            break
+                        }
+                    }
+                    resolved
+                }
+            }
+            return ranked.take(limit).map { entry ->
+                val ext = entry.first.substringAfterLast('.', "srt").lowercase()
+                ext to decodeSubtitleBytes(entry.third)
+            }
         }
         val text = decodeSubtitleBytes(bytes)
-        if (text.trim().isEmpty()) return null
-        if (text.contains("[Events]") && text.contains("Dialogue:")) return "ass" to text
-        if (text.trimStart().startsWith("WEBVTT")) return "vtt" to text
-        if (text.contains("-->")) return "srt" to text
-        return null
+        if (text.trim().isEmpty()) return emptyList()
+        if (text.contains("[Events]") && text.contains("Dialogue:")) return listOf("ass" to text)
+        if (text.trimStart().startsWith("WEBVTT")) return listOf("vtt" to text)
+        if (text.contains("-->")) return listOf("srt" to text)
+        return emptyList()
     }
+
+    private fun linkedListOfForZipTargets(names: List<String>, epNum: Int, partNumber: Int?): List<Int> {
+        val out = mutableListOf(epNum)
+        if (partNumber == null || partNumber < 2) return out
+        val allEps = names.flatMap { extractEpisodeNumbersFromName(it) }.filter { it in 1..400 }.sorted()
+        val minEp = allEps.firstOrNull()
+        val maxEp = allEps.lastOrNull()
+        if (minEp != null && maxEp != null) {
+            if (minEp > 1) {
+                val mapped = minEp + epNum - 1
+                if (mapped !in out && mapped <= maxEp) out.add(mapped)
+            } else if (partNumber == 2 && maxEp in 20..30 && maxEp >= epNum + 10) {
+                val half = maxEp / 2
+                val mapped = half + epNum
+                if (mapped !in out && mapped <= maxEp) {
+                    // For combined 2-cour packs numbered 01..24 when watching Part 2 Ep 1, prefer offset episode first
+                    // unless an explicit Part 2 tag matched epNum.
+                    val hasPartTagForEp = names.any {
+                        extractExplicitPart(it) == partNumber && filenameMatchesEpisode(it, epNum)
+                    }
+                    if (!hasPartTagForEp) return listOf(mapped, epNum)
+                    out.add(mapped)
+                }
+            }
+        }
+        return out
+    }
+
+    internal fun extractSubPayload(
+        bytes: ByteArray,
+        epNum: Int?,
+        season: Int? = null,
+        partNumber: Int? = null
+    ): Pair<String, String>? = extractSubPayloadCandidates(bytes, epNum, season, partNumber, limit = 1).firstOrNull()
 
     private fun stripNoiseTokens(name: String): String = name
         .replace(Regex("""(?i)\b(?:19|20)\d{2}\b"""), " ")
         .replace(Regex("""(?i)\b(?:480p|720p|1080p|2160p|4k|x264|x265|h\.?264|h\.?265|hevc|10bit|aac|flac|webrip|web-dl|bluray|bdrip)\b"""), " ")
         .replace(Regex("""(?i)\b(?:season[\s._-]*\d+|\d+(?:st|nd|rd|th)[\s._-]+season)\b"""), " ")
+        .replace(Regex("""(?i)\b(?:part|pt|cour|p)[\s._-]*(?:\d+|III|II|IV|I)\b"""), " ")
+        .replace(Regex("""(?i)\b(?:1st|2nd|3rd|4th)[\s._-]+(?:part|cour)\b"""), " ")
         .replace(Regex("""(?i)\bS\d{1,2}(?=[^e0-9]|$)"""), " ")
 
-    private fun extractExplicitSeason(name: String): Int? {
-        val base = name.substringAfterLast('/')
-        val m = Regex("""(?i)(?:S(\d{1,2})\s*E\d{1,4}|\b(\d{1,2})x\d{1,4}\b|\bSeason[\s._-]*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+Season\b|\bS(\d{1,2})\b)""").find(base) ?: return null
+    private fun romanPartToInt(raw: String): Int? = when (raw.trim().uppercase()) {
+        "I", "1" -> 1
+        "II", "2" -> 2
+        "III", "3" -> 3
+        "IV", "4" -> 4
+        else -> raw.trim().toIntOrNull()
+    }
+
+    internal fun extractExplicitPart(text: String): Int? {
+        if (text.isBlank()) return null
+        val pat1 = Regex("""(?i)\b(?:Part|Pt\.?|Cour)[\s._-]*(\d{1,2}|III|II|IV|I)\b""")
+        pat1.find(text)?.let { m -> return romanPartToInt(m.groupValues[1]) }
+        val pat2 = Regex("""(?i)\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+(?:Part|Cour)\b""")
+        pat2.find(text)?.let { m -> return m.groupValues[1].toIntOrNull() }
+        val pat3 = Regex("""(?i)(?:^|[\s._\-\[\(/])P(\d{1,2})(?:$|[\s._\-\]\)/])""")
+        pat3.find(text)?.let { m ->
+            val v = m.groupValues[1].toIntOrNull()
+            if (v != null && v in 1..4) return v
+        }
+        return null
+    }
+
+    internal fun isFinalSeasonText(text: String): Boolean =
+        Regex("""(?i)\b(?:Final[\s._-]+Season|The[\s._-]+Final[\s._-]+Chapters?|Kanketsu[\s._-]*hen)\b""").containsMatchIn(text)
+
+    private fun isCompleteSeasonPack(text: String, epFrom: Int?, epTo: Int?): Boolean {
+        val lower = text.lowercase()
+        if ("complete" in lower || "batch" in lower || "full season" in lower || "season pack" in lower) return true
+        if (epFrom != null && epTo != null && epTo >= epFrom) {
+            if ((epTo - epFrom) >= 12) return true
+            if (epFrom <= 2 && epTo >= 18) return true
+        }
+        return false
+    }
+
+    internal fun extractExplicitSeasonFromRelease(name: String): Int? {
+        if (name.isBlank()) return null
+        val cleaned = name.replace(Regex("""(?i)\b(?:480p|720p|1080p|2160p|x264|x265)\b"""), " ")
+        val m = Regex("""(?i)(?:S(\d{1,2})\s*E\d{1,4}|\b(\d{1,2})x\d{1,4}\b|\bSeason[\s._-]*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+Season\b|\bS(\d{1,2})\b)""").find(cleaned)
+            ?: return null
         val raw = (1..5).firstNotNullOfOrNull { idx -> m.groupValues[idx].takeIf { it.isNotBlank() } } ?: return null
         return raw.toIntOrNull()
     }
+
+    private fun extractExplicitSeason(name: String): Int? = extractExplicitSeasonFromRelease(name.substringAfterLast('/'))
 
     private fun filenameMatchesSeason(name: String, season: Int?): Boolean =
         season != null && extractExplicitSeason(name) == season
@@ -1925,7 +2429,7 @@ object SubtitleEngine {
         return chosen.sortedBy { it.startMs }
     }
 
-    // --- Auto-Sync Cue Grid Matching (Matches Ani-GUI subtitles.rs) ---
+    // --- Auto-Sync Cue Grid Matching (Matches E-MA subtitles.rs) ---
     private const val BIN_MS = 50L
     private const val SEARCH_RANGE_MS = 180_000L
 

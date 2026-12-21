@@ -45,12 +45,18 @@ object ExternalApis {
             .trim()
     }
 
-    private fun postAnilist(query: String, variables: JSONObject, timeoutSec: Long = 12): JSONObject? {
+    private fun postAnilistOrThrow(query: String, variables: JSONObject, timeoutSec: Long = 12): JSONObject {
         val body = JSONObject().put("query", query).put("variables", variables).toString()
         val (code, resp) = HttpClient.postJson(ANILIST_URL, body, timeoutSec = timeoutSec)
-        if (code != 200) return null
-        return runCatching { JSONObject(resp).optJSONObject("data") }.getOrNull()
+        if (code != 200) {
+            throw java.io.IOException("AniList HTTP $code")
+        }
+        return JSONObject(resp).optJSONObject("data")
+            ?: throw java.io.IOException("AniList: missing data")
     }
+
+    private fun postAnilist(query: String, variables: JSONObject, timeoutSec: Long = 12): JSONObject? =
+        runCatching { postAnilistOrThrow(query, variables, timeoutSec) }.getOrNull()
 
     private fun parseAnilistMedia(m: JSONObject): AnimeSearchResult {
         val id = m.optInt("id", 0).toString()
@@ -72,9 +78,22 @@ object ExternalApis {
                 if (g.isNotBlank()) genres.add(g)
             }
         }
+        val sdObj = if (m.isNull("startDate")) null else m.optJSONObject("startDate")
+        val sdYear = sdObj?.takeIf { !it.isNull("year") }?.optInt("year", 0)?.takeIf { it in 1900..2100 }
+        val sdMonth = sdObj?.takeIf { !it.isNull("month") }?.optInt("month", 0)?.takeIf { it in 1..12 }
+        val sdDay = sdObj?.takeIf { !it.isNull("day") }?.optInt("day", 0)?.takeIf { it in 1..31 }
+        val releaseDateStr = when {
+            sdYear != null && sdMonth != null && sdDay != null -> "%04d-%02d-%02d".format(sdYear, sdMonth, sdDay)
+            sdYear != null && sdMonth != null -> "%04d-%02d".format(sdYear, sdMonth)
+            sdYear != null -> "%04d".format(sdYear)
+            else -> null
+        }
+        val parsedSeasonYear = if (m.isNull("seasonYear")) sdYear else m.optInt("seasonYear").takeIf { it > 0 } ?: sdYear
+        val malIdStr = if (m.isNull("idMal")) "" else m.optInt("idMal", 0).takeIf { it > 0 }?.toString().orEmpty()
         return AnimeSearchResult(
             animeId = "$id::",
             anilistId = id,
+            malId = malIdStr,
             title = display,
             englishTitle = eng,
             romajiTitle = rom,
@@ -84,11 +103,12 @@ object ExternalApis {
             bannerUrl = banner,
             averageScore = if (m.isNull("averageScore")) null else m.optInt("averageScore"),
             episodesCount = if (m.isNull("episodes")) null else m.optInt("episodes"),
-            seasonYear = if (m.isNull("seasonYear")) null else m.optInt("seasonYear"),
+            seasonYear = parsedSeasonYear,
             genres = genres,
             description = stripHtmlDescription(m.optString("description", "")),
             mediaStatus = m.optString("status", "").takeIf { it != "null" }.orEmpty(),
-            popularity = if (m.isNull("popularity")) null else m.optInt("popularity")
+            popularity = if (m.isNull("popularity")) null else m.optInt("popularity"),
+            releaseDate = releaseDateStr
         )
     }
 
@@ -100,6 +120,7 @@ object ExternalApis {
               Page(page: 1, perPage: 50) {
                 media(id_in: ${'$'}ids, type: ANIME) {
                   id
+                  idMal
                   title { english romaji }
                   coverImage { large medium extraLarge }
                   bannerImage
@@ -107,7 +128,7 @@ object ExternalApis {
                   format
                   episodes
                   seasonYear
-                  startDate { year }
+                  startDate { year month day }
                   genres
                   status
                   popularity
@@ -134,6 +155,7 @@ object ExternalApis {
     fun fetchDiscoveryFeed(): DiscoveryFeed {
         val fields = """
             id
+            idMal
             title { english romaji }
             coverImage { extraLarge large medium }
             bannerImage
@@ -141,6 +163,7 @@ object ExternalApis {
             format
             episodes
             seasonYear
+            startDate { year month day }
             genres
             status
             popularity
@@ -152,17 +175,19 @@ object ExternalApis {
                 media(type: ANIME, isAdult: false, status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC]) { $fields }
               }
               trending: Page(page: 1, perPage: 16) {
-                media(type: ANIME, isAdult: false, sort: [TRENDING_DESC, POPULARITY_DESC]) { $fields }
+                media(type: ANIME, isAdult: false, status_not: NOT_YET_RELEASED, sort: [TRENDING_DESC, POPULARITY_DESC]) { $fields }
               }
               topRated: Page(page: 1, perPage: 16) {
-                media(type: ANIME, isAdult: false, sort: [SCORE_DESC, POPULARITY_DESC]) { $fields }
+                media(type: ANIME, isAdult: false, status_not: NOT_YET_RELEASED, sort: [SCORE_DESC, POPULARITY_DESC]) { $fields }
               }
             }
         """.trimIndent()
         val data = postAnilist(query, JSONObject(), 15) ?: return DiscoveryFeed()
         fun readList(key: String): List<AnimeSearchResult> {
             val arr = data.optJSONObject(key)?.optJSONArray("media") ?: return emptyList()
-            return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+            return (0 until arr.length())
+                .mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+                .filterNot { it.isUnreleased() }
         }
         return DiscoveryFeed(
             latest = readList("latest"),
@@ -174,13 +199,13 @@ object ExternalApis {
     fun fetchDiscoveryCategoryPage(
         category: DiscoveryCategory,
         page: Int,
-        perPage: Int = 24
+        perPage: Int = 50
     ): Pair<List<AnimeSearchResult>, Boolean> {
         val clamped = perPage.coerceIn(1, 50)
         val filter = when (category) {
             DiscoveryCategory.Latest -> "status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC]"
-            DiscoveryCategory.Trending -> "sort: [TRENDING_DESC, POPULARITY_DESC]"
-            DiscoveryCategory.TopRated -> "sort: [SCORE_DESC, POPULARITY_DESC]"
+            DiscoveryCategory.Trending -> "status_not: NOT_YET_RELEASED, sort: [TRENDING_DESC, POPULARITY_DESC]"
+            DiscoveryCategory.TopRated -> "status_not: NOT_YET_RELEASED, sort: [SCORE_DESC, POPULARITY_DESC]"
         }
         val query = """
             query (${'$'}page: Int, ${'$'}perPage: Int) {
@@ -188,6 +213,7 @@ object ExternalApis {
                 pageInfo { hasNextPage }
                 media(type: ANIME, isAdult: false, $filter) {
                   id
+                  idMal
                   title { english romaji }
                   coverImage { extraLarge large medium }
                   bannerImage
@@ -195,6 +221,7 @@ object ExternalApis {
                   format
                   episodes
                   seasonYear
+                  startDate { year month day }
                   genres
                   status
                   popularity
@@ -204,18 +231,20 @@ object ExternalApis {
             }
         """.trimIndent()
         val vars = JSONObject().put("page", page).put("perPage", clamped)
-        val data = postAnilist(query, vars, 15) ?: return emptyList<AnimeSearchResult>() to false
-        val pageObj = data.optJSONObject("Page") ?: return emptyList<AnimeSearchResult>() to false
+        val data = postAnilistOrThrow(query, vars, 15)
+        val pageObj = data.optJSONObject("Page") ?: throw java.io.IOException("AniList: missing Page")
         val hasNext = pageObj.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false
         val arr = pageObj.optJSONArray("media") ?: JSONArray()
-        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+        val items = (0 until arr.length())
+            .mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+            .filterNot { it.isUnreleased() }
         return items to hasNext
     }
 
     fun fetchFilteredDiscover(
         filters: SearchFilters,
         page: Int,
-        perPage: Int = 30
+        perPage: Int = 50
     ): Pair<List<AnimeSearchResult>, Boolean> {
         val anilistGenres = mutableListOf<String>()
         for (key in filters.genres) {
@@ -262,14 +291,49 @@ object ExternalApis {
                     mediaArgs.add("status: ${'$'}status")
                     vars.put("status", "FINISHED")
                 }
-                MediaStatusFilter.Any -> Unit
+                MediaStatusFilter.Any -> {
+                    mediaArgs.add("status_not: NOT_YET_RELEASED")
+                }
             }
+        } else {
+            mediaArgs.add("status_not: NOT_YET_RELEASED")
         }
 
         filters.minRating.anilistGreater?.let { gt ->
             varDecls.add("${'$'}minScore: Int")
             mediaArgs.add("averageScore_greater: ${'$'}minScore")
             vars.put("minScore", gt)
+        }
+
+        if (filters.supportsAnimeFormat()) {
+            when (filters.animeFormat) {
+                AnimeFormatFilter.Tv -> {
+                    varDecls.add("${'$'}formats: [MediaFormat]")
+                    mediaArgs.add("format_in: ${'$'}formats")
+                    vars.put("formats", JSONArray(listOf("TV", "TV_SHORT")))
+                }
+                AnimeFormatFilter.Ova -> {
+                    varDecls.add("${'$'}formats: [MediaFormat]")
+                    mediaArgs.add("format_in: ${'$'}formats")
+                    vars.put("formats", JSONArray(listOf("OVA")))
+                }
+                AnimeFormatFilter.Ona -> {
+                    varDecls.add("${'$'}formats: [MediaFormat]")
+                    mediaArgs.add("format_in: ${'$'}formats")
+                    vars.put("formats", JSONArray(listOf("ONA")))
+                }
+                AnimeFormatFilter.Special -> {
+                    varDecls.add("${'$'}formats: [MediaFormat]")
+                    mediaArgs.add("format_in: ${'$'}formats")
+                    vars.put("formats", JSONArray(listOf("SPECIAL")))
+                }
+                AnimeFormatFilter.ExcludeOva -> {
+                    varDecls.add("${'$'}excludeFormats: [MediaFormat]")
+                    mediaArgs.add("format_not_in: ${'$'}excludeFormats")
+                    vars.put("excludeFormats", JSONArray(listOf("OVA", "ONA", "SPECIAL", "MUSIC")))
+                }
+                AnimeFormatFilter.Any -> Unit
+            }
         }
 
         when (val yf = filters.year) {
@@ -305,6 +369,7 @@ object ExternalApis {
                 pageInfo { hasNextPage }
                 media(${mediaArgs.joinToString(", ")}) {
                   id
+                  idMal
                   title { english romaji }
                   coverImage { extraLarge large medium }
                   bannerImage
@@ -312,7 +377,7 @@ object ExternalApis {
                   format
                   episodes
                   seasonYear
-                  startDate { year }
+                  startDate { year month day }
                   genres
                   status
                   popularity
@@ -322,20 +387,38 @@ object ExternalApis {
             }
         """.trimIndent()
 
-        val data = postAnilist(query, vars, 15) ?: return emptyList<AnimeSearchResult>() to false
-        val pageObj = data.optJSONObject("Page") ?: return emptyList<AnimeSearchResult>() to false
+        val data = postAnilistOrThrow(query, vars, 15)
+        val pageObj = data.optJSONObject("Page") ?: throw java.io.IOException("AniList: missing Page")
         val hasNext = pageObj.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false
         val arr = pageObj.optJSONArray("media") ?: JSONArray()
-        val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+        val items = (0 until arr.length())
+            .mapNotNull { arr.optJSONObject(it)?.let { m -> parseAnilistMedia(m) } }
+            .filterNot { it.isUnreleased() }
         return items to hasNext
     }
 
-    fun fetchFranchise(rootAnilistId: String): List<FranchiseEntry> {
-        val rootId = rootAnilistId.removePrefix("al:").trim().toIntOrNull() ?: return emptyList()
+    fun fetchMalIdForAnilist(anilistId: String): String? {
+        val numeric = anilistId.removePrefix("al:").trim().toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val query = """
+            query (${'$'}id: Int) {
+              Media(id: ${'$'}id, type: ANIME) {
+                idMal
+              }
+            }
+        """.trimIndent()
+        val data = runCatching { postAnilist(query, JSONObject().put("id", numeric), 8) }.getOrNull() ?: return null
+        val mal = data.optJSONObject("Media")?.takeIf { !it.isNull("idMal") }?.optInt("idMal", 0) ?: 0
+        return mal.takeIf { it > 0 }?.toString()
+    }
+
+    fun fetchFranchiseGraph(rootAnilistId: String): FranchiseGraph {
+        val rootId = rootAnilistId.removePrefix("al:").trim().toIntOrNull() ?: return FranchiseGraph()
         val allowedRels = setOf("PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SUMMARY", "SPIN_OFF", "ALTERNATIVE", "COMPILATION")
         val traverseRels = setOf("PREQUEL", "SEQUEL", "PARENT")
 
         val collected = linkedMapOf<Int, FranchiseEntry>()
+        val graphEdges = mutableListOf<FranchiseEdge>()
+        val edgeDedup = hashSetOf<Triple<Int, Int, String>>()
         val visited = hashSetOf<Int>()
         var frontier = listOf(rootId)
 
@@ -344,6 +427,7 @@ object ExternalApis {
               Page(page: 1, perPage: 25) {
                 media(id_in: ${'$'}ids, type: ANIME) {
                   id
+                  idMal
                   title { english romaji }
                   format
                   seasonYear
@@ -356,6 +440,7 @@ object ExternalApis {
                       relationType
                       node {
                         id
+                        idMal
                         type
                         title { english romaji }
                         format
@@ -374,6 +459,7 @@ object ExternalApis {
 
         fun toEntry(node: JSONObject, rel: String): FranchiseEntry {
             val id = node.optInt("id", 0)
+            val mal = node.optInt("idMal", 0).takeIf { it > 0 }?.toString().orEmpty()
             val t = node.optJSONObject("title")
             val eng = t?.optString("english")?.takeIf { it != "null" }.orEmpty()
             val rom = t?.optString("romaji")?.takeIf { it != "null" }.orEmpty()
@@ -399,7 +485,8 @@ object ExternalApis {
                     }
                 ),
                 averageScore = if (node.isNull("averageScore")) null else node.optInt("averageScore"),
-                relationType = rel
+                relationType = rel,
+                malId = mal
             )
         }
 
@@ -427,6 +514,9 @@ object ExternalApis {
                     if (!collected.containsKey(nid) && collected.size < 60) {
                         collected[nid] = toEntry(node, relType)
                     }
+                    if (mid > 0 && edgeDedup.add(Triple(mid, nid, relType))) {
+                        graphEdges.add(FranchiseEdge(mid.toString(), nid.toString(), relType))
+                    }
                     if (relType in traverseRels && nid !in visited) {
                         nextFrontier.add(nid)
                     }
@@ -445,7 +535,7 @@ object ExternalApis {
             else -> 6
         }
 
-        return collected.values.sortedWith(
+        val sorted = collected.values.sortedWith(
             compareBy<FranchiseEntry> { it.seasonYear == null }
                 .thenBy { it.seasonYear ?: Int.MAX_VALUE }
                 .thenBy { it.startMonth }
@@ -453,7 +543,11 @@ object ExternalApis {
                 .thenBy { formatRank(it.format) }
                 .thenBy { it.anilistId.toIntOrNull() ?: Int.MAX_VALUE }
         )
+        return FranchiseGraph(entries = sorted, edges = graphEdges)
     }
+
+    fun fetchFranchise(rootAnilistId: String): List<FranchiseEntry> =
+        fetchFranchiseGraph(rootAnilistId).entries
 
     /**
      * Fetches the most recent aired episode timestamps for [seedAnilistIds] and automatically

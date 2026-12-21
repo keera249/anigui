@@ -1,8 +1,10 @@
 package com.anigui.app.ui
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,17 +19,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,13 +47,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,9 +72,12 @@ import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.LatestEpisodeAlert
 import com.anigui.app.data.MediaFilter
 import com.anigui.app.data.MediaKind
+import com.anigui.app.data.NextEpisodeCountdownFormatter
+import com.anigui.app.data.NextEpisodeInfo
 import com.anigui.app.data.WatchHistoryEntry
 import com.anigui.app.data.nowUnix
 import com.anigui.app.state.UiState
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -73,7 +91,8 @@ fun HomeScreen(
     onRequestRemoveCw: (WatchHistoryEntry) -> Unit,
     onConfirmRemoveCw: () -> Unit,
     onDismissRemoveCw: () -> Unit,
-    onPlayLatest: (LatestEpisodeAlert) -> Unit
+    onPlayLatest: (LatestEpisodeAlert) -> Unit,
+    onSeeAllUpcoming: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     val cwItems = ui.visibleContinueWatching.filter { entry ->
@@ -86,11 +105,12 @@ fun HomeScreen(
     }
 
     val glassOn = LocalLiquidGlassEnabled.current
+    val homeScrollState = rememberPreservedScrollState(key = "home:${ui.mediaFilter.name}")
     Column(
         modifier = Modifier
             .fillMaxSize()
             .screenCanvasBackground()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(homeScrollState)
             .padding(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
@@ -229,7 +249,7 @@ fun HomeScreen(
             }
         }
 
-        // Section 2: Latest Episodes (last 7 days from CW + Watching + Collections)
+        // Section 2: Latest Episodes (from active Watching + Continue Watching)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -266,8 +286,14 @@ fun HomeScreen(
                     Text(s.latestEpisodesEmpty, color = AniColors.TextSecondary, fontSize = 13.sp)
                 }
             } else {
-                // 2-column responsive grid inside vertical scroll
-                val rows = ui.latestEpisodes.chunked(2)
+                // Adaptive responsive grid inside vertical scroll (2 cols phone, 3-4 cols tablet/landscape)
+                val screenWidthDp = LocalConfiguration.current.screenWidthDp
+                val latestCols = when {
+                    screenWidthDp >= 900 -> 4
+                    screenWidthDp >= 600 -> 3
+                    else -> 2
+                }
+                val rows = ui.latestEpisodes.chunked(latestCols)
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     for (pair in rows) {
                         Row(
@@ -282,7 +308,7 @@ fun HomeScreen(
                                     onInfo = { onOpenDetails(alert.anime) }
                                 )
                             }
-                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            repeat(latestCols - pair.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -293,30 +319,31 @@ fun HomeScreen(
 
     // Remove from Continue Watching Confirmation Modal
     if (ui.removeCwTarget != null) {
-        AlertDialog(
+        LiquidGlassModal(
             onDismissRequest = onDismissRemoveCw,
-            containerColor = if (glassOn) Color(0xF0111624) else AniColors.BgSurface,
-            title = { Text(s.removeFromCwTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(ui.removeCwTarget.title, color = AniColors.AccentHover, fontWeight = FontWeight.SemiBold)
-                    Text(s.removeFromCwBody, color = AniColors.TextSecondary, fontSize = 13.sp)
-                }
-            },
-            confirmButton = {
-                Button(
-                    shape = AniButtonShape,
+            maxWidth = 380.dp
+        ) {
+            Text(s.removeFromCwTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(ui.removeCwTarget.title, color = AniColors.AccentHover, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+            Text(s.removeFromCwBody, color = AniColors.TextSecondary, fontSize = 13.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LiquidGlassButton(
+                    text = s.cancel,
+                    primary = false,
+                    onClick = onDismissRemoveCw,
+                    modifier = Modifier.weight(1f)
+                )
+                LiquidGlassButton(
+                    text = s.remove,
+                    primary = true,
                     onClick = onConfirmRemoveCw,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AniColors.Accent,
-                        contentColor = AniColors.OnAccent
-                    )
-                ) { Text(s.remove) }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = onDismissRemoveCw, shape = AniButtonShape) { Text(s.cancel, color = AniColors.TextPrimary) }
+                    modifier = Modifier.weight(1.2f)
+                )
             }
-        )
+        }
     }
 }
 
@@ -346,6 +373,289 @@ private fun resolveContinueWatchingAnime(
 }
 
 @Composable
+fun UpcomingWatchlistStrip(
+    items: List<NextEpisodeInfo>,
+    catalog: Map<String, AnimeSearchResult>,
+    onOpenDetails: (AnimeSearchResult) -> Unit,
+    modifier: Modifier = Modifier,
+    onSeeAll: (() -> Unit)? = null
+) {
+    val s = LocalStrings.current
+    var nowSec by remember(items) { mutableLongStateOf(nowUnix()) }
+    LaunchedEffect(items) {
+        if (items.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(60_000L)
+            nowSec = nowUnix()
+        }
+    }
+    val visibleEntries = remember(items, nowSec, s.isArabic) {
+        items.mapNotNull { info ->
+            val badge = NextEpisodeCountdownFormatter.formatCompactBadge(info, nowSec, s.isArabic)
+                ?: return@mapNotNull null
+            info to badge
+        }
+    }
+    if (visibleEntries.isEmpty()) return
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
+                Icon(
+                    Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = AniColors.AccentHover,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = s.upcomingInYourList,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 18.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                StatusPill("${visibleEntries.size}", AniColors.Accent)
+            }
+            if (onSeeAll != null) {
+                Text(
+                    text = s.seeAll,
+                    color = AniColors.AccentHover,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AniRadii.Pill))
+                        .background(AniColors.AccentSubtle)
+                        .border(1.dp, AniColors.Accent.copy(alpha = 0.55f), RoundedCornerShape(AniRadii.Pill))
+                        .clickable { onSeeAll() }
+                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(visibleEntries, key = { (info, _) -> info.anilistId }) { (info, badge) ->
+                val catItem = remember(info.anilistId, catalog) {
+                    resolveUpcomingAnimeItem(info, catalog)
+                }
+                val epLabel = NextEpisodeCountdownFormatter.episodePrefix(info, s.isArabic)
+                val upInteraction = remember { MutableInteractionSource() }
+                Column(
+                    modifier = Modifier
+                        .width(126.dp)
+                        .liquidGlassSurface(
+                            tier = GlassTier.Card,
+                            shape = RoundedCornerShape(AniRadii.Card),
+                            solidFill = AniColors.BgSurface,
+                            solidBorder = AniColors.BorderSubtle
+                        )
+                        .tactileCardPress(upInteraction)
+                        .clickable(
+                            interactionSource = upInteraction,
+                            indication = LocalIndication.current
+                        ) { onOpenDetails(catItem) }
+                        .padding(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PosterCard(
+                        coverUrl = catItem.thumbnailUrl() ?: info.coverUrl,
+                        title = info.title,
+                        topBadge = badge,
+                        topBadgeColor = AniColors.Accent,
+                        topBadgeTextColor = AniColors.OnAccent,
+                        onClick = { onOpenDetails(catItem) }
+                    )
+                    Text(
+                        text = info.title,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = epLabel,
+                        color = AniColors.AccentHover,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun resolveUpcomingAnimeItem(
+    info: NextEpisodeInfo,
+    catalog: Map<String, AnimeSearchResult>
+): AnimeSearchResult {
+    val cleanId = info.anilistId.removePrefix("al:").trim()
+    return catalog[cleanId] ?: catalog["al:$cleanId"] ?: AnimeSearchResult(
+        animeId = if (info.mediaKind.isCinema()) cleanId else "$cleanId::",
+        anilistId = cleanId,
+        title = info.title,
+        coverUrl = info.coverUrl,
+        mediumCoverUrl = info.coverUrl,
+        mediaKind = info.mediaKind,
+        imdbId = cleanId.removePrefix("mv_").removePrefix("tv_")
+            .takeIf { it != cleanId && it.startsWith("tt") },
+        mediaStatus = info.mediaStatus
+    )
+}
+
+@Composable
+fun UpcomingFullScreen(
+    ui: UiState,
+    onBack: () -> Unit,
+    onOpenDetails: (AnimeSearchResult) -> Unit
+) {
+    val s = LocalStrings.current
+    var nowSec by remember(ui.nextEpisodeMap) { mutableLongStateOf(nowUnix()) }
+    LaunchedEffect(ui.nextEpisodeMap) {
+        while (true) {
+            delay(60_000L)
+            nowSec = nowUnix()
+        }
+    }
+    val upcomingEntries = remember(ui.nextEpisodeMap, ui.mediaFilter, ui.library.statusLists, ui.visibleContinueWatching, nowSec, s.isArabic) {
+        val activeIds = buildSet {
+            ui.library.statusLists.firstOrNull { it.id == "watching" }?.items?.forEach { add(it.removePrefix("al:").trim()) }
+            ui.library.statusLists.firstOrNull { it.id == "plan_to_watch" }?.items?.forEach { add(it.removePrefix("al:").trim()) }
+            ui.visibleContinueWatching.forEach { add(it.anilistId.removePrefix("al:").trim()) }
+        }
+        ui.nextEpisodeMap.values
+            .filter { info ->
+                val cid = info.anilistId.removePrefix("al:").trim()
+                (activeIds.isEmpty() || cid in activeIds) && ui.mediaFilter.matches(info.mediaKind)
+            }
+            .sortedBy { it.airingAtUnix }
+            .mapNotNull { info ->
+                val badge = NextEpisodeCountdownFormatter.formatCompactBadge(info, nowSec, s.isArabic)
+                    ?: return@mapNotNull null
+                info to badge
+            }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .screenCanvasBackground()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = AniColors.TextPrimary)
+            }
+            Icon(Icons.Rounded.Schedule, contentDescription = null, tint = AniColors.AccentHover, modifier = Modifier.size(20.dp))
+            Text(
+                text = s.upcomingInYourList,
+                color = AniColors.TextPrimary,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 18.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            StatusPill("${upcomingEntries.size}", AniColors.Accent)
+        }
+
+        if (upcomingEntries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(s.latestEpisodesEmpty, color = AniColors.TextSecondary, fontSize = 14.sp)
+            }
+        } else {
+            val gridState = rememberPreservedLazyGridState(key = "upcoming_full")
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(minSize = 148.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(upcomingEntries, key = { (info, _) -> info.anilistId }) { (info, badge) ->
+                    val catItem = remember(info.anilistId, ui.library.catalog) {
+                        resolveUpcomingAnimeItem(info, ui.library.catalog)
+                    }
+                    val epLabel = NextEpisodeCountdownFormatter.episodePrefix(info, s.isArabic)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(AniRadii.Card),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .clickable { onOpenDetails(catItem) }
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PosterCard(
+                            coverUrl = catItem.thumbnailUrl() ?: info.coverUrl,
+                            title = info.title,
+                            topBadge = badge,
+                            topBadgeColor = AniColors.Accent,
+                            topBadgeTextColor = AniColors.OnAccent,
+                            onClick = { onOpenDetails(catItem) }
+                        )
+                        Text(
+                            text = info.title,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = epLabel,
+                            color = AniColors.AccentHover,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ContinueWatchingCard(
     entry: WatchHistoryEntry,
     anime: AnimeSearchResult,
@@ -359,6 +669,7 @@ private fun ContinueWatchingCard(
     onRemove: () -> Unit
 ) {
     val s = LocalStrings.current
+    val cardInteraction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
             .width(cardWidth)
@@ -369,7 +680,12 @@ private fun ContinueWatchingCard(
                 solidBorder = AniColors.BorderSubtle
             )
             .then(overlayModifier)
-            .clickable(onClick = onCardClick ?: onPlay)
+            .tactileCardPress(cardInteraction)
+            .clickable(
+                interactionSource = cardInteraction,
+                indication = LocalIndication.current,
+                onClick = onCardClick ?: onPlay
+            )
     ) {
         Box(
             modifier = Modifier
@@ -411,23 +727,23 @@ private fun ContinueWatchingCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
                         .background(Color(0xBB0B0D12))
                         .then(if (actionsEnabled) Modifier.clickable(onClick = onInfo) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.Info, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Default.Info, null, tint = Color.White, modifier = Modifier.size(16.dp))
                 }
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
                         .background(Color(0xBB0B0D12))
                         .then(if (actionsEnabled) Modifier.clickable(onClick = onRemove) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.Close, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Default.Close, null, tint = Color.White, modifier = Modifier.size(16.dp))
                 }
             }
 

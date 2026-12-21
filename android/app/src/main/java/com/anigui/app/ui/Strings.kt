@@ -147,6 +147,10 @@ interface AppStrings {
     val noArabicSub: String
     val loadingSubs: String
     val controls: String
+    val tryingAltSource: String
+    val movieNoWorkingSources: String
+    val episodeNoWorkingSources: String
+    val retryPlayback: String
     // Downloads
     val activeDownloads: String
     val savedOnDevice: String
@@ -297,9 +301,14 @@ interface AppStrings {
     val chooseThemeDesc: String
     val liquidGlassTitle: String
     val liquidGlassHint: String
+    val launcherIconFollowsThemeTitle: String
+    val launcherIconFollowsThemeHint: String
     val settingsPrivacy: String
     val privacyFriendsTitle: String
     val privacyFriendsHint: String
+    val privacyLockProfileTitle: String
+    val privacyLockProfileHint: String
+    val privacyProfileLockedBadge: String
     val privacyVisible: String
     val privacyHidden: String
     val privacyShowAll: String
@@ -433,6 +442,135 @@ interface AppStrings {
     val settingsPlayback: String
     val settingsAdvanced: String
     val settingsAdminTools: String
+    // Next Episode Countdown
+    val upcomingInYourList: String
+    // Watch Stats Card
+    val statsTitle: String
+    val statsTotalHours: String
+    val statsHoursUnit: String
+    val statsMediaBreakdown: String
+    val statsTotalEpisodes: String
+    val statsTopGenres: String
+    val statsCompletionRate: String
+    val statsCurrentlyWatching: String
+    val statsNoData: String
+    // Friend Profile
+    val friendProfileTitle: String
+    val viewProfile: String
+    val friendListsSection: String
+    val friendCollectionsSection: String
+    val tasteMatchTitle: String
+    val tasteMatchSharedSuffix: String
+    val tasteMatchEmpty: String
+    val tasteMatchPreviewToggle: String
+    val quickRecommendBtn: String
+    val quickRecommendTitle: String
+    val quickRecommendEmpty: String
+    val backToCollections: String
+    val itemsCountLabel: String
+    val acceptFriendFirstHint: String
+    val friendProfileLockedTitle: String
+    val friendProfileLockedSubtitle: String
+    // Empty Media Filter Messages
+    val emptyFilterAnimeList: String
+    val emptyFilterMoviesList: String
+    val emptyFilterSeriesList: String
+    val emptyFilterAnimeCollection: String
+    val emptyFilterMoviesCollection: String
+    val emptyFilterSeriesCollection: String
+    val emptyFilterCollectionsOverviewAnime: String
+    val emptyFilterCollectionsOverviewMovies: String
+    val emptyFilterCollectionsOverviewSeries: String
+    // Anime Filler Guide & Player Badges
+    val fillerBadge: String
+    val recapBadge: String
+    val canonBadge: String
+    val hideFillerLabel: String
+    val onlineBadge: String
+    val downloadedBadge: String
+    // Upgraded Watch Order & Franchise Tree
+    val watchOrderTab: String
+    val releaseOrderTab: String
+    val mainStoryTier: String
+    val sideStoriesTier: String
+    val watchingNowBadge: String
+    val relSideStory: String
+    val relSpinOff: String
+    val relSummary: String
+    val relAlternative: String
+    val relCompilation: String
+    val relRelated: String
+    val fmtOva: String
+    val fmtSpecial: String
+    val fmtSeries: String
+    val formatFilterLabel: String
+    val fmtTv: String
+    val fmtOna: String
+    val fmtExcludeOva: String
+    val ovaFilterAll: String
+    val ovaFilterMain: String
+    val ovaFilterOvas: String
+    // Downloads Auto-Clean & Storage Overview
+    val autoCleanTitle: String
+    val autoCleanDesc: String
+    val storageSummaryTitle: String
+    val cleanCompletedNow: String
+    val autoCleanRemovedToast: String
+    val autoCleanNothingToClean: String
+    val pinDownloadAction: String
+    val pinnedKeepLabel: String
+    // Timestamp Bookmarks ("حفظ اللقطات بالثانية")
+    val saveMoment: String
+    val savedMoments: String
+    val savedMomentsEmpty: String
+    val momentNoteHint: String
+    val editNote: String
+    val viewAll: String
+    val momentSaved: String
+    val momentDeleted: String
+    val allTitles: String
+    val justNow: String
+    val minutesAgo: String
+    val hoursAgo: String
+    val daysAgo: String
+    val saveLabel: String
+    val cancelLabel: String
+    val developerDebugMode: String
+    val developerDebugModeDesc: String
+    val subtitlesShort: String
+    val sourcesShort: String
+    val episodesShort: String
+    val moreOptions: String
+    val seeAll: String
+    val upcomingTitle: String
+    val displayAndAudio: String
+    val aspectRatioLabel: String
+    val audioTrackLabel: String
+    val defaultAudioLabel: String
+    val pictureInPicture: String
+    val settingsAppearanceLanguage: String
+    val settingsStorageDownloads: String
+    val settingsUpdatesAbout: String
+    val accountAndPrivacy: String
+    val storageUsedLabel: String
+    val nextEpisodeShort: String
+
+    fun localizeFormatTag(format: String): String = when (format.trim().uppercase()) {
+        "TV", "TV_SHORT", "SERIES" -> fmtSeries
+        "MOVIE" -> movieSingular
+        "OVA", "ONA" -> fmtOva
+        "SPECIAL", "TV_SPECIAL" -> fmtSpecial
+        else -> format.trim().ifBlank { mediaAnime }
+    }
+
+    fun localizeRelationTag(rel: String): String = when (rel.trim().uppercase().replace(' ', '_').replace('-', '_')) {
+        "SIDE_STORY" -> relSideStory
+        "SPIN_OFF" -> relSpinOff
+        "SUMMARY", "RECAP" -> relSummary
+        "ALTERNATIVE" -> relAlternative
+        "COMPILATION" -> relCompilation
+        else -> relRelated
+    }
 
     fun localizeListName(id: String, fallbackName: String): String = when (id) {
         "watching" -> listWatching
@@ -585,6 +723,10 @@ object EnglishStrings : AppStrings {
     override val noArabicSub = "No Arabic Sub"
     override val loadingSubs = "Loading AR Subs..."
     override val controls = "Controls"
+    override val tryingAltSource = "Trying alternative source..."
+    override val movieNoWorkingSources = "No working playback sources are available for this movie right now. Please try again later."
+    override val episodeNoWorkingSources = "No working playback sources are available right now. Please try again later."
+    override val retryPlayback = "Retry"
     override val activeDownloads = "Active Downloads"
     override val savedOnDevice = "Saved on Device"
     override val scanFolder = "Scan Folder"
@@ -725,11 +867,16 @@ object EnglishStrings : AppStrings {
     override val seasonLabel = "Season"
     override val appearanceThemes = "Appearance & Themes"
     override val chooseThemeDesc = "Choose your accent color & dynamic E-MA logo."
-    override val liquidGlassTitle = "Liquid Glass UI"
+    override val liquidGlassTitle = "Liquid Glass Effects"
     override val liquidGlassHint = "Translucent layered glass surfaces tinted by your active color theme."
+    override val launcherIconFollowsThemeTitle = "Match App Icon to Theme"
+    override val launcherIconFollowsThemeHint = "Note: your launcher may remove the home screen shortcut when switching icons; it remains in your app drawer."
     override val settingsPrivacy = "Privacy"
     override val privacyFriendsTitle = "Friend Library Visibility"
     override val privacyFriendsHint = "Choose which lists and collections appear to your friends."
+    override val privacyLockProfileTitle = "Lock Profile (Hide from Friends)"
+    override val privacyLockProfileHint = "When enabled, even accepted friends cannot view your stats, lists, or collections."
+    override val privacyProfileLockedBadge = "Profile Locked"
     override val privacyVisible = "Visible"
     override val privacyHidden = "Private"
     override val privacyShowAll = "Show All"
@@ -858,6 +1005,110 @@ object EnglishStrings : AppStrings {
     override val settingsPlayback = "Playback"
     override val settingsAdvanced = "Advanced"
     override val settingsAdminTools = "Admin Tools"
+    override val upcomingInYourList = "Upcoming in Your List"
+    override val statsTitle = "Watch Stats"
+    override val statsTotalHours = "Total Watch Hours"
+    override val statsHoursUnit = "hrs"
+    override val statsMediaBreakdown = "Titles Tracked"
+    override val statsTotalEpisodes = "Episodes Watched"
+    override val statsTopGenres = "Top 3 Genres"
+    override val statsCompletionRate = "Completion Rate"
+    override val statsCurrentlyWatching = "Currently Watching"
+    override val statsNoData = "Start watching or adding titles to see your stats."
+    override val friendProfileTitle = "Friend Profile"
+    override val viewProfile = "Profile"
+    override val friendListsSection = "Lists"
+    override val friendCollectionsSection = "Collections"
+    override val tasteMatchTitle = "Taste Match"
+    override val tasteMatchSharedSuffix = "shared titles"
+    override val tasteMatchEmpty = "No shared titles yet"
+    override val tasteMatchPreviewToggle = "Shared Titles"
+    override val quickRecommendBtn = "Recommend"
+    override val quickRecommendTitle = "Send Recommendation"
+    override val quickRecommendEmpty = "Add titles to your library or history first to recommend."
+    override val backToCollections = "All Collections"
+    override val itemsCountLabel = "titles"
+    override val acceptFriendFirstHint = "Accept friend request first to view profile."
+    override val friendProfileLockedTitle = "This profile is locked"
+    override val friendProfileLockedSubtitle = "This profile is private — stats, lists, and collections are hidden."
+    override val emptyFilterAnimeList = "No anime in this list."
+    override val emptyFilterMoviesList = "No movies in this list."
+    override val emptyFilterSeriesList = "No series in this list."
+    override val emptyFilterAnimeCollection = "No anime in this collection."
+    override val emptyFilterMoviesCollection = "No movies in this collection."
+    override val emptyFilterSeriesCollection = "No series in this collection."
+    override val emptyFilterCollectionsOverviewAnime = "No collections contain anime."
+    override val emptyFilterCollectionsOverviewMovies = "No collections contain movies."
+    override val emptyFilterCollectionsOverviewSeries = "No collections contain series."
+    override val fillerBadge = "Filler"
+    override val recapBadge = "Recap"
+    override val canonBadge = "Canon"
+    override val hideFillerLabel = "Hide Filler"
+    override val onlineBadge = "ONLINE"
+    override val downloadedBadge = "DOWNLOADED"
+    override val watchOrderTab = "Watch Order"
+    override val releaseOrderTab = "Release Order"
+    override val mainStoryTier = "Main Story"
+    override val sideStoriesTier = "Side Stories & Recaps"
+    override val watchingNowBadge = "Watching Now"
+    override val relSideStory = "Side Story"
+    override val relSpinOff = "Spin-Off"
+    override val relSummary = "Summary"
+    override val relAlternative = "Alternative"
+    override val relCompilation = "Compilation"
+    override val relRelated = "Related"
+    override val fmtOva = "OVA"
+    override val fmtSpecial = "Special"
+    override val fmtSeries = "Series"
+    override val formatFilterLabel = "Format / OVAs"
+    override val fmtTv = "TV Series"
+    override val fmtOna = "ONA"
+    override val fmtExcludeOva = "Hide OVAs"
+    override val ovaFilterAll = "All"
+    override val ovaFilterMain = "Main Story"
+    override val ovaFilterOvas = "OVAs & Specials"
+    override val autoCleanTitle = "Auto-Clean Downloads"
+    override val autoCleanDesc = "Automatically delete downloaded episodes once watched past 90% and unopened for 24 hours."
+    override val storageSummaryTitle = "Offline Storage"
+    override val cleanCompletedNow = "Clean Watched Now"
+    override val autoCleanRemovedToast = "Cleaned %d watched downloads"
+    override val autoCleanNothingToClean = "No completed unpinned downloads to clean"
+    override val pinDownloadAction = "Pin / Keep"
+    override val pinnedKeepLabel = "Pinned"
+    override val saveMoment = "Save Moment"
+    override val savedMoments = "Saved Moments"
+    override val savedMomentsEmpty = "Tap the bookmark icon while watching to save your favorite moments."
+    override val momentNoteHint = "Optional note (e.g. Battle starts...)"
+    override val editNote = "Edit Note"
+    override val viewAll = "View All"
+    override val momentSaved = "Moment saved"
+    override val momentDeleted = "Moment deleted"
+    override val allTitles = "All"
+    override val justNow = "Just now"
+    override val minutesAgo = "%dm ago"
+    override val hoursAgo = "%dh ago"
+    override val daysAgo = "%dd ago"
+    override val saveLabel = "Save"
+    override val cancelLabel = "Cancel"
+    override val developerDebugMode = "Developer / Debug Mode"
+    override val developerDebugModeDesc = "Show Stream Debug Inspector on the Watch screen"
+    override val subtitlesShort = "Subtitles"
+    override val sourcesShort = "Sources"
+    override val episodesShort = "Episodes"
+    override val moreOptions = "More"
+    override val seeAll = "See All"
+    override val upcomingTitle = "Upcoming"
+    override val displayAndAudio = "Display & Audio"
+    override val aspectRatioLabel = "Aspect Ratio"
+    override val audioTrackLabel = "Audio Track"
+    override val defaultAudioLabel = "Default"
+    override val pictureInPicture = "Picture-in-Picture"
+    override val settingsAppearanceLanguage = "Appearance & Language"
+    override val settingsStorageDownloads = "Storage & Downloads"
+    override val settingsUpdatesAbout = "Updates & About"
+    override val accountAndPrivacy = "Account & Privacy"
+    override val storageUsedLabel = "Storage Used"
+    override val nextEpisodeShort = "Next"
 }
 
 object ArabicStrings : AppStrings {
@@ -890,7 +1141,7 @@ object ArabicStrings : AppStrings {
     override val schedule = "الجدول"
     override val usersAdmin = "المستخدمون والإدارة"
     override val settings = "الإعدادات"
-    override val profile = "ملفي الشخصي"
+    override val profile = "الملف الشخصي"
     override val switchUser = "تسجيل الخروج"
     override val syncNow = "مزامنة"
     override val searchPlaceholder = "ابحث عن أنمي، أفلام، أو مسلسلات..."
@@ -996,6 +1247,10 @@ object ArabicStrings : AppStrings {
     override val noArabicSub = "لا توجد ترجمة عربية"
     override val loadingSubs = "جارٍ جلب الترجمة..."
     override val controls = "التحكم"
+    override val tryingAltSource = "جاري تجربة مصدر بديل..."
+    override val movieNoWorkingSources = "لا تتوفر مصادر تشغيل عاملة لهذا الفيلم حالياً، جرّب لاحقاً"
+    override val episodeNoWorkingSources = "لا تتوفر مصادر تشغيل عاملة لهذه الحلقة حالياً، جرّب لاحقاً"
+    override val retryPlayback = "إعادة المحاولة"
     override val activeDownloads = "التنزيلات النشطة"
     override val savedOnDevice = "المحفوظة على الجهاز"
     override val scanFolder = "فحص المجلد"
@@ -1136,11 +1391,16 @@ object ArabicStrings : AppStrings {
     override val seasonLabel = "الموسم"
     override val appearanceThemes = "المظهر والثيمات"
     override val chooseThemeDesc = "اختر لون التطبيق وشعار E-MA الديناميكي."
-    override val liquidGlassTitle = "واجهة الزجاج السائل"
+    override val liquidGlassTitle = "تأثيرات الزجاج السائل (Liquid Glass)"
     override val liquidGlassHint = "أسطح زجاجية شفافة متعددة الطبقات تتلون تلقائياً حسب الثيم المختار."
+    override val launcherIconFollowsThemeTitle = "تغيير أيقونة التطبيق مع الثيم"
+    override val launcherIconFollowsThemeHint = "تنبيه: قد يقوم نظام جهازك بإزالة اختصار التطبيق من الشاشة الرئيسية عند تغيير الأيقونة، وسيبقى موجوداً في قائمة التطبيقات."
     override val settingsPrivacy = "الخصوصية"
     override val privacyFriendsTitle = "ظهور المكتبة للأصدقاء"
     override val privacyFriendsHint = "اختر القوائم والمجموعات التي تظهر لأصدقائك."
+    override val privacyLockProfileTitle = "قفل البروفايل (إخفاء عن الأصدقاء)"
+    override val privacyLockProfileHint = "عند تفعيل هذا الخيار، لن يتمكن حتى أصدقاؤك من رؤية إحصائياتك أو قوائمك أو كوليكشناتك."
+    override val privacyProfileLockedBadge = "البروفايل مقفل"
     override val privacyVisible = "ظاهرة"
     override val privacyHidden = "خاصة"
     override val privacyShowAll = "إظهار الكل"
@@ -1269,6 +1529,110 @@ object ArabicStrings : AppStrings {
     override val settingsPlayback = "التشغيل"
     override val settingsAdvanced = "إعدادات متقدمة"
     override val settingsAdminTools = "أدوات المشرف"
+    override val upcomingInYourList = "قريباً في قائمتك"
+    override val statsTitle = "إحصائيات المشاهدة"
+    override val statsTotalHours = "إجمالي ساعات المشاهدة"
+    override val statsHoursUnit = "ساعة"
+    override val statsMediaBreakdown = "عدد الأعمال"
+    override val statsTotalEpisodes = "إجمالي الحلقات المشاهدة"
+    override val statsTopGenres = "أكثر 3 تصنيفات متابعة"
+    override val statsCompletionRate = "نسبة الإكمال"
+    override val statsCurrentlyWatching = "يشاهد حالياً"
+    override val statsNoData = "ابدأ المشاهدة أو أضف أعمالاً لقوائمك لعرض الإحصائيات."
+    override val friendProfileTitle = "بروفايل الصديق"
+    override val viewProfile = "البروفايل"
+    override val friendListsSection = "قوائمه"
+    override val friendCollectionsSection = "الكوليكشنات"
+    override val tasteMatchTitle = "تطابق الذوق"
+    override val tasteMatchSharedSuffix = "عمل مشترك"
+    override val tasteMatchEmpty = "لا توجد أعمال مشتركة بعد"
+    override val tasteMatchPreviewToggle = "الأعمال المشتركة"
+    override val quickRecommendBtn = "إرسال توصية"
+    override val quickRecommendTitle = "إرسال توصية"
+    override val quickRecommendEmpty = "أضف أعمالاً إلى مكتبتك أو سجل المشاهدة أولاً لإرسال توصية."
+    override val backToCollections = "كل الكوليكشنات"
+    override val itemsCountLabel = "عمل"
+    override val acceptFriendFirstHint = "اقبل طلب الصداقة أولاً لعرض الملف الشخصي."
+    override val friendProfileLockedTitle = "هذا البروفايل مقفل"
+    override val friendProfileLockedSubtitle = "هذا الملف الشخصي خاص ولا يمكن عرض إحصائياته أو قوائمه أو كوليكشناته."
+    override val emptyFilterAnimeList = "لا يوجد أنمي في هذه القائمة."
+    override val emptyFilterMoviesList = "لا توجد أفلام في هذه القائمة."
+    override val emptyFilterSeriesList = "لا توجد مسلسلات في هذه القائمة."
+    override val emptyFilterAnimeCollection = "لا يوجد أنمي في هذا الكوليكشن."
+    override val emptyFilterMoviesCollection = "لا توجد أفلام في هذا الكوليكشن."
+    override val emptyFilterSeriesCollection = "لا توجد مسلسلات في هذا الكوليكشن."
+    override val emptyFilterCollectionsOverviewAnime = "لا توجد كوليكشنات تحتوي على أنمي."
+    override val emptyFilterCollectionsOverviewMovies = "لا توجد كوليكشنات تحتوي على أفلام."
+    override val emptyFilterCollectionsOverviewSeries = "لا توجد كوليكشنات تحتوي على مسلسلات."
+    override val fillerBadge = "فلر"
+    override val recapBadge = "ملخص"
+    override val canonBadge = "مانجا"
+    override val hideFillerLabel = "إخفاء الفلر"
+    override val onlineBadge = "أونلاين"
+    override val downloadedBadge = "محمّلة"
+    override val watchOrderTab = "ترتيب المشاهدة"
+    override val releaseOrderTab = "ترتيب الإصدار"
+    override val mainStoryTier = "القصة الرئيسية"
+    override val sideStoriesTier = "أعمال فرعية وملخصات"
+    override val watchingNowBadge = "تشاهده الآن"
+    override val relSideStory = "قصة جانبية"
+    override val relSpinOff = "عمل فرعي"
+    override val relSummary = "ملخص"
+    override val relAlternative = "عالم بديل"
+    override val relCompilation = "تجميعي"
+    override val relRelated = "مرتبط"
+    override val fmtOva = "OVA"
+    override val fmtSpecial = "خاصة"
+    override val fmtSeries = "مسلسل"
+    override val formatFilterLabel = "النوع / الأوفات"
+    override val fmtTv = "حلقات TV"
+    override val fmtOna = "ONA"
+    override val fmtExcludeOva = "إخفاء الأوفات"
+    override val ovaFilterAll = "الكل"
+    override val ovaFilterMain = "القصة الرئيسية"
+    override val ovaFilterOvas = "الأوفات والخاص"
+    override val autoCleanTitle = "التنظيف التلقائي للتنزيلات"
+    override val autoCleanDesc = "حذف الحلقات المنزّلة تلقائياً عند تجاوز 90% من مشاهدتها ومرور 24 ساعة دون فتحها مجدداً."
+    override val storageSummaryTitle = "ملخص التخزين"
+    override val cleanCompletedNow = "تنظيف الحلقات المكتملة الآن"
+    override val autoCleanRemovedToast = "تم تنظيف %d حلقة مكتملة"
+    override val autoCleanNothingToClean = "لا توجد حلقات مكتملة غير مثبّتة للتنظيف"
+    override val pinDownloadAction = "تثبيت / منع الحذف التلقائي"
+    override val pinnedKeepLabel = "مثبّت"
+    override val saveMoment = "حفظ اللقطة"
+    override val savedMoments = "لقطاتي المفضلة"
+    override val savedMomentsEmpty = "اضغط على أيقونة الحفظ أثناء المشاهدة لحفظ لقطاتك المفضلة بالثانية."
+    override val momentNoteHint = "ملاحظة اختيارية (مثال: بداية القتال...)"
+    override val editNote = "تعديل الملاحظة"
+    override val viewAll = "عرض الكل"
+    override val momentSaved = "تم حفظ اللقطة"
+    override val momentDeleted = "تم حذف اللقطة"
+    override val allTitles = "الكل"
+    override val justNow = "الآن"
+    override val minutesAgo = "منذ %d دقيقة"
+    override val hoursAgo = "منذ %d ساعة"
+    override val daysAgo = "منذ %d يوم"
+    override val saveLabel = "حفظ"
+    override val cancelLabel = "إلغاء"
+    override val developerDebugMode = "وضع المطور / التصحيح"
+    override val developerDebugModeDesc = "إظهار فاحص تصحيح البث في شاشة المشاهدة"
+    override val subtitlesShort = "الترجمة"
+    override val sourcesShort = "المصادر"
+    override val episodesShort = "الحلقات"
+    override val moreOptions = "المزيد"
+    override val seeAll = "عرض الكل"
+    override val upcomingTitle = "قريباً"
+    override val displayAndAudio = "العرض والصوت"
+    override val aspectRatioLabel = "نسبة العرض"
+    override val audioTrackLabel = "المسار الصوتي"
+    override val defaultAudioLabel = "افتراضي"
+    override val pictureInPicture = "صورة داخل صورة"
+    override val settingsAppearanceLanguage = "المظهر واللغة"
+    override val settingsStorageDownloads = "التنزيلات والتخزين"
+    override val settingsUpdatesAbout = "التحديثات"
+    override val accountAndPrivacy = "الحساب والخصوصية"
+    override val storageUsedLabel = "المساحة المستخدمة"
+    override val nextEpisodeShort = "التالي"
 }
 
 fun stringsFor(lang: AppLanguage): AppStrings =

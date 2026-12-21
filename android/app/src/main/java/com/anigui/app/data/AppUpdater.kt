@@ -55,7 +55,7 @@ object AppUpdater {
             url = GITHUB_LATEST_RELEASE_URL,
             headers = mapOf("Accept" to "application/vnd.github+json"),
             timeoutSec = 10,
-            userAgent = "ani-gui-android-updater/$currentVersion"
+            userAgent = "e-ma-android-updater/$currentVersion"
         )
         val json = JSONObject(body)
         val tagName = json.optString("tag_name", "").trim()
@@ -113,12 +113,12 @@ object AppUpdater {
             if (f.name.endsWith(".apk") || f.name.endsWith(".part")) f.delete()
         }
         val safeVer = info.version.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
-        val tmpFile = File(dir, "ani-gui-update-$safeVer.apk.part")
-        val finalFile = File(dir, "ani-gui-update-$safeVer.apk")
+        val tmpFile = File(dir, "e-ma-update-$safeVer.apk.part")
+        val finalFile = File(dir, "e-ma-update-$safeVer.apk")
 
         val req = Request.Builder()
             .url(info.downloadUrl)
-            .header("User-Agent", "ani-gui-android-updater")
+            .header("User-Agent", "e-ma-android-updater")
             .build()
 
         HttpClient.client.newCall(req).execute().use { resp ->

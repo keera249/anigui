@@ -5,7 +5,7 @@ use crate::accounts::{
 use crate::arabic_text::shape_for_egui;
 use crate::i18n::{AppLanguage, icon_label, t, t_raw, ui_text, ui_wrapped};
 use crate::theme;
-use crate::ui::AniGuiApp;
+use crate::ui::EmaApp;
 use egui::{
     Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke,
     TextureHandle, Vec2,
@@ -226,7 +226,7 @@ pub(crate) fn draw_preset_avatar_picker(
 }
 
 pub fn render_login_loading_screen(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     root_ui: &mut egui::Ui,
     ctx: &egui::Context,
     profile: &AccountProfile,
@@ -420,7 +420,7 @@ pub fn render_login_loading_screen(
 }
 
 pub fn render_login_screen(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     root_ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -507,7 +507,7 @@ pub fn render_login_screen(
         });
 }
 
-fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+fn render_private_login_card(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     let active_theme = app.settings.theme;
@@ -778,7 +778,7 @@ fn render_private_login_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui:
     }
 }
 
-pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render_my_profile_card(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let Some(active_user) = app.logged_in_user.clone() else {
         return;
     };
@@ -1018,7 +1018,7 @@ pub fn render_my_profile_card(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui
 }
 
 pub fn render_admin_users_view(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -1027,6 +1027,11 @@ pub fn render_admin_users_view(
         .id_salt("admin_users_scroll")
         .show(ui, |ui| {
         render_my_profile_card(app, ui, ctx);
+        ui.add_space(14.0);
+        let own_stats = crate::stats::compute_watch_stats(&app.library, &app.history, &app.cw_hidden);
+        crate::views::stats::render_watch_stats_card(app, ui, &own_stats, ctx);
+        ui.add_space(14.0);
+        crate::views::stats::render_bookmarks_showcase(app, ui, ctx);
         ui.add_space(18.0);
 
         if !app.is_admin_logged_in() {

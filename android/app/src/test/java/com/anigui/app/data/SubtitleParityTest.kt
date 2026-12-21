@@ -191,4 +191,91 @@ class SubtitleParityTest {
         assertEquals(1_000L, nonEmpty[2].durationMs)
         assertEquals("First line", String(nonEmpty[2].textBytes!!, Charsets.UTF_8))
     }
+
+    @Test
+    fun subtitleTitleParserExtractsSeasonPartAndFinalSeasonCleanly() {
+        val p1 = SubtitleEngine.parseTitleSeasonPart("Attack on Titan Final Season Part 2")
+        assertEquals("Attack on Titan", p1.baseTitle)
+        assertEquals(null, p1.seasonNumber)
+        assertEquals(2, p1.partNumber)
+        assertEquals(true, p1.isFinalSeason)
+
+        val p2 = SubtitleEngine.parseTitleSeasonPart("Jujutsu Kaisen Season 2 2nd Cour")
+        assertEquals("Jujutsu Kaisen", p2.baseTitle)
+        assertEquals(2, p2.seasonNumber)
+        assertEquals(2, p2.partNumber)
+        assertEquals(false, p2.isFinalSeason)
+
+        val p3 = SubtitleEngine.parseTitleSeasonPart("Mushoku Tensei: Jobless Reincarnation Season 2 Part 1 (12 episodes)")
+        assertEquals("Mushoku Tensei: Jobless Reincarnation", p3.baseTitle)
+        assertEquals(2, p3.seasonNumber)
+        assertEquals(1, p3.partNumber)
+    }
+
+    @Test
+    fun subdlFilterStrictlyExcludesWrongSeasonAndConflictingPart() {
+        fun entry(release: String, season: Int? = null, sdId: Long = 10L, epFrom: Int? = null, epTo: Int? = null): org.json.JSONObject =
+            org.json.JSONObject().apply {
+                put("release_name", release)
+                put("sd_id", sdId)
+                if (season != null) put("season", season)
+                if (epFrom != null) put("episode_from", epFrom)
+                if (epTo != null) put("episode_to", epTo)
+                put("url", "/sub/$release.zip")
+            }
+
+        val resMap = mapOf(10L to ("Spy x Family" to ""))
+        val wrongS1 = entry("Spy.x.Family.S01.Part.2.1080p", season = 1, epFrom = 1, epTo = 12)
+        val wrongPart1 = entry("Spy.x.Family.S02.Part.1.1080p", season = 2, epFrom = 1, epTo = 12)
+        val rightPart2 = entry("Spy.x.Family.S02.Part.2.1080p", season = 2, epFrom = 1, epTo = 12)
+        val fullPack = entry("Spy.x.Family.S02.Complete.1080p", season = 2, epFrom = 1, epTo = 24)
+
+        val filtered = SubtitleEngine.filterAndSortSubdlEntries(
+            subs = listOf(wrongS1, wrongPart1, fullPack, rightPart2),
+            resMap = resMap,
+            allAliases = listOf("Spy x Family"),
+            season = 2,
+            partNumber = 2,
+            isFinalSeason = false,
+            epNum = 1,
+            isMovie = false,
+            imdbId = null
+        )
+        assertEquals(listOf("Spy.x.Family.S02.Part.2.1080p", "Spy.x.Family.S02.Complete.1080p"), filtered.map { it.getString("release_name") })
+
+        // Final Season Ep 1 must not exclude Season 4 entries!
+        val aotRes = mapOf(20L to ("Attack on Titan" to ""))
+        val s1Aot = entry("Shingeki.no.Kyojin.S01E01", season = 1)
+        val s4p2Aot = entry("Attack.on.Titan.Final.Season.Part.2.Ep01", season = 4)
+        val aotFiltered = SubtitleEngine.filterAndSortSubdlEntries(
+            subs = listOf(s1Aot, s4p2Aot),
+            resMap = aotRes,
+            allAliases = listOf("Attack on Titan"),
+            season = null,
+            partNumber = 2,
+            isFinalSeason = true,
+            epNum = 1,
+            isMovie = false,
+            imdbId = null
+        )
+        assertEquals(listOf("Attack.on.Titan.Final.Season.Part.2.Ep01"), aotFiltered.map { it.getString("release_name") })
+    }
+
+    @Test
+    fun extractSubPayloadMapsPart2ContinuousZipEpisodes() {
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(baos).use { zos ->
+            for (ep in 13..24) {
+                zos.putNextEntry(java.util.zip.ZipEntry("Anime.S02E$ep.srt"))
+                val srt = "1\n00:00:01,000 --> 00:00:03,000\nEpisode $ep Arabic\n\n"
+                zos.write(srt.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        val bytes = baos.toByteArray()
+        val picked = SubtitleEngine.extractSubPayload(bytes, epNum = 1, season = 2, partNumber = 2)
+        requireNotNull(picked)
+        assertEquals("srt", picked.first)
+        assert(picked.second.contains("Episode 13 Arabic"))
+    }
 }

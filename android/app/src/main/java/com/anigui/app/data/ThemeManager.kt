@@ -1,6 +1,8 @@
 package com.anigui.app.data
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.annotation.DrawableRes
 import androidx.compose.ui.graphics.Color
 import com.anigui.app.R
@@ -16,7 +18,8 @@ enum class AppTheme(
     val accentHover: Color,
     val accentSubtle: Color,
     val onAccent: Color,
-    @DrawableRes val logoDrawableRes: Int
+    @DrawableRes val logoDrawableRes: Int,
+    val aliasClassName: String
 ) {
     Crimson(
         id = "crimson",
@@ -26,7 +29,8 @@ enum class AppTheme(
         accentHover = Color(0xFFFF3B45),
         accentSubtle = Color(0xFF331115),
         onAccent = Color.White,
-        logoDrawableRes = R.drawable.ema_logo_crimson
+        logoDrawableRes = R.drawable.ema_logo_crimson,
+        aliasClassName = "com.anigui.app.LauncherCrimson"
     ),
     Cyan(
         id = "cyan",
@@ -36,7 +40,8 @@ enum class AppTheme(
         accentHover = Color(0xFF5CF2FF),
         accentSubtle = Color(0xFF0D2B33),
         onAccent = Color(0xFF061318),
-        logoDrawableRes = R.drawable.ema_logo_cyan
+        logoDrawableRes = R.drawable.ema_logo_cyan,
+        aliasClassName = "com.anigui.app.LauncherCyan"
     ),
     Purple(
         id = "purple",
@@ -46,7 +51,8 @@ enum class AppTheme(
         accentHover = Color(0xFFC084FC),
         accentSubtle = Color(0xFF28163A),
         onAccent = Color.White,
-        logoDrawableRes = R.drawable.ema_logo_purple
+        logoDrawableRes = R.drawable.ema_logo_purple,
+        aliasClassName = "com.anigui.app.LauncherPurple"
     ),
     Gold(
         id = "gold",
@@ -56,7 +62,8 @@ enum class AppTheme(
         accentHover = Color(0xFFFBBF24),
         accentSubtle = Color(0xFF33230A),
         onAccent = Color(0xFF140D02),
-        logoDrawableRes = R.drawable.ema_logo_gold
+        logoDrawableRes = R.drawable.ema_logo_gold,
+        aliasClassName = "com.anigui.app.LauncherGold"
     ),
     Emerald(
         id = "emerald",
@@ -66,7 +73,8 @@ enum class AppTheme(
         accentHover = Color(0xFF34D399),
         accentSubtle = Color(0xFF0C2E24),
         onAccent = Color(0xFF041A12),
-        logoDrawableRes = R.drawable.ema_logo_emerald
+        logoDrawableRes = R.drawable.ema_logo_emerald,
+        aliasClassName = "com.anigui.app.LauncherEmerald"
     );
 
     companion object {
@@ -87,9 +95,79 @@ class ThemeManager(context: Context) {
     private val _liquidGlassEnabled = MutableStateFlow(prefs.getBoolean(KEY_LIQUID_GLASS, true))
     val liquidGlassEnabled: StateFlow<Boolean> = _liquidGlassEnabled.asStateFlow()
 
+    private val _launcherIconFollowsTheme = MutableStateFlow(prefs.getBoolean(KEY_ICON_FOLLOWS, true))
+    val launcherIconFollowsTheme: StateFlow<Boolean> = _launcherIconFollowsTheme.asStateFlow()
+
+    init {
+        // Self-heal: make sure the launcher alias matches the persisted theme (applied on next background).
+        if (_launcherIconFollowsTheme.value && prefs.getString(KEY_PENDING_ALIAS, null) == null) {
+            scheduleLauncherAlias(_activeTheme.value)
+        }
+    }
+
+    /** In-app colors change immediately; the launcher icon swap is only scheduled. */
     fun selectTheme(theme: AppTheme) {
         prefs.edit().putString(KEY_THEME_ID, theme.id).apply()
         _activeTheme.value = theme
+        if (_launcherIconFollowsTheme.value) scheduleLauncherAlias(theme)
+    }
+
+    fun setLauncherIconFollowsTheme(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ICON_FOLLOWS, enabled).apply()
+        _launcherIconFollowsTheme.value = enabled
+        // ON -> follow current theme; OFF -> clean revert to default icon.
+        scheduleLauncherAlias(if (enabled) _activeTheme.value else AppTheme.Crimson)
+    }
+
+    private fun scheduleLauncherAlias(theme: AppTheme) {
+        prefs.edit().putString(KEY_PENDING_ALIAS, theme.id).apply()
+    }
+
+    /**
+     * Applies a pending launcher alias swap. Call ONLY when the app is in the background
+     * (Activity.onStop) so DONT_KILL_APP swaps never disturb the user mid-session.
+     */
+    fun applyPendingLauncherIcon() {
+        val pendingId = prefs.getString(KEY_PENDING_ALIAS, null) ?: return
+        applyLauncherIconNow(AppTheme.fromId(pendingId))
+        prefs.edit().remove(KEY_PENDING_ALIAS).apply()
+    }
+
+    private fun isEnabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
+        val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
+        return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry == AppTheme.Crimson)
+    }
+
+    private fun isDisabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
+        val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
+        return state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry != AppTheme.Crimson)
+    }
+
+    fun applyLauncherIconNow(targetTheme: AppTheme) {
+        runCatching {
+            val pm = appContext.packageManager
+            val pkg = appContext.packageName
+            // Enable the target alias FIRST so there is never zero launcher entries.
+            if (!isEnabledInLauncher(pm, pkg, targetTheme)) {
+                pm.setComponentEnabledSetting(
+                    ComponentName(pkg, targetTheme.aliasClassName),
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+            for (entry in AppTheme.entries) {
+                if (entry == targetTheme) continue
+                if (!isDisabledInLauncher(pm, pkg, entry)) {
+                    pm.setComponentEnabledSetting(
+                        ComponentName(pkg, entry.aliasClassName),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
+            }
+        }
     }
 
     fun setLiquidGlassEnabled(enabled: Boolean) {
@@ -101,5 +179,7 @@ class ThemeManager(context: Context) {
         private const val PREFS_NAME = "anigui_theme_prefs"
         private const val KEY_THEME_ID = "theme_id"
         private const val KEY_LIQUID_GLASS = "liquid_glass_enabled"
+        private const val KEY_ICON_FOLLOWS = "launcher_icon_follows_theme"
+        private const val KEY_PENDING_ALIAS = "pending_launcher_alias"
     }
 }

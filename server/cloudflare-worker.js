@@ -1,4 +1,4 @@
-// Ani-GUI Free Cloud Sync Server (Cloudflare Workers + D1 / KV)
+// E-MA Free Cloud Sync Server (Cloudflare Workers + D1 / KV)
 // Targets live Cloudflare D1 tables (`accounts`, `states`, `friendships`, `recommendations`, `broadcasts`, `watch_invites`)
 // via binding `DB`, with seamless fallback to KV (`ANI_SYNC`) for accounts/states.
 // Required Worker Secret when bootstrapping a fresh empty database: ADMIN_BOOTSTRAP_PIN (or ADMIN_BOOTSTRAP_PIN_HASH).
@@ -711,10 +711,132 @@ function extractLibraryTombstones(rawLibraryJson) {
       }
     }
   }
+  const lockTs = Number(parsed.profile_locked_updated_at || 0);
+  if (Number.isFinite(lockTs) && lockTs > 0) {
+    out["pv:profile_locked"] = lockTs;
+  }
   return out;
 }
 
-function sanitizeFriendLibrary(rawLibraryJson) {
+function isPlanToWatchStatusList(rawList) {
+  if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) return false;
+  const idNorm = String(rawList.id ?? "").trim().toLowerCase();
+  const nameNorm = String(rawList.name ?? "").trim().toLowerCase();
+  return (
+    [
+      "plan_to_watch",
+      "planning",
+      "ptw",
+      "planned",
+      "plan-to-watch",
+      "plantowatch",
+      "want_to_watch",
+      "want-to-watch",
+      "wanttowatch",
+    ].includes(idNorm) ||
+    [
+      "plan to watch",
+      "planning",
+      "ptw",
+      "planned",
+      "أنوي مشاهدته",
+      "أنوي مشاهدتها",
+      "سأشاهدها",
+      "سأشاهده",
+      "أريد مشاهدته",
+      "للمشاهدة لاحقاً",
+      "قائمة الانتظار",
+    ].includes(nameNorm) ||
+    nameNorm.includes("plan to watch") ||
+    nameNorm.includes("أنوي مشاهد") ||
+    nameNorm.includes("سأشاهد")
+  );
+}
+
+function isProfileLockedFromState(state) {
+  if (!state || typeof state !== "object") return false;
+  if (state.profile_locked === true) return true;
+  let parsed = state.library_json;
+  if (typeof parsed === "string") {
+    const trimmed = parsed.trim();
+    if (!trimmed) return false;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  return Boolean(parsed.profile_locked === true || parsed.privacy?.profileLocked === true);
+}
+
+function addNormalizedIdVariants(targetSet, rawId) {
+  const s = String(rawId ?? "").trim();
+  if (!s) return;
+  targetSet.add(s);
+  const stripped = s.replace(/^al:/, "").trim();
+  if (stripped) {
+    targetSet.add(stripped);
+    const base = stripped.split("::")[0].trim();
+    if (base) targetSet.add(base);
+  }
+}
+
+function extractExcludedFriendHistoryIds(rawLibraryJson) {
+  let parsed = rawLibraryJson;
+  if (typeof rawLibraryJson === "string") {
+    const trimmed = rawLibraryJson.trim();
+    if (!trimmed) return new Set();
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return new Set();
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Set();
+
+  const ptwIds = new Set();
+  const hiddenIds = new Set();
+  const visibleNonPtwIds = new Set();
+
+  if (Array.isArray(parsed.status_lists)) {
+    for (const rawList of parsed.status_lists) {
+      if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) continue;
+      if (!Array.isArray(rawList.items)) continue;
+      const isPtw = isPlanToWatchStatusList(rawList);
+      const isHidden = rawList.visible_to_friends === false;
+      for (const rawItem of rawList.items) {
+        if (isPtw) {
+          addNormalizedIdVariants(ptwIds, rawItem);
+        } else if (isHidden) {
+          addNormalizedIdVariants(hiddenIds, rawItem);
+        } else {
+          addNormalizedIdVariants(visibleNonPtwIds, rawItem);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.collections)) {
+    for (const rawCol of parsed.collections) {
+      if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
+      if (rawCol.visible_to_friends !== false || !Array.isArray(rawCol.items)) continue;
+      for (const rawItem of rawCol.items) {
+        addNormalizedIdVariants(hiddenIds, rawItem);
+      }
+    }
+  }
+
+  const out = new Set(ptwIds);
+  for (const id of hiddenIds) {
+    if (!visibleNonPtwIds.has(id)) {
+      out.add(id);
+    }
+  }
+  return out;
+}
+
+function sanitizeFriendLibrary(rawLibraryJson, historyEntries = []) {
   let parsed = rawLibraryJson;
   if (typeof rawLibraryJson === "string") {
     const trimmed = rawLibraryJson.trim();
@@ -742,6 +864,7 @@ function sanitizeFriendLibrary(rawLibraryJson) {
   const statusLists = [];
   const seenListIds = new Set();
   const hiddenListIds = new Set();
+  const privateCandidateIds = new Set();
   if (Array.isArray(parsed.status_lists)) {
     for (const rawList of parsed.status_lists) {
       if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) continue;
@@ -749,6 +872,16 @@ function sanitizeFriendLibrary(rawLibraryJson) {
       if (!id || seenListIds.has(id) || hiddenListIds.has(id)) continue;
       if (rawList.visible_to_friends === false) {
         hiddenListIds.add(id);
+        if (Array.isArray(rawList.items)) {
+          for (const rawItem of rawList.items) {
+            const itemId = String(rawItem ?? "").trim();
+            if (itemId) {
+              privateCandidateIds.add(itemId);
+              const stripped = itemId.replace(/^al:/, "").trim();
+              if (stripped) privateCandidateIds.add(stripped);
+            }
+          }
+        }
         continue;
       }
       seenListIds.add(id);
@@ -792,7 +925,19 @@ function sanitizeFriendLibrary(rawLibraryJson) {
       if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
       const id = String(rawCol.id ?? "").trim();
       if (!id || seenColIds.has(id)) continue;
-      if (rawCol.visible_to_friends === false) continue;
+      if (rawCol.visible_to_friends === false) {
+        if (Array.isArray(rawCol.items)) {
+          for (const rawItem of rawCol.items) {
+            const itemId = String(rawItem ?? "").trim();
+            if (itemId) {
+              privateCandidateIds.add(itemId);
+              const stripped = itemId.replace(/^al:/, "").trim();
+              if (stripped) privateCandidateIds.add(stripped);
+            }
+          }
+        }
+        continue;
+      }
       seenColIds.add(id);
       const name = String(rawCol.name ?? "").trim() || id;
       const itemSet = new Set();
@@ -814,18 +959,31 @@ function sanitizeFriendLibrary(rawLibraryJson) {
     }
   }
 
-  const referencedIds = new Set();
+  const visibleIds = new Set();
   for (const list of statusLists) {
     for (const itemId of list.items) {
-      referencedIds.add(itemId);
+      visibleIds.add(itemId);
       const stripped = itemId.replace(/^al:/, "").trim();
-      if (stripped) referencedIds.add(stripped);
+      if (stripped) visibleIds.add(stripped);
     }
   }
   for (const col of collections) {
     for (const itemId of col.items) {
-      referencedIds.add(itemId);
+      visibleIds.add(itemId);
       const stripped = itemId.replace(/^al:/, "").trim();
+      if (stripped) visibleIds.add(stripped);
+    }
+  }
+
+  const referencedIds = new Set(visibleIds);
+  if (Array.isArray(historyEntries)) {
+    for (const h of historyEntries) {
+      const hid = String(h?.id ?? "").trim();
+      const stripped = hid.replace(/^al:/, "").trim();
+      if (!hid || (privateCandidateIds.has(hid) && !visibleIds.has(hid)) || (stripped && privateCandidateIds.has(stripped) && !visibleIds.has(stripped))) {
+        continue;
+      }
+      referencedIds.add(hid);
       if (stripped) referencedIds.add(stripped);
     }
   }
@@ -852,6 +1010,38 @@ function sanitizeFriendLibrary(rawLibraryJson) {
   };
 }
 
+function sanitizeFriendHistory(rawHsts, excludedIds = null) {
+  // Read-only, minimal watch history for friend stats: [{id, ep, title, ts}] (deduped, capped).
+  if (typeof rawHsts !== "string" || !rawHsts.trim()) return [];
+  const out = [];
+  const seen = new Set();
+  const lines = rawHsts.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0 && out.length < 4000; i--) {
+    const line = lines[i];
+    if (!line || !line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const ep = String(parts[0] ?? "").trim().slice(0, 32);
+    const id = String(parts[1] ?? "").trim().replace(/^al:/, "").slice(0, 64);
+    if (!ep || !id) continue;
+    const baseId = id.split("::")[0].trim();
+    if (excludedIds && (excludedIds.has(id) || (baseId && excludedIds.has(baseId)))) {
+      continue;
+    }
+    const key = `${id}\u0000${ep}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const ts = Number(String(parts[3] ?? "").trim());
+    out.push({
+      id,
+      ep,
+      title: String(parts[2] ?? "").trim().slice(0, 200),
+      ts: Number.isFinite(ts) && ts > 0 ? Math.floor(ts) : 0,
+    });
+  }
+  return out;
+}
+
 function hasNewerTombstoneEntry(existingMap, incomingMap) {
   for (const [key, ts] of Object.entries(incomingMap)) {
     const prev = Number(existingMap[key] || 0);
@@ -867,6 +1057,7 @@ function hasNewerTombstones(existingState, incomingState) {
       Object.keys(extractTimestampMap(incomingState.deleted_continue_watching)).length > 0 ||
       Object.keys(extractTimestampMap(incomingState.history_tombstones)).length > 0 ||
       Object.keys(extractTimestampMap(incomingState.resume_tombstones)).length > 0 ||
+      Object.keys(extractTimestampMap(incomingState.bookmark_tombstones)).length > 0 ||
       Object.keys(extractCwHiddenTimestamps(incomingState.cw_hidden_json)).length > 0 ||
       Object.keys(extractLibraryTombstones(incomingState.library_json)).length > 0
     );
@@ -883,6 +1074,10 @@ function hasNewerTombstones(existingState, incomingState) {
     hasNewerTombstoneEntry(
       extractTimestampMap(existingState.resume_tombstones),
       extractTimestampMap(incomingState.resume_tombstones),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractTimestampMap(existingState.bookmark_tombstones),
+      extractTimestampMap(incomingState.bookmark_tombstones),
     ) ||
     hasNewerTombstoneEntry(
       extractCwHiddenTimestamps(existingState.cw_hidden_json),
@@ -2216,19 +2411,46 @@ export default {
         if (!row && friendAccount.id !== friendId) {
           row = await loadStateRow(env, friendId);
         }
+        const displayName = String(friendAccount.name || friendAccount.id);
+        const avatarUrl =
+          typeof friendAccount.avatar === "string" && friendAccount.avatar
+            ? friendAccount.avatar
+            : null;
+        if (isProfileLockedFromState(row?.state)) {
+          return jsonResponse(
+            {
+              ok: true,
+              locked: true,
+              profile: {
+                id: friendId,
+                username: friendId,
+                display_name: displayName,
+                avatar_url: avatarUrl,
+              },
+              friend: {
+                id: friendId,
+                name: displayName,
+                avatar: avatarUrl,
+              },
+            },
+            200,
+            env,
+          );
+        }
+        const excludedHistoryIds = extractExcludedFriendHistoryIds(row?.state?.library_json);
+        const friendHistory = sanitizeFriendHistory(row?.state?.ani_hsts, excludedHistoryIds);
         return jsonResponse(
           {
             ok: true,
+            locked: false,
             friend: {
               id: friendId,
-              name: String(friendAccount.name || friendAccount.id),
-              avatar:
-                typeof friendAccount.avatar === "string" && friendAccount.avatar
-                  ? friendAccount.avatar
-                  : null,
+              name: displayName,
+              avatar: avatarUrl,
             },
             updated_at: Number(row?.updatedAt || 0),
-            library: sanitizeFriendLibrary(row?.state?.library_json),
+            library: sanitizeFriendLibrary(row?.state?.library_json, friendHistory),
+            history: friendHistory,
           },
           200,
           env,

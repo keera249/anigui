@@ -1,6 +1,9 @@
 package com.anigui.app.state
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
@@ -10,7 +13,10 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.anigui.app.BuildConfig
 import com.anigui.app.data.*
+import com.anigui.app.ui.ScrollPositionStore
 import com.anigui.app.ui.stringsFor
+import com.anigui.app.widget.WidgetSnapshotManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -82,7 +88,9 @@ sealed class NavBackEntry {
         val episodes: List<String>,
         val seriesEpisodes: List<SeriesEpisodeMeta>,
         val selectedSeason: Int,
-        val franchise: List<FranchiseEntry>
+        val franchise: List<FranchiseEntry>,
+        val franchiseEdges: List<FranchiseEdge> = emptyList(),
+        val scrollSessionId: Long = 1L
     ) : NavBackEntry()
     data class Search(
         val query: String,
@@ -91,14 +99,40 @@ sealed class NavBackEntry {
         val rawResults: List<AnimeSearchResult>,
         val hasMore: Boolean,
         val cursor: DiscoverCursor,
-        val openedFromDetails: Boolean
+        val openedFromDetails: Boolean,
+        val discoverKind: MediaKind = MediaKind.Anime,
+        val completedSearchQuery: String = "",
+        val completedSearchFilter: MediaFilter = MediaFilter.All,
+        val searchScrollSessionId: Long = 1L,
+        val expandedDiscovery: DiscoveryCategory? = null,
+        val expandedDiscoveryKind: MediaKind = MediaKind.Anime,
+        val expandedDiscoveryItems: List<AnimeSearchResult> = emptyList(),
+        val expandedDiscoveryPage: Int = 1,
+        val expandedDiscoveryHasMore: Boolean = false,
+        val expandedDiscoverySessionId: Long = 1L
+    ) : NavBackEntry()
+    data class Lists(val selectedListId: String) : NavBackEntry()
+    data class Collections(val selectedCollectionId: String) : NavBackEntry()
+    data class Friends(
+        val subTab: Int,
+        val viewingFriend: FriendUser?,
+        val viewingFriendLibrary: LibraryState?,
+        val friendLibraryMode: Int,
+        val friendLibrarySelectedListId: String,
+        val friendLibrarySelectedColId: String,
+        val friendLibrarySessionId: Long,
+        val viewingFriendHistory: List<FriendHistoryItem> = emptyList(),
+        val viewingFriendUpdatedAt: Long = 0L,
+        val friendLibrarySelectedDetailColId: String? = null,
+        val viewingFriendLocked: Boolean = false
     ) : NavBackEntry()
 }
 
 private data class DiscoverBatchResult(
     val items: List<AnimeSearchResult>,
     val nextCursor: DiscoverCursor,
-    val hasMore: Boolean
+    val hasMore: Boolean,
+    val hadError: Boolean = false
 )
 
 data class UiState(
@@ -131,8 +165,11 @@ data class UiState(
     val library: LibraryState = LibraryState(),
     val history: List<WatchHistoryEntry> = emptyList(),
     val cwHidden: Map<String, HiddenCwEntry> = emptyMap(),
+    val bookmarks: List<TimestampBookmark> = emptyList(),
+    val bookmarkThumbVersion: Long = 0L,
     val latestEpisodes: List<LatestEpisodeAlert> = emptyList(),
     val checkingLatest: Boolean = false,
+    val nextEpisodeMap: Map<String, NextEpisodeInfo> = emptyMap(),
     val removeCwTarget: WatchHistoryEntry? = null,
 
     // Search & Discover
@@ -151,12 +188,19 @@ data class UiState(
     val isSearching: Boolean = false,
     val completedSearchQuery: String = "",
     val completedSearchFilter: MediaFilter = MediaFilter.All,
+    val searchScrollSessionId: Long = 1L,
     val discoveryFeed: DiscoveryFeed = DiscoveryFeed(),
     val discoveryFeeds: Map<MediaKind, DiscoveryFeed> = emptyMap(),
     val expandedDiscovery: DiscoveryCategory? = null,
+    val expandedDiscoveryKind: MediaKind = MediaKind.Anime,
     val expandedDiscoveryItems: List<AnimeSearchResult> = emptyList(),
     val expandedDiscoveryPage: Int = 1,
     val expandedDiscoveryHasMore: Boolean = false,
+    val expandedDiscoveryLoading: Boolean = false,
+    val expandedDiscoveryLoadingMore: Boolean = false,
+    val expandedDiscoveryError: Boolean = false,
+    val expandedDiscoveryLoadMoreError: Boolean = false,
+    val expandedDiscoverySessionId: Long = 1L,
 
     // Details
     val detailsAnime: AnimeSearchResult? = null,
@@ -165,11 +209,21 @@ data class UiState(
     val selectedSeriesSeason: Int = 1,
     val detailsLoadingEpisodes: Boolean = false,
     val detailsFranchise: List<FranchiseEntry> = emptyList(),
+    val detailsFranchiseEdges: List<FranchiseEdge> = emptyList(),
     val detailsLoadingFranchise: Boolean = false,
+    val detailsNextEpisode: NextEpisodeInfo? = null,
+    val detailsFillerMap: AnimeFillerMap? = null,
+    val hideFillerAnimeIds: Set<String> = emptySet(),
+    val detailsScrollSessionId: Long = 1L,
+
+    // Lists & Collections sub-selection
+    val selectedStatusListId: String = "watching",
+    val selectedCollectionId: String = "",
 
     // Playback
     val activeSession: PlaybackSession? = null,
     val miniPlayerActive: Boolean = false,
+    val canRetryPlayback: Boolean = false,
 
     // Downloads modal & folder drill-down
     val downloadModal: DownloadQualityModalState? = null,
@@ -203,6 +257,7 @@ data class UiState(
     // Theme & Appearance
     val activeTheme: AppTheme = AppTheme.Crimson,
     val liquidGlassEnabled: Boolean = true,
+    val launcherIconFollowsTheme: Boolean = true,
     val showLaunchIntro: Boolean = true,
 
     // Friends & Recommendations (No Chat)
@@ -220,8 +275,16 @@ data class UiState(
     val friendsSubTab: Int = 0,
     val viewingFriend: FriendUser? = null,
     val viewingFriendLibrary: LibraryState? = null,
+    val viewingFriendHistory: List<FriendHistoryItem> = emptyList(),
+    val viewingFriendUpdatedAt: Long = 0L,
+    val viewingFriendLocked: Boolean = false,
     val friendLibraryLoading: Boolean = false,
     val friendLibraryError: String? = null,
+    val friendLibraryMode: Int = 0,
+    val friendLibrarySelectedListId: String = "",
+    val friendLibrarySelectedColId: String = "",
+    val friendLibrarySelectedDetailColId: String? = null,
+    val friendLibrarySessionId: Long = 1L,
     val shareTargetAnime: AnimeSearchResult? = null,
     val shareSending: Boolean = false,
     val socialNotificationBanner: SocialBannerAlert? = null,
@@ -261,13 +324,16 @@ data class UiState(
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
-    private val aniApp = app as com.anigui.app.AniGuiApp
-    val store = aniApp.store
+    private val emaApp = app as com.anigui.app.EmaApp
+    val store = emaApp.store
     val themeManager = ThemeManager(app)
-    val downloadManager = aniApp.downloadManager
+    val downloadManager = emaApp.downloadManager
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
+    val scrollPositionStore = ScrollPositionStore()
+    private val scrollSessionSeq = AtomicLong(1L)
+    private fun nextScrollSessionId(): Long = scrollSessionSeq.incrementAndGet()
 
     private data class SyncedPlaybackMark(
         val mediaId: String,
@@ -276,8 +342,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val completed: Boolean
     )
 
+    private data class WidgetResumeTarget(
+        val anilistId: String,
+        val animeId: String,
+        val epNo: String,
+        val title: String,
+        val mediaKindWire: String,
+        val coverUrl: String?,
+        val hasResume: Boolean
+    )
+
+    private data class WidgetDetailsTarget(
+        val anilistId: String,
+        val animeId: String,
+        val title: String,
+        val mediaKindWire: String,
+        val coverUrl: String?
+    )
+
+    private data class FailedPlaybackTarget(
+        val anime: AnimeSearchResult,
+        val epNo: String,
+        val knownEpisodes: List<String>,
+        val overrideStartMs: Long?
+    )
+
     private var autocompleteJob: Job? = null
     private var searchJob: Job? = null
+    private var expandedDiscoveryJob: Job? = null
+    private var friendLibraryJob: Job? = null
     private var debouncedSyncJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var invitePollJob: Job? = null
@@ -300,6 +393,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingDownloadRequest: Pair<AnimeSearchResult, List<String>>? = null
     private var pendingEpisodeNotification: Triple<String, String, String>? = null
     private var pendingSocialNotification: PendingSocialNotification? = null
+    private var pendingWidgetResume: WidgetResumeTarget? = null
+    private var pendingWidgetDetails: WidgetDetailsTarget? = null
+    private var lastFailedPlayback: FailedPlaybackTarget? = null
     private val socialBannerQueue = ArrayDeque<SocialBannerAlert>()
     private val socialBannerLock = Any()
     @Volatile private var lastSyncedPlayback: SyncedPlaybackMark? = null
@@ -312,17 +408,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedSession = store.loadSession()
         val dismissedBroadcastId = store.loadDismissedBroadcastId()
         val initialTheme = themeManager.activeTheme.value
+        val initialIconFollows = themeManager.launcherIconFollowsTheme.value
         val initialLiquidGlass = themeManager.liquidGlassEnabled.value
+        val hideFillerIds = store.loadHideFillerIds()
         if (savedSession != null) {
             // Auto-login immediately from encrypted local session (works 100% offline with zero login screen flash)
             val lib = store.loadLibrary(savedSession.profileId)
             val hist = store.loadHistory(savedSession.profileId)
             val hidden = store.loadCwHidden(savedSession.profileId)
+            val bms = store.loadBookmarks(savedSession.profileId)
             _ui.update {
                 it.copy(
                     settings = settings,
                     activeTheme = initialTheme,
                     liquidGlassEnabled = initialLiquidGlass,
+                    launcherIconFollowsTheme = initialIconFollows,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
@@ -335,6 +435,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     library = lib,
                     history = hist,
                     cwHidden = hidden,
+                    bookmarks = bms,
+                    hideFillerAnimeIds = hideFillerIds,
                     dismissedBroadcastId = dismissedBroadcastId,
                     notificationPermissionPromptNonce = if (settings.notifyNewEpisodes || settings.notifyAppUpdates || settings.notifySocial) {
                         it.notificationPermissionPromptNonce + 1
@@ -343,9 +445,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 )
             }
+            syncContinueWatchingWidget()
             viewModelScope.launch(Dispatchers.IO) {
                 store.pruneOldState(savedSession.profileId)
-                runCatching { downloadManager.refreshSavedDownloads(lib.catalog) }
+                runCatching {
+                    downloadManager.refreshSavedDownloads(lib.catalog)
+                    downloadManager.runAutoClean(_ui.value.settings.autoCleanDownloads, activePlayingKey = null)
+                }
                 if (syncUrl.isNotBlank()) {
                     syncNow(silent = true)
                     if (savedSession.profile.isAdmin) {
@@ -365,6 +471,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     settings = settings,
                     activeTheme = initialTheme,
                     liquidGlassEnabled = initialLiquidGlass,
+                    launcherIconFollowsTheme = initialIconFollows,
                     syncServerUrl = syncUrl,
                     cloudConnected = syncUrl.isNotBlank(),
                     localAccounts = localAccounts,
@@ -372,6 +479,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     dismissedBroadcastId = dismissedBroadcastId
                 )
             }
+            syncContinueWatchingWidget()
         }
         checkForAppUpdates(manual = false)
     }
@@ -497,7 +605,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissToast() {
         toastSequence.incrementAndGet()
         toastDismissJob.getAndSet(null)?.cancel()
-        _ui.update { it.copy(infoToast = null, errorToast = null) }
+        _ui.update { it.copy(infoToast = null, errorToast = null, canRetryPlayback = false) }
     }
 
     fun showToastInfo(msg: String) = showInfo(msg)
@@ -507,7 +615,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = viewModelScope.launch {
             delay(TOAST_AUTO_DISMISS_MS)
             if (toastSequence.get() == seq) {
-                _ui.update { it.copy(infoToast = null, errorToast = null) }
+                _ui.update { it.copy(infoToast = null, errorToast = null, canRetryPlayback = false) }
             }
         }
         toastDismissJob.getAndSet(job)?.cancel()
@@ -515,13 +623,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun showInfo(msg: String) {
         val seq = toastSequence.incrementAndGet()
-        _ui.update { it.copy(infoToast = msg, errorToast = null) }
+        _ui.update { it.copy(infoToast = msg, errorToast = null, canRetryPlayback = false) }
         scheduleToastAutoDismiss(seq)
     }
 
-    private fun showError(msg: String) {
+    private fun showError(msg: String, allowRetry: Boolean = false) {
         val seq = toastSequence.incrementAndGet()
-        _ui.update { it.copy(errorToast = msg, infoToast = null) }
+        _ui.update { it.copy(errorToast = msg, infoToast = null, canRetryPlayback = allowRetry) }
         scheduleToastAutoDismiss(seq)
     }
 
@@ -529,6 +637,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun selectAppTheme(theme: AppTheme) {
         themeManager.selectTheme(theme)
         _ui.update { it.copy(activeTheme = theme) }
+        syncContinueWatchingWidget()
+    }
+
+    fun setLauncherIconFollowsTheme(enabled: Boolean) {
+        themeManager.setLauncherIconFollowsTheme(enabled)
+        _ui.update { it.copy(launcherIconFollowsTheme = enabled) }
     }
 
     fun setLiquidGlassEnabled(enabled: Boolean) {
@@ -572,8 +686,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (oldSettings.language != newSettings.language) {
             AppNotificationHelper.ensureChannels(getApplication(), newSettings.language)
+            syncContinueWatchingWidget()
         }
         BackgroundCheckScheduler.syncSchedule(getApplication(), newSettings)
+        DownloadAutoCleanScheduler.sync(getApplication(), newSettings.autoCleanDownloads)
         if (oldDir != newSettings.customDownloadDir.trim()) {
             refreshStorageState()
             downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
@@ -862,7 +978,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val lib = store.loadLibrary(profile.id)
             val hist = store.loadHistory(profile.id)
             val hidden = store.loadCwHidden(profile.id)
+            val bms = store.loadBookmarks(profile.id)
             downloadManager.refreshSavedDownloads(lib.catalog)
+            downloadManager.runAutoClean(_ui.value.settings.autoCleanDownloads, activePlayingKey = null)
             toastSequence.incrementAndGet()
             toastDismissJob.getAndSet(null)?.cancel()
             _ui.update {
@@ -879,6 +997,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     library = lib,
                     history = hist,
                     cwHidden = hidden,
+                    bookmarks = bms,
                     localAccounts = store.loadAccounts(),
                     notificationPermissionPromptNonce = if (it.settings.notifyNewEpisodes || it.settings.notifyAppUpdates || it.settings.notifySocial) {
                         it.notificationPermissionPromptNonce + 1
@@ -903,6 +1022,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     recId = pending.recId
                 )
             }
+            pendingWidgetResume?.let { pending ->
+                pendingWidgetResume = null
+                handleWidgetResumeTap(
+                    anilistId = pending.anilistId,
+                    animeId = pending.animeId,
+                    epNo = pending.epNo,
+                    title = pending.title,
+                    mediaKindWire = pending.mediaKindWire,
+                    coverUrl = pending.coverUrl,
+                    hasResume = pending.hasResume
+                )
+            }
+            pendingWidgetDetails?.let { pending ->
+                pendingWidgetDetails = null
+                handleWidgetOpenDetailsTap(
+                    anilistId = pending.anilistId,
+                    animeId = pending.animeId,
+                    title = pending.title,
+                    mediaKindWire = pending.mediaKindWire,
+                    coverUrl = pending.coverUrl
+                )
+            }
             if (profile.isAdmin && _ui.value.syncServerUrl.isNotBlank()) {
                 refreshProfilesFromServer()
             }
@@ -912,6 +1053,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             enrichMissingMetadata()
             refreshDiscoveryFeed()
             refreshLatestEpisodes()
+            syncContinueWatchingWidget()
             startPeriodicSync()
             startWatchInvitePolling()
         }
@@ -925,6 +1067,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         periodicSyncJob?.cancel()
         debouncedSyncJob?.cancel()
         invitePollJob?.cancel()
+        expandedDiscoveryJob?.cancel()
+        friendLibraryJob?.cancel()
+        scrollPositionStore.clear()
         lastSyncedPlayback = null
         val prof = _ui.value.activeProfile
         val pinHash = _ui.value.activePinHash
@@ -957,6 +1102,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 searchDiscoverCursor = DiscoverCursor(),
                 searchOpenedFromDetails = false,
                 latestEpisodes = emptyList(),
+                nextEpisodeMap = emptyMap(),
+                detailsNextEpisode = null,
+                bookmarks = emptyList(),
                 unreadRecommendationsCount = 0,
                 pendingFriendRequestsCount = 0,
                 pendingWatchInvitesCount = 0,
@@ -975,8 +1123,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 friendsSubTab = 0,
                 viewingFriend = null,
                 viewingFriendLibrary = null,
+                viewingFriendHistory = emptyList(),
+                viewingFriendUpdatedAt = 0L,
+                viewingFriendLocked = false,
                 friendLibraryLoading = false,
                 friendLibraryError = null,
+                friendLibraryMode = 0,
+                friendLibrarySelectedListId = "",
+                friendLibrarySelectedColId = "",
+                friendLibrarySelectedDetailColId = null,
                 socialLoadedOnce = false,
                 shareTargetAnime = null,
                 socialNotificationBanner = null,
@@ -984,6 +1139,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 errorToast = expiredMessage
             )
         }
+        syncContinueWatchingWidget()
     }
 
     private fun startPeriodicSync() {
@@ -1056,6 +1212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val lib = store.loadLibrary(curProf.id)
                         val hist = store.loadHistory(curProf.id)
                         val hidden = store.loadCwHidden(curProf.id)
+                        val bms = store.loadBookmarks(curProf.id)
                         val prevInviteCount = _ui.value.pendingWatchInvitesCount
                         val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
                         val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
@@ -1070,6 +1227,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 library = lib,
                                 history = hist,
                                 cwHidden = hidden,
+                                bookmarks = bms,
                                 unreadRecommendationsCount = nextUnreadRecCount,
                                 pendingFriendRequestsCount = nextFriendReqCount,
                                 pendingWatchInvitesCount = nextInviteCount,
@@ -1089,6 +1247,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (_ui.value.sessionPersisted && updatedProf != null) {
                             store.saveSession(SavedSession(updatedProf.id, curPin, updatedProf))
                         }
+                        syncContinueWatchingWidget()
                         if (!curSilent) showInfo("Synced with cloud (rev ${res.rev})")
                     } catch (e: Exception) {
                         val msg = e.message.orEmpty()
@@ -1161,6 +1320,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val lib = store.loadLibrary(prof.id)
                         val hist = store.loadHistory(prof.id)
                         val hidden = store.loadCwHidden(prof.id)
+                        val bms = store.loadBookmarks(prof.id)
                         val prevInviteCount = _ui.value.pendingWatchInvitesCount
                         val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
                         val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
@@ -1175,6 +1335,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 library = lib,
                                 history = hist,
                                 cwHidden = hidden,
+                                bookmarks = bms,
                                 unreadRecommendationsCount = nextUnreadRecCount,
                                 pendingFriendRequestsCount = nextFriendReqCount,
                                 pendingWatchInvitesCount = nextInviteCount,
@@ -1194,6 +1355,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (_ui.value.sessionPersisted && updatedProf != null) {
                             store.saveSession(SavedSession(updatedProf.id, pinHash, updatedProf))
                         }
+                        syncContinueWatchingWidget()
                     } catch (e: Exception) {
                         val msg = e.message.orEmpty()
                         val isAuthRejected = e is SyncBackend.AuthFailedException ||
@@ -1243,7 +1405,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 episodes = cur.detailsEpisodes,
                 seriesEpisodes = cur.detailsSeriesEpisodes,
                 selectedSeason = cur.selectedSeriesSeason,
-                franchise = cur.detailsFranchise
+                franchise = cur.detailsFranchise,
+                franchiseEdges = cur.detailsFranchiseEdges,
+                scrollSessionId = cur.detailsScrollSessionId
             )
         }
         NavTab.Search -> NavBackEntry.Search(
@@ -1253,25 +1417,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             rawResults = cur.rawSearchResults,
             hasMore = cur.searchDiscoverHasMore,
             cursor = cur.searchDiscoverCursor,
-            openedFromDetails = cur.searchOpenedFromDetails
+            openedFromDetails = cur.searchOpenedFromDetails,
+            discoverKind = cur.discoverKind,
+            completedSearchQuery = cur.completedSearchQuery,
+            completedSearchFilter = cur.completedSearchFilter,
+            searchScrollSessionId = cur.searchScrollSessionId,
+            expandedDiscovery = cur.expandedDiscovery,
+            expandedDiscoveryKind = cur.expandedDiscoveryKind,
+            expandedDiscoveryItems = cur.expandedDiscoveryItems,
+            expandedDiscoveryPage = cur.expandedDiscoveryPage,
+            expandedDiscoveryHasMore = cur.expandedDiscoveryHasMore,
+            expandedDiscoverySessionId = cur.expandedDiscoverySessionId
+        )
+        NavTab.Lists -> NavBackEntry.Lists(selectedListId = cur.selectedStatusListId)
+        NavTab.Collections -> NavBackEntry.Collections(selectedCollectionId = cur.selectedCollectionId)
+        NavTab.Friends -> NavBackEntry.Friends(
+            subTab = cur.friendsSubTab,
+            viewingFriend = cur.viewingFriend,
+            viewingFriendLibrary = cur.viewingFriendLibrary,
+            friendLibraryMode = cur.friendLibraryMode,
+            friendLibrarySelectedListId = cur.friendLibrarySelectedListId,
+            friendLibrarySelectedColId = cur.friendLibrarySelectedColId,
+            friendLibrarySessionId = cur.friendLibrarySessionId,
+            viewingFriendHistory = cur.viewingFriendHistory,
+            viewingFriendUpdatedAt = cur.viewingFriendUpdatedAt,
+            friendLibrarySelectedDetailColId = cur.friendLibrarySelectedDetailColId,
+            viewingFriendLocked = cur.viewingFriendLocked
         )
         else -> NavBackEntry.Tab(cur.currentTab)
     }
 
-    private fun pushTabOntoBackStack(cur: UiState, target: NavTab): List<NavBackEntry> {
-        if (target == cur.currentTab) return cur.navBackStack
+    private fun pushTabOntoBackStack(
+        cur: UiState,
+        target: NavTab,
+        allowSameTabDetails: Boolean = false
+    ): List<NavBackEntry> {
+        if (target == cur.currentTab && !(allowSameTabDetails && target == NavTab.Details)) {
+            return cur.navBackStack
+        }
         val entry = captureCurrentBackEntry(cur) ?: return cur.navBackStack
         val last = cur.navBackStack.lastOrNull()
         val sameTab = when {
             last is NavBackEntry.Tab && entry is NavBackEntry.Tab -> last.tab == entry.tab
             last is NavBackEntry.Search && entry is NavBackEntry.Search ->
-                last.query == entry.query && last.filters == entry.filters
+                last.query == entry.query &&
+                    last.filters == entry.filters &&
+                    last.expandedDiscovery == entry.expandedDiscovery
             last is NavBackEntry.Details && entry is NavBackEntry.Details ->
                 last.anime.anilistId == entry.anime.anilistId
+            last is NavBackEntry.Lists && entry is NavBackEntry.Lists ->
+                last.selectedListId == entry.selectedListId
+            last is NavBackEntry.Collections && entry is NavBackEntry.Collections ->
+                last.selectedCollectionId == entry.selectedCollectionId
+            last is NavBackEntry.Friends && entry is NavBackEntry.Friends ->
+                last.subTab == entry.subTab && last.viewingFriend?.id == entry.viewingFriend?.id
             else -> false
         }
         val next = if (sameTab) cur.navBackStack else cur.navBackStack + entry
         return if (next.size > 20) next.takeLast(20) else next
+    }
+
+    fun openUpcomingScreen() {
+        navigate(NavTab.Upcoming)
     }
 
     fun navigate(tab: NavTab) {
@@ -1286,7 +1493,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 searchOpenedFromDetails = if (tab == NavTab.Search) false else cur.searchOpenedFromDetails,
                 showAutocomplete = false,
                 autocompleteResults = if (leavingSearchArea) emptyList() else cur.autocompleteResults,
-                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else cur.isPlayerFullscreen,
+                isPlayerFullscreen = if (tab != NavTab.NowPlaying) false else if (cur.currentTab != NavTab.NowPlaying) true else cur.isPlayerFullscreen,
                 selectedDownloadFolderKey = if (tab != NavTab.Downloads) null else cur.selectedDownloadFolderKey
             )
         }
@@ -1328,10 +1535,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             hideAutocomplete()
             return true
         }
-        if (cur.currentTab == NavTab.NowPlaying && cur.isPlayerFullscreen) {
-            setPlayerFullscreen(false)
-            return true
-        }
         if (cur.currentTab == NavTab.Downloads && cur.selectedDownloadFolderKey != null) {
             closeDownloadFolder()
             return true
@@ -1348,6 +1551,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             (cur.searchResults.isNotEmpty() || cur.searchQuery.isNotBlank() || cur.searchFilters.hasActiveDiscoverMode())
         ) {
             searchJob?.cancel()
+            val resetSession = nextScrollSessionId()
             _ui.update {
                 it.copy(
                     searchResults = emptyList(),
@@ -1359,7 +1563,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     searchDiscoverLoadingMore = false,
                     searchDiscoverCursor = DiscoverCursor(),
                     isSearching = false,
-                    completedSearchQuery = ""
+                    completedSearchQuery = "",
+                    searchScrollSessionId = resetSession
                 )
             }
             ensureAllDiscoveryFeedsLoaded()
@@ -1394,8 +1599,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 detailsSeriesEpisodes = prev.seriesEpisodes,
                                 selectedSeriesSeason = prev.selectedSeason,
                                 detailsFranchise = prev.franchise,
+                                detailsFranchiseEdges = prev.franchiseEdges,
                                 detailsLoadingEpisodes = false,
                                 detailsLoadingFranchise = false,
+                                detailsScrollSessionId = prev.scrollSessionId,
                                 searchOpenedFromDetails = false,
                                 isPlayerFullscreen = false,
                                 showAutocomplete = false
@@ -1404,6 +1611,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         return true
                     }
                     is NavBackEntry.Search -> {
+                        searchJob?.cancel()
+                        expandedDiscoveryJob?.cancel()
                         _ui.update {
                             it.copy(
                                 currentTab = NavTab.Search,
@@ -1411,12 +1620,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 searchQuery = prev.query,
                                 searchFilters = prev.filters,
                                 mediaFilter = prev.filters.mediaType,
+                                discoverKind = prev.discoverKind,
                                 searchResults = prev.results,
                                 rawSearchResults = prev.rawResults,
                                 searchDiscoverHasMore = prev.hasMore,
                                 searchDiscoverCursor = prev.cursor,
                                 searchOpenedFromDetails = prev.openedFromDetails,
-                                expandedDiscovery = null,
+                                completedSearchQuery = prev.completedSearchQuery,
+                                completedSearchFilter = prev.completedSearchFilter,
+                                searchScrollSessionId = prev.searchScrollSessionId,
+                                expandedDiscovery = prev.expandedDiscovery,
+                                expandedDiscoveryKind = prev.expandedDiscoveryKind,
+                                expandedDiscoveryItems = prev.expandedDiscoveryItems,
+                                expandedDiscoveryPage = prev.expandedDiscoveryPage,
+                                expandedDiscoveryHasMore = prev.expandedDiscoveryHasMore,
+                                expandedDiscoveryLoading = prev.expandedDiscoveryItems.isEmpty() && prev.expandedDiscovery != null,
+                                expandedDiscoveryLoadingMore = false,
+                                expandedDiscoveryError = false,
+                                expandedDiscoveryLoadMoreError = false,
+                                expandedDiscoverySessionId = prev.expandedDiscoverySessionId,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
+                    is NavBackEntry.Lists -> {
+                        _ui.update {
+                            it.copy(
+                                currentTab = NavTab.Lists,
+                                navBackStack = remaining,
+                                selectedStatusListId = prev.selectedListId,
+                                searchOpenedFromDetails = false,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
+                    is NavBackEntry.Collections -> {
+                        _ui.update {
+                            it.copy(
+                                currentTab = NavTab.Collections,
+                                navBackStack = remaining,
+                                selectedCollectionId = prev.selectedCollectionId,
+                                searchOpenedFromDetails = false,
+                                isPlayerFullscreen = false,
+                                showAutocomplete = false
+                            )
+                        }
+                        return true
+                    }
+                    is NavBackEntry.Friends -> {
+                        friendLibraryJob?.cancel()
+                        _ui.update {
+                            it.copy(
+                                currentTab = NavTab.Friends,
+                                navBackStack = remaining,
+                                friendsSubTab = prev.subTab,
+                                viewingFriend = prev.viewingFriend,
+                                viewingFriendLibrary = prev.viewingFriendLibrary,
+                                viewingFriendHistory = prev.viewingFriendHistory,
+                                viewingFriendUpdatedAt = prev.viewingFriendUpdatedAt,
+                                viewingFriendLocked = prev.viewingFriendLocked,
+                                friendLibraryMode = prev.friendLibraryMode,
+                                friendLibrarySelectedListId = prev.friendLibrarySelectedListId,
+                                friendLibrarySelectedColId = prev.friendLibrarySelectedColId,
+                                friendLibrarySelectedDetailColId = prev.friendLibrarySelectedDetailColId,
+                                friendLibrarySessionId = prev.friendLibrarySessionId,
+                                friendLibraryLoading = false,
+                                friendLibraryError = null,
+                                searchOpenedFromDetails = false,
                                 isPlayerFullscreen = false,
                                 showAutocomplete = false
                             )
@@ -1546,6 +1820,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val hist = store.loadHistory(prof.id)
             val hidden = store.loadCwHidden(prof.id)
             _ui.update { it.copy(history = hist, cwHidden = hidden, removeCwTarget = null) }
+            syncContinueWatchingWidget()
             syncNow(silent = true, force = true)
         }
     }
@@ -1565,16 +1840,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val hist = store.loadHistory(prof.id)
             val hidden = store.loadCwHidden(prof.id)
             _ui.update { it.copy(history = hist, cwHidden = hidden) }
+            syncContinueWatchingWidget()
             syncNow(silent = true, force = true)
         }
     }
 
-    // --- 7-Day Latest Episodes Tracker (Strict User Library + Automatic Sequels) ---
+    private fun syncContinueWatchingWidget() {
+        val st = _ui.value
+        val activeProf = st.activeProfile
+        viewModelScope.launch(Dispatchers.IO) {
+            WidgetSnapshotManager.updateFromAppStateAndRefresh(
+                context = getApplication(),
+                signedIn = activeProf != null,
+                theme = st.activeTheme,
+                language = st.settings.language,
+                history = st.history,
+                cwHidden = st.cwHidden,
+                library = st.library,
+                nextEpisodeMap = st.nextEpisodeMap
+            )
+        }
+    }
+
+    fun refreshUpcomingCountdowns(forceRefresh: Boolean = false) {
+        if (_ui.value.activeProfile == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = _ui.value
+            val lib = cur.library
+            val completedIds = lib.statusLists.firstOrNull { it.id == "completed" }?.items?.toSet().orEmpty()
+            val droppedIds = lib.statusLists.filter { it.isDroppedList() }.flatMap { it.items }.toSet()
+            val watchlistIds = buildList {
+                lib.statusLists.firstOrNull { it.id == "watching" }?.items?.let { addAll(it) }
+                lib.statusLists.firstOrNull { it.id == "plan_to_watch" }?.items?.let { addAll(it) }
+                cur.visibleContinueWatching.forEach { add(it.anilistId) }
+            }.map { it.removePrefix("al:").trim() }
+                .filter { it.isNotBlank() && it !in completedIds && it !in droppedIds }
+                .distinct()
+
+            val candidates = watchlistIds.mapNotNull { id ->
+                val cat = lib.catalog[id] ?: lib.catalog["al:$id"]
+                    ?: cur.history.firstOrNull { it.anilistId == id }?.let { placeholderFromId(id, it.title) }
+                    ?: return@mapNotNull null
+                if (cat.isMovieDisplay()) null else cat
+            }
+            if (candidates.isEmpty()) {
+                _ui.update { it.copy(nextEpisodeMap = emptyMap()) }
+                return@launch
+            }
+            val fetched = runCatching {
+                NextEpisodeRepository.fetchForItems(getApplication(), candidates, forceRefresh = forceRefresh)
+            }.getOrDefault(emptyMap())
+            _ui.update { state ->
+                val activeDetailsId = state.detailsAnime?.anilistId?.removePrefix("al:")?.trim()
+                val updatedDetailsNext = if (activeDetailsId != null && fetched.containsKey(activeDetailsId)) {
+                    fetched[activeDetailsId]
+                } else {
+                    state.detailsNextEpisode
+                }
+                state.copy(
+                    nextEpisodeMap = fetched,
+                    detailsNextEpisode = updatedDetailsNext
+                )
+            }
+            syncContinueWatchingWidget()
+        }
+    }
+
+    // --- 7-Day Latest Episodes Tracker (Active Watching + CW, Strictly Excludes PTW & Dropped) ---
     fun refreshLatestEpisodes() {
         val prof = _ui.value.activeProfile ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val lib = _ui.value.library
-            val seedIds = lib.trackedLatestSeedIds()
+            val cur = _ui.value
+            val lib = cur.library
+            val activeCwIds = cur.visibleContinueWatching.map { it.anilistId }
+            val seedIds = lib.trackedLatestSeedIds(activeCwIds)
             if (seedIds.isEmpty()) {
                 _ui.update { it.copy(latestEpisodes = emptyList(), checkingLatest = false) }
                 return@launch
@@ -1584,9 +1923,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val now = nowUnix()
                 val sorted = LatestEpisodesChecker.fetchAlerts(
                     library = lib,
-                    history = _ui.value.history,
-                    miruroBase = _ui.value.settings.miruroBase,
-                    nowUnix = now
+                    history = cur.history,
+                    miruroBase = cur.settings.miruroBase,
+                    nowUnix = now,
+                    cwHidden = cur.cwHidden
                 )
                 _ui.update { it.copy(latestEpisodes = sorted, checkingLatest = false) }
                 val prevState = store.loadNotifiedEpisodes(prof.id)
@@ -1620,6 +1960,110 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         openAnimeDetails(anime, NavTab.Home)
     }
 
+    fun handleWidgetOpenHomeTap() {
+        if (_ui.value.activeProfile == null) return
+        _ui.update { cur ->
+            if (cur.currentTab == NavTab.NowPlaying && cur.activeSession != null) {
+                cur.copy(currentTab = NavTab.Home, miniPlayerActive = true, isPlayerFullscreen = false)
+            } else {
+                cur.copy(currentTab = NavTab.Home, navBackStack = emptyList(), isPlayerFullscreen = false)
+            }
+        }
+    }
+
+    fun handleWidgetOpenDetailsTap(
+        anilistId: String,
+        animeId: String,
+        title: String,
+        mediaKindWire: String,
+        coverUrl: String?
+    ) {
+        val cleanId = anilistId.removePrefix("al:").trim()
+        if (cleanId.isBlank()) return
+        if (_ui.value.activeProfile == null) {
+            pendingWidgetDetails = WidgetDetailsTarget(cleanId, animeId, title, mediaKindWire, coverUrl)
+            return
+        }
+        val lib = _ui.value.library
+        val kind = MediaKind.fromWire(mediaKindWire).let { k ->
+            if (k != MediaKind.Anime) k
+            else if (cleanId.startsWith("mv_")) MediaKind.Movie
+            else if (cleanId.startsWith("tv_")) MediaKind.Series
+            else MediaKind.Anime
+        }
+        val anime = lib.catalog[cleanId]
+            ?: lib.catalog["al:$cleanId"]
+            ?: placeholderFromId(cleanId, title).copy(
+                animeId = animeId.ifBlank { if (kind.isCinema()) cleanId else "$cleanId::" },
+                coverUrl = coverUrl,
+                mediaKind = kind
+            )
+        openAnimeDetails(anime, NavTab.Home)
+    }
+
+    fun handleWidgetResumeTap(
+        anilistId: String,
+        animeId: String,
+        epNo: String,
+        title: String,
+        mediaKindWire: String,
+        coverUrl: String?,
+        hasResume: Boolean
+    ) {
+        val cleanId = anilistId.removePrefix("al:").trim()
+        if (cleanId.isBlank() || epNo.isBlank()) return
+        if (_ui.value.activeProfile == null) {
+            pendingWidgetResume = WidgetResumeTarget(cleanId, animeId, epNo, title, mediaKindWire, coverUrl, hasResume)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val lib = _ui.value.library
+            if (downloadManager.findSavedEpisode(cleanId, title, epNo) == null) {
+                runCatching { downloadManager.refreshSavedDownloads(lib.catalog) }
+            }
+            val saved = downloadManager.findSavedEpisode(cleanId, title, epNo)
+            if (saved != null) {
+                playOfflineDownload(saved)
+                return@launch
+            }
+            if (!isNetworkAvailable()) {
+                val isArabic = _ui.value.settings.language == AppLanguage.Arabic
+                showToastError(
+                    if (isArabic) "لا يوجد اتصال بالإنترنت ولم يتم تنزيل هذه الحلقة."
+                    else "No internet connection and this episode is not downloaded."
+                )
+                return@launch
+            }
+            val kind = MediaKind.fromWire(mediaKindWire).let { k ->
+                if (k != MediaKind.Anime) k
+                else if (cleanId.startsWith("mv_")) MediaKind.Movie
+                else if (cleanId.startsWith("tv_")) MediaKind.Series
+                else MediaKind.Anime
+            }
+            val baseAnime = lib.catalog[cleanId]
+                ?: lib.catalog["al:$cleanId"]
+                ?: placeholderFromId(cleanId, title).copy(
+                    animeId = animeId.ifBlank { if (kind.isCinema()) cleanId else "$cleanId::" },
+                    coverUrl = coverUrl,
+                    mediaKind = kind
+                )
+            val resume = _ui.value.activeProfile?.let { store.loadResumeFor(it.id, cleanId, epNo) }
+            if (hasResume || resume != null || baseAnime.isMovie()) {
+                playEpisode(baseAnime, epNo)
+            } else {
+                playContinueWatching(
+                    WatchHistoryEntry(
+                        epNo = epNo,
+                        anilistId = cleanId,
+                        title = baseAnime.title,
+                        timestamp = nowUnix(),
+                        resume = null
+                    )
+                )
+            }
+        }
+    }
+
     fun handleAppUpdateNotificationTap() {
         if (_ui.value.availableUpdate != null) {
             _ui.update { it.copy(updateDismissed = false) }
@@ -1641,30 +2085,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         filters: SearchFilters,
         cursor: DiscoverCursor
     ): DiscoverBatchResult = coroutineScope {
+        val animeOnlyFmt = filters.animeFormat in setOf(
+            AnimeFormatFilter.Tv,
+            AnimeFormatFilter.Ova,
+            AnimeFormatFilter.Ona,
+            AnimeFormatFilter.Special
+        )
         val wantAnime = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Anime
-        val wantMovie = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Movie
-        val wantSeries = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Series
+        val wantMovie = !animeOnlyFmt && (filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Movie)
+        val wantSeries = !animeOnlyFmt && (filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Series)
 
         val aDef = if (wantAnime) {
-            async { runCatching { ExternalApis.fetchFilteredDiscover(filters, cursor.animePage + 1, 30) }.getOrNull() }
+            async { runCatching { ExternalApis.fetchFilteredDiscover(filters, cursor.animePage + 1, 50) } }
         } else null
         val mDef = if (wantMovie) {
-            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Movie, filters, cursor.movieSkip) }.getOrNull() }
+            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Movie, filters, cursor.movieSkip) } }
         } else null
         val sDef = if (wantSeries) {
-            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Series, filters, cursor.seriesSkip) }.getOrNull() }
+            async { runCatching { CinemaClient.fetchFilteredDiscover(MediaKind.Series, filters, cursor.seriesSkip) } }
         } else null
 
-        val aRes = aDef?.await()
-        val mRes = mDef?.await()
-        val sRes = sDef?.await()
+        val aAttempt = aDef?.await()
+        val mAttempt = mDef?.await()
+        val sAttempt = sDef?.await()
+
+        val aRes = aAttempt?.getOrNull()
+        val mRes = mAttempt?.getOrNull()
+        val sRes = sAttempt?.getOrNull()
+
+        val aFailed = aAttempt?.isFailure == true
+        val mFailed = mAttempt?.isFailure == true
+        val sFailed = sAttempt?.isFailure == true
+        val anyFailed = aFailed || mFailed || sFailed
 
         val nextCursor = DiscoverCursor(
             animePage = if (aRes != null) cursor.animePage + 1 else cursor.animePage,
             movieSkip = mRes?.second ?: cursor.movieSkip,
             seriesSkip = sRes?.second ?: cursor.seriesSkip
         )
-        val hasMore = (aRes?.second == true) || (mRes?.third == true) || (sRes?.third == true)
+        val hasMore = (aRes?.second == true) || (mRes?.third == true) || (sRes?.third == true) || anyFailed
 
         val aList = aRes?.first.orEmpty()
         val mList = mRes?.first.orEmpty()
@@ -1683,7 +2142,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             combined
         }
-        DiscoverBatchResult(finalItems, nextCursor, hasMore)
+        DiscoverBatchResult(finalItems, nextCursor, hasMore, hadError = anyFailed)
     }
 
     fun updateSearchFilters(
@@ -1724,6 +2183,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         searchJob?.cancel()
         if (query.isEmpty() && !effectiveFilters.hasActiveDiscoverMode()) {
+            val nextSession = nextScrollSessionId()
             _ui.update {
                 it.copy(
                     searchResults = emptyList(),
@@ -1732,7 +2192,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     searchDiscoverLoadingMore = false,
                     searchDiscoverCursor = DiscoverCursor(),
                     isSearching = false,
-                    completedSearchQuery = ""
+                    completedSearchQuery = "",
+                    searchScrollSessionId = nextSession
                 )
             }
             if (effectiveFilters.mediaType == MediaFilter.All) {
@@ -1824,29 +2285,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val filters = cur.searchFilters
-        val cursor = cur.searchDiscoverCursor
+        var cursor = cur.searchDiscoverCursor
         _ui.update { it.copy(searchDiscoverLoadingMore = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val batch = runCatching {
-                discoverFilteredUnified(filters, cursor)
-            }.getOrElse { DiscoverBatchResult(emptyList(), cursor, false) }
-            prefetchPosters(batch.items, maxItems = 30)
-            _ui.update { st ->
-                if (st.searchFilters == filters && st.searchQuery.isBlank()) {
-                    val seen = st.rawSearchResults.map { it.anilistId }.toHashSet()
-                    val mergedRaw = st.rawSearchResults + batch.items.filter { seen.add(it.anilistId) }
-                    val sorted = if (filters.effectiveSort(hasQuery = false) in listOf(SearchSort.TopRated, SearchSort.Newest)) {
-                        SearchFilterEngine.applyClientFiltersAndSort(mergedRaw, filters, hasQuery = false)
-                    } else mergedRaw
-                    st.copy(
-                        rawSearchResults = mergedRaw,
-                        searchResults = sorted,
-                        searchDiscoverCursor = batch.nextCursor,
-                        searchDiscoverHasMore = batch.hasMore,
-                        searchDiscoverLoadingMore = false
-                    )
-                } else {
-                    st.copy(searchDiscoverLoadingMore = false)
+            val includesAnime = filters.mediaType == MediaFilter.All || filters.mediaType == MediaFilter.Anime
+            val maxSubBatches = if (includesAnime) 2 else 5
+            var addedThisClick = 0
+            var hasMore = true
+
+            try {
+                for (subIdx in 0 until maxSubBatches) {
+                    if (subIdx > 0) delay(720L)
+                    val curState = _ui.value
+                    if (curState.searchFilters != filters || curState.searchQuery.isNotBlank()) {
+                        break
+                    }
+                    val batch = discoverFilteredUnified(filters, cursor)
+                    cursor = batch.nextCursor
+                    hasMore = batch.hasMore
+
+                    var newlyAddedCount = 0
+                    val newItems = mutableListOf<AnimeSearchResult>()
+                    _ui.update { st ->
+                        if (st.searchFilters == filters && st.searchQuery.isBlank()) {
+                            val seen = st.rawSearchResults.map { it.anilistId }.toHashSet()
+                            val uniqueBatch = batch.items.filter { seen.add(it.anilistId) }
+                            newlyAddedCount = uniqueBatch.size
+                            newItems.addAll(uniqueBatch)
+                            val mergedRaw = st.rawSearchResults + uniqueBatch
+                            val sorted = if (filters.effectiveSort(hasQuery = false) in listOf(SearchSort.TopRated, SearchSort.Newest)) {
+                                SearchFilterEngine.applyClientFiltersAndSort(mergedRaw, filters, hasQuery = false)
+                            } else mergedRaw
+                            st.copy(
+                                rawSearchResults = mergedRaw,
+                                searchResults = sorted,
+                                searchDiscoverCursor = cursor,
+                                searchDiscoverHasMore = hasMore,
+                                searchDiscoverLoadingMore = true
+                            )
+                        } else {
+                            st
+                        }
+                    }
+                    if (newItems.isNotEmpty()) {
+                        prefetchPosters(newItems, maxItems = 30)
+                    }
+                    addedThisClick += newlyAddedCount
+                    if (batch.hadError || !hasMore || addedThisClick >= 100) {
+                        break
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                hasMore = true
+            } finally {
+                _ui.update { st ->
+                    if (st.searchFilters == filters && st.searchQuery.isBlank()) {
+                        st.copy(
+                            searchDiscoverHasMore = hasMore,
+                            searchDiscoverLoadingMore = false
+                        )
+                    } else {
+                        st.copy(searchDiscoverLoadingMore = false)
+                    }
                 }
             }
         }
@@ -1856,6 +2358,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         autocompleteJob?.cancel()
         searchJob?.cancel()
         val targetFilters = SearchFilters.forGenre(kind, rawGenre)
+        val nextSession = nextScrollSessionId()
         _ui.update { cur ->
             cur.copy(
                 navBackStack = pushTabOntoBackStack(cur, NavTab.Search),
@@ -1874,6 +2377,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 searchDiscoverHasMore = false,
                 searchDiscoverLoadingMore = false,
                 completedSearchQuery = "",
+                searchScrollSessionId = nextSession,
                 isSearching = true
             )
         }
@@ -2005,6 +2509,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val nextFilters = if (curFilters.sort == SearchSort.Relevance) {
                 curFilters.copy(sort = SearchSort.MostPopular)
             } else curFilters
+            val nextSession = nextScrollSessionId()
             _ui.update {
                 it.copy(
                     searchQuery = q,
@@ -2016,7 +2521,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     searchDiscoverHasMore = false,
                     searchDiscoverLoadingMore = false,
                     isSearching = nextFilters.hasActiveDiscoverMode() && it.currentTab == NavTab.Search,
-                    completedSearchQuery = ""
+                    completedSearchQuery = "",
+                    searchScrollSessionId = nextSession
                 )
             }
             if (_ui.value.currentTab == NavTab.Search && nextFilters.hasActiveDiscoverMode()) {
@@ -2050,7 +2556,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 completedSearchQuery = trimmed,
                                 completedSearchFilter = nextFilters.mediaType,
                                 searchDiscoverHasMore = false,
-                                showAutocomplete = false
+                                showAutocomplete = false,
+                                searchScrollSessionId = if (cur.completedSearchQuery != trimmed) nextScrollSessionId() else cur.searchScrollSessionId
                             )
                         } else {
                             cur
@@ -2107,6 +2614,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val nextFilters = if (curFilters.sort == SearchSort.Relevance) {
                 curFilters.copy(sort = SearchSort.MostPopular)
             } else curFilters
+            val nextSession = nextScrollSessionId()
             _ui.update {
                 it.copy(
                     searchFilters = nextFilters,
@@ -2114,6 +2622,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     rawSearchResults = emptyList(),
                     isSearching = nextFilters.hasActiveDiscoverMode(),
                     completedSearchQuery = "",
+                    searchScrollSessionId = nextSession,
                     navBackStack = pushTabOntoBackStack(it, NavTab.Search),
                     currentTab = NavTab.Search
                 )
@@ -2196,61 +2705,158 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openDiscoveryCategory(cat: DiscoveryCategory) {
-        val kind = _ui.value.discoverKind
-        viewModelScope.launch(Dispatchers.IO) {
-            _ui.update {
-                it.copy(
-                    expandedDiscovery = cat,
-                    expandedDiscoveryItems = emptyList(),
-                    expandedDiscoveryPage = 1,
-                    busyMessage = "Loading category..."
-                )
+    private suspend fun fetchCategoryPageWithHops(
+        kind: MediaKind,
+        cat: DiscoveryCategory,
+        startPage: Int
+    ): Triple<List<AnimeSearchResult>, Int, Boolean> {
+        var page = startPage
+        var hops = 0
+        while (true) {
+            val (items, hasMore) = when (kind) {
+                MediaKind.Anime -> ExternalApis.fetchDiscoveryCategoryPage(cat, page, 50)
+                MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryCategoryPage(kind, cat, page)
             }
-            val (items, hasMore) = runCatching {
-                when (kind) {
-                    MediaKind.Anime -> ExternalApis.fetchDiscoveryCategoryPage(cat, 1, 24)
-                    MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryCategoryPage(kind, cat, 1)
+            if (items.isNotEmpty() || !hasMore || hops >= 2) {
+                return Triple(items, page, hasMore && items.isNotEmpty())
+            }
+            hops += 1
+            page += 1
+            delay(300L)
+        }
+    }
+
+    fun openDiscoveryCategory(cat: DiscoveryCategory) {
+        expandedDiscoveryJob?.cancel()
+        val kind = when (_ui.value.searchFilters.mediaType) {
+            MediaFilter.Anime -> MediaKind.Anime
+            MediaFilter.Movie -> MediaKind.Movie
+            MediaFilter.Series -> MediaKind.Series
+            MediaFilter.All -> _ui.value.discoverKind
+        }
+        val sessionId = nextScrollSessionId()
+        _ui.update {
+            it.copy(
+                expandedDiscovery = cat,
+                expandedDiscoveryKind = kind,
+                expandedDiscoveryItems = emptyList(),
+                expandedDiscoveryPage = 1,
+                expandedDiscoveryHasMore = false,
+                expandedDiscoveryLoading = true,
+                expandedDiscoveryLoadingMore = false,
+                expandedDiscoveryError = false,
+                expandedDiscoveryLoadMoreError = false,
+                expandedDiscoverySessionId = sessionId
+            )
+        }
+        expandedDiscoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (items, resolvedPage, hasMore) = fetchCategoryPageWithHops(kind, cat, 1)
+                prefetchPosters(items, maxItems = 24)
+                _ui.update { cur ->
+                    if (cur.expandedDiscoverySessionId != sessionId) cur
+                    else cur.copy(
+                        expandedDiscoveryItems = items,
+                        expandedDiscoveryPage = resolvedPage,
+                        expandedDiscoveryHasMore = hasMore,
+                        expandedDiscoveryLoading = false,
+                        expandedDiscoveryError = items.isEmpty()
+                    )
                 }
-            }.getOrDefault(emptyList<AnimeSearchResult>() to false)
-            prefetchPosters(items, maxItems = 24)
-            _ui.update {
-                it.copy(
-                    expandedDiscoveryItems = items,
-                    expandedDiscoveryPage = 1,
-                    expandedDiscoveryHasMore = hasMore,
-                    busyMessage = null
-                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _ui.update { cur ->
+                    if (cur.expandedDiscoverySessionId != sessionId) cur
+                    else cur.copy(
+                        expandedDiscoveryLoading = false,
+                        expandedDiscoveryError = cur.expandedDiscoveryItems.isEmpty()
+                    )
+                }
             }
         }
     }
 
     fun loadMoreDiscoveryCategory() {
-        val cat = _ui.value.expandedDiscovery ?: return
-        val kind = _ui.value.discoverKind
-        val nextPage = _ui.value.expandedDiscoveryPage + 1
-        viewModelScope.launch(Dispatchers.IO) {
-            _ui.update { it.copy(busyMessage = "Loading page $nextPage...") }
-            val (items, hasMore) = runCatching {
-                when (kind) {
-                    MediaKind.Anime -> ExternalApis.fetchDiscoveryCategoryPage(cat, nextPage, 24)
-                    MediaKind.Movie, MediaKind.Series -> CinemaClient.fetchDiscoveryCategoryPage(kind, cat, nextPage)
+        val cur = _ui.value
+        val cat = cur.expandedDiscovery ?: return
+        if (cur.expandedDiscoveryLoading || cur.expandedDiscoveryLoadingMore) return
+        val kind = cur.expandedDiscoveryKind
+        val sessionId = cur.expandedDiscoverySessionId
+        var nextPage = cur.expandedDiscoveryPage + 1
+        _ui.update {
+            it.copy(
+                expandedDiscoveryLoadingMore = true,
+                expandedDiscoveryLoadMoreError = false
+            )
+        }
+        expandedDiscoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            val maxSubPages = if (kind == MediaKind.Anime) 2 else 5
+            val paceMs = if (kind == MediaKind.Anime) 720L else 680L
+            var addedThisClick = 0
+            var hasMore = true
+            var hitTransientError = false
+
+            try {
+                for (subIdx in 0 until maxSubPages) {
+                    if (subIdx > 0) delay(paceMs)
+                    if (_ui.value.expandedDiscoverySessionId != sessionId) break
+                    val (items, resolvedPage, pageHasMore) = fetchCategoryPageWithHops(kind, cat, nextPage)
+                    hasMore = pageHasMore
+                    nextPage = resolvedPage + 1
+                    val newlyAppended = mutableListOf<AnimeSearchResult>()
+                    _ui.update { state ->
+                        if (state.expandedDiscoverySessionId != sessionId) state
+                        else {
+                            val seen = state.expandedDiscoveryItems.map { it.anilistId }.toHashSet()
+                            val uniqueNew = items.filter { seen.add(it.anilistId) }
+                            newlyAppended.addAll(uniqueNew)
+                            val appended = state.expandedDiscoveryItems + uniqueNew
+                            state.copy(
+                                expandedDiscoveryItems = appended,
+                                expandedDiscoveryPage = resolvedPage,
+                                expandedDiscoveryHasMore = hasMore,
+                                expandedDiscoveryLoadingMore = true,
+                                expandedDiscoveryLoadMoreError = false
+                            )
+                        }
+                    }
+                    if (newlyAppended.isNotEmpty()) {
+                        prefetchPosters(newlyAppended, maxItems = 24)
+                    }
+                    addedThisClick += newlyAppended.size
+                    if (!hasMore || addedThisClick >= 100) break
                 }
-            }.getOrDefault(emptyList<AnimeSearchResult>() to false)
-            _ui.update { cur ->
-                val seen = cur.expandedDiscoveryItems.map { it.anilistId }.toHashSet()
-                val appended = cur.expandedDiscoveryItems + items.filter { seen.add(it.anilistId) }
-                cur.copy(
-                    expandedDiscoveryItems = appended,
-                    expandedDiscoveryPage = nextPage,
-                    expandedDiscoveryHasMore = hasMore,
-                    busyMessage = null
-                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                hitTransientError = true
+                hasMore = true
+            } finally {
+                _ui.update { state ->
+                    if (state.expandedDiscoverySessionId != sessionId) state
+                    else state.copy(
+                        expandedDiscoveryHasMore = if (hitTransientError) true else hasMore,
+                        expandedDiscoveryLoadingMore = false,
+                        expandedDiscoveryLoadMoreError = hitTransientError && addedThisClick == 0
+                    )
+                }
             }
         }
     }
 
-    fun closeExpandedDiscovery() = _ui.update { it.copy(expandedDiscovery = null) }
+    fun closeExpandedDiscovery() {
+        expandedDiscoveryJob?.cancel()
+        _ui.update {
+            it.copy(
+                expandedDiscovery = null,
+                expandedDiscoveryLoading = false,
+                expandedDiscoveryLoadingMore = false,
+                expandedDiscoveryError = false,
+                expandedDiscoveryLoadMoreError = false
+            )
+        }
+    }
 
     // --- Anime Details & Franchise ---
     fun openAnimeDetails(anime: AnimeSearchResult, returnTab: NavTab = _ui.value.currentTab) {
@@ -2258,8 +2864,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cached = _ui.value.library.catalog[anime.anilistId]
         val initial = if (cached != null) anime.mergeWith(cached) else anime
         val isCinema = initial.isCinema()
-        _ui.update {
-            it.copy(
+        val detailsSessionId = nextScrollSessionId()
+        val cachedNextEp = if (initial.isMovieDisplay() || NextEpisodeCountdownFormatter.isFinishedStatus(initial.mediaStatus)) {
+            null
+        } else {
+            NextEpisodeRepository.getCachedIfFresh(getApplication(), initial.anilistId)
+                ?: _ui.value.nextEpisodeMap[initial.anilistId.removePrefix("al:").trim()]
+        }
+        val cachedFiller = if (!isCinema) {
+            FillerGuideRepository.getCachedByAnilistIfFresh(
+                getApplication(),
+                initial.anilistId,
+                initial.malId,
+                initial.animeId
+            )
+        } else null
+        _ui.update { cur ->
+            val allowSameTabDetails = cur.currentTab == NavTab.Details &&
+                cur.detailsAnime != null &&
+                cur.detailsAnime.anilistId != initial.anilistId
+            cur.copy(
                 detailsAnime = initial,
                 detailsReturnTab = safeReturn,
                 detailsEpisodes = if (initial.isMovie()) listOf("1") else emptyList(),
@@ -2267,19 +2891,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 selectedSeriesSeason = 1,
                 detailsLoadingEpisodes = !initial.isMovie() || initial.tmdbId.isNullOrBlank(),
                 detailsFranchise = emptyList(),
-                detailsLoadingFranchise = !isCinema,
+                detailsFranchiseEdges = emptyList(),
+                detailsLoadingFranchise = !isCinema || initial.isMovie(),
+                detailsNextEpisode = cachedNextEp,
+                detailsFillerMap = cachedFiller,
+                detailsScrollSessionId = detailsSessionId,
                 showAutocomplete = false,
-                navBackStack = pushTabOntoBackStack(it, NavTab.Details),
+                navBackStack = pushTabOntoBackStack(cur, NavTab.Details, allowSameTabDetails = allowSameTabDetails),
                 currentTab = NavTab.Details
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
             if (isCinema) {
-                val imdb = CinemaClient.extractImdbId(initial)
+                var imdb = CinemaClient.extractImdbId(initial)
+                if (imdb == null && !initial.tmdbId.isNullOrBlank()) {
+                    imdb = runCatching {
+                        CinemaClient.resolveImdbViaTmdb(initial.tmdbId!!, initial.inferredMediaKind())
+                    }.getOrNull()
+                }
+                val withImdb = if (imdb != null && initial.imdbId.isNullOrBlank()) {
+                    val normId = if (initial.isMovie()) "mv_$imdb" else "tv_$imdb"
+                    initial.copy(
+                        animeId = normId,
+                        anilistId = if (initial.anilistId.startsWith("mv_tmdb_")) normId else initial.anilistId,
+                        imdbId = imdb
+                    )
+                } else initial
                 val fetched = if (imdb != null) {
-                    runCatching { CinemaClient.fetchMeta(imdb, initial.inferredMediaKind()) }.getOrNull()
+                    runCatching { CinemaClient.fetchMeta(imdb, withImdb.inferredMediaKind()) }.getOrNull()
                 } else null
-                val enriched = fetched?.first?.let { initial.mergeWith(it).copy(tmdbId = it.tmdbId ?: initial.tmdbId) } ?: initial
+                val enriched = fetched?.first?.let { withImdb.mergeWith(it).copy(tmdbId = it.tmdbId ?: withImdb.tmdbId) } ?: withImdb
                 upsertCatalog(enriched)
                 val seriesEps = fetched?.second.orEmpty()
                 val eps = if (enriched.isMovie()) {
@@ -2293,16 +2934,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val defaultSeason = seriesEps.firstOrNull()?.season ?: 1
                 _ui.update { cur ->
-                    if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                    if (cur.detailsAnime?.anilistId == initial.anilistId || cur.detailsAnime?.anilistId == enriched.anilistId) {
                         cur.copy(
                             detailsAnime = enriched,
                             detailsEpisodes = eps,
                             detailsSeriesEpisodes = seriesEps,
                             selectedSeriesSeason = defaultSeason,
                             detailsLoadingEpisodes = false,
-                            detailsLoadingFranchise = false
+                            detailsLoadingFranchise = enriched.isMovie()
                         )
                     } else cur
+                }
+                if (enriched.isMovie()) {
+                    val movieGraph = runCatching { CinemaClient.fetchMovieCollectionFranchise(enriched) }
+                        .getOrDefault(FranchiseGraph())
+                    _ui.update { cur ->
+                        if (cur.detailsAnime?.anilistId == initial.anilistId || cur.detailsAnime?.anilistId == enriched.anilistId) {
+                            cur.copy(
+                                detailsFranchise = movieGraph.entries,
+                                detailsFranchiseEdges = movieGraph.edges,
+                                detailsLoadingFranchise = false
+                            )
+                        } else cur
+                    }
+                }
+                if (!enriched.isMovieDisplay()) {
+                    val nextEp = runCatching { NextEpisodeRepository.fetchForSingle(getApplication(), enriched) }.getOrNull()
+                    _ui.update { cur ->
+                        if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                            val cleanId = initial.anilistId.removePrefix("al:").trim()
+                            val nextMap = if (nextEp != null) cur.nextEpisodeMap + (cleanId to nextEp) else cur.nextEpisodeMap
+                            cur.copy(detailsNextEpisode = nextEp, nextEpisodeMap = nextMap)
+                        } else cur
+                    }
                 }
                 return@launch
             }
@@ -2330,22 +2994,103 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else cur
                 }
             }
-            // 2. Chronological Franchise
+            // 2. Watch Order & Franchise Graph
             launch {
-                val franchise = runCatching { ExternalApis.fetchFranchise(initial.anilistId) }.getOrDefault(emptyList())
+                val graph = runCatching { ExternalApis.fetchFranchiseGraph(initial.anilistId) }
+                    .getOrDefault(FranchiseGraph())
                 _ui.update { cur ->
                     if (cur.detailsAnime?.anilistId == initial.anilistId) {
-                        cur.copy(detailsFranchise = franchise, detailsLoadingFranchise = false)
+                        cur.copy(
+                            detailsFranchise = graph.entries,
+                            detailsFranchiseEdges = graph.edges,
+                            detailsLoadingFranchise = false
+                        )
                     } else cur
+                }
+            }
+            // 3. Next Episode Countdown (AniList)
+            if (!initial.isMovieDisplay()) {
+                launch {
+                    val nextEp = runCatching { NextEpisodeRepository.fetchForSingle(getApplication(), initial) }.getOrNull()
+                    _ui.update { cur ->
+                        if (cur.detailsAnime?.anilistId == initial.anilistId) {
+                            val cleanId = initial.anilistId.removePrefix("al:").trim()
+                            val nextMap = if (nextEp != null) cur.nextEpisodeMap + (cleanId to nextEp) else cur.nextEpisodeMap
+                            cur.copy(detailsNextEpisode = nextEp, nextEpisodeMap = nextMap)
+                        } else cur
+                    }
+                }
+            }
+            // 4. Anime Filler / Canon Guide (Jikan v4)
+            if (!initial.isMovieDisplay()) {
+                launch {
+                    val curAnime = _ui.value.detailsAnime?.takeIf { it.anilistId == initial.anilistId }
+                    val malId = FillerGuideRepository.resolveMalId(
+                        context = getApplication(),
+                        anilistId = initial.anilistId,
+                        animeId = curAnime?.animeId ?: initial.animeId,
+                        malIdHint = (curAnime?.malId ?: initial.malId).ifBlank { null },
+                        initial.title,
+                        initial.englishTitle,
+                        initial.romajiTitle
+                    ).orEmpty()
+                    if (malId.isBlank()) return@launch
+                    if (curAnime != null && curAnime.malId.isBlank()) {
+                        val updated = curAnime.copy(malId = malId)
+                        upsertCatalog(updated)
+                        _ui.update { cur ->
+                            if (cur.detailsAnime?.anilistId == initial.anilistId) cur.copy(detailsAnime = updated) else cur
+                        }
+                    }
+                    val statusUpper = (curAnime?.mediaStatus ?: initial.mediaStatus).uppercase()
+                    val isAiring = statusUpper == "RELEASING" || statusUpper == "NOT_YET_RELEASED"
+                    val fillerMap = runCatching {
+                        FillerGuideRepository.fetchForAnime(getApplication(), malId, isAiring, initial.anilistId)
+                    }.getOrNull() ?: return@launch
+                    _ui.update { cur ->
+                        val nextSession = cur.activeSession?.takeIf {
+                            it.anime.anilistId == initial.anilistId && it.fillerKinds.isEmpty()
+                        }?.copy(fillerKinds = fillerMap.episodes)
+                        cur.copy(
+                            detailsFillerMap = if (cur.detailsAnime?.anilistId == initial.anilistId) fillerMap else cur.detailsFillerMap,
+                            activeSession = nextSession ?: cur.activeSession
+                        )
+                    }
                 }
             }
         }
     }
 
+    fun toggleHideFiller(anilistId: String) {
+        val cleanId = anilistId.removePrefix("al:").trim()
+        if (cleanId.isBlank()) return
+        val nextSet = _ui.value.hideFillerAnimeIds.toMutableSet().apply {
+            if (!add(cleanId)) remove(cleanId)
+        }
+        store.saveHideFillerIds(nextSet)
+        val hideNow = cleanId in nextSet
+        _ui.update { cur ->
+            val nextSess = cur.activeSession?.takeIf {
+                it.anime.anilistId.removePrefix("al:").trim() == cleanId
+            }?.copy(hideFiller = hideNow)
+            cur.copy(
+                hideFillerAnimeIds = nextSet,
+                activeSession = nextSess ?: cur.activeSession
+            )
+        }
+    }
+
     fun openFranchiseEntry(entry: FranchiseEntry) {
+        val isMovie = entry.mediaKind == MediaKind.Movie || entry.anilistId.startsWith("mv_")
+        val idNorm = if (isMovie && !entry.imdbId.isNullOrBlank()) {
+            "mv_${entry.imdbId}"
+        } else {
+            entry.anilistId
+        }
         val anime = AnimeSearchResult(
-            animeId = "${entry.anilistId}::",
-            anilistId = entry.anilistId,
+            animeId = if (isMovie) idNorm else "${entry.anilistId}::${entry.malId}",
+            anilistId = idNorm,
+            malId = entry.malId,
             title = entry.title,
             englishTitle = entry.englishTitle,
             romajiTitle = entry.romajiTitle,
@@ -2353,7 +3098,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             coverUrl = entry.coverUrl,
             averageScore = entry.averageScore,
             episodesCount = entry.episodesCount,
-            seasonYear = entry.seasonYear
+            seasonYear = entry.seasonYear,
+            mediaKind = entry.mediaKind,
+            imdbId = entry.imdbId,
+            tmdbId = entry.tmdbId
         )
         openAnimeDetails(anime, _ui.value.detailsReturnTab)
     }
@@ -2406,6 +3154,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             scheduleDebouncedSync()
         }
         refreshLatestEpisodes()
+        syncContinueWatchingWidget()
     }
 
     fun createStatusList(name: String) {
@@ -2463,6 +3212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         debouncedSyncJob?.cancel()
         syncNow(silent = true, force = true)
         refreshLatestEpisodes()
+        syncContinueWatchingWidget()
     }
 
     fun toggleCollection(anime: AnimeSearchResult, collectionId: String) {
@@ -2504,6 +3254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             scheduleDebouncedSync()
         }
         refreshLatestEpisodes()
+        syncContinueWatchingWidget()
     }
 
     fun createCollection(name: String) {
@@ -2558,6 +3309,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         debouncedSyncJob?.cancel()
         syncNow(silent = true, force = true)
         refreshLatestEpisodes()
+        syncContinueWatchingWidget()
     }
 
     private inline fun updateLibraryPrivacy(transform: (LibraryState, Long) -> LibraryState?) {
@@ -2626,6 +3378,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else col
             }
             if (changed) lib.copy(statusLists = nextLists, collections = nextCols) else null
+        }
+    }
+
+    fun setProfileLocked(locked: Boolean) {
+        updateLibraryPrivacy { lib, now ->
+            if (lib.profileLocked == locked) null
+            else lib.copy(
+                profileLocked = locked,
+                profileLockedUpdatedAt = maxOf(now, lib.profileLockedUpdatedAt + 1L, 1L)
+            )
         }
     }
 
@@ -2718,7 +3480,162 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun playOfflineDownload(saved: SavedDownload) {
+    fun playBookmark(bookmark: TimestampBookmark) {
+        val lookupId = bookmark.animeId.ifBlank { bookmark.mediaId.removePrefix("al:").trim() }
+        val baseAnime = _ui.value.library.catalog[lookupId]
+            ?: _ui.value.library.catalog[bookmark.mediaId]
+            ?: placeholderFromId(lookupId.ifBlank { bookmark.mediaId }, bookmark.title).copy(
+                coverUrl = bookmark.posterUrl ?: placeholderFromId(lookupId, bookmark.title).coverUrl,
+                format = when (bookmark.mediaType.lowercase()) {
+                    "movie" -> "MOVIE"
+                    "series", "tv_series" -> "SERIES"
+                    else -> "TV"
+                }
+            )
+        val ep = bookmark.episodeNumber.ifBlank { bookmark.episodeLabel }.ifBlank { "1" }
+        playEpisode(baseAnime, ep, overrideStartMs = bookmark.timestampSec.coerceAtLeast(0L) * 1000L)
+    }
+
+    fun saveTimestampBookmark(
+        anime: AnimeSearchResult,
+        episode: String,
+        timestampSec: Long,
+        note: String,
+        thumbTempId: String? = null
+    ) {
+        val prof = _ui.value.activeProfile ?: return
+        val s = stringsFor(_ui.value.settings.language)
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleanAl = anime.anilistId.removePrefix("al:").trim()
+            val mediaId = if (cleanAl.isNotBlank()) "al:$cleanAl" else anime.animeId.ifBlank { anime.title }
+            val mediaKind = anime.inferredMediaKind()
+            val mediaType = when (mediaKind) {
+                MediaKind.Movie -> "movie"
+                MediaKind.Series -> "series"
+                MediaKind.Anime -> "anime"
+            }
+            val epLabel = when (mediaKind) {
+                MediaKind.Movie -> s.fullMovie
+                MediaKind.Series -> episode
+                MediaKind.Anime -> "${s.episodeShort} $episode"
+            }
+            val now = nowUnix().coerceAtLeast(1L)
+            val id = "bm_${System.currentTimeMillis()}_${(1000..9999).random()}"
+            if (!thumbTempId.isNullOrBlank()) {
+                val srcThumb = store.bookmarkThumbFile(thumbTempId)
+                val dstThumb = store.bookmarkThumbFile(id)
+                if (srcThumb.exists() && srcThumb.length() > 0L) {
+                    runCatching { srcThumb.renameTo(dstThumb) }
+                }
+            }
+            val bm = TimestampBookmark(
+                id = id,
+                mediaId = mediaId,
+                animeId = cleanAl,
+                mediaType = mediaType,
+                title = anime.title,
+                episodeLabel = epLabel,
+                episodeNumber = episode,
+                timestampSec = timestampSec.coerceAtLeast(0L),
+                posterUrl = anime.thumbnailUrl(),
+                note = note.trim(),
+                createdAt = now,
+                updatedAt = now
+            )
+            synchronized(SyncBackend.diskLock) {
+                val current = store.loadBookmarks(prof.id).filterNot { it.id == id }
+                val updated = listOf(bm) + current
+                store.saveBookmarks(prof.id, updated)
+            }
+            localMutationGen.incrementAndGet()
+            val loaded = store.loadBookmarks(prof.id)
+            _ui.update { it.copy(bookmarks = loaded, bookmarkThumbVersion = it.bookmarkThumbVersion + 1L) }
+            scheduleDebouncedSync()
+            showInfo(s.momentSaved)
+        }
+    }
+
+    fun updateTimestampBookmarkNote(bookmarkId: String, newNote: String) {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val now = nowUnix().coerceAtLeast(1L)
+            synchronized(SyncBackend.diskLock) {
+                val updated = store.loadBookmarks(prof.id).map { bm ->
+                    if (bm.id == bookmarkId) {
+                        bm.copy(note = newNote.trim(), updatedAt = maxOf(now, bm.updatedAt + 1L))
+                    } else bm
+                }
+                store.saveBookmarks(prof.id, updated)
+            }
+            localMutationGen.incrementAndGet()
+            val loaded = store.loadBookmarks(prof.id)
+            _ui.update { it.copy(bookmarks = loaded) }
+            scheduleDebouncedSync()
+        }
+    }
+
+    fun deleteTimestampBookmark(bookmarkId: String) {
+        val prof = _ui.value.activeProfile ?: return
+        val s = stringsFor(_ui.value.settings.language)
+        viewModelScope.launch(Dispatchers.IO) {
+            val now = nowUnix().coerceAtLeast(1L)
+            synchronized(SyncBackend.diskLock) {
+                val existing = store.loadBookmarks(prof.id)
+                val target = existing.firstOrNull { it.id == bookmarkId }
+                val delTs = maxOf(now, (target?.updatedAt ?: 0L) + 1L)
+                store.saveBookmarks(prof.id, existing.filterNot { it.id == bookmarkId })
+                val tombs = store.loadBookmarkTombstones(prof.id).toMutableMap()
+                tombs[bookmarkId] = maxOf(tombs[bookmarkId] ?: 0L, delTs)
+                store.saveBookmarkTombstones(prof.id, tombs)
+                val snap = store.loadSyncSnapshot(prof.id)
+                val snapTombs = snap.bookmarkTombstones.toMutableMap()
+                snapTombs[bookmarkId] = maxOf(snapTombs[bookmarkId] ?: 0L, delTs)
+                store.saveSyncSnapshot(prof.id, snap.copy(bookmarkTombstones = snapTombs))
+            }
+            runCatching { store.bookmarkThumbFile(bookmarkId).delete() }
+            localMutationGen.incrementAndGet()
+            val loaded = store.loadBookmarks(prof.id)
+            _ui.update { it.copy(bookmarks = loaded, bookmarkThumbVersion = it.bookmarkThumbVersion + 1L) }
+            scheduleDebouncedSync()
+            showInfo(s.momentDeleted)
+        }
+    }
+
+    private fun isNetworkAvailable(): Boolean = runCatching {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
+
+    /** Episodes of this title whose local file still exists. */
+    private fun downloadedEpisodesFor(anilistId: String, title: String): Set<String> =
+        downloadManager.savedDownloads.value
+            .filter { saved ->
+                File(saved.videoPath).exists() && (
+                    (anilistId.isNotBlank() && saved.anilistId == anilistId) ||
+                        saved.title.equals(title, ignoreCase = true)
+                    )
+            }
+            .map { it.episode }
+            .toSet()
+
+    private fun sortedEpisodeTokens(tokens: Collection<String>): List<String> =
+        tokens.distinct().sortedWith(compareBy({ it.toDoubleOrNull() ?: Double.MAX_VALUE }, { it }))
+
+    private fun markSessionOfflineFallbackBlocked() {
+        _ui.update { cur ->
+            val s = cur.activeSession ?: return@update cur
+            cur.copy(activeSession = s.copy(pauseNonce = s.pauseNonce + 1), busyMessage = null)
+        }
+        val msg = if (_ui.value.settings.language == AppLanguage.Arabic) {
+            "الحلقة التالية غير منزّلة، يرجى الاتصال بالإنترنت لتشغيلها أونلاين"
+        } else {
+            "Next episode is not downloaded. Please connect to the internet to stream online."
+        }
+        showError(msg)
+    }
+
+    fun playOfflineDownload(saved: SavedDownload, overrideStartMs: Long? = null) {
         val prof = _ui.value.activeProfile
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -2740,6 +3657,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     malId = resolvedSaved.malId,
                     coverUrl = resolvedSaved.coverUrl
                 )
+            downloadManager.markDownloadOpened(resolvedSaved.videoPath)
             val resume = prof?.let { store.loadResumeFor(it.id, anime.anilistId, resolvedSaved.episode) }
             val validAudioPath = resolvedSaved.audioPath
                 ?.takeIf { it.isNotBlank() && File(it).let { f -> f.isFile && f.length() > 0L } }
@@ -2772,12 +3690,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 localMutationGen.incrementAndGet()
                 store.updateHistory(prof.id, anime.anilistId, resolvedSaved.episode, anime.title)
                 _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                syncContinueWatchingWidget()
                 scheduleDebouncedSync()
             }
+            val downloadedSet = downloadedEpisodesFor(anime.anilistId, anime.title) + resolvedSaved.episode
+            val contextEpisodes = if (anime.isMovie()) {
+                listOf(resolvedSaved.episode)
+            } else {
+                val prevSessionEps = _ui.value.activeSession
+                    ?.takeIf { it.anime.anilistId == anime.anilistId }?.allEpisodes.orEmpty()
+                val detailsEps = _ui.value.detailsEpisodes
+                    .takeIf { _ui.value.detailsAnime?.anilistId == anime.anilistId && it.isNotEmpty() }
+                    .orEmpty()
+                val base = prevSessionEps.ifEmpty { detailsEps }
+                if (base.isNotEmpty()) base + downloadedSet.filter { it !in base } else sortedEpisodeTokens(downloadedSet)
+            }
+            val cleanAl = anime.anilistId.removePrefix("al:").trim()
+            val cachedFiller = _ui.value.detailsFillerMap?.takeIf {
+                _ui.value.detailsAnime?.anilistId == anime.anilistId
+            } ?: if (!anime.isCinema()) {
+                FillerGuideRepository.getCachedByAnilistIfFresh(
+                    getApplication(),
+                    anime.anilistId,
+                    anime.malId,
+                    anime.animeId
+                )
+            } else null
+            val hideFiller = cleanAl in _ui.value.hideFillerAnimeIds
             val session = PlaybackSession(
                 anime = anime,
                 episode = resolvedSaved.episode,
-                allEpisodes = listOf(resolvedSaved.episode),
+                allEpisodes = contextEpisodes,
+                downloadedEpisodes = downloadedSet,
+                fillerKinds = cachedFiller?.episodes.orEmpty(),
+                hideFiller = hideFiller,
                 mode = _ui.value.settings.mode,
                 candidates = listOf(cand),
                 selectedIndex = 0,
@@ -2785,29 +3731,101 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 subtitleCues = cues,
                 skipSegments = skipSegs,
                 isOffline = true,
-                initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
+                initialSeekMs = overrideStartMs?.coerceAtLeast(0L) ?: ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                 subDelayMs = store.loadSavedSubDelayMs(anime.anilistId)
                     ?: if (_ui.value.settings.autoSubSync) 0L else (_ui.value.settings.defaultSubDelaySecs * 1000.0).toLong()
             )
-            _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
+            _ui.update { it.copy(activeSession = session, miniPlayerActive = false, isPlayerFullscreen = true, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying) }
+
+            if (!anime.isCinema() && cachedFiller == null && isNetworkAvailable()) {
+                launch {
+                    val malId = FillerGuideRepository.resolveMalId(
+                        context = getApplication(),
+                        anilistId = anime.anilistId,
+                        animeId = anime.animeId,
+                        malIdHint = anime.malId.ifBlank { null },
+                        anime.title,
+                        anime.englishTitle,
+                        anime.romajiTitle
+                    ).orEmpty()
+                    if (malId.isBlank()) return@launch
+                    val isAiring = anime.mediaStatus.uppercase() in setOf("RELEASING", "NOT_YET_RELEASED")
+                    val fetched = runCatching {
+                        FillerGuideRepository.fetchForAnime(getApplication(), malId, isAiring, anime.anilistId)
+                    }.getOrNull() ?: return@launch
+                    _ui.update { cur ->
+                        val s = cur.activeSession ?: return@update cur
+                        if (s.anime.anilistId != anime.anilistId) return@update cur
+                        cur.copy(
+                            activeSession = s.copy(fillerKinds = fetched.episodes),
+                            detailsFillerMap = if (cur.detailsAnime?.anilistId == anime.anilistId) fetched else cur.detailsFillerMap
+                        )
+                    }
+                }
+            }
+
+            // Enrich with the full online episode list (when reachable) so Prev/Next/episode list span every episode.
+            if (!anime.isMovie() && isNetworkAvailable()) {
+                launch {
+                    val fullEps = runCatching { fetchFullEpisodeTokens(anime) }.getOrDefault(emptyList())
+                    if (fullEps.isEmpty()) return@launch
+                    _ui.update { cur ->
+                        val s = cur.activeSession ?: return@update cur
+                        if (s.anime.anilistId != anime.anilistId) return@update cur
+                        cur.copy(activeSession = s.copy(
+                            allEpisodes = fullEps + s.downloadedEpisodes.filter { it !in fullEps }
+                        ))
+                    }
+                }
+            }
         }
     }
 
-    fun playEpisode(anime: AnimeSearchResult, epNo: String, knownEpisodes: List<String> = emptyList()) {
+    private suspend fun fetchFullEpisodeTokens(anime: AnimeSearchResult): List<String> {
+        if (anime.isSeries()) {
+            val imdb = CinemaClient.extractImdbId(anime) ?: return emptyList()
+            return CinemaClient.fetchMeta(imdb, MediaKind.Series)?.second.orEmpty().map { it.token }
+        }
+        if (anime.isCinema()) return emptyList()
+        var miruroId = anime.miruroId
+        if (miruroId.isBlank()) {
+            val found = MiruroClient.search(_ui.value.settings.miruroBase, anime.title, false)
+            miruroId = (found.firstOrNull { it.anilistId == anime.anilistId } ?: return emptyList()).miruroId
+        }
+        if (miruroId.isBlank()) return emptyList()
+        return MiruroClient.fetchEpisodes(_ui.value.settings.miruroBase, miruroId)
+    }
+
+    fun playEpisode(
+        anime: AnimeSearchResult,
+        epNo: String,
+        knownEpisodes: List<String> = emptyList(),
+        overrideStartMs: Long? = null,
+        preferWebViewFallback: Boolean = false
+    ) {
         // Check offline saved copy first!
         val saved = downloadManager.findSavedEpisode(anime.anilistId, anime.title, epNo)
         if (saved != null) {
-            playOfflineDownload(saved)
+            playOfflineDownload(saved, overrideStartMs = overrideStartMs)
+            return
+        }
+
+        if (!isNetworkAvailable()) {
+            markSessionOfflineFallbackBlocked()
             return
         }
 
         subtitleBgJob?.cancel()
         val settings = _ui.value.settings
         val prof = _ui.value.activeProfile
+        val str = stringsFor(settings.language)
+        lastFailedPlayback = null
 
         viewModelScope.launch(Dispatchers.IO) {
             _ui.update {
                 it.copy(
+                    canRetryPlayback = false,
+                    errorToast = null,
                     busyMessage = when {
                         anime.isMovieDisplay() -> "Loading ${anime.title}..."
                         anime.isSeries() -> "Loading ${anime.title} $epNo..."
@@ -2818,17 +3836,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 var resolved = anime
                 val allEps: List<String>
-                val candidates: List<StreamCandidate>
+                var candidates: List<StreamCandidate>
                 val skipStr: String
 
                 if (resolved.isCinema()) {
                     var fetchedSeriesEps: List<String> = emptyList()
-                    if (resolved.tmdbId.isNullOrBlank()) {
+                    if (resolved.tmdbId.isNullOrBlank() || CinemaClient.extractImdbId(resolved).isNullOrBlank()) {
                         val imdb = CinemaClient.extractImdbId(resolved)
                         val meta = if (imdb != null) runCatching { CinemaClient.fetchMeta(imdb, resolved.inferredMediaKind()) }.getOrNull() else null
                         if (meta != null) {
                             resolved = resolved.mergeWith(meta.first)
                             fetchedSeriesEps = meta.second.map { it.token }
+                        }
+                        if (resolved.tmdbId.isNullOrBlank() || CinemaClient.extractImdbId(resolved).isNullOrBlank()) {
+                            val extIds = runCatching { CinemaClient.resolveCinemaIds(resolved) }.getOrNull()
+                            if (extIds != null) {
+                                resolved = resolved.copy(
+                                    imdbId = resolved.imdbId ?: extIds.imdbId,
+                                    tmdbId = resolved.tmdbId ?: extIds.tmdbId
+                                )
+                            }
                         }
                     }
                     upsertCatalog(resolved)
@@ -2841,11 +3868,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 meta?.second?.map { it.token }?.ifEmpty { listOf(epNo) } ?: listOf(epNo)
                             }
                     }
-                    candidates = CinemaClient.fetchStreams(resolved, epNo)
+                    var fetchedCandidates = CinemaClient.fetchStreams(resolved, epNo)
+                    if (fetchedCandidates.isEmpty() || preferWebViewFallback) {
+                        _ui.update { it.copy(busyMessage = str.tryingAltSource) }
+                        val sniffed = runCatching {
+                            WebViewStreamSniffer.sniffCinemaStreams(getApplication(), resolved, epNo)
+                        }.getOrDefault(emptyList())
+                        fetchedCandidates = if (preferWebViewFallback && sniffed.isNotEmpty()) {
+                            (sniffed + fetchedCandidates).distinctBy { it.videoUrl }
+                        } else if (fetchedCandidates.isEmpty()) {
+                            sniffed
+                        } else {
+                            fetchedCandidates
+                        }
+                    }
+                    candidates = fetchedCandidates
                     skipStr = ""
                     if (candidates.isEmpty()) throw IllegalStateException(
-                        if (resolved.isMovie()) "No streams found for ${resolved.title}"
-                        else "No streams found for ${resolved.title} ($epNo)"
+                        if (resolved.isMovieDisplay()) str.movieNoWorkingSources else str.episodeNoWorkingSources
                     )
                 } else {
                     if (resolved.miruroId.isBlank()) {
@@ -2863,10 +3903,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val fetched = MiruroClient.fetchStreams(settings.miruroBase, resolved.miruroId, epNo, settings.mode)
                     candidates = fetched.first
                     skipStr = fetched.second
-                    if (candidates.isEmpty()) throw IllegalStateException("No streams found for Episode $epNo")
+                    if (candidates.isEmpty()) throw IllegalStateException(str.episodeNoWorkingSources)
                 }
 
-                val chosenIdx = MiruroClient.selectQualityIndex(candidates, settings.quality)
+                val mutableCandidates = candidates.toMutableList()
+                val initialIdx = MiruroClient.selectQualityIndex(mutableCandidates, settings.quality)
+                val chosenIdx = if (resolved.isCinema() && mutableCandidates.isNotEmpty()) {
+                    val order = CinemaClient.prioritizeFailoverOrder(mutableCandidates, initialIdx)
+                    var workingIdx: Int? = null
+                    for ((step, idx) in order.take(6).withIndex()) {
+                        if (step > 0) {
+                            _ui.update { it.copy(busyMessage = str.tryingAltSource) }
+                        }
+                        val cand = mutableCandidates[idx]
+                        when (CinemaClient.probeStreamCandidateDetailed(cand, timeoutSec = 6)) {
+                            StreamProbeResult.ValidHls -> {
+                                mutableCandidates[idx] = cand.copy(isHls = true)
+                                CinemaClient.recordHostSuccess(cand.videoUrl)
+                                workingIdx = idx
+                                break
+                            }
+                            StreamProbeResult.ValidProgressive -> {
+                                mutableCandidates[idx] = cand.copy(isHls = false)
+                                CinemaClient.recordHostSuccess(cand.videoUrl)
+                                workingIdx = idx
+                                break
+                            }
+                            StreamProbeResult.Failed -> {
+                                // Leave candidate available so ExoPlayer can still attempt playback
+                            }
+                        }
+                    }
+                    workingIdx ?: initialIdx
+                } else {
+                    initialIdx
+                }
+                candidates = mutableCandidates
                 val chosen = candidates[chosenIdx]
 
                 // Update watch history immediately
@@ -2875,6 +3947,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     localMutationGen.incrementAndGet()
                     store.updateHistory(prof.id, resolved.anilistId, epNo, resolved.title)
                     _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                    syncContinueWatchingWidget()
                     scheduleDebouncedSync()
                 }
 
@@ -2885,10 +3958,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val initialCues = SubtitleEngine.loadCuesForResolved(fastSub, chosen.referer, chosen.origin)
                 val initialSkips = MiruroClient.parseSkipSegments(skipStr)
 
+                val cleanAl = resolved.anilistId.removePrefix("al:").trim()
+                val cachedFiller = _ui.value.detailsFillerMap?.takeIf {
+                    _ui.value.detailsAnime?.anilistId == resolved.anilistId
+                } ?: if (!resolved.isCinema()) {
+                    FillerGuideRepository.getCachedByAnilistIfFresh(
+                        getApplication(),
+                        resolved.anilistId,
+                        resolved.malId,
+                        resolved.animeId
+                    )
+                } else null
+                val hideFiller = cleanAl in _ui.value.hideFillerAnimeIds
                 val session = PlaybackSession(
                     anime = resolved,
                     episode = epNo,
                     allEpisodes = allEps,
+                    downloadedEpisodes = downloadedEpisodesFor(resolved.anilistId, resolved.title),
+                    fillerKinds = cachedFiller?.episodes.orEmpty(),
+                    hideFiller = hideFiller,
                     mode = settings.mode,
                     candidates = candidates,
                     selectedIndex = chosenIdx,
@@ -2897,11 +3985,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitleLoading = needsBg,
                     skipSegments = initialSkips,
                     isOffline = false,
-                    initialSeekMs = ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
+                    initialSeekMs = overrideStartMs?.coerceAtLeast(0L) ?: ((resume?.posSecs ?: 0.0) * 1000.0).toLong(),
                     subDelayMs = store.loadSavedSubDelayMs(resolved.anilistId)
                         ?: if (settings.autoSubSync) 0L else (settings.defaultSubDelaySecs * 1000.0).toLong()
                 )
-                _ui.update { it.copy(activeSession = session, miniPlayerActive = false, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
+                _ui.update { it.copy(activeSession = session, miniPlayerActive = false, isPlayerFullscreen = true, navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying), currentTab = NavTab.NowPlaying, busyMessage = null) }
 
                 // Background AniSkip v2 enrichment
                 if (resolved.malId.isNotBlank()) {
@@ -2925,6 +4013,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
+                if (!resolved.isCinema() && cachedFiller == null) {
+                    launch {
+                        val malId = FillerGuideRepository.resolveMalId(
+                            context = getApplication(),
+                            anilistId = resolved.anilistId,
+                            animeId = resolved.animeId,
+                            malIdHint = resolved.malId.ifBlank { null },
+                            resolved.title,
+                            resolved.englishTitle,
+                            resolved.romajiTitle
+                        ).orEmpty()
+                        if (malId.isBlank()) return@launch
+                        val isAiring = resolved.mediaStatus.uppercase() in setOf("RELEASING", "NOT_YET_RELEASED")
+                        val fetched = runCatching {
+                            FillerGuideRepository.fetchForAnime(getApplication(), malId, isAiring, resolved.anilistId)
+                        }.getOrNull() ?: return@launch
+                        _ui.update { cur ->
+                            val s = cur.activeSession ?: return@update cur
+                            if (s.anime.anilistId != resolved.anilistId) return@update cur
+                            cur.copy(activeSession = s.copy(fillerKinds = fetched.episodes))
+                        }
+                    }
+                }
 
                 // Background full Arabic subtitle fetch/auto-sync/GTX translation & hot-attach!
                 if (needsBg) {
@@ -2939,7 +4050,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             settings,
                             mediaKind,
                             imdbId,
-                            SubtitleEngine.buildTitleAliases(resolved)
+                            SubtitleEngine.buildTitleAliases(resolved),
+                            resolved.tmdbId?.takeIf { it.isNotBlank() }
                         )
                         val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
                         _ui.update { cur ->
@@ -2950,10 +4062,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } catch (e: Exception) {
+                lastFailedPlayback = FailedPlaybackTarget(anime, epNo, knownEpisodes, overrideStartMs)
                 _ui.update { it.copy(busyMessage = null) }
-                showError(e.message ?: "Playback failed")
+                val fallbackMsg = if (anime.isMovieDisplay()) str.movieNoWorkingSources else str.episodeNoWorkingSources
+                showError(e.message?.takeIf { it.isNotBlank() } ?: fallbackMsg, allowRetry = true)
             }
         }
+    }
+
+    fun retryLastPlayback() {
+        val target = lastFailedPlayback ?: return
+        dismissToast()
+        playEpisode(
+            anime = target.anime,
+            epNo = target.epNo,
+            knownEpisodes = target.knownEpisodes,
+            overrideStartMs = target.overrideStartMs
+        )
+    }
+
+    fun retryActiveSessionPlayback() {
+        val s = _ui.value.activeSession ?: return
+        val resumeMs = _ui.value.activeSession?.initialSeekMs?.takeIf { it > 0L }
+        playEpisode(
+            anime = s.anime,
+            epNo = s.episode,
+            knownEpisodes = s.allEpisodes,
+            overrideStartMs = resumeMs,
+            preferWebViewFallback = s.anime.isCinema()
+        )
     }
 
     fun selectStreamCandidate(index: Int) {
@@ -3011,7 +4148,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.value.settings,
                 s.anime.inferredMediaKind(),
                 CinemaClient.extractImdbId(s.anime),
-                SubtitleEngine.buildTitleAliases(s.anime)
+                SubtitleEngine.buildTitleAliases(s.anime),
+                s.anime.tmdbId?.takeIf { it.isNotBlank() }
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             val autoSyncedNewSub = _ui.value.settings.autoSubSync && (
@@ -3054,7 +4192,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     s.selectedIndex,
                     s.anime.inferredMediaKind(),
                     CinemaClient.extractImdbId(s.anime),
-                    SubtitleEngine.buildTitleAliases(s.anime)
+                    SubtitleEngine.buildTitleAliases(s.anime),
+                    s.anime.tmdbId?.takeIf { it.isNotBlank() }
                 )
             }.getOrDefault(emptyList())
             _ui.update { cur ->
@@ -3131,7 +4270,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.value.settings,
                 mediaKind,
                 CinemaClient.extractImdbId(s.anime),
-                SubtitleEngine.buildTitleAliases(s.anime)
+                SubtitleEngine.buildTitleAliases(s.anime),
+                s.anime.tmdbId?.takeIf { it.isNotBlank() }
             )
             val cues = SubtitleEngine.loadCuesForResolved(fullSub, cand.referer, cand.origin)
             val autoSyncedNewSub = _ui.value.settings.autoSubSync && (
@@ -3157,6 +4297,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun selectSessionEpisode(target: String) {
+        val s = _ui.value.activeSession ?: return
+        val room = _ui.value.watchPartyRoom
+        if (room != null) {
+            val idx = s.allEpisodes.indexOf(s.episode)
+            val tIdx = s.allEpisodes.indexOf(target)
+            if (idx >= 0 && tIdx >= 0 && tIdx != idx) switchSessionEpisode(tIdx - idx)
+            return
+        }
+        playEpisode(s.anime, target, s.allEpisodes)
+    }
+
     fun switchSessionEpisode(delta: Int) {
         val s = _ui.value.activeSession ?: return
         val room = _ui.value.watchPartyRoom
@@ -3167,7 +4319,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val idx = s.allEpisodes.indexOf(s.episode)
-        val target = s.allEpisodes.getOrNull(idx + delta) ?: return
+        if (idx < 0) return
+        val hasFiller = s.hideFiller && s.fillerKinds.values.any {
+            it == EpisodeFillerKind.Filler || it == EpisodeFillerKind.Recap
+        }
+        var candidateIdx = idx + delta
+        if (hasFiller && delta != 0) {
+            val step = if (delta > 0) 1 else -1
+            while (candidateIdx in s.allEpisodes.indices) {
+                val epNum = AnimeFillerMap.parseEpInt(s.allEpisodes[candidateIdx])
+                val kind = epNum?.let { s.fillerKinds[it] }
+                if (kind == EpisodeFillerKind.Filler || kind == EpisodeFillerKind.Recap) {
+                    candidateIdx += step
+                } else {
+                    break
+                }
+            }
+        }
+        val target = s.allEpisodes.getOrNull(candidateIdx) ?: return
         if (room != null) {
             val nextMedia = WatchPartyMedia(
                 mediaId = s.anime.anilistId.ifBlank { s.anime.animeId },
@@ -3251,6 +4420,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissMiniPlayer() {
         leaveWatchParty(silent = true)
         _ui.update { it.copy(activeSession = null, miniPlayerActive = false, isPlayerFullscreen = false) }
+        syncContinueWatchingWidget()
     }
 
     fun onSaveResumePosition(
@@ -3294,7 +4464,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else if (safeDurSecs > 0.0) {
                     store.saveResumePosition(prof.id, s.anime.anilistId, s.episode, safePosSecs, safeDurSecs)
                 }
+                if (ended || (safeDurSecs > 0.0 && safePosSecs > 0.0)) {
+                    val frac = if (ended) 1.0f else (safePosSecs / safeDurSecs).toFloat().coerceIn(0f, 1f)
+                    downloadManager.updateDownloadProgress(
+                        anilistId = s.anime.anilistId,
+                        title = s.anime.title,
+                        epNo = s.episode,
+                        progressFraction = frac
+                    )
+                }
                 _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                syncContinueWatchingWidget()
                 when (reason) {
                     PlaybackSyncReason.LOCAL_ONLY -> Unit
                     PlaybackSyncReason.PERIODIC -> syncPlaybackProgress(
@@ -3315,6 +4495,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         force = true
                     )
                 }
+            }
+        }
+    }
+
+    fun toggleDownloadPinned(item: SavedDownload) {
+        viewModelScope.launch(Dispatchers.IO) {
+            downloadManager.toggleDownloadPinned(item)
+        }
+    }
+
+    fun cleanCompletedDownloadsNow() {
+        val active = _ui.value.activeSession?.let { it.anime.anilistId to it.episode }
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = downloadManager.cleanCompletedDownloadsNow(activePlayingKey = active)
+            val s = stringsFor(_ui.value.settings.language)
+            if (count > 0) {
+                showInfo(s.autoCleanRemovedToast.replace("%d", count.toString()))
+            } else {
+                showInfo(s.autoCleanNothingToClean)
             }
         }
     }
@@ -4029,45 +5228,118 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setSelectedStatusList(id: String) {
+        _ui.update { it.copy(selectedStatusListId = id) }
+    }
+
+    fun setSelectedCollection(id: String) {
+        _ui.update { it.copy(selectedCollectionId = id) }
+    }
+
     fun setFriendsSubTab(tab: Int) {
         _ui.update { it.copy(friendsSubTab = tab.coerceIn(0, 1)) }
     }
 
+    fun setFriendLibraryMode(mode: Int) {
+        _ui.update { it.copy(friendLibraryMode = mode.coerceIn(0, 1), friendLibrarySelectedDetailColId = null) }
+    }
+
+    fun setFriendLibrarySelectedList(id: String) {
+        _ui.update { it.copy(friendLibrarySelectedListId = id) }
+    }
+
+    fun setFriendLibrarySelectedCollection(id: String) {
+        _ui.update { it.copy(friendLibrarySelectedColId = id) }
+    }
+
+    fun setFriendCollectionDetail(id: String?) {
+        _ui.update { cur ->
+            cur.copy(
+                friendLibrarySelectedDetailColId = id,
+                friendLibrarySelectedColId = id ?: cur.friendLibrarySelectedColId
+            )
+        }
+    }
+
     fun openFriendLibrary(friend: FriendUser) {
+        if (friend.id.isBlank()) {
+            showError("Invalid friend account.")
+            return
+        }
+        friendLibraryJob?.cancel()
+        val sessionId = nextScrollSessionId()
         _ui.update {
             it.copy(
                 friendsSubTab = 1,
                 viewingFriend = friend,
                 viewingFriendLibrary = null,
-                friendLibraryLoading = false,
-                friendLibraryError = null
+                viewingFriendHistory = emptyList(),
+                viewingFriendUpdatedAt = 0L,
+                viewingFriendLocked = false,
+                friendLibraryLoading = true,
+                friendLibraryError = null,
+                friendLibraryMode = 0,
+                friendLibrarySelectedListId = "",
+                friendLibrarySelectedColId = "",
+                friendLibrarySelectedDetailColId = null,
+                friendLibrarySessionId = sessionId
             )
         }
         refreshViewingFriendLibrary()
     }
 
     fun refreshViewingFriendLibrary() {
-        val prof = _ui.value.activeProfile ?: return
+        val prof = _ui.value.activeProfile
         val pinHash = _ui.value.activePinHash
         val url = _ui.value.syncServerUrl
         val targetFriend = _ui.value.viewingFriend ?: return
-        if (url.isBlank() || pinHash.isBlank()) return
-        viewModelScope.launch(Dispatchers.IO) {
+        if (prof == null || url.isBlank() || pinHash.isBlank()) {
+            _ui.update {
+                it.copy(
+                    friendLibraryLoading = false,
+                    friendLibraryError = "Unable to load friend's library: sync server unavailable."
+                )
+            }
+            return
+        }
+        friendLibraryJob?.cancel()
+        friendLibraryJob = viewModelScope.launch(Dispatchers.IO) {
             _ui.update { it.copy(friendLibraryLoading = true, friendLibraryError = null) }
             try {
                 val payload = SyncBackend.fetchFriendLibrary(url, prof.id, pinHash, targetFriend.id)
+                val resolvedFriend = FriendUser(
+                    id = payload.friend.id.ifBlank { targetFriend.id },
+                    name = payload.friend.name.ifBlank { targetFriend.name.ifBlank { targetFriend.id } },
+                    avatar = payload.friend.avatar ?: targetFriend.avatar
+                )
                 _ui.update { cur ->
                     if (!cur.viewingFriend?.id.equals(targetFriend.id, ignoreCase = true)) {
                         cur
                     } else {
+                        val lib = payload.library
+                        val nextListId = cur.friendLibrarySelectedListId
+                            .takeIf { id -> lib.statusLists.any { it.id == id } }
+                            ?: lib.statusLists.firstOrNull { it.items.isNotEmpty() }?.id
+                            ?: lib.statusLists.firstOrNull()?.id.orEmpty()
+                        val nextColId = cur.friendLibrarySelectedColId
+                            .takeIf { id -> lib.collections.any { it.id == id } }
+                            ?: lib.collections.firstOrNull { it.items.isNotEmpty() }?.id
+                            ?: lib.collections.firstOrNull()?.id.orEmpty()
                         cur.copy(
-                            viewingFriend = payload.friend,
-                            viewingFriendLibrary = payload.library,
+                            viewingFriend = resolvedFriend,
+                            viewingFriendLibrary = lib,
+                            viewingFriendHistory = payload.history,
+                            viewingFriendUpdatedAt = payload.updatedAt,
+                            viewingFriendLocked = payload.locked,
                             friendLibraryLoading = false,
-                            friendLibraryError = null
+                            friendLibraryError = null,
+                            friendLibrarySelectedListId = nextListId,
+                            friendLibrarySelectedColId = nextColId
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _ui.update { cur ->
                     if (!cur.viewingFriend?.id.equals(targetFriend.id, ignoreCase = true)) {
@@ -4084,12 +5356,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeFriendLibrary() {
+        friendLibraryJob?.cancel()
         _ui.update {
             it.copy(
                 viewingFriend = null,
                 viewingFriendLibrary = null,
+                viewingFriendHistory = emptyList(),
+                viewingFriendUpdatedAt = 0L,
+                viewingFriendLocked = false,
+                friendLibrarySelectedDetailColId = null,
                 friendLibraryLoading = false,
-                friendLibraryError = null
+                friendLibraryError = null,
+                friendLibrarySelectedColId = ""
             )
         }
     }
@@ -4831,6 +6109,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         activeSession = session,
                         miniPlayerActive = false,
+                        isPlayerFullscreen = true,
                         navBackStack = pushTabOntoBackStack(it, NavTab.NowPlaying),
                         currentTab = NavTab.NowPlaying,
                         busyMessage = null
@@ -4849,7 +6128,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             settings,
                             mediaKind,
                             imdbId,
-                            SubtitleEngine.buildTitleAliases(resolved)
+                            SubtitleEngine.buildTitleAliases(resolved),
+                            resolved.tmdbId?.takeIf { it.isNotBlank() }
                         )
                         val fullCues = SubtitleEngine.loadCuesForResolved(fullSub, chosen.referer, chosen.origin)
                         _ui.update { cur ->

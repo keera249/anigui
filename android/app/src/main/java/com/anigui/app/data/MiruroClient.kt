@@ -37,6 +37,7 @@ object MiruroClient {
         val engRe = Regex("""english:"((?:\\.|[^"\\])*)"""")
         val romRe = Regex("""romaji:"((?:\\.|[^"\\])*)"""")
         val fmtRe = Regex("""format:"?([A-Za-z0-9_]+)"?""")
+        val statusRe = Regex("""status:"?([A-Za-z0-9_ ]+)"?""")
 
         for (line in html.lineSequence()) {
             val start = line.indexOf("items:[")
@@ -59,6 +60,11 @@ object MiruroClient {
                 val display = english.ifBlank { romaji.ifBlank { miruroId } }
                 val fmtRaw = fmtRe.find(chunk)?.groupValues?.get(1).orEmpty()
                 val fmt = if (fmtRaw.equals("null", ignoreCase = true)) "" else fmtRaw
+                val statusRaw = statusRe.find(chunk)?.groupValues?.get(1)?.trim().orEmpty()
+                val mediaStatus = if (statusRaw.equals("null", ignoreCase = true)) "" else statusRaw
+                if (isUnreleasedMedia(rawStatus = mediaStatus, releaseDate = null, seasonYear = null, hasRating = false, strictMissingDate = false)) {
+                    continue
+                }
                 val key = "$anilistId:$miruroId"
                 if (!seen.add(key)) continue
                 out.add(
@@ -70,7 +76,8 @@ object MiruroClient {
                         title = display,
                         englishTitle = english,
                         romajiTitle = romaji,
-                        format = fmt
+                        format = fmt,
+                        mediaStatus = mediaStatus
                     )
                 )
             }
@@ -489,7 +496,7 @@ object MiruroClient {
             }
         }
 
-        // Arabic subtitle auto-promotion matching Ani-GUI exactly
+        // Arabic subtitle auto-promotion matching E-MA exactly
         val chosen = candidates[idx]
         if (chosen.subtitle !is RawSubtitleRef.NativeArabic) {
             val sameQArabic = candidates.indexOfFirst {

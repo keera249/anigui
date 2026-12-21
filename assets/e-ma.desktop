@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=E-MA
+GenericName=Anime Streamer & Downloader
+Comment=E-MA — Native Desktop Anime, Movies & Series Streamer & Downloader
+Exec=e-ma
+Icon=multimedia-video-player
+Terminal=false
+Categories=AudioVideo;Video;Player;Network;
+Keywords=anime;e-ma;mpv;arabic;subtitles;streaming;
+StartupWMClass=e-ma

@@ -78,6 +78,7 @@ pub fn parse_miruro_search_html(page: &str) -> Vec<AnimeSearchResult> {
     static RE_ENG: OnceLock<Regex> = OnceLock::new();
     static RE_ROM: OnceLock<Regex> = OnceLock::new();
     static RE_FMT: OnceLock<Regex> = OnceLock::new();
+    static RE_STATUS: OnceLock<Regex> = OnceLock::new();
 
     let re_id = RE_ID.get_or_init(|| Regex::new(r#"^\{?id:"([^"]+)""#).unwrap());
     let re_ext = RE_EXT.get_or_init(|| Regex::new(r#"external_ids:\{(.*?)\},title:"#).unwrap());
@@ -87,6 +88,8 @@ pub fn parse_miruro_search_html(page: &str) -> Vec<AnimeSearchResult> {
     let re_eng = RE_ENG.get_or_init(|| Regex::new(r#"english:"((?:\\.|[^"\\])+)""#).unwrap());
     let re_rom = RE_ROM.get_or_init(|| Regex::new(r#"romaji:"((?:\\.|[^"\\])*)""#).unwrap());
     let re_fmt = RE_FMT.get_or_init(|| Regex::new(r#"format:"?([A-Za-z0-9_]+)"?"#).unwrap());
+    let re_status = RE_STATUS.get_or_init(|| Regex::new(r#"status:"?([A-Za-z0-9_ ]+)"?"#).unwrap());
+    let today = crate::discovery::current_utc_ymd();
 
     let mut out = Vec::new();
     for line in page.lines() {
@@ -167,6 +170,14 @@ pub fn parse_miruro_search_html(page: &str) -> Vec<AnimeSearchResult> {
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
                 .filter(|f| f != "null");
+            let status = re_status
+                .captures(&chunk)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .filter(|s| !s.eq_ignore_ascii_case("null") && !s.is_empty());
+            if crate::discovery::is_unreleased_media_lenient(status.as_deref(), None, None, false, today) {
+                continue;
+            }
 
             let anime_id = format!("{anilist_id}:{miruro_id}:{mal_id}");
             out.push(AnimeSearchResult {
@@ -799,6 +810,7 @@ where
                                     audio_url: audio_url.clone(),
                                     subtitle: sub_ref.clone(),
                                     skip_times: skip_times.clone(),
+                                    user_agent: String::new(),
                                 },
                             ));
                         }
@@ -822,6 +834,7 @@ where
                                 audio_url: String::new(),
                                 subtitle: sub_ref.clone(),
                                 skip_times: skip_times.clone(),
+                                user_agent: String::new(),
                             },
                         ));
                     }
@@ -1082,6 +1095,11 @@ mod tests {
         let exact = filter_exact_matches(items, "  one   piece ");
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].miruro_id, "one-piece-100");
+
+        let with_unreleased = r#"const data = {items:[{id:"upcoming-anime",external_ids:{mal:["99"],anilist:["999001"]},title:{english:"Upcoming Anime",romaji:"Upcoming Anime"},format:"TV",status:"NOT_YET_RELEASED"},{id:"released-anime",external_ids:{mal:["100"],anilist:["999002"]},title:{english:"Released Anime",romaji:"Released Anime"},format:"TV",status:"RELEASING"}],entityItems:[]};"#;
+        let filtered = parse_miruro_search_html(with_unreleased);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].anilist_id, "999002");
     }
 
     #[test]
@@ -1162,6 +1180,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: sub,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         let cands = vec![
             mk("720p", "hd-1", RawSubtitleRef::None),

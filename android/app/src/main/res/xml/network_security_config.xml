@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext HTTP is disabled globally (including authentication, sync endpoints, and API requests). -->
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Cleartext HTTP is permitted so movie CDN https->http redirects and http segments do not fail playback; auth/sync endpoints remain HTTPS. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

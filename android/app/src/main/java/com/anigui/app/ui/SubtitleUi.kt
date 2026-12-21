@@ -7,12 +7,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -41,6 +45,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AppSettings
@@ -159,6 +164,7 @@ fun SubtitleSettingsCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SubtitleSettingsBody(
     settings: AppSettings,
@@ -169,7 +175,9 @@ fun SubtitleSettingsBody(
     showLiveSync: Boolean = false,
     subDelayMs: Long = 0L,
     onAdjustSubDelay: ((Long) -> Unit)? = null,
-    onResetSubDelay: (() -> Unit)? = null
+    onResetSubDelay: (() -> Unit)? = null,
+    onForceAutoTranslate: (() -> Unit)? = null,
+    autoTranslateLabel: String? = null
 ) {
     val s = LocalStrings.current
 
@@ -177,14 +185,15 @@ fun SubtitleSettingsBody(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .heightIn(min = 50.dp, max = 64.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(
                 Brush.horizontalGradient(
                     listOf(Color(0xFF1E293B), Color(0xFF475569), Color(0xFF1E293B))
                 )
             )
-            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp)),
+            .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         SubtitleOverlayText(
@@ -199,6 +208,123 @@ fun SubtitleSettingsBody(
             checked = captionsVisible,
             onCheckedChange = { onToggleCaptions() }
         )
+    }
+
+    // Live Caption Sync inside Subtitle Settings sheet (accessible in 1 tap without cluttering Watch page)
+    if (showLiveSync && onAdjustSubDelay != null && onResetSubDelay != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(AniColors.BgElevated.copy(alpha = 0.65f))
+                .border(1.dp, AniColors.BorderSubtle, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    s.liveCaptionSync,
+                    color = AniColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "%+.2fs".format(Locale.US, subDelayMs / 1000.0),
+                    color = if (subDelayMs == 0L) AniColors.BadgeArabic else AniColors.BadgeWarn,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp
+                )
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "-1.0s" to -1000L,
+                    "-0.25s" to -250L,
+                    "-0.1s" to -100L
+                ).forEach { (label, delta) ->
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 52.dp)
+                            .liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(8.dp),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .clickable { onAdjustSubDelay(delta) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .widthIn(min = 44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AniColors.AccentSubtle)
+                        .border(1.dp, AniColors.Accent, RoundedCornerShape(8.dp))
+                        .clickable { onResetSubDelay() }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("0s", color = AniColors.AccentHover, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                listOf(
+                    "+0.1s" to 100L,
+                    "+0.25s" to 250L,
+                    "+1.0s" to 1000L
+                ).forEach { (label, delta) ->
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 52.dp)
+                            .liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(8.dp),
+                                solidFill = AniColors.BgElevated,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                            .clickable { onAdjustSubDelay(delta) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+            if (onForceAutoTranslate != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AniColors.AccentSubtle)
+                        .border(1.dp, AniColors.Accent.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                        .clickable { onForceAutoTranslate() }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        autoTranslateLabel ?: s.useAutoEnAr,
+                        color = AniColors.AccentHover,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
     }
 
     // Font size
@@ -222,8 +348,18 @@ fun SubtitleSettingsBody(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(s.subtitleTextColor, color = AniColors.TextSecondary, fontSize = 12.5.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            s.subtitleTextColor,
+            color = AniColors.TextSecondary,
+            fontSize = 12.5.sp,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             listOf("white", "yellow", "cyan", "green").forEach { key ->
                 val selected = settings.subTextColor.equals(key, ignoreCase = true)
                 Box(
@@ -288,90 +424,6 @@ fun SubtitleSettingsBody(
             valueRange = 8f..96f,
             colors = SliderDefaults.colors(thumbColor = AniColors.Accent, activeTrackColor = AniColors.Accent)
         )
-    }
-
-    // Optional Live Caption Sync inside player
-    if (showLiveSync && onAdjustSubDelay != null && onResetSubDelay != null) {
-        Spacer(Modifier.height(2.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(s.liveCaptionSync, color = AniColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-            Text(
-                "%+.2fs".format(Locale.US, subDelayMs / 1000.0),
-                color = if (subDelayMs == 0L) AniColors.BadgeArabic else AniColors.BadgeWarn,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.5.sp
-            )
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    "-1.0s" to -1000L,
-                    "-0.25s" to -250L,
-                    "-0.1s" to -100L
-                ).forEach { (label, delta) ->
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .liquidGlassSurface(
-                                tier = GlassTier.Chip,
-                                shape = RoundedCornerShape(8.dp),
-                                solidFill = AniColors.BgElevated,
-                                solidBorder = AniColors.BorderSubtle
-                            )
-                            .clickable { onAdjustSubDelay(delta) }
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    "+0.1s" to 100L,
-                    "+0.25s" to 250L,
-                    "+1.0s" to 1000L
-                ).forEach { (label, delta) ->
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .liquidGlassSurface(
-                                tier = GlassTier.Chip,
-                                shape = RoundedCornerShape(8.dp),
-                                solidFill = AniColors.BgElevated,
-                                solidBorder = AniColors.BorderSubtle
-                            )
-                            .clickable { onAdjustSubDelay(delta) }
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, color = AniColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(AniColors.AccentSubtle)
-                        .border(1.dp, AniColors.Accent, RoundedCornerShape(8.dp))
-                        .clickable { onResetSubDelay() }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("0s", color = AniColors.AccentHover, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                }
-            }
-        }
     }
 
     OutlinedButton(

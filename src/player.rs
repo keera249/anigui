@@ -46,6 +46,26 @@ fn write_mpv_session_file(
 
     let clean_title = anime.title.replace(['\n', '\r'], " ");
     let lang_code = if settings.language.is_rtl() { "ar" } else { "en" };
+    let (filler_eps, skip_filler) = if anime.is_cinema() {
+        (Vec::new(), false)
+    } else {
+        crate::filler::session_filler_flags(
+            &anime.anilist_id,
+            (!mal_id.is_empty()).then_some(mal_id),
+        )
+    };
+    let filler_csv: String = filler_eps
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let skip_filler_flag = if skip_filler { "1" } else { "0" };
+    let bm_trigger_file = cache_dir.join(format!("bookmark_trigger_{al_id}.json"));
+    let bm_thumb_dir = crate::accounts::bookmark_thumbs_dir();
+    let _ = std::fs::create_dir_all(&bm_thumb_dir);
+    let accent_bgr = crate::theme::ass_bgr(settings.theme.primary_accent());
+    let accent_hi_bgr = crate::theme::ass_bgr(settings.theme.accent_hover());
+    let liquid_glass_flag = if settings.liquid_glass { "1" } else { "0" };
     let body = format!(
         "anime_id={}\n\
          al_id={al_id}\n\
@@ -57,11 +77,20 @@ fn write_mpv_session_file(
          mode={}\n\
          lang={lang_code}\n\
          skip_times={}\n\
+         filler_eps={filler_csv}\n\
+         skip_filler={skip_filler_flag}\n\
+         bookmark_trigger_file={}\n\
+         bookmark_thumb_dir={}\n\
+         accent_bgr={accent_bgr}\n\
+         accent_hi_bgr={accent_hi_bgr}\n\
+         liquid_glass={liquid_glass_flag}\n\
          ani_cli_bin={bin_path}\n",
         anime.anime_id,
         settings.quality,
         settings.mode.as_str(),
         candidate.skip_times,
+        bm_trigger_file.display(),
+        bm_thumb_dir.display(),
     );
     if std::fs::write(&tmp_path, body).is_ok() && std::fs::rename(&tmp_path, &session_path).is_ok() {
         Some(session_path)
@@ -77,11 +106,11 @@ pub fn mpv_log_path() -> PathBuf {
 fn mpv_ipc_socket_path(al_id: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        PathBuf::from(format!(r"\\.\pipe\ani_gui_mpv_{al_id}"))
+        PathBuf::from(format!(r"\\.\pipe\e_ma_mpv_{al_id}"))
     }
     #[cfg(not(windows))]
     {
-        std::env::temp_dir().join(format!("ani_gui_mpv_{al_id}.sock"))
+        std::env::temp_dir().join(format!("e_ma_mpv_{al_id}.sock"))
     }
 }
 
@@ -309,7 +338,7 @@ fn resolve_ani_skip_flags(mal_id: &str, ep_no: &str) -> Vec<String> {
         ));
     }
 
-    let chap_file = std::env::temp_dir().join(format!("ani_gui_chapters_{mal_id}_{ep_no}.ffmeta"));
+    let chap_file = std::env::temp_dir().join(format!("e_ma_chapters_{mal_id}_{ep_no}.ffmeta"));
     if std::fs::write(&chap_file, chapters).is_ok() {
         vec![format!("--chapters-file={}", chap_file.display())]
     } else {
@@ -532,6 +561,12 @@ pub fn launch_playback_with_start(
         PlayerKind::Vlc => {
             let vlc_bin = which_binary("vlc").context("vlc not found on PATH.")?;
             let mut c = Command::new(vlc_bin);
+            let ua = if candidate.user_agent.trim().is_empty() {
+                DEFAULT_USER_AGENT
+            } else {
+                candidate.user_agent.trim()
+            };
+            c.arg(format!("--http-user-agent={ua}"));
             if !candidate.referer.is_empty() {
                 c.arg(format!("--http-referrer={}", candidate.referer));
             }
@@ -563,6 +598,12 @@ pub fn launch_playback_with_start(
             for sf in &skip_flags {
                 c.arg(sf);
             }
+            let ua = if candidate.user_agent.trim().is_empty() {
+                DEFAULT_USER_AGENT
+            } else {
+                candidate.user_agent.trim()
+            };
+            c.arg(format!("--user-agent={ua}"));
             if !candidate.referer.is_empty() {
                 c.arg(format!("--referrer={}", candidate.referer));
             }
@@ -649,6 +690,12 @@ fn build_mpv_args(
         "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4,reconnect_on_http_error=429".to_string(),
         format!("--log-file={}", log_file.display()),
     ]);
+    let ua = if candidate.user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        candidate.user_agent.trim()
+    };
+    args.push(format!("--user-agent={ua}"));
     if !candidate.referer.is_empty() {
         args.push(format!("--referrer={}", candidate.referer));
     }
@@ -758,6 +805,7 @@ pub fn build_local_playback_candidate_and_sub(
         audio_url: String::new(),
         subtitle: raw_sub,
         skip_times: saved.skip_times.clone(),
+        user_agent: String::new(),
     };
     (cand, resolved_sub)
 }
@@ -1207,6 +1255,10 @@ fn finalize_staged_download(
             skip_times: skip_times.clone(),
             duration_secs,
             has_embedded_subtitle,
+            progress_percent: 0.0,
+            last_opened_at: crate::history::unix_now() as i64,
+            reached_90_at: None,
+            pinned: false,
         },
     );
     cleanup_staging_dir(part_dir);
@@ -3239,7 +3291,7 @@ mod tests {
 
     #[test]
     fn writes_mpv_session_file_with_skip_times_and_ep_list() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_sess_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_sess_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let prev = std::env::var_os("XDG_CACHE_HOME");
@@ -3275,6 +3327,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: "intro:85-175,outro:1320-1410".to_string(),
+            user_agent: String::new(),
         };
         let eps = vec!["1".to_string(), "2".to_string(), "3".to_string()];
         let settings = AppSettings::default();
@@ -3299,8 +3352,8 @@ mod tests {
 
     #[test]
     fn builds_unified_mpv_args_with_managed_config_and_resume_dir() {
-        let cfg_dir = PathBuf::from("/tmp/ani_gui_mpv_cfg");
-        let log_file = PathBuf::from("/tmp/ani_gui_mpv.log");
+        let cfg_dir = PathBuf::from("/tmp/e_ma_mpv_cfg");
+        let log_file = PathBuf::from("/tmp/e_ma_mpv.log");
         let cand = StreamCandidate {
             quality: "1080p".to_string(),
             server: "hd-1".to_string(),
@@ -3311,6 +3364,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         let args = build_mpv_args(
             Some(&cfg_dir),
@@ -3321,16 +3375,19 @@ mod tests {
             "--script-opts-append=ani_resume_key=al_21_ep_1",
             "--script-opts-append=ani_resume_dir=/tmp/profile/mpv/resume",
             Some("--script-opts-append=ani_session_file=/tmp/session_21.conf"),
-            Some("--input-ipc-server=/tmp/ani_gui_mpv_21.sock"),
+            Some("--input-ipc-server=/tmp/e_ma_mpv_21.sock"),
             &[],
             &[],
             "One Piece Episode 1",
         );
-        assert!(args.iter().any(|a| a == "--config-dir=/tmp/ani_gui_mpv_cfg"));
-        assert!(args.iter().any(|a| a == "--sub-fonts-dir=/tmp/ani_gui_mpv_cfg/fonts"));
+        assert!(args.iter().any(|a| a == "--config-dir=/tmp/e_ma_mpv_cfg"));
+        assert!(args.iter().any(|a| a == "--sub-fonts-dir=/tmp/e_ma_mpv_cfg/fonts"));
         assert!(args.iter().any(|a| a == "--script-opts-append=ani_resume_dir=/tmp/profile/mpv/resume"));
         assert!(args.iter().any(|a| a == "--script-opts-append=ani_resume_key=al_21_ep_1"));
         assert!(args.iter().any(|a| a == "--sub-file=/tmp/sub.ass"));
+        assert!(args.iter().any(|a| a == &format!("--user-agent={DEFAULT_USER_AGENT}")));
+        assert!(args.iter().any(|a| a == "--referrer=https://miruro.cx/"));
+        assert!(args.iter().any(|a| a == "--http-header-fields=Origin: https://miruro.cx"));
         assert!(!args.iter().any(|a| a == "--demuxer-lavf-format=hls"));
 
         let vix_cand = StreamCandidate {
@@ -3343,6 +3400,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert!(!should_force_hls_demuxer(&vix_cand, None));
     }
@@ -3402,7 +3460,7 @@ mod tests {
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("ani_gui_dl_resume_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_dl_resume_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -3436,6 +3494,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         let mut settings = AppSettings::default();
         settings.download_dir = tmp.to_string_lossy().into_owned();
@@ -3574,7 +3633,7 @@ mod tests {
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("ani_gui_resilience_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_resilience_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -3608,6 +3667,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: "op:10.0-90.0".to_string(),
+            user_agent: String::new(),
         };
         let mut settings = AppSettings::default();
         settings.download_dir = tmp.to_string_lossy().into_owned();
@@ -3641,6 +3701,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert_eq!(estimate_hls_total_bytes(&hls_cand), Some(2_500_000));
 
@@ -3669,7 +3730,7 @@ mod tests {
 
     #[test]
     fn offline_playback_candidate_preserves_skip_times_and_companion_subtitle() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_off_cand_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_off_cand_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let vid = tmp.join("Episode 01.mp4");
@@ -3691,6 +3752,7 @@ mod tests {
             duration_secs: Some(1420.0),
             mal_id: "1".to_string(),
             has_embedded_subtitle: false,
+            ..Default::default()
         };
         let (cand, resolved_sub) = build_local_playback_candidate_and_sub(&saved);
         assert_eq!(cand.skip_times, "op:85.0-175.0,ed:1300.0-1390.0");
@@ -3716,6 +3778,7 @@ mod tests {
             audio_url: "https://hls.example.com/audio.m3u8".to_string(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         let args = build_ffmpeg_download_args(&cand, Path::new("/tmp/out.mp4.part"), "", true);
         assert!(!args.iter().any(|a| a == "-reconnect_at_eof"), "must not pass -reconnect_at_eof for HLS");
@@ -3770,6 +3833,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert_eq!(estimate_hls_total_bytes(&master_cand), Some(8_000_000));
 
@@ -3783,6 +3847,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert_eq!(estimate_candidate_total_bytes(&mp4_cand), Some(157_286_400));
         drop(srv);
@@ -3806,7 +3871,7 @@ mod tests {
         );
 
         // 2. Concurrent segment download + pause + resume skips already completed segments
-        let tmp = std::env::temp_dir().join(format!("ani_gui_hls_par_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_hls_par_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let seg0 = [0x47u8; 188 * 4];
@@ -3862,6 +3927,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         let dl1 = download_hls_segment_to_file(
             &agent,
@@ -3917,6 +3983,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
 
         // 1. EXT-X-BYTERANGE exact sum + EXT-X-MAP BYTERANGE
@@ -4017,7 +4084,7 @@ http://127.0.0.1:9/seg1.ts
 
     #[test]
     fn hls_meta_validation_keeps_matching_segments_and_clears_mismatched_ones() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_hls_meta_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_hls_meta_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 

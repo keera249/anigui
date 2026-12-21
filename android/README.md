@@ -1,9 +1,9 @@
-# E-MA (Ani-GUI Android `v2.0.0`)
+# E-MA Android (`v2.2.0`)
 
 Native Android port of **E-MA** built from scratch with **Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, OkHttp, and Coil**, connected to the existing Cloudflare Workers + KV cloud sync backend.
 
 ## Features
-- **Cloud Sync & Multi-User Profiles**: Exact schema v2 bidirectional sync with desktop Linux/Windows Ani-GUI (`https://ani-gui-sync.anisuda.workers.dev`), 4-digit PIN authentication, 8 built-in anime avatars + gallery upload, and Keera Admin panel.
+- **Cloud Sync & Multi-User Profiles**: Exact schema v2 bidirectional sync with desktop Linux/Windows E-MA (`https://ani-gui-sync.anisuda.workers.dev`), 4-digit PIN authentication, 8 built-in anime avatars + gallery upload, and Keera Admin panel.
 - **Miruro & AniList Integration**: Search with live autocomplete, Discover (Latest Releases, Trending Worldwide, Top Rated + Show All), 6-hop chronological Franchise season/movie selector, 7-day Latest Episodes tracker, AniSkip v2, and AnimeSchedule countdown.
 - **Built-in Arabic Subtitle Engine (ANI-SUB-AR)**: Native Stream Arabic → SubDL → SubSource → Parallel Google GTX Arabic Translator with Cue-Grid Auto-Sync, RTL marks, and an offline local `.srt/.vtt/.ass` translator.
 - **Native Media3 ExoPlayer**: HLS + separate audio merging, custom `Referer`/`Origin` headers, live `NotoNaskhArabic` subtitle overlay with instant caption delay controls, floating Skip Intro/Recap/Outro & Next Ep buttons, hold-to-2× speed, double-tap seek, server/quality switcher, and exact resume sync.

@@ -1,4 +1,4 @@
-# Ani-GUI Free Multi-User Cloud Sync Setup (Cloudflare Workers + D1)
+# E-MA Free Multi-User Cloud Sync Setup (Cloudflare Workers + D1)
 
 Host your multi-user accounts, 4-digit PIN authentication, lists, collections, watch history, `mpv`/ExoPlayer resume timestamps, friends/recommendations, and Watch Party invitations **for free** on **Cloudflare Workers + D1** (with optional KV fallback).
 
@@ -33,11 +33,11 @@ Host your multi-user accounts, 4-digit PIN authentication, lists, collections, w
 Your server URL will look like:
 `https://ani-gui-sync.<your-subdomain>.workers.dev`
 
-## Step 3: Connect Ani-GUI (from Any Device)
-1. Launch `ani-gui` (Desktop or Android).
+## Step 3: Connect E-MA (from Any Device)
+1. Launch `E-MA` (Desktop or Android).
 2. Sign in privately with username **`keera`** and the bootstrap 4-digit PIN you configured in `ADMIN_BOOTSTRAP_PIN`.
 3. Open **Settings** (admin-only) to configure or update your Cloud Sync Server URL and click **Save & Connect**.
 4. Open **Users & Admin** in the navigation menu:
    - Update your 4-digit PIN anytime from **My Profile** (any user can also change their own 4-digit PIN there).
    - Add users (names + 4-digit PINs), rename users, set avatars, or reset anyone's PIN.
-5. On any other device running `ani-gui`, configure the same Worker URL once in Admin **Settings** — users sign in directly with username + 4-digit PIN, and lists, collections, watch history, and resume timestamps stay synced across devices.
+5. On any other device running `E-MA`, configure the same Worker URL once in Admin **Settings** — users sign in directly with username + 4-digit PIN, and lists, collections, watch history, and resume timestamps stay synced across devices.

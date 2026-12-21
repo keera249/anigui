@@ -80,30 +80,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ani-gui"
-version = "2.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "crossbeam-channel",
- "dirs",
- "eframe",
- "egui",
- "egui-phosphor",
- "image",
- "percent-encoding",
- "regex",
- "ring",
- "serde",
- "serde_json",
- "unicode-bidi",
- "ureq",
- "url",
- "wgpu",
- "zip",
-]
-
-[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -629,6 +605,30 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "e-ma"
+version = "2.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossbeam-channel",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui-phosphor",
+ "image",
+ "percent-encoding",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "unicode-bidi",
+ "ureq",
+ "url",
+ "wgpu",
+ "zip",
+]
 
 [[package]]
 name = "ecolor"

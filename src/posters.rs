@@ -4,7 +4,10 @@ use crate::discovery::{
     anilist_genre_for_key, normalize_media_status,
 };
 use crate::http::{http_get_bytes, http_post_json};
-use crate::models::{AnimeSearchResult, DiscoveryCategory, DiscoveryFeed, FranchiseEntry};
+use crate::models::{
+    AnimeSearchResult, DiscoveryCategory, DiscoveryFeed, FranchiseEdge, FranchiseEntry,
+    FranchiseGraph, MediaKind, WatchOrderNode, WatchOrderResult,
+};
 use crate::theme;
 use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use regex::Regex;
@@ -55,6 +58,7 @@ pub fn strip_html_description(raw: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct AniListMetadata {
     pub anilist_id: String,
+    pub mal_id: Option<String>,
     pub english_title: Option<String>,
     pub romaji_title: Option<String>,
     pub format: Option<String>,
@@ -67,6 +71,7 @@ pub struct AniListMetadata {
     pub description: Option<String>,
     pub status: Option<String>,
     pub popularity: Option<u32>,
+    pub start_date: Option<(u32, Option<u32>, Option<u32>)>,
 }
 
 /// Fetches AniList high-resolution posters & rich metadata in a single batch GraphQL query.
@@ -86,6 +91,7 @@ pub fn fetch_anilist_metadata_batch(anilist_ids: &[String]) -> Vec<AniListMetada
           Page(page: 1, perPage: 25) {
             media(id_in: $ids, type: ANIME) {
               id
+              idMal
               title { english romaji }
               coverImage { extraLarge large }
               bannerImage
@@ -93,7 +99,7 @@ pub fn fetch_anilist_metadata_batch(anilist_ids: &[String]) -> Vec<AniListMetada
               format
               episodes
               seasonYear
-              startDate { year }
+              startDate { year month day }
               genres
               status
               popularity
@@ -123,8 +129,27 @@ pub fn fetch_anilist_metadata_batch(anilist_ids: &[String]) -> Vec<AniListMetada
     out
 }
 
+pub fn fetch_mal_id_for_anilist(anilist_id: &str) -> Option<String> {
+    let numeric_id = anilist_id.trim().parse::<i64>().ok().filter(|&id| id > 0)?;
+    let query = "query ($id: Int) { Media(id: $id, type: ANIME) { idMal } }";
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": { "id": numeric_id }
+    });
+    let resp = http_post_json(ANILIST_GRAPHQL, &payload, &[], 10).ok()?;
+    resp.pointer("/data/Media/idMal")
+        .and_then(|v| v.as_i64())
+        .filter(|&m| m > 0)
+        .map(|m| m.to_string())
+}
+
 fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetadata> {
     let id = item.get("id").and_then(|v| v.as_i64())?;
+    let mal_id = item
+        .get("idMal")
+        .and_then(|v| v.as_i64())
+        .filter(|&m| m > 0)
+        .map(|m| m.to_string());
     let cover_url = item
         .pointer("/coverImage/extraLarge")
         .or_else(|| item.pointer("/coverImage/large"))
@@ -189,9 +214,29 @@ fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetada
         .get("popularity")
         .and_then(|v| v.as_u64())
         .map(|p| p.min(u32::MAX as u64) as u32);
+    let sd_year = item
+        .pointer("/startDate/year")
+        .and_then(|v| v.as_u64())
+        .map(|y| y as u32)
+        .filter(|&y| (1900..=2100).contains(&y));
+    let sd_month = item
+        .pointer("/startDate/month")
+        .and_then(|v| v.as_u64())
+        .map(|m| m as u32)
+        .filter(|&m| (1..=12).contains(&m));
+    let sd_day = if sd_month.is_some() {
+        item.pointer("/startDate/day")
+            .and_then(|v| v.as_u64())
+            .map(|d| d as u32)
+            .filter(|&d| (1..=31).contains(&d))
+    } else {
+        None
+    };
+    let start_date = sd_year.map(|y| (y, sd_month, sd_day));
 
     Some(AniListMetadata {
         anilist_id: id.to_string(),
+        mal_id,
         english_title,
         romaji_title,
         format,
@@ -204,6 +249,7 @@ fn parse_anilist_metadata_item(item: &serde_json::Value) -> Option<AniListMetada
         description,
         status,
         popularity,
+        start_date,
     })
 }
 
@@ -213,11 +259,12 @@ pub fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
         .clone()
         .or_else(|| meta.romaji_title.clone())
         .unwrap_or_else(|| format!("AniList #{}", meta.anilist_id));
+    let mal_id = meta.mal_id.unwrap_or_default();
     AnimeSearchResult {
-        anime_id: format!("{}::", meta.anilist_id),
+        anime_id: format!("{}::{}", meta.anilist_id, mal_id),
         anilist_id: meta.anilist_id,
         miruro_id: String::new(),
-        mal_id: String::new(),
+        mal_id,
         title,
         english_title: meta.english_title,
         romaji_title: meta.romaji_title,
@@ -236,6 +283,7 @@ pub fn metadata_to_search_result(meta: AniListMetadata) -> AnimeSearchResult {
 }
 
 const ANILIST_DISCOVERY_MEDIA_FIELDS: &str = "id
+          idMal
           title { english romaji }
           coverImage { extraLarge large }
           bannerImage
@@ -243,7 +291,7 @@ const ANILIST_DISCOVERY_MEDIA_FIELDS: &str = "id
           format
           episodes
           seasonYear
-          startDate { year }
+          startDate { year month day }
           genres
           status
           popularity
@@ -255,12 +303,22 @@ pub fn parse_discovery_category_page_response(
 ) -> (Vec<AnimeSearchResult>, bool) {
     let media_ptr = format!("{page_ptr}/media");
     let has_next_ptr = format!("{page_ptr}/pageInfo/hasNextPage");
+    let today = crate::discovery::current_utc_ymd();
     let items = resp
         .pointer(&media_ptr)
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(parse_anilist_metadata_item)
+                .filter(|meta| {
+                    !crate::discovery::is_unreleased_media(
+                        meta.status.as_deref(),
+                        meta.start_date,
+                        meta.season_year,
+                        meta.score.is_some(),
+                        today,
+                    )
+                })
                 .map(metadata_to_search_result)
                 .collect()
         })
@@ -290,12 +348,12 @@ pub fn fetch_anilist_discovery_feed() -> Result<DiscoveryFeed, String> {
         }}
       }}
       trending: Page(page: 1, perPage: 16) {{
-        media(type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) {{
+        media(type: ANIME, status_not: NOT_YET_RELEASED, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) {{
           {ANILIST_DISCOVERY_MEDIA_FIELDS}
         }}
       }}
       topRated: Page(page: 1, perPage: 16) {{
-        media(type: ANIME, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false) {{
+        media(type: ANIME, status_not: NOT_YET_RELEASED, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false) {{
           {ANILIST_DISCOVERY_MEDIA_FIELDS}
         }}
       }}
@@ -321,10 +379,10 @@ pub fn fetch_anilist_discovery_category_page(
             "type: ANIME, status: RELEASING, sort: [UPDATED_AT_DESC, POPULARITY_DESC], isAdult: false"
         }
         DiscoveryCategory::Trending => {
-            "type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false"
+            "type: ANIME, status_not: NOT_YET_RELEASED, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false"
         }
         DiscoveryCategory::TopRated => {
-            "type: ANIME, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false"
+            "type: ANIME, status_not: NOT_YET_RELEASED, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false"
         }
     };
     let query = format!(
@@ -403,14 +461,52 @@ pub fn fetch_anilist_filtered_discover(
                 media_args.push("status: $status".to_string());
                 vars.insert("status".to_string(), serde_json::json!("FINISHED"));
             }
-            MediaStatusFilter::Any => {}
+            MediaStatusFilter::Any => {
+                media_args.push("status_not: NOT_YET_RELEASED".to_string());
+            }
         }
+    } else {
+        media_args.push("status_not: NOT_YET_RELEASED".to_string());
     }
 
     if let Some(min_greater) = filters.min_rating.anilist_greater_threshold() {
         var_decls.push("$minScore: Int".to_string());
         media_args.push("averageScore_greater: $minScore".to_string());
         vars.insert("minScore".to_string(), serde_json::json!(min_greater));
+    }
+
+    if filters.supports_anime_format() {
+        match filters.anime_format {
+            crate::discovery::AnimeFormatFilter::Tv => {
+                var_decls.push("$formats: [MediaFormat]".to_string());
+                media_args.push("format_in: $formats".to_string());
+                vars.insert("formats".to_string(), serde_json::json!(["TV", "TV_SHORT"]));
+            }
+            crate::discovery::AnimeFormatFilter::Ova => {
+                var_decls.push("$formats: [MediaFormat]".to_string());
+                media_args.push("format_in: $formats".to_string());
+                vars.insert("formats".to_string(), serde_json::json!(["OVA"]));
+            }
+            crate::discovery::AnimeFormatFilter::Ona => {
+                var_decls.push("$formats: [MediaFormat]".to_string());
+                media_args.push("format_in: $formats".to_string());
+                vars.insert("formats".to_string(), serde_json::json!(["ONA"]));
+            }
+            crate::discovery::AnimeFormatFilter::Special => {
+                var_decls.push("$formats: [MediaFormat]".to_string());
+                media_args.push("format_in: $formats".to_string());
+                vars.insert("formats".to_string(), serde_json::json!(["SPECIAL"]));
+            }
+            crate::discovery::AnimeFormatFilter::ExcludeOva => {
+                var_decls.push("$excludeFormats: [MediaFormat]".to_string());
+                media_args.push("format_not_in: $excludeFormats".to_string());
+                vars.insert(
+                    "excludeFormats".to_string(),
+                    serde_json::json!(["OVA", "ONA", "SPECIAL", "MUSIC"]),
+                );
+            }
+            crate::discovery::AnimeFormatFilter::Any => {}
+        }
     }
 
     match filters.year {
@@ -472,11 +568,22 @@ pub fn fetch_anilist_filtered_discover(
 
     let mut items = Vec::new();
     let mut meta_map = HashMap::new();
+    let today = crate::discovery::current_utc_ymd();
     for m in &media_arr {
         if let Some(meta) = parse_anilist_metadata_item(m) {
+            if crate::discovery::is_unreleased_media(
+                meta.status.as_deref(),
+                meta.start_date,
+                meta.season_year,
+                meta.score.is_some(),
+                today,
+            ) {
+                continue;
+            }
             let filter_meta = ItemFilterMeta {
                 status: normalize_media_status(meta.status.as_deref()),
                 popularity: meta.popularity,
+                unreleased: false,
             };
             let item = metadata_to_search_result(meta);
             meta_map.insert(item.anilist_id.clone(), filter_meta);
@@ -558,6 +665,10 @@ pub fn parse_franchise_node(
         cover_url: meta.cover_url,
         genres: meta.genres,
         description: meta.description,
+        mal_id: meta.mal_id.unwrap_or_default(),
+        media_kind: MediaKind::Anime,
+        imdb_id: None,
+        tmdb_id: None,
     })
 }
 
@@ -587,20 +698,294 @@ pub fn sort_franchise_chronologically(entries: &mut [FranchiseEntry]) {
     });
 }
 
-/// Fetches related seasons, movies, OVAs, and specials for an AniList anime ID (walking the
-/// PREQUEL/SEQUEL/PARENT chain iteratively across multiple hops) and sorts them chronologically.
-/// Returns `None` if the root request failed so transient errors aren't cached as empty.
-pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> {
+fn watch_order_recap_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(recaps?|summar(y|ies)|digest|compilation|soushuuhen|soshuhen|omnibus)\b")
+            .expect("valid recap regex")
+    })
+}
+
+fn watch_order_format_rank(fmt: Option<&str>) -> u8 {
+    match fmt.unwrap_or("").to_ascii_uppercase().as_str() {
+        "TV" => 0,
+        "TV_SHORT" => 1,
+        "MOVIE" => 2,
+        "OVA" => 3,
+        "ONA" => 4,
+        "SPECIAL" => 5,
+        _ => 6,
+    }
+}
+
+fn watch_order_chrono_key(e: &FranchiseEntry) -> (bool, u32, u32, u32, u8, u64, &str) {
+    let (y, m, d) = e.start_date;
+    let id_num = e.anilist_id.parse::<u64>().unwrap_or(u64::MAX);
+    (
+        y.is_none(),
+        y.unwrap_or(9999),
+        m.filter(|&mm| (1..=12).contains(&mm)).unwrap_or(99),
+        d.filter(|&dd| (1..=31).contains(&dd)).unwrap_or(99),
+        watch_order_format_rank(e.format.as_deref()),
+        id_num,
+        e.anilist_id.as_str(),
+    )
+}
+
+pub fn is_heuristic_side_entry(e: &FranchiseEntry) -> bool {
+    if let Some(ref fmt) = e.format {
+        let up = fmt.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "OVA" | "ONA" | "SPECIAL" | "TV_SPECIAL" | "MUSIC" | "RECAP") {
+            return true;
+        }
+    }
+    let rel_up = e.relation_type.trim().to_ascii_uppercase().replace([' ', '-'], "_");
+    if matches!(
+        rel_up.as_str(),
+        "SUMMARY" | "SIDE_STORY" | "SPIN_OFF" | "ALTERNATIVE" | "OTHER" | "COMPILATION" | "RECAP"
+    ) {
+        return true;
+    }
+    let re = watch_order_recap_regex();
+    re.is_match(&e.title)
+        || e.english_title.as_deref().is_some_and(|t| re.is_match(t))
+        || e.romaji_title.as_deref().is_some_and(|t| re.is_match(t))
+}
+
+fn is_recap_or_alt_relation(rel: &str) -> bool {
+    matches!(
+        rel.trim().to_ascii_uppercase().replace([' ', '-'], "_").as_str(),
+        "SUMMARY" | "ALTERNATIVE" | "COMPILATION" | "RECAP"
+    )
+}
+
+pub fn build_watch_order(graph: &FranchiseGraph, current_id: &str) -> WatchOrderResult {
+    let mut unique: HashMap<String, FranchiseEntry> = HashMap::new();
+    for e in &graph.entries {
+        unique.entry(e.anilist_id.clone()).or_insert_with(|| e.clone());
+    }
+    if unique.is_empty() {
+        return WatchOrderResult::default();
+    }
+
+    let mut release_order: Vec<FranchiseEntry> = unique.values().cloned().collect();
+    release_order.sort_by(|a, b| watch_order_chrono_key(a).cmp(&watch_order_chrono_key(b)));
+
+    let mut seq_out: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut seq_undirected: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut parents_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut incoming_side_rel: HashMap<String, String> = HashMap::new();
+
+    for edge in &graph.edges {
+        if !unique.contains_key(&edge.from_id)
+            || !unique.contains_key(&edge.to_id)
+            || edge.from_id == edge.to_id
+        {
+            continue;
+        }
+        let rel = edge.relation_type.trim().to_ascii_uppercase();
+        match rel.as_str() {
+            "SEQUEL" => {
+                seq_out
+                    .entry(edge.from_id.clone())
+                    .or_default()
+                    .insert(edge.to_id.clone());
+                seq_undirected
+                    .entry(edge.from_id.clone())
+                    .or_default()
+                    .insert(edge.to_id.clone());
+                seq_undirected
+                    .entry(edge.to_id.clone())
+                    .or_default()
+                    .insert(edge.from_id.clone());
+            }
+            "PREQUEL" => {
+                seq_out
+                    .entry(edge.to_id.clone())
+                    .or_default()
+                    .insert(edge.from_id.clone());
+                seq_undirected
+                    .entry(edge.from_id.clone())
+                    .or_default()
+                    .insert(edge.to_id.clone());
+                seq_undirected
+                    .entry(edge.to_id.clone())
+                    .or_default()
+                    .insert(edge.from_id.clone());
+            }
+            "PARENT" => {
+                parents_of
+                    .entry(edge.from_id.clone())
+                    .or_default()
+                    .push(edge.to_id.clone());
+            }
+            "SIDE_STORY" | "SPIN_OFF" | "SUMMARY" | "ALTERNATIVE" | "COMPILATION" => {
+                incoming_side_rel
+                    .entry(edge.to_id.clone())
+                    .or_insert_with(|| rel.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut main_id_set: HashSet<String> = HashSet::new();
+    if !seq_undirected.is_empty() && unique.contains_key(current_id) {
+        let mut anchor = current_id.to_string();
+        let mut hops = 0;
+        while !seq_undirected.contains_key(&anchor) && hops < 5 {
+            let Some(p) = parents_of.get(&anchor).and_then(|v| v.first()).cloned() else {
+                break;
+            };
+            anchor = p;
+            hops += 1;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(anchor.clone());
+        main_id_set.insert(anchor);
+        let re = watch_order_recap_regex();
+        while let Some(u) = queue.pop_front() {
+            if let Some(nbrs) = seq_undirected.get(&u) {
+                for v in nbrs {
+                    let Some(ve) = unique.get(v) else { continue };
+                    let recap_match = re.is_match(&ve.title)
+                        || ve.english_title.as_deref().is_some_and(|t| re.is_match(t))
+                        || ve.romaji_title.as_deref().is_some_and(|t| re.is_match(t));
+                    let is_side_fmt = matches!(
+                        crate::discovery::normalize_anime_format(ve.format.as_deref()).as_str(),
+                        "OVA" | "ONA" | "SPECIAL" | "MUSIC" | "RECAP"
+                    );
+                    if !is_recap_or_alt_relation(&ve.relation_type)
+                        && !is_side_fmt
+                        && !recap_match
+                        && main_id_set.insert(v.clone())
+                    {
+                        queue.push_back(v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let main_ordered_ids: Vec<String> = if main_id_set.len() > 1 {
+        let mut in_deg: HashMap<String, usize> =
+            main_id_set.iter().map(|id| (id.clone(), 0)).collect();
+        for u in &main_id_set {
+            if let Some(outs) = seq_out.get(u) {
+                for v in outs {
+                    if main_id_set.contains(v) {
+                        *in_deg.entry(v.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut ready: Vec<String> = in_deg
+            .iter()
+            .filter(|(_, d)| **d == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut res = Vec::new();
+        let mut done = HashSet::new();
+        while !ready.is_empty() {
+            ready.sort_by(|a, b| {
+                watch_order_chrono_key(&unique[a]).cmp(&watch_order_chrono_key(&unique[b]))
+            });
+            let u = ready.remove(0);
+            if !done.insert(u.clone()) {
+                continue;
+            }
+            res.push(u.clone());
+            if let Some(outs) = seq_out.get(&u) {
+                for v in outs {
+                    if main_id_set.contains(v) && !done.contains(v) {
+                        let d = in_deg.entry(v.clone()).or_insert(0);
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            ready.push(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if res.len() < main_id_set.len() {
+            let mut rem: Vec<String> = main_id_set
+                .iter()
+                .filter(|id| !done.contains(*id))
+                .cloned()
+                .collect();
+            rem.sort_by(|a, b| {
+                watch_order_chrono_key(&unique[a]).cmp(&watch_order_chrono_key(&unique[b]))
+            });
+            res.extend(rem);
+        }
+        res
+    } else {
+        let mains: Vec<String> = release_order
+            .iter()
+            .filter(|e| !is_heuristic_side_entry(e))
+            .map(|e| e.anilist_id.clone())
+            .collect();
+        if mains.is_empty() {
+            release_order.iter().map(|e| e.anilist_id.clone()).collect()
+        } else {
+            mains
+        }
+    };
+
+    let main_lookup: HashSet<&str> = main_ordered_ids.iter().map(String::as_str).collect();
+    let main_story = main_ordered_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            unique.get(id).map(|e| WatchOrderNode {
+                entry: e.clone(),
+                order_number: i + 1,
+                relation_tag: String::new(),
+            })
+        })
+        .collect();
+    let side_stories = release_order
+        .iter()
+        .filter(|e| !main_lookup.contains(e.anilist_id.as_str()))
+        .map(|e| {
+            let rel = incoming_side_rel
+                .get(&e.anilist_id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !e.relation_type.is_empty() {
+                        e.relation_type.clone()
+                    } else {
+                        e.format.clone().unwrap_or_default()
+                    }
+                });
+            WatchOrderNode {
+                entry: e.clone(),
+                order_number: 0,
+                relation_tag: rel,
+            }
+        })
+        .collect();
+
+    WatchOrderResult {
+        main_story,
+        side_stories,
+        release_order,
+    }
+}
+
+/// Fetches related seasons, movies, OVAs, specials, AND directed relation edges for Watch Order.
+pub fn fetch_anilist_franchise_graph(anilist_id: &str) -> Option<FranchiseGraph> {
     let Ok(numeric_id) = anilist_id.trim().parse::<i64>() else {
-        return Some(Vec::new());
+        return Some(FranchiseGraph::default());
     };
     if numeric_id <= 0 {
-        return Some(Vec::new());
+        return Some(FranchiseGraph::default());
     }
 
     let query_root = "query ($id: Int) {
       Media(id: $id, type: ANIME) {
         id
+        idMal
         type
         title { english romaji }
         coverImage { extraLarge large }
@@ -616,6 +1001,7 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
             relationType
             node {
               id
+              idMal
               type
               title { english romaji }
               coverImage { extraLarge large }
@@ -645,6 +1031,8 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
     }
 
     let mut map: HashMap<String, FranchiseEntry> = HashMap::new();
+    let mut edges_out: Vec<FranchiseEdge> = Vec::new();
+    let mut edge_dedup: HashSet<(String, String, String)> = HashSet::new();
     let mut visited: HashSet<i64> = HashSet::new();
     visited.insert(numeric_id);
 
@@ -653,8 +1041,11 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
     }
 
     let mut frontier: Vec<i64> = Vec::new();
-    let collect_edges = |edges: &[serde_json::Value],
+    let collect_edges = |from_id: &str,
+                             edges: &[serde_json::Value],
                              map: &mut HashMap<String, FranchiseEntry>,
+                             edges_out: &mut Vec<FranchiseEdge>,
+                             edge_dedup: &mut HashSet<(String, String, String)>,
                              visited: &mut HashSet<i64>,
                              next_frontier: &mut Vec<i64>| {
         for edge in edges {
@@ -667,6 +1058,19 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
             }
             if let Some(node) = edge.get("node") {
                 if let Some(entry) = parse_franchise_node(node, rel) {
+                    if !from_id.is_empty()
+                        && edge_dedup.insert((
+                            from_id.to_string(),
+                            entry.anilist_id.clone(),
+                            rel.to_string(),
+                        ))
+                    {
+                        edges_out.push(FranchiseEdge {
+                            from_id: from_id.to_string(),
+                            to_id: entry.anilist_id.clone(),
+                            relation_type: rel.to_string(),
+                        });
+                    }
                     if matches!(rel, "PREQUEL" | "SEQUEL" | "PARENT") {
                         if let Ok(nid) = entry.anilist_id.parse::<i64>() {
                             if visited.insert(nid) && !next_frontier.contains(&nid) {
@@ -681,17 +1085,27 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
     };
 
     if let Some(edges) = root.pointer("/relations/edges").and_then(|v| v.as_array()) {
-        collect_edges(edges, &mut map, &mut visited, &mut frontier);
+        collect_edges(
+            &numeric_id.to_string(),
+            edges,
+            &mut map,
+            &mut edges_out,
+            &mut edge_dedup,
+            &mut visited,
+            &mut frontier,
+        );
     }
 
     let query_hop = "query ($ids: [Int]) {
       Page(page: 1, perPage: 25) {
         media(id_in: $ids, type: ANIME) {
+          id
           relations {
             edges {
               relationType
               node {
                 id
+                idMal
                 type
                 title { english romaji }
                 coverImage { extraLarge large }
@@ -709,7 +1123,6 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
       }
     }";
 
-    // Iterative BFS along PREQUEL/SEQUEL/PARENT links (up to 6 hops, max ~60 entries)
     for _ in 0..6 {
         if frontier.is_empty() || map.len() >= 60 {
             break;
@@ -728,8 +1141,21 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
             .and_then(|v| v.as_array())
         {
             for m in media {
+                let from_id = m
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
                 if let Some(edges) = m.pointer("/relations/edges").and_then(|v| v.as_array()) {
-                    collect_edges(edges, &mut map, &mut visited, &mut frontier);
+                    collect_edges(
+                        &from_id,
+                        edges,
+                        &mut map,
+                        &mut edges_out,
+                        &mut edge_dedup,
+                        &mut visited,
+                        &mut frontier,
+                    );
                 }
             }
         }
@@ -737,10 +1163,22 @@ pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> 
 
     let mut out: Vec<FranchiseEntry> = map.into_values().collect();
     sort_franchise_chronologically(&mut out);
-    Some(out)
+    Some(FranchiseGraph {
+        entries: out,
+        edges: edges_out,
+    })
+}
+
+pub fn fetch_anilist_franchise(anilist_id: &str) -> Option<Vec<FranchiseEntry>> {
+    fetch_anilist_franchise_graph(anilist_id).map(|g| g.entries)
 }
 
 pub fn merge_metadata_into_anime(anime: &mut AnimeSearchResult, meta: &AniListMetadata) {
+    if anime.mal_id.trim().is_empty() {
+        if let Some(ref mal) = meta.mal_id {
+            anime.mal_id = mal.clone();
+        }
+    }
     if anime.english_title.is_none() {
         anime.english_title = meta.english_title.clone();
     }
@@ -1549,7 +1987,7 @@ mod tests {
                     "pageInfo": { "hasNextPage": true },
                     "media": [
                         { "id": 10, "title": { "english": "Show 10" }, "format": "TV", "averageScore": 85 },
-                        { "id": 20, "title": { "romaji": "Show 20" }, "format": "OVA", "episodes": 4 }
+                        { "id": 20, "title": { "romaji": "Show 20" }, "format": "OVA", "episodes": 4, "status": "FINISHED" }
                     ]
                 }
             }
@@ -1559,5 +1997,51 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Show 10");
         assert_eq!(items[1].anilist_id, "20");
+    }
+
+    #[test]
+    fn build_watch_order_integrates_canon_movies_and_separates_side_stories() {
+        let mk = |id: &str, title: &str, fmt: &str, y: u32, m: u32, rel: &str| FranchiseEntry {
+            anilist_id: id.to_string(),
+            title: title.to_string(),
+            english_title: Some(title.to_string()),
+            romaji_title: None,
+            format: Some(fmt.to_string()),
+            relation_type: rel.to_string(),
+            season_year: Some(y),
+            start_date: (Some(y), Some(m), Some(1)),
+            total_episodes: Some(12),
+            score: Some(85),
+            cover_url: None,
+            genres: Vec::new(),
+            description: None,
+            mal_id: String::new(),
+            media_kind: MediaKind::Anime,
+            imdb_id: None,
+            tmdb_id: None,
+        };
+        let graph = FranchiseGraph {
+            entries: vec![
+                mk("101", "Season 1", "TV", 2019, 4, "Current"),
+                mk("102", "Canon Movie", "MOVIE", 2020, 10, "Sequel"),
+                mk("103", "Season 2", "TV", 2021, 12, "Sequel"),
+                mk("201", "Side OVA", "OVA", 2020, 6, "Side Story"),
+                mk("202", "Recap Film", "MOVIE", 2020, 8, "Summary"),
+            ],
+            edges: vec![
+                FranchiseEdge { from_id: "101".into(), to_id: "102".into(), relation_type: "SEQUEL".into() },
+                FranchiseEdge { from_id: "102".into(), to_id: "103".into(), relation_type: "SEQUEL".into() },
+                FranchiseEdge { from_id: "101".into(), to_id: "201".into(), relation_type: "SIDE_STORY".into() },
+                FranchiseEdge { from_id: "201".into(), to_id: "101".into(), relation_type: "PARENT".into() },
+                FranchiseEdge { from_id: "101".into(), to_id: "202".into(), relation_type: "SUMMARY".into() },
+            ],
+        };
+        let res = build_watch_order(&graph, "201");
+        let main_ids: Vec<&str> = res.main_story.iter().map(|n| n.entry.anilist_id.as_str()).collect();
+        let side_ids: Vec<&str> = res.side_stories.iter().map(|n| n.entry.anilist_id.as_str()).collect();
+        let rel_ids: Vec<&str> = res.release_order.iter().map(|e| e.anilist_id.as_str()).collect();
+        assert_eq!(main_ids, vec!["101", "102", "103"]);
+        assert_eq!(side_ids, vec!["201", "202"]);
+        assert_eq!(rel_ids, vec!["101", "201", "202", "102", "103"]);
     }
 }

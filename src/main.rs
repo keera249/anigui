@@ -6,16 +6,21 @@ mod arabic_text;
 mod cinema;
 mod discovery;
 mod downloads;
+mod filler;
 mod history;
 mod http;
 mod i18n;
 mod library;
+mod liquid_glass;
 mod miruro;
 mod models;
 mod mpv_config;
+mod next_episode;
 mod notifications;
 mod player;
 mod posters;
+mod scroll_physics;
+mod stats;
 mod subtitles;
 mod theme;
 mod ui;
@@ -36,16 +41,16 @@ use crate::subtitles::{
     SubtitleProviderKeys, fetch_external_sub_ar, resolve_episode_subtitle_with_candidates,
     translate_subtitle_file,
 };
-use crate::ui::{AniGuiApp, StartupOptions, apply_saved_gui_settings};
+use crate::ui::{EmaApp, StartupOptions, apply_saved_gui_settings};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "ani-gui",
+    name = "e-ma",
     disable_version_flag = true,
-    about = "Native Rust Linux Desktop GUI copy of edited ani-cli + ani-sub-ar"
+    about = "E-MA — Native Desktop Anime, Movies & Series Streamer & Downloader"
 )]
 struct CliArgs {
     /// Continue watching from history
@@ -213,6 +218,10 @@ fn main() -> anyhow::Result<()> {
                 extract_mal_id(anime_id)
             };
             let _ = update_history(anime_id, ep_no, anime_title);
+            crate::downloads::mark_download_opened_on_disk(
+                std::path::Path::new(&settings.download_dir),
+                &saved.video_path,
+            );
             println!("video_link={}", saved.video_path.display());
             println!("audio_link=");
             println!("sub_link={sub_link}");
@@ -223,6 +232,9 @@ fn main() -> anyhow::Result<()> {
             println!("mal_id={mal}");
             println!("skip_times={}", saved.skip_times);
             return Ok(());
+        }
+        if !network_reachable() {
+            anyhow::bail!("[offline] Episode {ep_no} is not downloaded and there is no internet connection");
         }
         let is_cinema = al_id.starts_with("mv_") || al_id.starts_with("tv_");
         let (candidates, sub) = if is_cinema {
@@ -359,7 +371,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("E-MA")
-        .with_app_id("ani-gui")
+        .with_app_id("e-ma")
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([480.0, 420.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(settings.theme.logo_png_bytes())
@@ -376,7 +388,18 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "E-MA",
         native_options,
-        Box::new(move |cc| Ok(Box::new(AniGuiApp::new(cc, settings, startup)))),
+        Box::new(move |cc| Ok(Box::new(EmaApp::new(cc, settings, startup)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+}
+
+/// Quick connectivity probe used before an online fallback from offline playback.
+fn network_reachable() -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    ["1.1.1.1:443", "8.8.8.8:53"].iter().any(|a| {
+        a.parse::<SocketAddr>()
+            .ok()
+            .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
+    })
 }

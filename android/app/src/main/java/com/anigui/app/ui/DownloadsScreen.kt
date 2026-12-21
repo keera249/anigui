@@ -1,25 +1,33 @@
 package com.anigui.app.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Pause
@@ -37,19 +46,22 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.ViewCarousel
-import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -302,7 +315,11 @@ fun DownloadsScreen(
     onOpenDetails: (SavedDownload) -> Unit,
     onDeleteSaved: (SavedDownload) -> Unit,
     onDeleteSavedBatch: (List<SavedDownload>) -> Unit,
-    onDeleteFolder: (folderPath: String?, items: List<SavedDownload>) -> Unit
+    onDeleteFolder: (folderPath: String?, items: List<SavedDownload>) -> Unit,
+    autoCleanEnabled: Boolean = true,
+    onToggleAutoClean: (Boolean) -> Unit = {},
+    onCleanCompletedNow: () -> Unit = {},
+    onTogglePinned: (SavedDownload) -> Unit = {}
 ) {
     val s = LocalStrings.current
     var selectMode by remember(selectedFolderKey) { mutableStateOf(false) }
@@ -341,22 +358,27 @@ fun DownloadsScreen(
         } else {
             "${targetGroup.items.size} ${s.episodes}"
         }
-        AlertDialog(
+        LiquidGlassModal(
             onDismissRequest = { pendingDeleteFolder = null },
-            containerColor = if (LocalLiquidGlassEnabled.current) Color(0xF0111624) else AniColors.BgSurface,
-            title = {
-                Text(s.deleteFolderConfirmTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(targetGroup.folderLabel, color = AniColors.AccentHover, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("$countLbl · ${formatBytes(targetGroup.totalBytes)}", color = AniColors.TextSecondary, fontSize = 12.sp)
-                    Text(s.deleteFolderConfirmBody, color = AniColors.TextSecondary, fontSize = 13.sp)
-                }
-            },
-            confirmButton = {
-                Button(
-                    shape = AniButtonShape,
+            maxWidth = 390.dp
+        ) {
+            Text(s.deleteFolderConfirmTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(targetGroup.folderLabel, color = AniColors.AccentHover, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text("$countLbl · ${formatBytes(targetGroup.totalBytes)}", color = AniColors.TextSecondary, fontSize = 12.sp)
+            Text(s.deleteFolderConfirmBody, color = AniColors.TextSecondary, fontSize = 13.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LiquidGlassButton(
+                    text = s.cancel,
+                    primary = false,
+                    onClick = { pendingDeleteFolder = null },
+                    modifier = Modifier.weight(1f)
+                )
+                LiquidGlassButton(
+                    text = s.confirmDelete,
+                    primary = true,
                     onClick = {
                         pendingDeleteFolder = null
                         onDeleteFolder(targetGroup.folderPath, targetGroup.items)
@@ -364,18 +386,10 @@ fun DownloadsScreen(
                             onCloseFolder()
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AniColors.DestructiveFill,
-                        contentColor = Color.White
-                    )
-                ) { Text(s.confirmDelete) }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { pendingDeleteFolder = null }, shape = AniButtonShape) {
-                    Text(s.cancel, color = AniColors.TextPrimary)
-                }
+                    modifier = Modifier.weight(1.2f)
+                )
             }
-        )
+        }
     }
 
     // Dedicated Folder View when a season/movie folder card is tapped
@@ -575,7 +589,8 @@ fun DownloadsScreen(
                         }
                     },
                     onPlay = { onPlayOffline(item) },
-                    onDelete = { onDeleteSaved(item) }
+                    onDelete = { onDeleteSaved(item) },
+                    onTogglePinned = { onTogglePinned(item) }
                 )
             }
             Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
@@ -598,10 +613,135 @@ fun DownloadsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(s.downloads, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
-            OutlinedButton(onClick = onScanFolder, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), shape = AniButtonShape) {
-                Icon(Icons.Default.Refresh, null, tint = AniColors.TextPrimary, modifier = Modifier.size(16.dp))
-                Text(" ${s.scanFolder}", color = AniColors.TextPrimary, fontSize = 12.sp)
+            LiquidGlassButton(
+                text = s.scanFolder,
+                primary = false,
+                icon = Icons.Default.Refresh,
+                onClick = onScanFolder,
+                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp)
+            )
+        }
+
+        // Storage Summary & Smart Auto-Clean Card (Tier-A Optical Floating Header)
+        val totalSavedBytes = remember(visibleSaved) { visibleSaved.sumOf { it.fileSizeBytes } }
+        val cleanableCount = remember(visibleSaved) {
+            visibleSaved.count { !it.pinned && it.progressPercent > 0.90f }
+        }
+        val perSeriesBreakdown = remember(groups) {
+            groups.groupBy { it.displayTitle }
+                .map { (title, list) -> title to list.sumOf { it.totalBytes } }
+                .sortedByDescending { it.second }
+                .take(4)
+        }
+        LiquidGlassSurface(
+            tier = LiquidGlassTier.OpticalFloating,
+            shape = RoundedCornerShape(AniRadii.Card),
+            cornerRadiusDp = AniRadii.Card,
+            accentGlow = AniColors.Accent.copy(alpha = 0.48f),
+            scrimAlpha = 0.18f,
+            solidFill = AniColors.BgSurface,
+            solidBorder = AniColors.BorderSubtle
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = s.storageSummaryTitle,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp
+                    )
+                    Text(
+                        text = "${formatBytes(totalSavedBytes)} · ${visibleSaved.size} ${s.episodes}",
+                        color = AniColors.AccentHover,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp
+                    )
+                }
+                LiquidGlassButton(
+                    text = if (cleanableCount > 0) "${s.cleanCompletedNow} ($cleanableCount)" else s.cleanCompletedNow,
+                    primary = cleanableCount > 0,
+                    icon = Icons.Rounded.Delete,
+                    enabled = cleanableCount > 0,
+                    onClick = onCleanCompletedNow,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
+            if (perSeriesBreakdown.isNotEmpty() && totalSavedBytes > 0L) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    for ((seriesTitle, bytes) in perSeriesBreakdown) {
+                        val frac = (bytes.toFloat() / totalSavedBytes.coerceAtLeast(1L).toFloat()).coerceIn(0.03f, 1f)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = seriesTitle,
+                                    color = AniColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = formatBytes(bytes),
+                                    color = AniColors.TextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            LiquidGlassProgressBar(
+                                progress = frac,
+                                color = AniColors.Accent,
+                                isAnimating = false,
+                                height = 5.dp
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = AniColors.BorderSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = s.autoCleanTitle,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = s.autoCleanDesc,
+                        color = AniColors.TextMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = autoCleanEnabled,
+                    onCheckedChange = onToggleAutoClean,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AniColors.OnAccent,
+                        checkedTrackColor = AniColors.Accent
+                    )
+                )
+            }
+        }
         }
 
         // Active Downloads Queue
@@ -666,7 +806,7 @@ fun DownloadsScreen(
             AnimatedContent(
                 targetState = viewMode,
                 transitionSpec = {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                    fadeIn(tween(180, delayMillis = 90)) togetherWith fadeOut(tween(100))
                 },
                 label = "downloadsViewSwitch"
             ) { mode ->
@@ -737,39 +877,80 @@ private fun DownloadsViewModeSwitcher(
     onSelect: (DownloadsViewMode) -> Unit
 ) {
     val s = LocalStrings.current
+    val glassOn = LocalLiquidGlassEnabled.current
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+    val theme = LocalAppTheme.current
     val options = listOf(
         Triple(DownloadsViewMode.Grid, Icons.Rounded.GridView, s.viewGrid),
         Triple(DownloadsViewMode.Deck, Icons.Rounded.ViewCarousel, s.viewDeck),
-        Triple(DownloadsViewMode.List, Icons.Rounded.ViewList, s.viewList)
+        Triple(DownloadsViewMode.List, Icons.AutoMirrored.Rounded.ViewList, s.viewList)
     )
-    Row(
+    val selectedIdx = options.indexOfFirst { it.first == viewMode }.coerceAtLeast(0)
+    val pillShape = RoundedCornerShape(AniRadii.Tile)
+    BoxWithConstraints(
         modifier = Modifier
+            .width(126.dp)
             .liquidGlassSurface(
-                tier = GlassTier.Chip,
+                tier = GlassTier.Card,
                 shape = RoundedCornerShape(AniRadii.Pill),
                 solidFill = AniColors.BgSurface,
                 solidBorder = AniColors.BorderSubtle
             )
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(3.dp)
     ) {
-        for ((mode, icon, label) in options) {
-            val selected = viewMode == mode
+        val segW = maxWidth / options.size
+        val indicatorX by animateDpAsState(
+            targetValue = segW * selectedIdx,
+            animationSpec = if (motionEnabled) {
+                spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow)
+            } else {
+                tween(0)
+            },
+            label = "dl_view_mode_x"
+        )
+        Box(modifier = Modifier.fillMaxWidth().height(28.dp)) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(AniRadii.Pill))
-                    .background(if (selected) AniColors.Accent else Color.Transparent)
-                    .clickable { onSelect(mode) }
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
+                    .offset(x = indicatorX)
+                    .width(segW)
+                    .fillMaxHeight()
+                    .clip(pillShape)
+                    .background(
+                        if (glassOn) {
+                            Brush.verticalGradient(listOf(theme.accentHover, theme.primaryAccent))
+                        } else {
+                            Brush.verticalGradient(listOf(theme.primaryAccent, theme.primaryAccent))
+                        },
+                        pillShape
+                    )
+                    .border(
+                        width = 0.9.dp,
+                        color = Color.White.copy(alpha = if (glassOn) 0.48f else 0.2f),
+                        shape = pillShape
+                    )
+            )
+            Row(modifier = Modifier.fillMaxSize()) {
+                for ((mode, icon, label) in options) {
+                    val selected = viewMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(pillShape)
+                            .clickable(
+                                interactionSource = remember(mode) { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelect(mode) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = label,
+                            tint = if (selected) AniColors.OnAccent else AniColors.TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -786,6 +967,7 @@ private fun DownloadFolderDeckCard(
     onRequestDeleteFolder: () -> Unit
 ) {
     val s = LocalStrings.current
+    val deckInteraction = remember { MutableInteractionSource() }
     val countLabel = when {
         group.isMovie -> "1 ${s.movieSingular}"
         group.items.size == 1 -> "1 ${s.episodeSingular}"
@@ -801,7 +983,12 @@ private fun DownloadFolderDeckCard(
                 solidBorder = AniColors.BorderSubtle
             )
             .then(overlayModifier)
-            .clickable(onClick = onCardClick)
+            .tactileCardPress(deckInteraction)
+            .clickable(
+                interactionSource = deckInteraction,
+                indication = LocalIndication.current,
+                onClick = onCardClick
+            )
             .padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1026,7 +1213,8 @@ private fun FolderEpisodeRow(
     selected: Boolean,
     onToggleSelect: () -> Unit,
     onPlay: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onTogglePinned: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     var confirmDel by remember(item.videoPath) { mutableStateOf(false) }
@@ -1070,6 +1258,11 @@ private fun FolderEpisodeRow(
                 if ((!item.subtitlePath.isNullOrBlank() && File(item.subtitlePath).exists()) || item.hasEmbeddedSubtitle) {
                     StatusPill("AR Sub", AniColors.BadgeBlue)
                 }
+                if (item.pinned) {
+                    StatusPill(s.pinnedKeepLabel, AniColors.Accent)
+                } else if (item.progressPercent > 0.90f) {
+                    StatusPill("${(item.progressPercent * 100f).toInt()}%", AniColors.BadgeWarn)
+                }
             }
             Text(
                 "${formatBytes(item.fileSizeBytes)} · ${File(item.videoPath).name}",
@@ -1080,7 +1273,15 @@ private fun FolderEpisodeRow(
             )
         }
         if (!selectMode) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onTogglePinned, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = s.pinDownloadAction,
+                        tint = if (item.pinned) AniColors.AccentHover else AniColors.TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
                 Button(
                     shape = AniButtonShape,
                     onClick = onPlay,
@@ -1197,14 +1398,11 @@ private fun ActiveDownloadCard(
                     .clip(RoundedCornerShape(3.dp))
             )
         } else if (job.totalBytes > 0L) {
-            LinearProgressIndicator(
-                progress = { job.progressFraction },
+            LiquidGlassProgressBar(
+                progress = job.progressFraction,
                 color = if (job.status == DownloadStatus.Paused) AniColors.BadgeWarn else AniColors.Accent,
-                trackColor = AniColors.TrackBg,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
+                isAnimating = job.status == DownloadStatus.Downloading,
+                height = 6.dp
             )
         } else if (job.status == DownloadStatus.Downloading) {
             LinearProgressIndicator(

@@ -430,6 +430,38 @@ impl MinRatingFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AnimeFormatFilter {
+    #[default]
+    Any,
+    Tv,
+    Ova,
+    Ona,
+    Special,
+    ExcludeOva,
+}
+
+pub fn normalize_anime_format(raw: Option<&str>) -> String {
+    let clean: String = raw
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase()
+        .replace('-', "_")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    match clean.as_str() {
+        "TV" | "TV_SHORT" => "TV".to_string(),
+        "OVA" => "OVA".to_string(),
+        "ONA" => "ONA".to_string(),
+        "SPECIAL" | "TV_SPECIAL" | "SPECIALS" => "SPECIAL".to_string(),
+        "MOVIE" => "MOVIE".to_string(),
+        "MUSIC" => "MUSIC".to_string(),
+        "RECAP" => "RECAP".to_string(),
+        _ => clean,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchFilters {
     pub media_type: MediaFilter,
@@ -438,6 +470,7 @@ pub struct SearchFilters {
     pub year: YearFilter,
     pub status: MediaStatusFilter,
     pub min_rating: MinRatingFilter,
+    pub anime_format: AnimeFormatFilter,
 }
 
 impl Default for SearchFilters {
@@ -449,6 +482,7 @@ impl Default for SearchFilters {
             year: YearFilter::Any,
             status: MediaStatusFilter::Any,
             min_rating: MinRatingFilter::Any,
+            anime_format: AnimeFormatFilter::Any,
         }
     }
 }
@@ -472,6 +506,7 @@ impl SearchFilters {
             year: YearFilter::Any,
             status: MediaStatusFilter::Any,
             min_rating: MinRatingFilter::Any,
+            anime_format: AnimeFormatFilter::Any,
         }
     }
 
@@ -479,10 +514,17 @@ impl SearchFilters {
         matches!(self.media_type, MediaFilter::Anime | MediaFilter::Series)
     }
 
+    pub fn supports_anime_format(&self) -> bool {
+        matches!(self.media_type, MediaFilter::All | MediaFilter::Anime)
+    }
+
     pub fn set_media_type(&mut self, mf: MediaFilter) {
         self.media_type = mf;
         if !self.supports_status() {
             self.status = MediaStatusFilter::Any;
+        }
+        if !self.supports_anime_format() {
+            self.anime_format = AnimeFormatFilter::Any;
         }
     }
 
@@ -514,6 +556,9 @@ impl SearchFilters {
         if self.min_rating != MinRatingFilter::Any {
             count += 1;
         }
+        if self.supports_anime_format() && self.anime_format != AnimeFormatFilter::Any {
+            count += 1;
+        }
         count
     }
 
@@ -538,6 +583,7 @@ impl SearchFilters {
         self.year = YearFilter::Any;
         self.status = MediaStatusFilter::Any;
         self.min_rating = MinRatingFilter::Any;
+        self.anime_format = AnimeFormatFilter::Any;
         self.sort = if has_query {
             SearchSort::Relevance
         } else {
@@ -555,6 +601,7 @@ impl SearchFilters {
 pub struct ItemFilterMeta {
     pub status: Option<MediaStatusFilter>,
     pub popularity: Option<u32>,
+    pub unreleased: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -562,6 +609,163 @@ pub struct DiscoverCursor {
     pub anime_page: u32,
     pub movie_skip: usize,
     pub series_skip: usize,
+}
+
+pub fn current_utc_ymd() -> (u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Howard Hinnant civil_from_days algorithm (UTC)
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    (yr.clamp(1970, 2100) as u32, m, d)
+}
+
+pub fn parse_release_date_ymd(raw: &str) -> Option<(u32, Option<u32>, Option<u32>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let y = trimmed.get(0..4)?.parse::<u32>().ok().filter(|&y| (1900..=2100).contains(&y))?;
+    let bytes = trimmed.as_bytes();
+    if bytes.get(4) != Some(&b'-') {
+        return Some((y, None, None));
+    }
+    let rest = &trimmed[5..];
+    let mut parts = rest.split(|c: char| !c.is_ascii_digit());
+    let mo = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&m| (1..=12).contains(&m));
+    let d = if mo.is_some() {
+        parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&day| (1..=31).contains(&day))
+    } else {
+        None
+    };
+    Some((y, mo, d))
+}
+
+fn is_date_in_future(parsed: (u32, Option<u32>, Option<u32>), today: (u32, u32, u32)) -> bool {
+    let (y, m, d) = parsed;
+    let (ty, tm, td) = today;
+    if y != ty {
+        return y > ty;
+    }
+    let Some(mo) = m else {
+        return false;
+    };
+    if mo != tm {
+        return mo > tm;
+    }
+    let Some(day) = d else {
+        return false;
+    };
+    day > td
+}
+
+fn is_date_on_or_before_today(parsed: (u32, Option<u32>, Option<u32>), today: (u32, u32, u32)) -> bool {
+    let (y, m, d) = parsed;
+    let (ty, tm, td) = today;
+    let (Some(mo), Some(day)) = (m, d) else {
+        return false;
+    };
+    (y < ty) || (y == ty && (mo < tm || (mo == tm && day <= td)))
+}
+
+pub fn is_unreleased_media(
+    raw_status: Option<&str>,
+    release_date: Option<(u32, Option<u32>, Option<u32>)>,
+    season_year: Option<u32>,
+    has_rating: bool,
+    today: (u32, u32, u32),
+) -> bool {
+    is_unreleased_media_with(raw_status, release_date, season_year, has_rating, today, true)
+}
+
+/// Same as `is_unreleased_media` but never treats "no information at all" as unreleased
+/// (used for sources that do not expose dates, e.g. Miruro search chunks).
+pub fn is_unreleased_media_lenient(
+    raw_status: Option<&str>,
+    release_date: Option<(u32, Option<u32>, Option<u32>)>,
+    season_year: Option<u32>,
+    has_rating: bool,
+    today: (u32, u32, u32),
+) -> bool {
+    is_unreleased_media_with(raw_status, release_date, season_year, has_rating, today, false)
+}
+
+fn is_unreleased_media_with(
+    raw_status: Option<&str>,
+    release_date: Option<(u32, Option<u32>, Option<u32>)>,
+    season_year: Option<u32>,
+    has_rating: bool,
+    today: (u32, u32, u32),
+    strict_missing: bool,
+) -> bool {
+    let norm = raw_status
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+
+    if matches!(
+        norm.as_str(),
+        "NOT_YET_RELEASED"
+            | "NOT YET RELEASED"
+            | "UNRELEASED"
+            | "UPCOMING"
+            | "PLANNED"
+            | "POST PRODUCTION"
+            | "POST_PRODUCTION"
+            | "PRE_PRODUCTION"
+            | "PRE-PRODUCTION"
+            | "RUMORED"
+            | "ANNOUNCED"
+            | "TENTATIVE"
+            | "TBA"
+    ) {
+        return true;
+    }
+
+    if matches!(
+        norm.as_str(),
+        "RELEASING" | "FINISHED" | "COMPLETED" | "AIRING" | "RELEASED"
+    ) {
+        return false;
+    }
+
+    if matches!(norm.as_str(), "ENDED" | "RETURNING SERIES" | "CONTINUING") {
+        let has_full_future = release_date
+            .is_some_and(|pd| pd.2.is_some() && is_date_in_future(pd, today));
+        return has_full_future && !has_rating;
+    }
+
+    if matches!(norm.as_str(), "IN PRODUCTION" | "IN_PRODUCTION") {
+        if release_date.is_some_and(|pd| pd.2.is_some() && is_date_in_future(pd, today)) {
+            return true;
+        }
+        let has_past_full = release_date.is_some_and(|pd| is_date_on_or_before_today(pd, today));
+        return !has_past_full && season_year.is_none_or(|y| y >= today.0) && !has_rating;
+    }
+
+    if let Some(pd) = release_date {
+        return is_date_in_future(pd, today);
+    }
+    if let Some(y) = season_year {
+        return y > today.0;
+    }
+    // No date, no year, no confirming status: cannot prove it is released.
+    strict_missing && !has_rating
 }
 
 pub fn normalize_media_status(raw: Option<&str>) -> Option<MediaStatusFilter> {
@@ -589,6 +793,12 @@ pub fn matches_item_filters(
     meta: Option<&ItemFilterMeta>,
     filters: &SearchFilters,
 ) -> bool {
+    if meta.is_some_and(|m| m.unreleased) {
+        return false;
+    }
+    if item.season_year.is_some_and(|y| y > current_utc_ymd().0) {
+        return false;
+    }
     if !filters.media_type.matches(item.inferred_media_kind()) {
         return false;
     }
@@ -625,6 +835,44 @@ pub fn matches_item_filters(
         let status = meta.and_then(|m| m.status);
         if status != Some(filters.status) {
             return false;
+        }
+    }
+
+    if filters.supports_anime_format() && filters.anime_format != AnimeFormatFilter::Any {
+        let is_anime = item.inferred_media_kind() == MediaKind::Anime;
+        let norm_fmt = normalize_anime_format(item.format.as_deref());
+        match filters.anime_format {
+            AnimeFormatFilter::Tv => {
+                if !is_anime || norm_fmt != "TV" {
+                    return false;
+                }
+            }
+            AnimeFormatFilter::Ova => {
+                if !is_anime || norm_fmt != "OVA" {
+                    return false;
+                }
+            }
+            AnimeFormatFilter::Ona => {
+                if !is_anime || norm_fmt != "ONA" {
+                    return false;
+                }
+            }
+            AnimeFormatFilter::Special => {
+                if !is_anime || norm_fmt != "SPECIAL" {
+                    return false;
+                }
+            }
+            AnimeFormatFilter::ExcludeOva => {
+                if is_anime
+                    && matches!(
+                        norm_fmt.as_str(),
+                        "OVA" | "ONA" | "SPECIAL" | "MUSIC" | "RECAP"
+                    )
+                {
+                    return false;
+                }
+            }
+            AnimeFormatFilter::Any => {}
         }
     }
 
@@ -769,6 +1017,7 @@ mod tests {
             ItemFilterMeta {
                 status: Some(MediaStatusFilter::Ongoing),
                 popularity: Some(5000),
+                unreleased: false,
             },
         );
         meta.insert(
@@ -776,6 +1025,7 @@ mod tests {
             ItemFilterMeta {
                 status: Some(MediaStatusFilter::Completed),
                 popularity: Some(9000),
+                unreleased: false,
             },
         );
 
@@ -808,5 +1058,87 @@ mod tests {
         let sorted_newest = apply_client_filters_and_sort(&items, &meta, &f_all, true);
         let ids: Vec<&str> = sorted_newest.iter().map(|i| i.anilist_id.as_str()).collect();
         assert_eq!(ids, vec!["1", "mv_tt1", "2"]);
+    }
+
+    #[test]
+    fn detects_and_filters_unreleased_media_accurately() {
+        let today = (2026, 12, 9);
+        assert!(is_unreleased_media(Some("NOT_YET_RELEASED"), Some((2026, Some(1), Some(1))), Some(2026), true, today));
+        assert!(is_unreleased_media(Some("Planned"), None, Some(2026), false, today));
+        assert!(is_unreleased_media(Some("In Production"), None, Some(2026), false, today));
+        assert!(!is_unreleased_media(Some("In Production"), Some((2024, Some(5), Some(1))), Some(2024), true, today));
+        assert!(!is_unreleased_media(Some("RELEASING"), Some((2026, Some(12), Some(10))), Some(2026), false, today));
+        assert!(!is_unreleased_media(Some("Canceled"), Some((2002, Some(9), Some(20))), Some(2002), true, today));
+        assert!(is_unreleased_media(None, parse_release_date_ymd("2026-12-10T00:00:00.000Z"), Some(2026), false, today));
+        assert!(!is_unreleased_media(None, parse_release_date_ymd("2026-12-09T00:00:00.000Z"), Some(2026), false, today));
+        assert!(is_unreleased_media(None, None, Some(2027), false, today));
+        assert!(is_unreleased_media(None, None, None, false, today));
+        assert!(!is_unreleased_media(None, None, None, true, today));
+        assert!(is_unreleased_media(Some("TBA"), None, None, false, today));
+        assert!(!is_unreleased_media_lenient(None, None, None, false, today));
+
+        let future_item = mk_item("99", "Future Show", MediaKind::Anime, &["Action"], Some(2026), None);
+        let past_item = mk_item("100", "Past Show", MediaKind::Anime, &["Action"], Some(2025), Some(80));
+        let mut meta = HashMap::new();
+        meta.insert(
+            "99".to_string(),
+            ItemFilterMeta {
+                unreleased: true,
+                ..Default::default()
+            },
+        );
+        let res = apply_client_filters_and_sort(&[future_item, past_item], &meta, &SearchFilters::default(), true);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].anilist_id, "100");
+    }
+
+    #[test]
+    fn ova_and_anime_format_filter_normalizes_case_and_excludes_ovas() {
+        let mut tv = mk_item("10", "TV Show", MediaKind::Anime, &["Action"], Some(2024), Some(80));
+        tv.format = Some("TV".to_string());
+        let mut ova = mk_item("11", "Side Ova", MediaKind::Anime, &["Action"], Some(2024), Some(80));
+        ova.format = Some("Ova".to_string());
+        let mut spec = mk_item("12", "TV Special", MediaKind::Anime, &["Action"], Some(2024), Some(80));
+        spec.format = Some("tv_special".to_string());
+        let mut movie = mk_item("mv_tt1", "Cinema Movie", MediaKind::Movie, &["Action"], Some(2024), Some(80));
+        movie.format = Some("MOVIE".to_string());
+        let items = vec![tv, ova, spec, movie];
+        let meta = HashMap::new();
+
+        let f_ova = SearchFilters {
+            anime_format: AnimeFormatFilter::Ova,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_client_filters_and_sort(&items, &meta, &f_ova, false)
+                .into_iter()
+                .map(|i| i.anilist_id)
+                .collect::<Vec<_>>(),
+            vec!["11"]
+        );
+
+        let f_spec = SearchFilters {
+            anime_format: AnimeFormatFilter::Special,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_client_filters_and_sort(&items, &meta, &f_spec, false)
+                .into_iter()
+                .map(|i| i.anilist_id)
+                .collect::<Vec<_>>(),
+            vec!["12"]
+        );
+
+        let f_no_ova = SearchFilters {
+            anime_format: AnimeFormatFilter::ExcludeOva,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_client_filters_and_sort(&items, &meta, &f_no_ova, false)
+                .into_iter()
+                .map(|i| i.anilist_id)
+                .collect::<Vec<_>>(),
+            vec!["10", "mv_tt1"]
+        );
     }
 }

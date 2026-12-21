@@ -182,7 +182,7 @@ fn firebase_http_agent(read_timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(read_timeout_secs))
-        .user_agent("ani-gui-watchparty/2.0")
+        .user_agent("e-ma-watchparty/2.0")
         .build()
 }
 
@@ -1787,6 +1787,7 @@ fn run_mpv_ipc_sync_loop(
         let _ = writer_stream.flush();
 
         // Push initial OSD state
+        last_wp_cmd_token.clear();
         send_osd_state_to_mpv(&mut writer_stream, &active_room);
 
         let mut reader = BufReader::new(reader_stream);
@@ -2428,6 +2429,7 @@ mod tests {
                 audio_url: String::new(),
                 subtitle: crate::models::RawSubtitleRef::None,
                 skip_times: String::new(),
+                user_agent: String::new(),
             },
             StreamCandidate {
                 quality: "720p".to_string(),
@@ -2439,6 +2441,7 @@ mod tests {
                 audio_url: String::new(),
                 subtitle: crate::models::RawSubtitleRef::None,
                 skip_times: String::new(),
+                user_agent: String::new(),
             },
         ];
         assert_eq!(

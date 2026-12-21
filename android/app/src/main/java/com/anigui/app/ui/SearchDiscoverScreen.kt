@@ -1,15 +1,18 @@
 package com.anigui.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,15 +71,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anigui.app.data.AnimeFormatFilter
 import com.anigui.app.data.AnimeSearchResult
 import com.anigui.app.data.DiscoveryCategory
 import com.anigui.app.data.DiscoveryFeed
@@ -95,7 +103,6 @@ import kotlin.math.sin
 @Composable
 fun SearchDiscoverScreen(
     ui: UiState,
-    searchGridState: LazyGridState = rememberLazyGridState(),
     onSelectMediaFilter: (MediaFilter) -> Unit,
     onUpdateFilters: ((SearchFilters) -> SearchFilters) -> Unit,
     onClearFiltersSearchTitleOnly: () -> Unit,
@@ -109,15 +116,44 @@ fun SearchDiscoverScreen(
     onOpenDetails: (AnimeSearchResult) -> Unit
 ) {
     val s = LocalStrings.current
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val density = LocalDensity.current
+    val exitSlidePx = with(density) { 24.dp.roundToPx() }
+    val enterSlidePx = with(density) { 28.dp.roundToPx() }
     var showFilterSheet by remember { mutableStateOf(false) }
 
-    // Expanded Discovery Category Paginated Grid
-    if (ui.expandedDiscovery != null) {
-        val catTitle = when (ui.expandedDiscovery) {
+    AnimatedContent(
+        targetState = ui.expandedDiscovery,
+        transitionSpec = {
+            liquidGlassDirectionalScreenTransition(
+                motionEnabled = motionEnabled,
+                direction = if (targetState != null) 1 else -1,
+                isRtl = isRtl,
+                exitSlidePx = exitSlidePx,
+                enterSlidePx = enterSlidePx
+            )
+        },
+        label = "discover_subscreen_transition"
+    ) { expandedCategory ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .background(if (transition.isRunning) AniColors.BgCanvas else Color.Transparent)
+    ) {
+    if (expandedCategory != null) {
+        val catTitle = when (expandedCategory) {
             DiscoveryCategory.Latest -> s.latestReleases
             DiscoveryCategory.Trending -> s.trendingWorldwide
             DiscoveryCategory.TopRated -> s.topRated
         }
+        val expandedItems = remember(ui.expandedDiscoveryItems) {
+            ui.expandedDiscoveryItems.distinctBy { it.anilistId.ifBlank { it.animeId } }
+        }
+        val expandedGridState = rememberPreservedLazyGridState(
+            key = "expanded:${ui.expandedDiscoverySessionId}"
+        )
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -136,51 +172,104 @@ fun SearchDiscoverScreen(
                     }
                     Text(catTitle, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 19.sp)
                 }
-                IconButton(onClick = { onOpenCategory(ui.expandedDiscovery) }) {
+                IconButton(onClick = { onOpenCategory(expandedCategory) }) {
                     Icon(Icons.Default.Refresh, null, tint = AniColors.TextSecondary)
                 }
             }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(
-                    start = 14.dp,
-                    top = 14.dp,
-                    end = 14.dp,
-                    bottom = LocalFloatingNavBottomPadding.current
-                ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                items(ui.expandedDiscoveryItems, key = { it.anilistId }) { anime ->
-                    AnimePosterTile(
-                        anime = anime,
-                        statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
-                        onClick = { onOpenDetails(anime) }
-                    )
+            if (ui.expandedDiscoveryLoading && expandedItems.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(bottom = LocalFloatingNavBottomPadding.current),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 3.dp)
                 }
-                if (ui.expandedDiscoveryHasMore) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Button(
-                            shape = AniButtonShape,
-                            onClick = onLoadMoreCategory,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = AniColors.Accent,
-                                contentColor = AniColors.OnAccent
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                        ) { Text(s.loadMore) }
+            } else if (expandedItems.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(bottom = LocalFloatingNavBottomPadding.current),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text("تعذر تحميل القائمة", color = AniColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        shape = AniButtonShape,
+                        onClick = { onOpenCategory(expandedCategory) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AniColors.Accent,
+                            contentColor = AniColors.OnAccent
+                        )
+                    ) { Text("إعادة المحاولة") }
+                }
+            } else {
+                LazyVerticalGrid(
+                    state = expandedGridState,
+                    columns = GridCells.Adaptive(minSize = 148.dp),
+                    contentPadding = PaddingValues(
+                        start = 14.dp,
+                        top = 14.dp,
+                        end = 14.dp,
+                        bottom = LocalFloatingNavBottomPadding.current
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(expandedItems, key = { it.anilistId.ifBlank { it.animeId } }) { anime ->
+                        AnimePosterTile(
+                            anime = anime,
+                            statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
+                            onClick = { onOpenDetails(anime) }
+                        )
+                    }
+                    if (ui.expandedDiscoveryHasMore || ui.expandedDiscoveryLoadingMore) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (ui.expandedDiscoveryLoadingMore) {
+                                    CircularProgressIndicator(
+                                        color = AniColors.Accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                } else {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    if (ui.expandedDiscoveryLoadMoreError) {
+                                        Text(
+                                            "تعذر تحميل المزيد، حاول مرة أخرى",
+                                            color = AniColors.TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    Button(
+                                        shape = AniButtonShape,
+                                        onClick = onLoadMoreCategory,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AniColors.Accent,
+                                            contentColor = AniColors.OnAccent
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text(s.loadMore) }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        return
-    }
-
-    val trimmedQuery = ui.searchQuery.trim()
-    val useFilteredGrid = trimmedQuery.isNotEmpty() || ui.searchFilters.hasActiveDiscoverMode()
+    } else {
+        val trimmedQuery = ui.searchQuery.trim()
+        val useFilteredGrid = trimmedQuery.isNotEmpty() || ui.searchFilters.hasActiveDiscoverMode()
 
     if (useFilteredGrid) {
         val filteredResults = ui.searchResults
@@ -232,6 +321,7 @@ fun SearchDiscoverScreen(
                 onClearYear = { onUpdateFilters { it.copy(year = YearFilter.Any) } },
                 onClearStatus = { onUpdateFilters { it.copy(status = MediaStatusFilter.Any) } },
                 onClearRating = { onUpdateFilters { it.copy(minRating = MinRatingFilter.Any) } },
+                onClearFormat = { onUpdateFilters { it.copy(animeFormat = AnimeFormatFilter.Any) } },
                 onResetAll = onResetAllFilters
             )
 
@@ -279,6 +369,12 @@ fun SearchDiscoverScreen(
                     }
                 }
             } else {
+                val searchGridState = rememberPreservedLazyGridState(
+                    key = "search:${ui.searchScrollSessionId}"
+                )
+                val uniqueFilteredResults = remember(filteredResults) {
+                    filteredResults.distinctBy { "${it.anilistId}_${it.animeId}" }
+                }
                 LazyVerticalGrid(
                     state = searchGridState,
                     columns = GridCells.Adaptive(minSize = 152.dp),
@@ -292,7 +388,7 @@ fun SearchDiscoverScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(filteredResults, key = { "${it.anilistId}_${it.animeId}" }) { anime ->
+                    items(uniqueFilteredResults, key = { "${it.anilistId}_${it.animeId}" }) { anime ->
                         AnimePosterTile(
                             anime = anime,
                             statusName = ui.library.statusListFor(anime.anilistId)?.let { s.localizeListName(it.id, it.name) },
@@ -350,11 +446,14 @@ fun SearchDiscoverScreen(
             }
         }
 
+        val discoverScrollState = rememberPreservedScrollState(
+            key = "discover_root:${ui.searchFilters.mediaType.name}"
+        )
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .screenCanvasBackground()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(discoverScrollState)
                 .padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -382,6 +481,7 @@ fun SearchDiscoverScreen(
                 onClearYear = { onUpdateFilters { it.copy(year = YearFilter.Any) } },
                 onClearStatus = { onUpdateFilters { it.copy(status = MediaStatusFilter.Any) } },
                 onClearRating = { onUpdateFilters { it.copy(minRating = MinRatingFilter.Any) } },
+                onClearFormat = { onUpdateFilters { it.copy(animeFormat = AnimeFormatFilter.Any) } },
                 onResetAll = onResetAllFilters
             )
 
@@ -411,6 +511,9 @@ fun SearchDiscoverScreen(
             )
             Spacer(Modifier.height(LocalFloatingNavBottomPadding.current))
         }
+    }
+    }
+    }
     }
 
     if (showFilterSheet) {
@@ -460,6 +563,15 @@ private fun sortLabel(sort: SearchSort, s: AppStrings): String = when (sort) {
     SearchSort.Relevance -> s.sortRelevance
 }
 
+private fun animeFormatLabel(fmt: AnimeFormatFilter, s: AppStrings): String = when (fmt) {
+    AnimeFormatFilter.Any -> s.yearAny
+    AnimeFormatFilter.Tv -> s.fmtTv
+    AnimeFormatFilter.Ova -> s.fmtOva
+    AnimeFormatFilter.Ona -> s.fmtOna
+    AnimeFormatFilter.Special -> s.fmtSpecial
+    AnimeFormatFilter.ExcludeOva -> s.fmtExcludeOva
+}
+
 @Composable
 private fun SearchFilterToolbar(
     filters: SearchFilters,
@@ -472,6 +584,7 @@ private fun SearchFilterToolbar(
     onClearYear: () -> Unit,
     onClearStatus: () -> Unit,
     onClearRating: () -> Unit,
+    onClearFormat: () -> Unit,
     onResetAll: () -> Unit
 ) {
     var sortMenuOpen by remember { mutableStateOf(false) }
@@ -654,6 +767,13 @@ private fun SearchFilterToolbar(
                         label = "${strings.minRatingLabel} ${filters.minRating.chipLabel}",
                         accent = false,
                         onRemove = onClearRating
+                    )
+                }
+                if (filters.supportsAnimeFormat() && filters.animeFormat != AnimeFormatFilter.Any) {
+                    RemovableFilterChip(
+                        label = animeFormatLabel(filters.animeFormat, strings),
+                        accent = true,
+                        onRemove = onClearFormat
                     )
                 }
                 Text(
@@ -841,6 +961,25 @@ private fun SearchFilterBottomSheet(
                                 selected = filters.minRating == r,
                                 onClick = { onUpdateFilters { it.copy(minRating = r) } }
                             )
+                        }
+                    }
+                }
+
+                // 5. Anime Format / OVA Filter
+                if (filters.supportsAnimeFormat()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(strings.formatFilterLabel, color = AniColors.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            for (fmt in AnimeFormatFilter.entries) {
+                                FilterOptionPill(
+                                    label = animeFormatLabel(fmt, strings),
+                                    selected = filters.animeFormat == fmt,
+                                    onClick = { onUpdateFilters { it.copy(animeFormat = fmt) } }
+                                )
+                            }
                         }
                     }
                 }
@@ -1108,6 +1247,7 @@ fun AnimePosterTile(
     onClick: () -> Unit
 ) {
     val s = LocalStrings.current
+    val tileInteraction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
             .liquidGlassSurface(
@@ -1117,7 +1257,12 @@ fun AnimePosterTile(
                 solidBorder = AniColors.BorderSubtle
             )
             .then(overlayModifier)
-            .clickable(onClick = onClick)
+            .tactileCardPress(tileInteraction)
+            .clickable(
+                interactionSource = tileInteraction,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {

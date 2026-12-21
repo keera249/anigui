@@ -9,6 +9,7 @@ import com.anigui.app.data.ProfileSyncBundle
 import com.anigui.app.data.StatusList
 import com.anigui.app.data.Store
 import com.anigui.app.data.SyncBackend
+import com.anigui.app.data.TimestampBookmark
 import com.anigui.app.data.nowUnix
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -303,5 +304,64 @@ class SyncAntiResurrectionTest {
         )
         val localBundle = remoteBundle.copy(libraryJson = local.toJsonString())
         assertTrue(SyncBackend.hasNewerTombstones(localBundle, remoteBundle))
+    }
+
+    @Test
+    fun deletedBookmarkStaysDeletedAcrossMergeAndNewerEditWins() {
+        val now = nowUnix()
+        val delTs = now - 50L
+        val keepBm = TimestampBookmark(
+            id = "bm_keep",
+            mediaId = "al:21",
+            animeId = "21",
+            mediaType = "anime",
+            title = "One Piece",
+            episodeLabel = "الحلقة 1015",
+            episodeNumber = "1015",
+            timestampSec = 1000L,
+            note = "Gear 5",
+            createdAt = now - 300L,
+            updatedAt = now - 100L
+        )
+        val deletedBm = TimestampBookmark(
+            id = "bm_del",
+            mediaId = "al:1",
+            animeId = "1",
+            mediaType = "anime",
+            title = "Cowboy Bebop",
+            episodeLabel = "الحلقة 5",
+            episodeNumber = "5",
+            timestampSec = 320L,
+            note = "Rain",
+            createdAt = now - 400L,
+            updatedAt = delTs - 10L
+        )
+        val local = ProfileSyncBundle(
+            profileId = "keera",
+            schemaVersion = PROFILE_SYNC_SCHEMA_V2,
+            rev = 2L,
+            updatedAt = delTs,
+            libraryJson = LibraryState().toJsonString(),
+            bookmarksJson = TimestampBookmark.listToJsonString(listOf(keepBm)),
+            bookmarkTombstones = mapOf("bm_del" to delTs)
+        )
+        val remote = ProfileSyncBundle(
+            profileId = "keera",
+            schemaVersion = PROFILE_SYNC_SCHEMA_V2,
+            rev = 3L,
+            updatedAt = delTs,
+            libraryJson = LibraryState().toJsonString(),
+            bookmarksJson = TimestampBookmark.listToJsonString(
+                listOf(keepBm.copy(note = "Edited later", updatedAt = now - 20L), deletedBm)
+            ),
+            bookmarkTombstones = emptyMap()
+        )
+        assertTrue(SyncBackend.hasNewerTombstones(local, remote))
+        val merged = SyncBackend.mergeBundles(local, remote, nowSec = now)
+        val mergedList = TimestampBookmark.listFromJsonString(merged.bookmarksJson)
+        assertEquals(1, mergedList.size)
+        assertEquals("bm_keep", mergedList.first().id)
+        assertEquals("Edited later", mergedList.first().note)
+        assertEquals(delTs, merged.bookmarkTombstones["bm_del"])
     }
 }

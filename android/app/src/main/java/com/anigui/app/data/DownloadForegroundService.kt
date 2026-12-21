@@ -15,7 +15,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.anigui.app.AniGuiApp
+import com.anigui.app.EmaApp
 import com.anigui.app.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +59,7 @@ class DownloadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        downloadManager = (application as AniGuiApp).downloadManager
+        downloadManager = (application as EmaApp).downloadManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ensureChannel()
         collectorJob = serviceScope.launch {
@@ -194,7 +194,7 @@ class DownloadForegroundService : Service() {
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AniGui::DownloadWakeLock").apply {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EMA::DownloadWakeLock").apply {
                     setReferenceCounted(false)
                 }
             }
@@ -211,7 +211,7 @@ class DownloadForegroundService : Service() {
                     @Suppress("DEPRECATION")
                     WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 }
-                wifiLock = wm.createWifiLock(mode, "AniGui::DownloadWifiLock").apply {
+                wifiLock = wm.createWifiLock(mode, "EMA::DownloadWifiLock").apply {
                     setReferenceCounted(false)
                 }
             }

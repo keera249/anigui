@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">E-MA</string>
+    <string name="widget_cw_1x1_label">أكمل المشاهدة (1×1)</string>
+    <string name="widget_cw_2x2_label">أكمل المشاهدة (متوسط 2×2)</string>
+    <string name="widget_cw_label">أكمل المشاهدة (شريط 4×1)</string>
+    <string name="widget_cw_large_label">أكمل المشاهدة (كبير 4×2)</string>
+    <string name="widget_cw_description">استكمل مشاهدة الأنمي والمسلسلات والأفلام مباشرة من الشاشة الرئيسية</string>
+    <string name="widget_smart_highlight_label">أقرب حلقة / اقتراح عشوائي</string>
+    <string name="widget_smart_highlight_description">يعرض أقرب حلقة قادمة من قائمتك أو اقتراحاً عشوائياً من قائمة سأشاهده</string>
 </resources>

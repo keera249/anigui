@@ -2,6 +2,7 @@ package com.anigui.app.ui
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
@@ -91,7 +93,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
@@ -120,13 +124,15 @@ import com.anigui.app.state.SocialBannerAlert
 import com.anigui.app.state.UiState
 
 @Composable
-fun AniGuiRoot(
+fun EmaRoot(
     vm: AppViewModel,
     onPickAvatarPhoto: (String) -> Unit,
     onPickSubtitleFile: () -> Unit,
     onPickDownloadFolder: () -> Unit,
     onRequestStorageAccess: () -> Unit,
-    onRequestNotificationPermission: () -> Unit = {}
+    onRequestNotificationPermission: () -> Unit = {},
+    isInPipMode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null
 ) {
     val ui by vm.ui.collectAsState()
     val activeJobs by vm.downloadManager.activeJobs.collectAsState()
@@ -137,7 +143,7 @@ fun AniGuiRoot(
     val activity = LocalContext.current as? Activity
     var lastRootBackPressMs by remember { mutableLongStateOf(0L) }
 
-    AniGuiTheme(
+    EmaTheme(
         appTheme = ui.activeTheme,
         liquidGlassEnabled = ui.liquidGlassEnabled
     ) {
@@ -151,7 +157,8 @@ fun AniGuiRoot(
         CompositionLocalProvider(
             LocalStrings provides strings,
             LocalLayoutDirection provides layoutDir,
-            LocalFloatingNavBottomPadding provides floatingBottomPad
+            LocalFloatingNavBottomPadding provides floatingBottomPad,
+            LocalScrollPositionStore provides vm.scrollPositionStore
         ) {
             var introRevealProgress by remember { mutableFloatStateOf(if (ui.showLaunchIntro) 0f else 1f) }
             val postLoginReveal = remember { Animatable(1f) }
@@ -233,7 +240,9 @@ fun AniGuiRoot(
                 }
             }
 
-            val inFullscreenPlayer = ui.currentTab == NavTab.NowPlaying && ui.activeSession != null && ui.isPlayerFullscreen
+            val inFullscreenPlayer = ui.currentTab == NavTab.NowPlaying &&
+                ui.activeSession != null &&
+                (ui.isPlayerFullscreen || isInPipMode)
             var moreMenuOpen by remember { mutableStateOf(false) }
             BackHandler(enabled = moreMenuOpen) {
                 moreMenuOpen = false
@@ -405,7 +414,7 @@ fun AniGuiRoot(
                                             size = 32.dp,
                                             modifier = Modifier.clickable {
                                                 focusManager.clearFocus(force = true)
-                                                vm.navigate(if (prof.isAdmin) NavTab.Users else NavTab.Settings)
+                                                vm.navigate(NavTab.Profile)
                                             }
                                         )
                                     }
@@ -495,10 +504,6 @@ fun AniGuiRoot(
                     }
                 }
             ) { padding ->
-                val searchGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-                LaunchedEffect(ui.searchQuery, ui.mediaFilter, ui.searchFilters) {
-                    searchGridState.scrollToItem(0)
-                }
                 Box(
                     modifier = if (inFullscreenPlayer) {
                         Modifier.fillMaxSize()
@@ -509,7 +514,100 @@ fun AniGuiRoot(
                             .imePadding()
                     }
                 ) {
-                    when (ui.currentTab) {
+                    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+                    if (ui.currentTab == NavTab.NowPlaying) {
+                        val sess = ui.activeSession
+                        if (sess != null) {
+                            NowPlayingScreen(
+                                session = sess,
+                                settings = ui.settings,
+                                isFullscreen = ui.isPlayerFullscreen || isInPipMode,
+                                isInPipMode = isInPipMode,
+                                onEnterPip = onEnterPip,
+                                onUpdateSettings = { vm.saveSettings(it) },
+                                onToggleFullscreen = { vm.setPlayerFullscreen(!ui.isPlayerFullscreen) },
+                                onBack = {
+                                    vm.navigateBackOneStep()
+                                },
+                                onPrevEpisode = { vm.switchSessionEpisode(-1) },
+                                onNextEpisode = { vm.switchSessionEpisode(1) },
+                                onSelectEpisode = { ep -> vm.selectSessionEpisode(ep) },
+                                onSelectCandidate = { vm.selectStreamCandidate(it) },
+                                onRetryPlayback = { vm.retryActiveSessionPlayback() },
+                                onAdjustSubDelay = { vm.adjustSubDelay(it) },
+                                onResetSubDelay = { vm.resetSubDelay() },
+                                onToggleCaptions = { vm.toggleCaptions() },
+                                onSetSpeed = { vm.setPlaybackSpeed(it) },
+                                onSaveResume = { p, d, end, reason -> vm.onSaveResumePosition(p, d, end, reason) },
+                                onPlaybackStateActive = { active -> vm.setMiniPlayerActive(active) },
+                                onUpdatePositionMs = { posMs -> vm.updateSessionPositionMs(posMs) },
+                                onOpenDetails = {
+                                    vm.setPlayerFullscreen(false)
+                                    vm.openAnimeDetails(sess.anime, NavTab.Home)
+                                },
+                                onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) },
+                                onLoadSubOptions = { force -> vm.loadSubtitleOptions(force) },
+                                onApplySubOption = { opt -> vm.applySubtitleOption(opt) },
+                                onRefetchSub = { vm.clearAndRefetchSubtitle() },
+                                onForceAutoTranslate = { vm.forceAutoTranslateEnglish() },
+                                onToggleHideFiller = { vm.toggleHideFiller(sess.anime.anilistId) },
+                                watchPartyRoom = ui.watchPartyRoom,
+                                isWatchPartyHost = ui.isWatchPartyHost,
+                                canControlWatchParty = ui.canControlWatchParty,
+                                watchPartyBusy = ui.watchPartyBusy,
+                                watchPartySendingInvites = ui.watchPartySendingInvites,
+                                watchPartyToast = ui.watchPartyToast,
+                                friends = ui.friends,
+                                onSendWatchPartyInvites = { ids, onDone ->
+                                    vm.sendWatchPartyInvites(ids, onDone)
+                                },
+                                onToggleAllowGuestsControl = { allow ->
+                                    vm.toggleWatchPartyGuestsControl(allow)
+                                },
+                                onSendWaitPing = { vm.sendWatchPartyWaitPing() },
+                                onLeaveWatchParty = { vm.leaveWatchParty() },
+                                onLocalWatchPartyStateChanged = { playing, posSec ->
+                                    vm.onLocalWatchPartyPlaybackChange(playing, posSec)
+                                },
+                                onOpenFriends = {
+                                    vm.setPlayerFullscreen(false)
+                                    vm.openFriendsScreen()
+                                },
+                                onRefreshFriends = {
+                                    vm.refreshSocialInbox(silent = true)
+                                },
+                                onSaveBookmark = { tsSec, note, thumbTempId ->
+                                    vm.saveTimestampBookmark(sess.anime, sess.episode, tsSec, note, thumbTempId)
+                                }
+                            )
+                        } else {
+                            vm.navigate(NavTab.Home)
+                        }
+                    } else {
+                    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                    val density = LocalDensity.current
+                    val exitSlidePx = with(density) { 24.dp.roundToPx() }
+                    val enterSlidePx = with(density) { 28.dp.roundToPx() }
+                    AnimatedContent(
+                        targetState = ui.currentTab,
+                        transitionSpec = {
+                            liquidGlassDirectionalScreenTransition(
+                                motionEnabled = motionEnabled,
+                                direction = screenTransitionDirection(initialState, targetState),
+                                isRtl = isRtl,
+                                exitSlidePx = exitSlidePx,
+                                enterSlidePx = enterSlidePx
+                            )
+                        },
+                        label = "global_screen_transition"
+                    ) { activeTab ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .background(if (transition.isRunning) AniColors.BgCanvas else Color.Transparent)
+                    ) {
+                    when (activeTab) {
                         NavTab.Home -> HomeScreen(
                             ui = ui,
                             onSelectMediaFilter = { vm.setMediaFilter(it) },
@@ -521,11 +619,11 @@ fun AniGuiRoot(
                             onRequestRemoveCw = { vm.requestRemoveCw(it) },
                             onConfirmRemoveCw = { vm.confirmRemoveCw() },
                             onDismissRemoveCw = { vm.requestRemoveCw(null) },
-                            onPlayLatest = { vm.playEpisode(it.anime, it.latestEp) }
+                            onPlayLatest = { vm.playEpisode(it.anime, it.latestEp) },
+                            onSeeAllUpcoming = { vm.openUpcomingScreen() }
                         )
                         NavTab.Search -> SearchDiscoverScreen(
                             ui = ui,
-                            searchGridState = searchGridState,
                             onSelectMediaFilter = { vm.setMediaFilter(it) },
                             onUpdateFilters = { transform -> vm.updateSearchFilters(350L, transform) },
                             onClearFiltersSearchTitleOnly = { vm.clearFiltersSearchTitleOnly() },
@@ -552,7 +650,8 @@ fun AniGuiRoot(
                             onResolveRange = { spec, avail -> vm.resolveEpisodeSelection(spec, avail) },
                             onShareMedia = { vm.openShareSheet(it) },
                             onStartWatchParty = { a, ep -> vm.openWatchPartyLaunchSheet(a, ep, ui.detailsEpisodes) },
-                            onClickGenre = { kind, genre -> vm.openGenreDiscover(kind, genre) }
+                            onClickGenre = { kind, genre -> vm.openGenreDiscover(kind, genre) },
+                            onToggleHideFiller = { vm.toggleHideFiller(it) }
                         )
                         NavTab.Friends -> FriendsScreen(
                             ui = ui,
@@ -571,19 +670,30 @@ fun AniGuiRoot(
                             onOpenFriendLibrary = { vm.openFriendLibrary(it) },
                             onCloseFriendLibrary = { vm.closeFriendLibrary() },
                             onRefreshFriendLibrary = { vm.refreshViewingFriendLibrary() },
+                            onSelectFriendLibraryMode = { vm.setFriendLibraryMode(it) },
+                            onSelectFriendLibraryList = { vm.setFriendLibrarySelectedList(it) },
+                            onSelectFriendLibraryCollection = { vm.setFriendLibrarySelectedCollection(it) },
+                            onSelectFriendCollectionDetail = { vm.setFriendCollectionDetail(it) },
                             onOpenFriendAnimeDetails = { vm.openAnimeDetails(it, NavTab.Friends) },
-                            onMoveFriendAnimeToMyList = { a, lid -> vm.setStatusList(a, lid) }
+                            onMoveFriendAnimeToMyList = { a, lid -> vm.setStatusList(a, lid) },
+                            onSendQuickRecommend = { friend, anime, note ->
+                                vm.sendMediaRecommendation(anime, listOf(friend.id), note)
+                            },
+                            onShowToast = { vm.showToastInfo(it) }
                         )
                         NavTab.Lists -> ListsScreen(
                             ui = ui,
+                            onSelectList = { vm.setSelectedStatusList(it) },
                             onCreateList = { vm.createStatusList(it) },
                             onRenameList = { id, n -> vm.renameStatusList(id, n) },
                             onDeleteList = { vm.deleteStatusList(it) },
                             onMoveAnime = { a, lid -> vm.setStatusList(a, lid) },
-                            onOpenDetails = { vm.openAnimeDetails(it, NavTab.Lists) }
+                            onOpenDetails = { vm.openAnimeDetails(it, NavTab.Lists) },
+                            onOpenUpcoming = { vm.openUpcomingScreen() }
                         )
                         NavTab.Collections -> CollectionsScreen(
                             ui = ui,
+                            onSelectCollection = { vm.setSelectedCollection(it) },
                             onCreateCollection = { vm.createCollection(it) },
                             onRenameCollection = { id, n -> vm.renameCollection(id, n) },
                             onDeleteCollection = { vm.deleteCollection(it) },
@@ -635,11 +745,22 @@ fun AniGuiRoot(
                             onDeleteSavedBatch = { vm.downloadManager.deleteSavedDownloads(it) },
                             onDeleteFolder = { folderPath, items ->
                                 vm.downloadManager.deleteDownloadFolder(folderPath, items)
-                            }
+                            },
+                            autoCleanEnabled = ui.settings.autoCleanDownloads,
+                            onToggleAutoClean = { enabled ->
+                                vm.saveSettings(ui.settings.copy(autoCleanDownloads = enabled))
+                            },
+                            onCleanCompletedNow = { vm.cleanCompletedDownloadsNow() },
+                            onTogglePinned = { vm.toggleDownloadPinned(it) }
                         )
                         NavTab.Schedule -> ScheduleScreen(
                             ui = ui,
                             onSearchSchedule = { vm.lookupSchedule(it) }
+                        )
+                        NavTab.Upcoming -> UpcomingFullScreen(
+                            ui = ui,
+                            onBack = { vm.navigateBackOneStep() },
+                            onOpenDetails = { vm.openAnimeDetails(it, NavTab.Upcoming) }
                         )
                         NavTab.Users -> UsersAdminScreen(
                             ui = ui,
@@ -656,21 +777,37 @@ fun AniGuiRoot(
                             onAddUser = { n, p, av -> vm.adminAddUser(n, p, av) },
                             onRenameUser = { id, n -> vm.adminRenameUser(id, n) },
                             onSetUserPin = { id, p -> vm.adminSetUserPin(id, p) },
-                            onDeleteUser = { vm.adminDeleteUser(it) }
+                            onDeleteUser = { vm.adminDeleteUser(it) },
+                            onOpenDetails = { vm.openAnimeDetails(it, activeTab) },
+                            onPlayBookmark = { vm.playBookmark(it) },
+                            onUpdateBookmarkNote = { id, note -> vm.updateTimestampBookmarkNote(id, note) },
+                            onDeleteBookmark = { vm.deleteTimestampBookmark(it) }
                         )
-                        NavTab.Settings -> SettingsScreen(
+                        NavTab.Profile -> ProfileScreen(
                             ui = ui,
                             onPickPhoto = onPickAvatarPhoto,
                             onSetAvatar = { id, av -> vm.setProfileAvatar(id, av) },
                             onChangeOwnPin = { cur, next, conf, onDone -> vm.changeOwnPin(cur, next, conf, onDone) },
-                            onCheckUpdates = { vm.checkForAppUpdates(manual = true) },
-                            onLogout = { vm.logout() },
-                            onSaveSettings = { vm.saveSettings(it) },
-                            onSelectTheme = { vm.selectAppTheme(it) },
-                            onToggleLiquidGlass = { vm.setLiquidGlassEnabled(it) },
                             onSetListVisibleToFriends = { id, vis -> vm.setListVisibleToFriends(id, vis) },
                             onSetCollectionVisibleToFriends = { id, vis -> vm.setCollectionVisibleToFriends(id, vis) },
                             onSetAllLibraryVisibleToFriends = { vis -> vm.setAllLibraryVisibleToFriends(vis) },
+                            onSetProfileLocked = { locked -> vm.setProfileLocked(locked) },
+                            onOpenDetails = { vm.openAnimeDetails(it, activeTab) },
+                            onPlayBookmark = { vm.playBookmark(it) },
+                            onUpdateBookmarkNote = { id, note -> vm.updateTimestampBookmarkNote(id, note) },
+                            onDeleteBookmark = { vm.deleteTimestampBookmark(it) },
+                            onOpenSettings = { vm.navigate(NavTab.Settings) },
+                            onLogout = { vm.logout() }
+                        )
+                        NavTab.Settings -> SettingsScreen(
+                            ui = ui,
+                            savedDownloadsCount = savedDownloads.size,
+                            savedDownloadsBytes = savedDownloads.sumOf { it.fileSizeBytes },
+                            onCheckUpdates = { vm.checkForAppUpdates(manual = true) },
+                            onSaveSettings = { vm.saveSettings(it) },
+                            onSelectTheme = { vm.selectAppTheme(it) },
+                            onToggleLiquidGlass = { vm.setLiquidGlassEnabled(it) },
+                            onToggleLauncherIcon = { vm.setLauncherIconFollowsTheme(it) },
                             onSaveDownloadDir = { vm.setCustomDownloadDir(it) },
                             onBrowseDownloadFolder = onPickDownloadFolder,
                             onResetDownloadFolder = { vm.resetDownloadDir() },
@@ -684,71 +821,10 @@ fun AniGuiRoot(
                             },
                             onClearBroadcast = { vm.adminClearBroadcast() }
                         )
-                        NavTab.NowPlaying -> {
-                            val sess = ui.activeSession
-                            if (sess != null) {
-                                NowPlayingScreen(
-                                    session = sess,
-                                    settings = ui.settings,
-                                    isFullscreen = ui.isPlayerFullscreen,
-                                    onUpdateSettings = { vm.saveSettings(it) },
-                                    onToggleFullscreen = { vm.setPlayerFullscreen(!ui.isPlayerFullscreen) },
-                                    onBack = {
-                                        if (ui.isPlayerFullscreen) {
-                                            vm.setPlayerFullscreen(false)
-                                        } else {
-                                            vm.navigateBackOneStep()
-                                        }
-                                    },
-                                    onPrevEpisode = { vm.switchSessionEpisode(-1) },
-                                    onNextEpisode = { vm.switchSessionEpisode(1) },
-                                    onSelectCandidate = { vm.selectStreamCandidate(it) },
-                                    onAdjustSubDelay = { vm.adjustSubDelay(it) },
-                                    onResetSubDelay = { vm.resetSubDelay() },
-                                    onToggleCaptions = { vm.toggleCaptions() },
-                                    onSetSpeed = { vm.setPlaybackSpeed(it) },
-                                    onSaveResume = { p, d, end, reason -> vm.onSaveResumePosition(p, d, end, reason) },
-                                    onPlaybackStateActive = { active -> vm.setMiniPlayerActive(active) },
-                                    onUpdatePositionMs = { posMs -> vm.updateSessionPositionMs(posMs) },
-                                    onOpenDetails = {
-                                        vm.setPlayerFullscreen(false)
-                                        vm.openAnimeDetails(sess.anime, NavTab.Home)
-                                    },
-                                    onDownloadCurrent = { vm.openDownloadQualityModal(sess.anime, listOf(sess.episode)) },
-                                    onLoadSubOptions = { force -> vm.loadSubtitleOptions(force) },
-                                    onApplySubOption = { opt -> vm.applySubtitleOption(opt) },
-                                    onRefetchSub = { vm.clearAndRefetchSubtitle() },
-                                    onForceAutoTranslate = { vm.forceAutoTranslateEnglish() },
-                                    watchPartyRoom = ui.watchPartyRoom,
-                                    isWatchPartyHost = ui.isWatchPartyHost,
-                                    canControlWatchParty = ui.canControlWatchParty,
-                                    watchPartyBusy = ui.watchPartyBusy,
-                                    watchPartySendingInvites = ui.watchPartySendingInvites,
-                                    watchPartyToast = ui.watchPartyToast,
-                                    friends = ui.friends,
-                                    onSendWatchPartyInvites = { ids, onDone ->
-                                        vm.sendWatchPartyInvites(ids, onDone)
-                                    },
-                                    onToggleAllowGuestsControl = { allow ->
-                                        vm.toggleWatchPartyGuestsControl(allow)
-                                    },
-                                    onSendWaitPing = { vm.sendWatchPartyWaitPing() },
-                                    onLeaveWatchParty = { vm.leaveWatchParty() },
-                                    onLocalWatchPartyStateChanged = { playing, posSec ->
-                                        vm.onLocalWatchPartyPlaybackChange(playing, posSec)
-                                    },
-                                    onOpenFriends = {
-                                        vm.setPlayerFullscreen(false)
-                                        vm.openFriendsScreen()
-                                    },
-                                    onRefreshFriends = {
-                                        vm.refreshSocialInbox(silent = true)
-                                    }
-                                )
-                            } else {
-                                vm.navigate(NavTab.Home)
-                            }
-                        }
+                        NavTab.NowPlaying -> Unit
+                    }
+                    }
+                    }
                     }
 
                     // Subtle In-App Watch Party Invite Banner when a new invite arrives
@@ -1067,6 +1143,20 @@ fun AniGuiRoot(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (isErr && ui.canRetryPlayback) {
+                                        Text(
+                                            strings.retryPlayback,
+                                            color = AniColors.OnAccent,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier
+                                                .padding(start = 8.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(AniColors.Accent)
+                                                .clickable { vm.retryLastPlayback() }
+                                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
                                     Text(
                                         strings.dismiss,
                                         color = AniColors.TextPrimary,
@@ -1141,16 +1231,18 @@ fun AniGuiRoot(
                                 }
                             }
 
-                            // Floating Pill-Shaped Bottom Navigation Dock (Home, Search, Lists, Collections, Downloads)
-                            FloatingPillNavBar(
-                                currentTab = ui.currentTab,
-                                strings = strings,
-                                activeDlCount = activeDlCount,
-                                onSelectTab = { tab ->
-                                    focusManager.clearFocus(force = true)
-                                    vm.navigate(tab)
-                                }
-                            )
+                            // Floating Pill-Shaped Bottom Navigation Dock (hidden on Watch screen so nothing is overlapped)
+                            if (ui.currentTab != NavTab.NowPlaying) {
+                                FloatingPillNavBar(
+                                    currentTab = ui.currentTab,
+                                    strings = strings,
+                                    activeDlCount = activeDlCount,
+                                    onSelectTab = { tab ->
+                                        focusManager.clearFocus(force = true)
+                                        vm.navigate(tab)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -1166,6 +1258,7 @@ fun AniGuiRoot(
                 socialBadgeCount = ui.unreadRecommendationsCount + ui.pendingFriendRequestsCount + ui.pendingWatchInvitesCount,
                 showFriendsEntry = ui.syncServerUrl.isNotBlank(),
                 onDismiss = { moreMenuOpen = false },
+                onNavigateProfile = { moreMenuOpen = false; vm.navigate(NavTab.Profile) },
                 onNavigateFriends = { moreMenuOpen = false; vm.openFriendsScreen() },
                 onNavigateUsers = { moreMenuOpen = false; vm.navigate(NavTab.Users) },
                 onNavigateSettings = { moreMenuOpen = false; vm.navigate(NavTab.Settings) },
@@ -1315,10 +1408,10 @@ private fun FloatingPillNavBar(
             .fillMaxWidth()
             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp)
             .shadow(
-                elevation = 18.dp,
+                elevation = 12.dp,
                 shape = dockShape,
-                ambientColor = Color.Black.copy(alpha = 0.55f),
-                spotColor = Color.Black.copy(alpha = 0.75f)
+                ambientColor = Color.Black.copy(alpha = 0.45f),
+                spotColor = Color.Black.copy(alpha = 0.60f)
             )
     ) {
         if (glassOn) {
@@ -1347,13 +1440,13 @@ private fun FloatingPillNavBar(
             val indicatorOffsetX by animateDpAsState(
                 targetValue = tabWidth * lastSelectedIndex,
                 animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    dampingRatio = 0.68f,
                     stiffness = Spring.StiffnessMediumLow
                 ),
                 label = "navIndicatorOffsetX"
             )
 
-            // Smooth gliding capsule indicator
+            // Smooth spring-morphing liquid capsule indicator
             if (indicatorAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -1363,8 +1456,23 @@ private fun FloatingPillNavBar(
                         .padding(horizontal = 2.dp, vertical = 1.dp)
                         .graphicsLayer { alpha = indicatorAlpha }
                         .clip(capsuleShape)
-                        .background(indicatorTint)
-                        .border(1.dp, indicatorBorder, capsuleShape)
+                        .background(
+                            if (glassOn) {
+                                Brush.verticalGradient(
+                                    listOf(
+                                        AniColors.AccentHover.copy(alpha = 0.26f),
+                                        indicatorTint
+                                    )
+                                )
+                            } else {
+                                Brush.verticalGradient(listOf(indicatorTint, indicatorTint))
+                            }
+                        )
+                        .border(
+                            width = 0.85.dp,
+                            color = indicatorBorder,
+                            shape = capsuleShape
+                        )
                 )
             }
 
@@ -1464,6 +1572,7 @@ private fun BurgerMenuOverlay(
     socialBadgeCount: Int,
     showFriendsEntry: Boolean,
     onDismiss: () -> Unit,
+    onNavigateProfile: () -> Unit,
     onNavigateFriends: () -> Unit,
     onNavigateUsers: () -> Unit,
     onNavigateSettings: () -> Unit,
@@ -1585,6 +1694,13 @@ private fun BurgerMenuOverlay(
                     }
                     HorizontalDivider(color = dividerCol)
                     Spacer(Modifier.height(2.dp))
+                    BurgerMenuItemRow(
+                        icon = Icons.Rounded.Person,
+                        label = strings.profile,
+                        iconTint = AniColors.AccentHover,
+                        selected = currentTab == NavTab.Profile,
+                        onClick = onNavigateProfile
+                    )
                     if (showFriendsEntry) {
                         BurgerMenuItemRow(
                             icon = Icons.Rounded.Inbox,

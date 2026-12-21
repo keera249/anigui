@@ -1,20 +1,20 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "E-MA"
-!define APP_VERSION "2.1.0"
-!define APP_EXE "ani-gui.exe"
+!define APP_VERSION "2.2.0"
+!define APP_EXE "e-ma.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\E-MA"
 
 Name "${APP_NAME} ${APP_VERSION}"
-OutFile "Ani-GUI-Setup-${APP_VERSION}.exe"
+OutFile "E-MA-Setup-${APP_VERSION}.exe"
 InstallDir "$PROGRAMFILES64\E-MA"
 InstallDirRegKey HKLM "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 Unicode true
 
-!define MUI_ICON "..\assets\ani-gui.ico"
-!define MUI_UNICON "..\assets\ani-gui.ico"
+!define MUI_ICON "..\assets\e-ma.ico"
+!define MUI_UNICON "..\assets\e-ma.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
@@ -33,13 +33,14 @@ Section "E-MA (App + mpv + yt-dlp + ffmpeg)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
 
+  Delete "$INSTDIR\ani-gui.exe"
   File "bundle\${APP_EXE}"
-  File "..\assets\ani-gui.ico"
-  File "..\assets\ani-gui-crimson.ico"
-  File "..\assets\ani-gui-cyan.ico"
-  File "..\assets\ani-gui-purple.ico"
-  File "..\assets\ani-gui-gold.ico"
-  File "..\assets\ani-gui-emerald.ico"
+  File "..\assets\e-ma.ico"
+  File "..\assets\e-ma-crimson.ico"
+  File "..\assets\e-ma-cyan.ico"
+  File "..\assets\e-ma-purple.ico"
+  File "..\assets\e-ma-gold.ico"
+  File "..\assets\e-ma-emerald.ico"
 
   SetOutPath "$INSTDIR\bin"
   File /r "bundle\bin\*.*"
@@ -49,17 +50,17 @@ Section "E-MA (App + mpv + yt-dlp + ffmpeg)" SecMain
 
   ; Start Menu Shortcuts
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\ani-gui.ico" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\e-ma.ico" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 
   ; Desktop Shortcut
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\ani-gui.ico" 0
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\e-ma.ico" 0
 
   ; Windows Add/Remove Programs Registration
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "Keera"
-  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\ani-gui.ico"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\e-ma.ico"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
@@ -73,12 +74,13 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
   Delete "$INSTDIR\${APP_EXE}"
-  Delete "$INSTDIR\ani-gui.ico"
-  Delete "$INSTDIR\ani-gui-crimson.ico"
-  Delete "$INSTDIR\ani-gui-cyan.ico"
-  Delete "$INSTDIR\ani-gui-purple.ico"
-  Delete "$INSTDIR\ani-gui-gold.ico"
-  Delete "$INSTDIR\ani-gui-emerald.ico"
+  Delete "$INSTDIR\ani-gui.exe"
+  Delete "$INSTDIR\e-ma.ico"
+  Delete "$INSTDIR\e-ma-crimson.ico"
+  Delete "$INSTDIR\e-ma-cyan.ico"
+  Delete "$INSTDIR\e-ma-purple.ico"
+  Delete "$INSTDIR\e-ma-gold.ico"
+  Delete "$INSTDIR\e-ma-emerald.ico"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\bin"
   RMDir "$INSTDIR"

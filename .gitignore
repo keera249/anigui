@@ -3,6 +3,7 @@
 *.deb
 linux/pkg/
 windows/Ani-GUI-Setup-*.exe
+windows/E-MA-Setup-*.exe
 windows/*.zip
 windows/bundle/*.exe
 windows/bundle/bin/*.exe
@@ -10,6 +11,7 @@ windows/bundle/bin/*.dll
 .DS_Store
 Thumbs.db
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 .env

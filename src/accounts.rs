@@ -4,7 +4,7 @@ use crate::history::{
 };
 use crate::library::{LibraryState, merge_libraries};
 use crate::miruro::extract_anilist_id;
-use crate::models::HistoryEntry;
+use crate::models::{HistoryEntry, TimestampBookmark};
 use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
@@ -832,6 +832,10 @@ pub struct ProfileSyncBundle {
     pub deleted_continue_watching: BTreeMap<String, u64>,
     #[serde(default)]
     pub history_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub bookmarks_json: Option<String>,
+    #[serde(default)]
+    pub bookmark_tombstones: BTreeMap<String, u64>,
 }
 
 impl ProfileSyncBundle {
@@ -850,13 +854,20 @@ impl ProfileSyncBundle {
             .as_deref()
             .and_then(|s| serde_json::from_str::<LibraryState>(s).ok())
             .is_some_and(|l| l.has_any_meaningful_data());
+        let has_bookmarks = self
+            .bookmarks_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
+            .is_some_and(|v| !v.is_empty());
         has_hsts
             || has_hidden
             || has_lib
+            || has_bookmarks
             || !self.resume_files.is_empty()
             || !self.resume_tombstones.is_empty()
             || !self.deleted_continue_watching.is_empty()
             || !self.history_tombstones.is_empty()
+            || !self.bookmark_tombstones.is_empty()
     }
 }
 
@@ -872,6 +883,80 @@ pub struct ProfileSyncSnapshot {
     pub deleted_continue_watching: BTreeMap<String, u64>,
     #[serde(default)]
     pub history_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub bookmark_tombstones: BTreeMap<String, u64>,
+}
+
+pub fn bookmark_thumbs_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ani-cli")
+        .join("bookmark_thumbs")
+}
+
+pub fn bookmark_thumb_path(bookmark_id: &str) -> PathBuf {
+    let safe: String = bookmark_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() { "bm" } else { &safe };
+    bookmark_thumbs_dir().join(format!("{name}.jpg"))
+}
+
+pub fn bookmarks_path(profile_id: &str) -> PathBuf {
+    profile_root_dir(profile_id).join("bookmarks.json")
+}
+
+pub fn bookmark_tombstones_path(profile_id: &str) -> PathBuf {
+    profile_root_dir(profile_id).join("bookmark-tombstones.json")
+}
+
+pub fn load_bookmarks_from(root: &Path) -> Vec<TimestampBookmark> {
+    std::fs::read_to_string(root.join("bookmarks.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_bookmarks_to(root: &Path, items: &[TimestampBookmark]) -> Result<()> {
+    let mut sorted = items.to_vec();
+    sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    let body = serde_json::to_string_pretty(&sorted)?;
+    write_atomic_text(&root.join("bookmarks.json"), &body)
+}
+
+pub fn load_bookmark_tombstones_from(root: &Path) -> BTreeMap<String, u64> {
+    std::fs::read_to_string(root.join("bookmark-tombstones.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, u64>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_bookmark_tombstones_to(root: &Path, map: &BTreeMap<String, u64>) -> Result<()> {
+    let body = serde_json::to_string_pretty(map)?;
+    write_atomic_text(&root.join("bookmark-tombstones.json"), &body)
+}
+
+pub fn load_bookmarks(profile_id: &str) -> Vec<TimestampBookmark> {
+    load_bookmarks_from(&profile_root_dir(profile_id))
+}
+
+pub fn save_bookmarks(profile_id: &str, items: &[TimestampBookmark]) -> Result<()> {
+    save_bookmarks_to(&profile_root_dir(profile_id), items)
+}
+
+pub fn load_bookmark_tombstones(profile_id: &str) -> BTreeMap<String, u64> {
+    load_bookmark_tombstones_from(&profile_root_dir(profile_id))
+}
+
+pub fn save_bookmark_tombstones(profile_id: &str, map: &BTreeMap<String, u64>) -> Result<()> {
+    save_bookmark_tombstones_to(&profile_root_dir(profile_id), map)
 }
 
 impl ProfileSyncSnapshot {
@@ -1012,6 +1097,24 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
     }
     resume_tombstones.retain(|_, &mut ts| ts >= cutoff);
 
+    let mut bookmark_tombstones = load_bookmark_tombstones_from(root);
+    for (k, &ts) in &snapshot.bookmark_tombstones {
+        let entry = bookmark_tombstones.entry(k.clone()).or_insert(0);
+        *entry = (*entry).max(ts);
+    }
+    bookmark_tombstones.retain(|_, &mut ts| ts >= cutoff);
+    let mut local_bookmarks = load_bookmarks_from(root);
+    local_bookmarks.retain(|bm| {
+        let tomb = bookmark_tombstones.get(&bm.id).copied().unwrap_or(0);
+        tomb == 0 || bm.updated_at > tomb
+    });
+    local_bookmarks.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    let bookmarks_json = if local_bookmarks.is_empty() && !root.join("bookmarks.json").exists() {
+        None
+    } else {
+        serde_json::to_string(&local_bookmarks).ok()
+    };
+
     let mut bundle = ProfileSyncBundle {
         profile_id: profile_id.to_string(),
         schema_version: PROFILE_SYNC_SCHEMA_V2,
@@ -1024,6 +1127,8 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         resume_tombstones,
         deleted_continue_watching,
         history_tombstones,
+        bookmarks_json,
+        bookmark_tombstones,
     };
 
     bundle.updated_at = if meta.local_updated_at > 0 {
@@ -1079,12 +1184,27 @@ pub fn apply_merged_bundle_to(
         }
     }
 
+    if bundle.bookmarks_json.is_some() || !bundle.bookmark_tombstones.is_empty() {
+        let mut active: Vec<TimestampBookmark> = bundle
+            .bookmarks_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
+            .unwrap_or_default();
+        active.retain(|bm| {
+            let tomb = bundle.bookmark_tombstones.get(&bm.id).copied().unwrap_or(0);
+            tomb == 0 || bm.updated_at > tomb
+        });
+        save_bookmarks_to(root, &active)?;
+        save_bookmark_tombstones_to(root, &bundle.bookmark_tombstones)?;
+    }
+
     let snapshot = ProfileSyncSnapshot {
         rev: synced_rev,
         known_resume_files,
         resume_tombstones: bundle.resume_tombstones.clone(),
         deleted_continue_watching: bundle.deleted_continue_watching.clone(),
         history_tombstones: bundle.history_tombstones.clone(),
+        bookmark_tombstones: bundle.bookmark_tombstones.clone(),
     };
     snapshot.save_to(&root.join("sync-snapshot.json"))?;
 
@@ -1346,6 +1466,65 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         serde_json::to_string_pretty(&hidden_map).ok()
     };
 
+    // 7. Merge timestamp bookmarks + bookmark tombstones (LWW honoring tombstones)
+    let mut merged_bookmark_tombstones: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, &ts) in local
+        .bookmark_tombstones
+        .iter()
+        .chain(remote.bookmark_tombstones.iter())
+    {
+        if !id.trim().is_empty() && ts >= cutoff {
+            let slot = merged_bookmark_tombstones.entry(id.clone()).or_insert(0);
+            *slot = (*slot).max(ts);
+        }
+    }
+    let mut bookmark_map: BTreeMap<String, TimestampBookmark> = BTreeMap::new();
+    let parse_bm_list = |raw: Option<&str>| -> Vec<TimestampBookmark> {
+        raw.and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
+            .unwrap_or_default()
+    };
+    for (is_remote, bm) in parse_bm_list(local.bookmarks_json.as_deref())
+        .into_iter()
+        .map(|b| (false, b))
+        .chain(parse_bm_list(remote.bookmarks_json.as_deref()).into_iter().map(|b| (true, b)))
+    {
+        if bm.id.trim().is_empty() {
+            continue;
+        }
+        let tomb = merged_bookmark_tombstones.get(&bm.id).copied().unwrap_or(0);
+        if tomb > 0 && tomb >= bm.updated_at {
+            continue;
+        }
+        let take = match bookmark_map.get(&bm.id) {
+            None => true,
+            Some(cur) => {
+                bm.updated_at > cur.updated_at
+                    || (bm.updated_at == cur.updated_at
+                        && (is_remote || bm.note.len() >= cur.note.len()))
+            }
+        };
+        if take {
+            bookmark_map.insert(bm.id.clone(), bm);
+        }
+    }
+    for (id, bm) in &bookmark_map {
+        if let Some(&tomb) = merged_bookmark_tombstones.get(id) {
+            if tomb > 0 && tomb < bm.updated_at {
+                merged_bookmark_tombstones.remove(id);
+            }
+        }
+    }
+    let mut merged_bookmarks: Vec<TimestampBookmark> = bookmark_map.into_values().collect();
+    merged_bookmarks.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    let bookmarks_json = if merged_bookmarks.is_empty()
+        && local.bookmarks_json.is_none()
+        && remote.bookmarks_json.is_none()
+    {
+        None
+    } else {
+        serde_json::to_string(&merged_bookmarks).ok()
+    };
+
     ProfileSyncBundle {
         profile_id,
         schema_version: PROFILE_SYNC_SCHEMA_V2,
@@ -1358,6 +1537,8 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         resume_tombstones: merged_resume_tombstones,
         deleted_continue_watching: merged_deleted_cw,
         history_tombstones: merged_hist_tombstones,
+        bookmarks_json,
+        bookmark_tombstones: merged_bookmark_tombstones,
     }
 }
 
@@ -1377,6 +1558,14 @@ fn parse_cw_hidden_sorted(raw: Option<&str>) -> BTreeMap<String, HiddenCwEntry> 
         .unwrap_or_default()
 }
 
+fn normalize_bookmarks_sorted(raw: Option<&str>) -> BTreeMap<String, TimestampBookmark> {
+    raw.and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| (b.id.clone(), b))
+        .collect()
+}
+
 pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) -> bool {
     normalize_library_for_compare(a.library_json.as_deref())
         == normalize_library_for_compare(b.library_json.as_deref())
@@ -1388,6 +1577,9 @@ pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) 
         && a.resume_tombstones == b.resume_tombstones
         && a.deleted_continue_watching == b.deleted_continue_watching
         && a.history_tombstones == b.history_tombstones
+        && normalize_bookmarks_sorted(a.bookmarks_json.as_deref())
+            == normalize_bookmarks_sorted(b.bookmarks_json.as_deref())
+        && a.bookmark_tombstones == b.bookmark_tombstones
 }
 
 fn has_newer_u64_entry(existing: &BTreeMap<String, u64>, incoming: &BTreeMap<String, u64>) -> bool {
@@ -1433,6 +1625,9 @@ fn extract_library_tombstones_map(raw: Option<&str>) -> BTreeMap<String, u64> {
             out.insert(format!("pv:c:{}", col.id), col.privacy_updated_at);
         }
     }
+    if lib.profile_locked_updated_at > 0 {
+        out.insert("pv:profile_locked".to_string(), lib.profile_locked_updated_at);
+    }
     out
 }
 
@@ -1449,7 +1644,8 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
             || !local.history_tombstones.is_empty()
             || !local.resume_tombstones.is_empty()
             || !local_hidden_ts.is_empty()
-            || !local_lib_tombs.is_empty();
+            || !local_lib_tombs.is_empty()
+            || !local.bookmark_tombstones.is_empty();
     };
 
     let rem_hidden_ts: BTreeMap<String, u64> = parse_cw_hidden_sorted(rem.cw_hidden_json.as_deref())
@@ -1464,6 +1660,7 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
         || has_newer_u64_entry(&rem.resume_tombstones, &local.resume_tombstones)
         || has_newer_u64_entry(&rem_hidden_ts, &local_hidden_ts)
         || has_newer_u64_entry(&rem_lib_tombs, &local_lib_tombs)
+        || has_newer_u64_entry(&rem.bookmark_tombstones, &local.bookmark_tombstones)
 }
 
 fn write_optional_file(path: &Path, content: Option<&str>) -> Result<()> {
@@ -1578,7 +1775,7 @@ fn sync_agent_with_timeout(connect_secs: u64, read_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(connect_secs))
         .timeout_read(Duration::from_secs(read_secs))
-        .user_agent("ani-gui-sync/1.0")
+        .user_agent("e-ma-sync/1.0")
         .build()
 }
 
@@ -1855,9 +2052,11 @@ pub fn remote_login_with_credentials(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FriendUser {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub avatar: Option<String>,
@@ -1986,13 +2185,82 @@ pub struct SocialInboxPayload {
     pub pending_watch_invites_count: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FriendHistoryItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub ep: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub ts: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LockedFriendProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FriendLibraryPayload {
+    #[serde(default)]
     pub friend: FriendUser,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub profile: Option<LockedFriendProfile>,
     #[serde(default)]
     pub updated_at: u64,
     #[serde(default)]
     pub library: LibraryState,
+    #[serde(default)]
+    pub history: Vec<FriendHistoryItem>,
+}
+
+impl FriendLibraryPayload {
+    pub fn normalize_after_deserialize(&mut self) {
+        if let Some(ref p) = self.profile {
+            if self.friend.id.is_empty() {
+                self.friend.id = if !p.id.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.username.clone()
+                };
+            }
+            if self.friend.name.is_empty() {
+                self.friend.name = if !p.display_name.is_empty() {
+                    p.display_name.clone()
+                } else if !p.username.is_empty() {
+                    p.username.clone()
+                } else {
+                    self.friend.id.clone()
+                };
+            }
+            if self.friend.avatar.is_none() {
+                self.friend.avatar = p.avatar_url.clone();
+            }
+        }
+        if self.locked {
+            self.library = LibraryState {
+                version: 1,
+                status_lists: Vec::new(),
+                collections: Vec::new(),
+                ..LibraryState::default()
+            };
+            self.history.clear();
+            self.updated_at = 0;
+        } else {
+            self.library.dedupe_invariants_only();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2575,7 +2843,7 @@ pub fn fetch_friend_library(
     let v = post_json(&url, &payload)?;
     let mut out: FriendLibraryPayload =
         serde_json::from_value(v).context("Malformed friend library response")?;
-    out.library.dedupe_invariants_only();
+    out.normalize_after_deserialize();
     Ok(out)
 }
 
@@ -3130,7 +3398,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "ani_gui_accounts_test_{label}_{}",
+            "e_ma_accounts_test_{label}_{}",
             unix_now()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3193,6 +3461,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         apply_merged_bundle_to(&root, &bundle, bundle.rev).unwrap();
@@ -3219,6 +3488,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
         assert!(!empty_windows.has_any_data());
 
@@ -3242,6 +3512,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let merged = merge_bundles(&empty_windows, &remote_linux);
@@ -3280,6 +3551,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
         apply_merged_bundle_to(&root, &initial, 1).unwrap();
 
@@ -3312,6 +3584,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let merged = merge_bundles(&local_after_finish, &remote);
@@ -3497,6 +3770,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         }
         .save_to(&dir.join("sync-snapshot.json"))
         .unwrap();
@@ -3533,6 +3807,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let merged = merge_bundles(&local_bundle, &remote_bundle);
@@ -3594,6 +3869,7 @@ mod tests {
             resume_tombstones: BTreeMap::from([("al_167152_ep_4.conf".to_string(), del_ts)]),
             deleted_continue_watching: BTreeMap::from([("167152".to_string(), del_ts)]),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let remote_entry = HistoryEntry {
@@ -3620,6 +3896,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let merged = merge_bundles(&local, &remote);
@@ -3660,6 +3937,7 @@ mod tests {
                 ("10".to_string(), stale_ts),
                 ("20".to_string(), fresh_ts),
             ]),
+            ..Default::default()
         };
         let remote = ProfileSyncBundle {
             profile_id: "u1".to_string(),
@@ -3673,6 +3951,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
 
         let merged = merge_bundles(&local, &remote);
@@ -3730,6 +4009,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
         let b = ProfileSyncBundle {
             profile_id: "keera".to_string(),
@@ -3743,6 +4023,7 @@ mod tests {
             resume_tombstones: BTreeMap::new(),
             deleted_continue_watching: BTreeMap::new(),
             history_tombstones: BTreeMap::new(),
+            ..Default::default()
         };
         assert!(bundles_semantically_equal(&a, &b));
     }
@@ -3763,6 +4044,7 @@ mod tests {
             resume_tombstones: BTreeMap::from([("al_1_ep_1.conf".to_string(), 100)]),
             deleted_continue_watching: BTreeMap::from([("1".to_string(), 100)]),
             history_tombstones: BTreeMap::from([("2".to_string(), 100)]),
+            ..Default::default()
         };
         let same_local = remote.clone();
         assert!(!has_newer_tombstones(&same_local, Some(&remote)));
@@ -3847,6 +4129,90 @@ mod tests {
         payload.library.dedupe_invariants_only();
         assert_eq!(payload.library.status_lists.len(), 1);
         assert_eq!(payload.library.status_lists[0].id, "completed");
+        assert_eq!(payload.library.collections.len(), 0);
+    }
+
+    #[test]
+    fn deleted_bookmark_stays_deleted_across_merge_and_newer_edit_wins() {
+        let now = unix_now().max(1_000);
+        let del_ts = now - 50;
+        let keep_bm = TimestampBookmark {
+            id: "bm_keep".to_string(),
+            media_id: "al:21".to_string(),
+            anime_id: "21".to_string(),
+            media_type: "anime".to_string(),
+            title: "One Piece".to_string(),
+            episode_label: "الحلقة 1015".to_string(),
+            episode_number: "1015".to_string(),
+            timestamp_sec: 1000,
+            poster_url: None,
+            note: "Gear 5".to_string(),
+            created_at: now - 300,
+            updated_at: now - 100,
+        };
+        let deleted_bm = TimestampBookmark {
+            id: "bm_del".to_string(),
+            media_id: "al:1".to_string(),
+            anime_id: "1".to_string(),
+            media_type: "anime".to_string(),
+            title: "Cowboy Bebop".to_string(),
+            episode_label: "الحلقة 5".to_string(),
+            episode_number: "5".to_string(),
+            timestamp_sec: 320,
+            poster_url: None,
+            note: "Rain".to_string(),
+            created_at: now - 400,
+            updated_at: del_ts - 10,
+        };
+        let local = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 2,
+            updated_at: del_ts,
+            bookmarks_json: Some(serde_json::to_string(&vec![keep_bm.clone()]).unwrap()),
+            bookmark_tombstones: BTreeMap::from([("bm_del".to_string(), del_ts)]),
+            ..Default::default()
+        };
+        let mut edited_keep = keep_bm;
+        edited_keep.note = "Edited later".to_string();
+        edited_keep.updated_at = now - 20;
+        let remote = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 3,
+            updated_at: del_ts,
+            bookmarks_json: Some(serde_json::to_string(&vec![edited_keep, deleted_bm]).unwrap()),
+            ..Default::default()
+        };
+        assert!(has_newer_tombstones(&local, Some(&remote)));
+        let merged = merge_bundles(&local, &remote);
+        let merged_list: Vec<TimestampBookmark> =
+            serde_json::from_str(merged.bookmarks_json.as_deref().unwrap()).unwrap();
+        assert_eq!(merged_list.len(), 1);
+        assert_eq!(merged_list[0].id, "bm_keep");
+        assert_eq!(merged_list[0].note, "Edited later");
+        assert_eq!(merged.bookmark_tombstones.get("bm_del"), Some(&del_ts));
+    }
+
+    #[test]
+    fn friend_library_payload_deserializes_locked_profile_and_clears_data() {
+        let raw = r#"{
+            "ok": true,
+            "locked": true,
+            "profile": {
+                "id": "bob",
+                "username": "bob",
+                "display_name": "Bob",
+                "avatar_url": null
+            }
+        }"#;
+        let mut payload: FriendLibraryPayload = serde_json::from_str(raw).unwrap();
+        payload.normalize_after_deserialize();
+        assert!(payload.locked);
+        assert_eq!(payload.friend.id, "bob");
+        assert_eq!(payload.friend.name, "Bob");
+        assert!(payload.library.status_lists.is_empty());
         assert!(payload.library.collections.is_empty());
+        assert!(payload.history.is_empty());
     }
 }

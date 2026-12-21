@@ -1,8 +1,10 @@
 package com.anigui.app
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,23 +12,43 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.anigui.app.data.AppNotificationHelper
 import com.anigui.app.data.DownloadForegroundService
 import com.anigui.app.data.NavTab
 import com.anigui.app.state.AppViewModel
-import com.anigui.app.ui.AniGuiRoot
+import com.anigui.app.ui.EmaRoot
+import com.anigui.app.widget.WidgetConstants
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var pendingAvatarProfileId: String? = null
     private var promptedNotificationsThisSession = false
+    private var isInPipMode by mutableStateOf(false)
+
+    private fun enterPlayerPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            runCatching {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(Rational(16, 9))
+                        .build()
+                )
+            }
+        }
+    }
 
     private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val target = pendingAvatarProfileId ?: return@registerForActivityResult
@@ -69,6 +91,70 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {
+        when (intent?.action) {
+            WidgetConstants.ACTION_WIDGET_RESUME -> {
+                val alId = intent.getStringExtra(WidgetConstants.EXTRA_ANILIST_ID).orEmpty()
+                val animeId = intent.getStringExtra(WidgetConstants.EXTRA_ANIME_ID).orEmpty()
+                val epNo = intent.getStringExtra(WidgetConstants.EXTRA_EP_NO).orEmpty()
+                val title = intent.getStringExtra(WidgetConstants.EXTRA_TITLE).orEmpty()
+                val mediaKind = intent.getStringExtra(WidgetConstants.EXTRA_MEDIA_KIND).orEmpty()
+                val coverUrl = intent.getStringExtra(WidgetConstants.EXTRA_COVER_URL)?.takeIf { it.isNotBlank() }
+                val hasResume = intent.getBooleanExtra(WidgetConstants.EXTRA_HAS_RESUME, true)
+                if (alId.isNotBlank() && epNo.isNotBlank()) {
+                    vm.handleWidgetResumeTap(
+                        anilistId = alId,
+                        animeId = animeId,
+                        epNo = epNo,
+                        title = title,
+                        mediaKindWire = mediaKind,
+                        coverUrl = coverUrl,
+                        hasResume = hasResume
+                    )
+                }
+                intent.action = Intent.ACTION_MAIN
+                intent.data = null
+                intent.removeExtra(WidgetConstants.EXTRA_ANILIST_ID)
+                intent.removeExtra(WidgetConstants.EXTRA_ANIME_ID)
+                intent.removeExtra(WidgetConstants.EXTRA_EP_NO)
+                intent.removeExtra(WidgetConstants.EXTRA_TITLE)
+                intent.removeExtra(WidgetConstants.EXTRA_MEDIA_KIND)
+                intent.removeExtra(WidgetConstants.EXTRA_COVER_URL)
+                intent.removeExtra(WidgetConstants.EXTRA_HAS_RESUME)
+                return
+            }
+            WidgetConstants.ACTION_WIDGET_OPEN_HOME -> {
+                vm.handleWidgetOpenHomeTap()
+                intent.action = Intent.ACTION_MAIN
+                intent.data = null
+                return
+            }
+            WidgetConstants.ACTION_WIDGET_OPEN_DETAILS -> {
+                val alId = intent.getStringExtra(WidgetConstants.EXTRA_ANILIST_ID).orEmpty()
+                val animeId = intent.getStringExtra(WidgetConstants.EXTRA_ANIME_ID).orEmpty()
+                val title = intent.getStringExtra(WidgetConstants.EXTRA_TITLE).orEmpty()
+                val mediaKind = intent.getStringExtra(WidgetConstants.EXTRA_MEDIA_KIND).orEmpty()
+                val coverUrl = intent.getStringExtra(WidgetConstants.EXTRA_COVER_URL)?.takeIf { it.isNotBlank() }
+                if (alId.isNotBlank()) {
+                    vm.handleWidgetOpenDetailsTap(
+                        anilistId = alId,
+                        animeId = animeId,
+                        title = title,
+                        mediaKindWire = mediaKind,
+                        coverUrl = coverUrl
+                    )
+                } else {
+                    vm.handleWidgetOpenHomeTap()
+                }
+                intent.action = Intent.ACTION_MAIN
+                intent.data = null
+                intent.removeExtra(WidgetConstants.EXTRA_ANILIST_ID)
+                intent.removeExtra(WidgetConstants.EXTRA_ANIME_ID)
+                intent.removeExtra(WidgetConstants.EXTRA_TITLE)
+                intent.removeExtra(WidgetConstants.EXTRA_MEDIA_KIND)
+                intent.removeExtra(WidgetConstants.EXTRA_COVER_URL)
+                return
+            }
+        }
         if (intent?.getStringExtra(DownloadForegroundService.EXTRA_OPEN_TAB) == "downloads") {
             vm.navigate(NavTab.Downloads)
         }
@@ -167,7 +253,7 @@ class MainActivity : ComponentActivity() {
         vm.refreshStorageState()
         handleDeepLinkIntent(intent)
         setContent {
-            AniGuiRoot(
+            EmaRoot(
                 vm = vm,
                 onPickAvatarPhoto = { profileId ->
                     pendingAvatarProfileId = profileId
@@ -188,9 +274,25 @@ class MainActivity : ComponentActivity() {
                 },
                 onRequestNotificationPermission = {
                     requestNotificationPermissionIfNeeded()
+                },
+                isInPipMode = isInPipMode,
+                onEnterPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+                ) {
+                    { enterPlayerPipMode() }
+                } else {
+                    null
                 }
             )
         }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -209,5 +311,6 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         vm.onAppBackgrounded()
+        if (!isChangingConfigurations) vm.themeManager.applyPendingLauncherIcon()
     }
 }

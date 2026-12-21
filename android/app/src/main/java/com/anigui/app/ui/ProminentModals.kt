@@ -2,6 +2,11 @@ package com.anigui.app.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -35,11 +40,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,8 +68,21 @@ fun AppUpdateModalDialog(
 ) {
     val s = LocalStrings.current
     val glassOn = LocalLiquidGlassEnabled.current
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
     val theme = LocalAppTheme.current
     val modalShape = RoundedCornerShape(AniRadii.Modal)
+    var entered by remember { mutableStateOf(!motionEnabled) }
+    LaunchedEffect(Unit) { entered = true }
+    val scale by animateFloatAsState(
+        targetValue = if (entered) 1f else 0.94f,
+        animationSpec = if (motionEnabled) spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow) else tween(0),
+        label = "upd_modal_scale"
+    )
+    val alpha by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = tween(if (motionEnabled) 180 else 0, easing = FastOutSlowInEasing),
+        label = "upd_modal_alpha"
+    )
 
     val changelogLines = remember(info.fullNotes) {
         parseReleaseNotesLines(info.fullNotes)
@@ -68,7 +91,7 @@ fun AppUpdateModalDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (glassOn) 0.66f else 0.58f))
+            .background(Color.Black.copy(alpha = (if (glassOn) 0.66f else 0.58f) * alpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -83,6 +106,11 @@ fun AppUpdateModalDialog(
             modifier = Modifier
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    this.alpha = alpha
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -239,13 +267,26 @@ fun BroadcastModalDialog(
     val s = LocalStrings.current
     val ctx = LocalContext.current
     val glassOn = LocalLiquidGlassEnabled.current
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
     val theme = LocalAppTheme.current
     val modalShape = RoundedCornerShape(AniRadii.Modal)
+    var entered by remember { mutableStateOf(!motionEnabled) }
+    LaunchedEffect(Unit) { entered = true }
+    val scale by animateFloatAsState(
+        targetValue = if (entered) 1f else 0.94f,
+        animationSpec = if (motionEnabled) spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow) else tween(0),
+        label = "bc_modal_scale"
+    )
+    val alpha by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = tween(if (motionEnabled) 180 else 0, easing = FastOutSlowInEasing),
+        label = "bc_modal_alpha"
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (glassOn) 0.66f else 0.58f))
+            .background(Color.Black.copy(alpha = (if (glassOn) 0.66f else 0.58f) * alpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -258,6 +299,11 @@ fun BroadcastModalDialog(
             modifier = Modifier
                 .widthIn(max = 450.dp)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    this.alpha = alpha
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,

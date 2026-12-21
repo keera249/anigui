@@ -10,16 +10,29 @@ object LatestEpisodesChecker {
         library: LibraryState,
         history: List<WatchHistoryEntry>,
         miruroBase: String,
-        nowUnix: Long = nowUnix()
+        nowUnix: Long = nowUnix(),
+        cwHidden: Map<String, HiddenCwEntry> = emptyMap()
     ): List<LatestEpisodeAlert> {
-        val histMap = history.associateBy { it.anilistId.removePrefix("al:").trim() }
-        val seedIds = library.trackedLatestSeedIds()
-        val droppedIds = library.droppedAnimeIds()
+        val histMap = history.associateBy { it.anilistId.trim().removePrefix("al:").substringBefore("::").trim() }
+        val activeCwIds = history.mapNotNull { entry ->
+            val cid = entry.anilistId.trim().removePrefix("al:").substringBefore("::").trim()
+            if (cid.isBlank()) return@mapNotNull null
+            val hidden = cwHidden[cid] ?: cwHidden[entry.anilistId]
+            val isHidden = if (hidden == null) {
+                false
+            } else {
+                val cut = hidden.effectiveHiddenAt()
+                if (entry.resume != null) entry.resume.savedAt <= cut else entry.timestamp <= cut
+            }
+            if (isHidden) null else cid
+        }
+        val seedIds = library.trackedLatestSeedIds(activeCwIds)
+        val excludedIds = library.droppedAnimeIds() + library.planToWatchAnimeIds()
         if (seedIds.isEmpty()) return emptyList()
 
-        val airing = ExternalApis.fetchLatestAiringWithSequels(seedIds, droppedIds, nowUnix)
+        val airing = ExternalApis.fetchLatestAiringWithSequels(seedIds, excludedIds, nowUnix)
         val recentIds = airing
-            .filter { (id, ts) -> id !in droppedIds && ts <= nowUnix && (nowUnix - ts) <= ONE_WEEK_SECS }
+            .filter { (id, ts) -> id !in excludedIds && ts <= nowUnix && (nowUnix - ts) <= ONE_WEEK_SECS }
             .keys
             .toList()
         if (recentIds.isEmpty()) return emptyList()

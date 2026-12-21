@@ -1,4 +1,4 @@
-name: Build Ani-GUI Android APK
+name: Build E-MA Android APK
 
 on:
   push:
@@ -44,5 +44,5 @@ jobs:
         run: gradle testDebugUnitTest assembleRelease
       - uses: actions/upload-artifact@v4
         with:
-          name: Ani-GUI-Android-APK
+          name: E-MA-Android-APK
           path: android/app/build/outputs/apk/release/*.apk

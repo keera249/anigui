@@ -225,6 +225,47 @@ impl AnimeSearchResult {
     }
 }
 
+pub fn resolve_media_kind_for_filter(raw_id: &str, item: Option<&AnimeSearchResult>) -> MediaKind {
+    let clean = raw_id
+        .trim()
+        .strip_prefix("al:")
+        .unwrap_or(raw_id.trim())
+        .split("::")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if clean.starts_with("mv_") {
+        return MediaKind::Movie;
+    }
+    if clean.starts_with("tv_") {
+        return MediaKind::Series;
+    }
+    if let Some(a) = item {
+        if a.media_kind != MediaKind::Anime {
+            return a.media_kind;
+        }
+        let fmt = a.format.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+        if fmt == "SERIES" {
+            return MediaKind::Series;
+        }
+        let is_non_anime = a.imdb_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || (!clean.is_empty()
+                && !clean.bytes().all(|b| b.is_ascii_digit())
+                && a.miruro_id.trim().is_empty()
+                && a.mal_id.trim().is_empty());
+        if is_non_anime {
+            if fmt == "MOVIE" {
+                return MediaKind::Movie;
+            }
+            if fmt == "TV" || fmt == "SERIES" {
+                return MediaKind::Series;
+            }
+        }
+    }
+    MediaKind::Anime
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatestEpisodeAlert {
     pub anilist_id: String,
@@ -273,6 +314,8 @@ pub struct StreamCandidate {
     pub subtitle: RawSubtitleRef,
     #[serde(default)]
     pub skip_times: String,
+    #[serde(default)]
+    pub user_agent: String,
 }
 
 impl StreamCandidate {
@@ -349,6 +392,7 @@ pub struct PlaybackSession {
     pub selected_index: usize,
     pub resolved_subtitle: ResolvedSubtitle,
     pub manual_sub_shift_ms: i64,
+    pub needs_re_resolve: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -410,15 +454,78 @@ pub struct FranchiseEntry {
     pub cover_url: Option<String>,
     pub genres: Vec<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub mal_id: String,
+    #[serde(default)]
+    pub media_kind: MediaKind,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FranchiseEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub relation_type: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FranchiseGraph {
+    #[serde(default)]
+    pub entries: Vec<FranchiseEntry>,
+    #[serde(default)]
+    pub edges: Vec<FranchiseEdge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchOrderMode {
+    #[default]
+    WatchOrder,
+    ReleaseOrder,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchOrderNode {
+    pub entry: FranchiseEntry,
+    pub order_number: usize,
+    pub relation_tag: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchOrderResult {
+    pub main_story: Vec<WatchOrderNode>,
+    pub side_stories: Vec<WatchOrderNode>,
+    pub release_order: Vec<FranchiseEntry>,
 }
 
 impl FranchiseEntry {
+    pub fn is_movie_display(&self) -> bool {
+        self.media_kind == MediaKind::Movie
+            || (self.format.as_deref() == Some("MOVIE") && self.total_episodes.unwrap_or(1) <= 1)
+    }
+
     pub fn to_anime_search_result(&self) -> AnimeSearchResult {
+        let is_movie = self.media_kind == MediaKind::Movie || self.anilist_id.starts_with("mv_");
+        let id_norm = if is_movie {
+            self.imdb_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|i| format!("mv_{i}"))
+                .unwrap_or_else(|| self.anilist_id.clone())
+        } else {
+            self.anilist_id.clone()
+        };
         AnimeSearchResult {
-            anime_id: format!("{}::", self.anilist_id),
-            anilist_id: self.anilist_id.clone(),
+            anime_id: if is_movie {
+                id_norm.clone()
+            } else {
+                format!("{}::{}", self.anilist_id, self.mal_id)
+            },
+            anilist_id: id_norm,
             miruro_id: String::new(),
-            mal_id: String::new(),
+            mal_id: self.mal_id.clone(),
             title: self.title.clone(),
             english_title: self.english_title.clone(),
             romaji_title: self.romaji_title.clone(),
@@ -430,9 +537,9 @@ impl FranchiseEntry {
             season_year: self.season_year,
             genres: self.genres.clone(),
             description: self.description.clone(),
-            media_kind: MediaKind::Anime,
-            imdb_id: None,
-            tmdb_id: None,
+            media_kind: self.media_kind,
+            imdb_id: self.imdb_id.clone(),
+            tmdb_id: self.tmdb_id.clone(),
         }
     }
 }
@@ -512,6 +619,10 @@ pub struct AppSettings {
     pub downloads_view_mode: DownloadsViewMode,
     #[serde(default = "default_true")]
     pub notify_social: bool,
+    #[serde(default = "default_true")]
+    pub auto_clean_downloads: bool,
+    #[serde(default)]
+    pub developer_debug_mode: bool,
 }
 
 pub fn legacy_plain_download_dir() -> Option<String> {
@@ -588,6 +699,83 @@ impl Default for AppSettings {
             liquid_glass: true,
             downloads_view_mode: DownloadsViewMode::Grid,
             notify_social: true,
+            auto_clean_downloads: true,
+            developer_debug_mode: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimestampBookmark {
+    pub id: String,
+    pub media_id: String,
+    #[serde(default)]
+    pub anime_id: String,
+    #[serde(default = "default_bookmark_media_type")]
+    pub media_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub episode_label: String,
+    #[serde(default)]
+    pub episode_number: String,
+    #[serde(default)]
+    pub timestamp_sec: u64,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_bookmark_media_type() -> String {
+    "anime".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_item(id: &str, fmt: Option<&str>, kind: MediaKind, imdb: Option<&str>) -> AnimeSearchResult {
+        AnimeSearchResult {
+            anime_id: if kind.is_cinema() { id.into() } else { format!("{id}::") },
+            anilist_id: id.into(),
+            miruro_id: String::new(),
+            mal_id: String::new(),
+            title: "Test".into(),
+            english_title: None,
+            romaji_title: None,
+            format: fmt.map(str::to_string),
+            cover_url: None,
+            banner_url: None,
+            score: None,
+            total_episodes: None,
+            season_year: None,
+            genres: Vec::new(),
+            description: None,
+            media_kind: kind,
+            imdb_id: imdb.map(str::to_string),
+            tmdb_id: None,
+        }
+    }
+
+    #[test]
+    fn resolve_media_kind_for_filter_normalizes_anime_ova_ona_movies_and_series() {
+        let tv_anime = test_item("21", Some("TV"), MediaKind::Anime, None);
+        assert_eq!(resolve_media_kind_for_filter("21", Some(&tv_anime)), MediaKind::Anime);
+
+        let ova_anime = test_item("99", Some("OVA"), MediaKind::Anime, None);
+        assert_eq!(resolve_media_kind_for_filter("al:99", Some(&ova_anime)), MediaKind::Anime);
+
+        let ona_anime = test_item("100", Some("ONA"), MediaKind::Anime, None);
+        assert_eq!(resolve_media_kind_for_filter("al:100", Some(&ona_anime)), MediaKind::Anime);
+
+        assert_eq!(resolve_media_kind_for_filter("mv_tt1234", None), MediaKind::Movie);
+        assert_eq!(resolve_media_kind_for_filter("tv_tt5678", None), MediaKind::Series);
+
+        let imdb_series = test_item("999", Some("SERIES"), MediaKind::Anime, Some("tt999"));
+        assert_eq!(resolve_media_kind_for_filter("999", Some(&imdb_series)), MediaKind::Series);
     }
 }

@@ -9,11 +9,11 @@ use crate::i18n::{
     ui_text, ui_wrapped,
 };
 use crate::models::{DownloadsViewMode, PlayerKind, RawSubtitleRef, ResolvedSubtitle, WatchMode};
-use crate::player::{effective_offline_player, format_debug_report, launch_playback};
+use crate::player::format_debug_report;
 use crate::posters::{draw_poster_2_3, draw_poster_2_3_in_rect};
 use crate::subtitles::subtitles_cache_dir;
 use crate::theme;
-use crate::ui::{AniGuiApp, DownloadStatus, NavTab};
+use crate::ui::{EmaApp, DownloadStatus, NavTab};
 use crate::views::deck::{self, DeckCardParams, lerp_color};
 use egui::{
     Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -124,7 +124,7 @@ pub fn render_episode_transition_pill(
         });
 }
 
-pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render_now_playing(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     let header_layout = if rtl {
@@ -196,7 +196,7 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                 .show(ui, |ui| {
                     let avail_w = ui.available_width();
                     let stacked = avail_w < 540.0;
-                    let draw_np_body = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                    let draw_np_body = |ui: &mut egui::Ui, app: &mut EmaApp| {
                         let align = if rtl {
                             egui::Align::Max
                         } else {
@@ -260,10 +260,34 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                         }
 
                         ui.add_space(16.0);
+                        let clean_al_np = crate::miruro::extract_anilist_id(&session.anime.anilist_id).trim();
+                        let np_filler_map = (!session.anime.is_cinema() && !clean_al_np.is_empty())
+                            .then(|| app.filler_cache.get(clean_al_np))
+                            .flatten();
+                        let np_skip_filler = np_filler_map.is_some_and(|m| m.has_filler_or_recap())
+                            && app.hide_filler_ids.contains(clean_al_np);
+                        let np_visible_eps: Vec<String> = if np_skip_filler {
+                            if let Some(fm) = np_filler_map {
+                                session.episodes
+                                    .iter()
+                                    .filter(|ep| {
+                                        *ep == &session.episode
+                                            || crate::filler::parse_episode_int(ep)
+                                                .map(|n| !fm.is_filler_or_recap(n))
+                                                .unwrap_or(true)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                session.episodes.clone()
+                            }
+                        } else {
+                            session.episodes.clone()
+                        };
                         ui.horizontal_wrapped(|ui| {
                             if !is_movie_np {
                                 if let Some(prev_ep) =
-                                    prev_episode_before(&session.episodes, &session.episode)
+                                    prev_episode_before(&np_visible_eps, &session.episode)
                                 {
                                     let prev_lbl = if rtl {
                                         ui_text(lang, &format!("{} السابق {}", icons::SKIP_BACK, ltr_iso(&prev_ep)))
@@ -272,12 +296,13 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                     } else {
                                         format!("{} Ep {prev_ep}", icons::SKIP_BACK)
                                     };
-                                    if ui
-                                        .add(
-                                            theme::secondary_button(prev_lbl)
-                                                .min_size(Vec2::new(0.0, 34.0)),
-                                        )
-                                        .clicked()
+                                    if crate::liquid_glass::liquid_glass_button(
+                                        ui,
+                                        &prev_lbl,
+                                        false,
+                                        Vec2::new(0.0, 34.0),
+                                    )
+                                    .clicked()
                                     {
                                         app.trigger_play_episode(
                                             session.anime.clone(),
@@ -289,37 +314,23 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                     }
                                 }
                             }
-                            if ui
-                                .add(
-                                    theme::secondary_button(icon_label(
-                                        lang,
-                                        icons::ARROW_COUNTER_CLOCKWISE,
-                                        t_raw(lang, "np.replay"),
-                                    ))
-                                    .min_size(Vec2::new(0.0, 34.0)),
-                                )
-                                .clicked()
+                            if crate::liquid_glass::liquid_glass_button(
+                                ui,
+                                &icon_label(
+                                    lang,
+                                    icons::ARROW_COUNTER_CLOCKWISE,
+                                    t_raw(lang, "np.replay"),
+                                ),
+                                false,
+                                Vec2::new(0.0, 34.0),
+                            )
+                            .clicked()
                             {
-                                let mut replay_settings = app.settings.clone();
-                                if cand.server == "Saved on Device" {
-                                    replay_settings.player =
-                                        effective_offline_player(replay_settings.player);
-                                }
-                                if let Err(e) = launch_playback(
-                                    &session.anime,
-                                    &session.episode,
-                                    &session.episodes,
-                                    cand,
-                                    &session.resolved_subtitle,
-                                    &replay_settings,
-                                    false,
-                                ) {
-                                    app.set_status(format!("Replay failed: {e}"), true);
-                                }
+                                app.replay_active_session(&session, ctx.clone());
                             }
                             if !is_movie_np {
                                 if let Some(next_ep) =
-                                    next_episode_after(&session.episodes, &session.episode)
+                                    next_episode_after(&np_visible_eps, &session.episode)
                                 {
                                     let next_lbl = if rtl {
                                         ui_text(lang, &format!("{} التالي {}", icons::SKIP_FORWARD, ltr_iso(&next_ep)))
@@ -328,12 +339,13 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                     } else {
                                         format!("{} Next Ep {next_ep}", icons::SKIP_FORWARD)
                                     };
-                                    if ui
-                                        .add(
-                                            theme::primary_button(next_lbl)
-                                                .min_size(Vec2::new(0.0, 34.0)),
-                                        )
-                                        .clicked()
+                                    if crate::liquid_glass::liquid_glass_button(
+                                        ui,
+                                        &next_lbl,
+                                        true,
+                                        Vec2::new(0.0, 34.0),
+                                    )
+                                    .clicked()
                                     {
                                         app.trigger_play_episode(
                                             session.anime.clone(),
@@ -344,6 +356,20 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                                         );
                                     }
                                 }
+                            }
+                            if crate::liquid_glass::liquid_glass_button(
+                                ui,
+                                &icon_label(
+                                    lang,
+                                    icons::BOOKMARK_SIMPLE,
+                                    t_raw(lang, "bm.save_moment"),
+                                ),
+                                false,
+                                Vec2::new(0.0, 34.0),
+                            )
+                            .clicked()
+                            {
+                                app.open_bookmark_modal_for_active_session();
                             }
                             if ui
                                 .add(
@@ -691,50 +717,52 @@ pub fn render_now_playing(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Co
                     app.switch_candidate(new_i, true);
                 }
 
-                ui.add_space(6.0);
-                ui.checkbox(&mut app.show_debug_inspector, t(lang, "np.debug_inspector"));
-                if app.show_debug_inspector {
-                    ui.add_space(8.0);
-                    let report =
-                        format_debug_report(&session.candidates, cand, &session.resolved_subtitle);
-                    theme::surface_card().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t(lang, "np.debug_report"))
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
+                if app.settings.developer_debug_mode {
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut app.show_debug_inspector, t(lang, "np.debug_inspector"));
+                    if app.show_debug_inspector {
+                        ui.add_space(8.0);
+                        let report =
+                            format_debug_report(&session.candidates, cand, &session.resolved_subtitle);
+                        theme::surface_card().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t(lang, "np.debug_report"))
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                if ui
+                                    .add(theme::secondary_button(icon_label(
+                                        lang,
+                                        icons::COPY,
+                                        t_raw(lang, "np.copy_report"),
+                                    )))
+                                    .clicked()
+                                {
+                                    ctx.copy_text(report.clone());
+                                    app.set_status("Copied stream debug report to clipboard.", false);
+                                }
+                                if ui.add(theme::secondary_button(t(lang, "np.copy_url"))).clicked() {
+                                    ctx.copy_text(cand.video_url.clone());
+                                    app.set_status("Copied video stream URL to clipboard.", false);
+                                }
+                            });
+                            let mut ro = report;
+                            ui.add(
+                                egui::TextEdit::multiline(&mut ro)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(7)
+                                    .desired_width(f32::INFINITY),
                             );
-                            if ui
-                                .add(theme::secondary_button(icon_label(
-                                    lang,
-                                    icons::COPY,
-                                    t_raw(lang, "np.copy_report"),
-                                )))
-                                .clicked()
-                            {
-                                ctx.copy_text(report.clone());
-                                app.set_status("Copied stream debug report to clipboard.", false);
-                            }
-                            if ui.add(theme::secondary_button(t(lang, "np.copy_url"))).clicked() {
-                                ctx.copy_text(cand.video_url.clone());
-                                app.set_status("Copied video stream URL to clipboard.", false);
-                            }
                         });
-                        let mut ro = report;
-                        ui.add(
-                            egui::TextEdit::multiline(&mut ro)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(7)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
+                    }
                 }
             }
         });
 }
 
 pub fn render_download_directory_editor(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     show_title: bool,
@@ -855,7 +883,7 @@ fn natural_episode_sort_key(ep: &str) -> (u64, String) {
 fn group_saved_downloads(
     saved_list: &[SavedDownload],
     dl_dir: &Path,
-    app: &AniGuiApp,
+    app: &EmaApp,
     movie_label: &str,
 ) -> Vec<DownloadFolderGroup> {
     if saved_list.is_empty() {
@@ -961,7 +989,7 @@ fn format_folder_count_label(lang: AppLanguage, group: &DownloadFolderGroup) -> 
     }
 }
 
-fn request_delete_download_folder(app: &mut AniGuiApp, group: &DownloadFolderGroup) {
+fn request_delete_download_folder(app: &mut EmaApp, group: &DownloadFolderGroup) {
     let paths: Vec<PathBuf> = group.items.iter().map(|i| i.video_path.clone()).collect();
     app.pending_delete_download_folder = Some((
         group.folder_label.clone(),
@@ -972,7 +1000,7 @@ fn request_delete_download_folder(app: &mut AniGuiApp, group: &DownloadFolderGro
 }
 
 fn render_download_folder_deck_card_in_rect(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     group: &DownloadFolderGroup,
     card_rect: Rect,
@@ -1103,41 +1131,44 @@ fn render_download_folder_deck_card_in_rect(
     }
     if del_clicked {
         request_delete_download_folder(app, group);
-    } else if card_resp.clicked() && !del_hovered {
+    } else if card_resp.clicked()
+        && !del_hovered
+        && !crate::scroll_physics::is_carousel_click_suppressed(ui.ctx())
+    {
         app.selected_download_folder = Some(group.key.clone());
         app.downloads_select_mode = false;
         app.selected_saved_downloads.clear();
     }
 }
 
-pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
     let avail_w = ui.available_width().max(220.0);
     let draw_dl_header_title = |ui: &mut egui::Ui| {
         theme::section_title_dir(ui, rtl, &t(lang, "dl.kicker"), &t(lang, "dl.title"));
     };
-    let draw_dl_header_actions = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
-            if ui
-            .add(theme::secondary_button(icon_label(
-                lang,
-                icons::FOLDER_OPEN,
-                t_raw(lang, "dl.open_folder"),
-            )))
-            .clicked()
+    let draw_dl_header_actions = |ui: &mut egui::Ui, app: &mut EmaApp| {
+        if crate::liquid_glass::liquid_glass_button(
+            ui,
+            &icon_label(lang, icons::FOLDER_OPEN, t_raw(lang, "dl.open_folder")),
+            false,
+            Vec2::new(0.0, 32.0),
+        )
+        .clicked()
         {
             let _ = std::fs::create_dir_all(&app.settings.download_dir);
             if let Err(e) = open_folder_in_file_manager(std::path::Path::new(&app.settings.download_dir)) {
                 app.set_status(format!("Could not open folder: {e}"), true);
             }
         }
-        if ui
-            .add(theme::secondary_button(icon_label(
-                lang,
-                icons::ARROWS_CLOCKWISE,
-                t_raw(lang, "dl.scan_folder"),
-            )))
-            .clicked()
+        if crate::liquid_glass::liquid_glass_button(
+            ui,
+            &icon_label(lang, icons::ARROWS_CLOCKWISE, t_raw(lang, "dl.scan_folder")),
+            false,
+            Vec2::new(0.0, 32.0),
+        )
+        .clicked()
         {
             app.refresh_saved_downloads();
             let msg = if rtl {
@@ -1195,6 +1226,163 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
     );
     ui.add_space(6.0);
     render_download_directory_editor(app, ui, ctx, false);
+    ui.add_space(10.0);
+
+    // Storage Summary & Smart Auto-Clean Card
+    let storage_summary = crate::downloads::compute_storage_summary(&app.saved_downloads);
+    let cleanable_count = app
+        .saved_downloads
+        .iter()
+        .filter(|i| !i.pinned && i.progress_percent > 0.90)
+        .count();
+    let dl_summary_resp = theme::surface_card().show(ui, |ui| {
+        let mut auto_clean_toggle = app.settings.auto_clean_downloads;
+        let clean_btn_lbl = if cleanable_count > 0 {
+            ui_text(
+                lang,
+                &format!(
+                    "{} ({})",
+                    t_raw(lang, "dl.clean_completed_now"),
+                    ltr_iso(&cleanable_count.to_string())
+                ),
+            )
+        } else {
+            t(lang, "dl.clean_completed_now")
+        };
+        let total_str = format_file_size(storage_summary.total_bytes);
+        let ep_word = t_raw(lang, "dl.episodes_many");
+        let summary_sub = if rtl {
+            ui_text(
+                lang,
+                &format!(
+                    "{} · {} {}",
+                    ltr_iso(&total_str),
+                    ltr_iso(&storage_summary.episode_count.to_string()),
+                    ep_word
+                ),
+            )
+        } else {
+            format!("{total_str} · {} {ep_word}", storage_summary.episode_count)
+        };
+        theme::header_row_dir(
+            ui,
+            rtl,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(t(lang, "dl.storage_summary"))
+                            .size(14.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(summary_sub)
+                            .size(12.5)
+                            .strong()
+                            .color(theme::accent_hover()),
+                    );
+                });
+            },
+            |ui| {
+                if cleanable_count > 0 {
+                    if crate::liquid_glass::liquid_glass_button(
+                        ui,
+                        &clean_btn_lbl,
+                        true,
+                        Vec2::new(0.0, 30.0),
+                    )
+                    .clicked()
+                    {
+                        app.clean_completed_downloads_now();
+                    }
+                } else {
+                    ui.add_enabled(false, theme::secondary_button(clean_btn_lbl));
+                }
+            },
+        );
+        if !storage_summary.per_series.is_empty() && storage_summary.total_bytes > 0 {
+            ui.add_space(6.0);
+            for (title_name, bytes) in storage_summary.per_series.iter().take(4) {
+                let frac = (*bytes as f32 / storage_summary.total_bytes.max(1) as f32).clamp(0.03, 1.0);
+                theme::header_row_dir(
+                    ui,
+                    rtl,
+                    |ui| {
+                        ui.label(
+                            RichText::new(shape_for_egui(title_name))
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    },
+                    |ui| {
+                        ui.label(
+                            RichText::new(format_file_size(*bytes))
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    },
+                );
+                crate::liquid_glass::liquid_glass_progress_bar(
+                    ui,
+                    frac,
+                    theme::accent(),
+                    5.0,
+                    false,
+                );
+                ui.add_space(3.0);
+            }
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let draw_ac_text = |ui: &mut egui::Ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(t(lang, "dl.auto_clean_title"))
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(t(lang, "dl.auto_clean_desc"))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        };
+        if rtl {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    if theme::glass_toggle_switch(ui, &mut auto_clean_toggle).changed() {
+                        app.settings.auto_clean_downloads = auto_clean_toggle;
+                        app.save_settings_action();
+                    }
+                },
+                draw_ac_text,
+            );
+        } else {
+            egui::Sides::new().show(
+                ui,
+                draw_ac_text,
+                |ui| {
+                    if theme::glass_toggle_switch(ui, &mut auto_clean_toggle).changed() {
+                        app.settings.auto_clean_downloads = auto_clean_toggle;
+                        app.save_settings_action();
+                    }
+                },
+            );
+        }
+    });
+    crate::liquid_glass::paint_liquid_glass_panel(
+        ui.painter(),
+        ctx,
+        dl_summary_resp.response.rect,
+        theme::RADIUS_MD as f32,
+        crate::liquid_glass::LiquidGlassTier::OpticalFloating,
+        true,
+    );
     ui.add_space(10.0);
 
     let active_queue: Vec<_> = app.downloads.iter().rev().cloned().collect();
@@ -1359,37 +1547,41 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
 
                                     match &item.status {
                                         DownloadStatus::Downloading | DownloadStatus::Queued => {
-                                            if ui
-                                                .add(theme::secondary_button(format!(
-                                                    "{} {}",
-                                                    icons::PAUSE,
-                                                    t(lang, "dl.pause")
-                                                )))
-                                                .clicked()
+                                            if crate::liquid_glass::liquid_glass_button(
+                                                ui,
+                                                &format!("{} {}", icons::PAUSE, t(lang, "dl.pause")),
+                                                false,
+                                                Vec2::new(0.0, 28.0),
+                                            )
+                                            .clicked()
                                             {
                                                 pause_id = Some(item.id);
                                             }
                                         }
                                         DownloadStatus::Paused => {
-                                            if ui
-                                                .add(theme::primary_button(format!(
-                                                    "{} {}",
-                                                    icons::PLAY,
-                                                    t(lang, "dl.resume")
-                                                )))
-                                                .clicked()
+                                            if crate::liquid_glass::liquid_glass_button(
+                                                ui,
+                                                &format!("{} {}", icons::PLAY, t(lang, "dl.resume")),
+                                                true,
+                                                Vec2::new(0.0, 28.0),
+                                            )
+                                            .clicked()
                                             {
                                                 resume_id = Some(item.id);
                                             }
                                         }
                                         DownloadStatus::Failed(_) => {
-                                            if ui
-                                                .add(theme::primary_button(format!(
+                                            if crate::liquid_glass::liquid_glass_button(
+                                                ui,
+                                                &format!(
                                                     "{} {}",
                                                     icons::ARROWS_CLOCKWISE,
                                                     t(lang, "dl.retry")
-                                                )))
-                                                .clicked()
+                                                ),
+                                                true,
+                                                Vec2::new(0.0, 28.0),
+                                            )
+                                            .clicked()
                                             {
                                                 retry_id = Some(item.id);
                                             }
@@ -1402,14 +1594,18 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                         ui.add_space(6.0);
 
                         // Progress Bar + Percentage (kept strictly LTR for progress reading)
-                        let pb = egui::ProgressBar::new(frac)
-                            .fill(if matches!(item.status, DownloadStatus::Paused) {
-                                theme::BADGE_WARN
-                            } else {
-                                theme::accent()
-                            })
-                            .desired_height(8.0);
-                        ui.add(pb);
+                        let bar_col = if matches!(item.status, DownloadStatus::Paused) {
+                            theme::BADGE_WARN
+                        } else {
+                            theme::accent()
+                        };
+                        crate::liquid_glass::liquid_glass_progress_bar(
+                            ui,
+                            frac,
+                            bar_col,
+                            8.0,
+                            matches!(item.status, DownloadStatus::Downloading),
+                        );
                         ui.add_space(5.0);
 
                         // Telemetry strip: Percentage | Downloaded MB / Total MB | Speed (LTR numbers)
@@ -1754,6 +1950,21 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                                     Color32::from_rgb(38, 86, 130),
                                                 );
                                             }
+                                            if item.pinned {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    &t(lang, "dl.pinned"),
+                                                    theme::on_accent(),
+                                                    theme::accent(),
+                                                );
+                                            } else if item.progress_percent > 0.90 {
+                                                theme::pill_badge(
+                                                    ui,
+                                                    &format!("{}%", (item.progress_percent * 100.0).round() as i32),
+                                                    Color32::from_rgb(254, 243, 199),
+                                                    Color32::from_rgb(120, 74, 16),
+                                                );
+                                            }
                                             ui.label(
                                                 RichText::new(format!("{size_str} · {fname}"))
                                                     .size(12.0)
@@ -1766,15 +1977,18 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
 
                             let mut do_play = false;
                             let mut do_delete = false;
+                            let mut do_pin = false;
+                            let is_pinned = item.pinned;
                             let mut render_btns = |ui: &mut egui::Ui, reversed: bool| {
                                 #[derive(Clone, Copy)]
                                 enum EpBtn {
                                     Play,
+                                    Pin,
                                     ConfirmDelete,
                                     CancelDelete,
                                     AskDelete,
                                 }
-                                let mut order: Vec<EpBtn> = vec![EpBtn::Play];
+                                let mut order: Vec<EpBtn> = vec![EpBtn::Play, EpBtn::Pin];
                                 if is_confirming {
                                     order.push(EpBtn::ConfirmDelete);
                                     order.push(EpBtn::CancelDelete);
@@ -1796,6 +2010,27 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                                 .clicked()
                                             {
                                                 do_play = true;
+                                            }
+                                        }
+                                        EpBtn::Pin => {
+                                            let pin_btn = if is_pinned {
+                                                egui::Button::new(
+                                                    RichText::new(icons::PUSH_PIN.to_string())
+                                                        .size(13.0)
+                                                        .color(theme::on_accent()),
+                                                )
+                                                .fill(theme::accent())
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                            } else {
+                                                theme::secondary_button(icons::PUSH_PIN.to_string())
+                                            };
+                                            if ui
+                                                .add(pin_btn)
+                                                .on_hover_text(t(lang, "dl.pin_keep"))
+                                                .clicked()
+                                            {
+                                                do_pin = true;
                                             }
                                         }
                                         EpBtn::ConfirmDelete => {
@@ -1864,6 +2099,8 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
 
                             if do_play {
                                 app.play_saved_download(item.clone(), None, None, ctx);
+                            } else if do_pin {
+                                app.toggle_download_pinned(&item.video_path);
                             } else if do_delete {
                                 app.delete_saved_download(&item.video_path);
                             }
@@ -1888,7 +2125,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                     ),
                 );
                 let active_view = app.settings.downloads_view_mode;
-                let draw_view_switcher = |ui: &mut egui::Ui, app: &mut AniGuiApp| {
+                let draw_view_switcher = |ui: &mut egui::Ui, app: &mut EmaApp| {
                     let pill_frame = egui::Frame::NONE
                         .fill(if theme::is_liquid_glass() {
                             theme::glass_card_fill()
@@ -2145,49 +2382,50 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                 }
                                 v
                             });
-                            let mut scroll =
-                                egui::ScrollArea::horizontal().id_salt("dl_deck_hscroll");
-                            if let Some(x) = pending_x {
-                                scroll = scroll.horizontal_scroll_offset(x);
-                            }
-                            let out = scroll.show(ui, |ui| {
-                                if deck::uses_stacked_deck(groups.len()) {
-                                    deck::render_stacked_deck(
-                                        ui,
-                                        ctx,
-                                        "downloads_folders_deck",
-                                        groups.len(),
-                                        card_w,
-                                        card_h,
-                                        |ui, i, card_rect, params| {
-                                            render_download_folder_deck_card_in_rect(
-                                                app,
-                                                ui,
-                                                &groups[i],
-                                                card_rect,
-                                                params,
-                                            );
-                                        },
-                                    );
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
-                                        for group in &groups {
-                                            let (card_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(card_w, card_h),
-                                                Sense::empty(),
-                                            );
-                                            render_download_folder_deck_card_in_rect(
-                                                app,
-                                                ui,
-                                                group,
-                                                card_rect,
-                                                DeckCardParams::default(),
-                                            );
-                                        }
-                                    });
-                                }
-                            });
+                            let out = crate::scroll_physics::horizontal_momentum_scroll(
+                                ui,
+                                ctx,
+                                "dl_deck_hscroll",
+                                pending_x,
+                                |ui| {
+                                    if deck::uses_stacked_deck(groups.len()) {
+                                        deck::render_stacked_deck(
+                                            ui,
+                                            ctx,
+                                            "downloads_folders_deck",
+                                            groups.len(),
+                                            card_w,
+                                            card_h,
+                                            |ui, i, card_rect, params| {
+                                                render_download_folder_deck_card_in_rect(
+                                                    app,
+                                                    ui,
+                                                    &groups[i],
+                                                    card_rect,
+                                                    params,
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+                                            for group in &groups {
+                                                let (card_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(card_w, card_h),
+                                                    Sense::empty(),
+                                                );
+                                                render_download_folder_deck_card_in_rect(
+                                                    app,
+                                                    ui,
+                                                    group,
+                                                    card_rect,
+                                                    DeckCardParams::default(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(dl_last_x_id, out.state.offset.x));
                         }
@@ -2421,7 +2659,7 @@ pub fn render_downloads(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Cont
     }
 }
 
-pub fn render_schedule(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render_schedule(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let rtl = app.is_rtl();
     theme::section_title_dir(ui, rtl, "ANIMESCHEDULE.NET", "Next Episode Release Countdown");
     ui.add_space(8.0);
@@ -2475,7 +2713,7 @@ pub fn render_schedule(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
 }
 
 pub fn render_appearance_theme_rows(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -2600,7 +2838,7 @@ pub fn render_appearance_theme_rows(
 }
 
 pub fn render_liquid_glass_toggle_row(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -2646,7 +2884,7 @@ pub fn render_liquid_glass_toggle_row(
 }
 
 pub fn render_appearance_theme_card(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -2928,7 +3166,7 @@ fn settings_expandable_row(
 }
 
 fn render_compact_theme_swatches(
-    app: &mut AniGuiApp,
+    app: &mut EmaApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
@@ -3066,10 +3304,9 @@ fn render_privacy_toggle_row(
     changed_to
 }
 
-fn render_privacy_settings_card(app: &mut AniGuiApp, ui: &mut egui::Ui) {
-    let lang = app.lang();
-    let rtl = app.is_rtl();
+type PrivacyRows = (Vec<(String, String, usize, bool)>, Vec<(String, String, usize, bool)>);
 
+fn collect_privacy_rows(app: &EmaApp) -> (PrivacyRows, usize, usize) {
     let list_rows: Vec<(String, String, usize, bool)> = app
         .library
         .status_lists
@@ -3082,133 +3319,170 @@ fn render_privacy_settings_card(app: &mut AniGuiApp, ui: &mut egui::Ui) {
         .iter()
         .map(|c| (c.id.clone(), c.name.clone(), c.items.len(), c.visible_to_friends))
         .collect();
-
     let total_entries = list_rows.len() + col_rows.len();
     let visible_entries = list_rows.iter().filter(|r| r.3).count()
         + col_rows.iter().filter(|r| r.3).count();
+    ((list_rows, col_rows), total_entries, visible_entries)
+}
 
-    theme::surface_card().show(ui, |ui| {
-        let draw_header_info = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(icons::LOCK_KEY)
-                        .size(16.0)
-                        .color(theme::accent_hover()),
-                );
+fn render_privacy_settings_body(app: &mut EmaApp, ui: &mut egui::Ui) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let ((list_rows, col_rows), total_entries, visible_entries) = collect_privacy_rows(app);
+
+    // Master Lock Profile toggle card at top
+    let was_locked = app.library.profile_locked;
+    let mut locked = was_locked;
+    let lock_fill = if was_locked {
+        Color32::from_rgba_unmultiplied(239, 68, 68, 22)
+    } else {
+        theme::BG_ELEVATED
+    };
+    let lock_stroke = if was_locked {
+        Color32::from_rgb(239, 68, 68)
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    egui::Frame::new()
+        .fill(lock_fill)
+        .stroke(egui::Stroke::new(1.0, lock_stroke))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            let mut lock_changed = false;
+            let draw_info = |ui: &mut egui::Ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(t(lang, "settings.privacy_friends_title"))
+                            RichText::new(icons::LOCK_KEY)
+                                .size(15.0)
+                                .color(if was_locked {
+                                    Color32::from_rgb(252, 165, 165)
+                                } else {
+                                    theme::accent_hover()
+                                }),
+                        );
+                        ui.label(
+                            RichText::new(t(lang, "settings.privacy_lock_title"))
                                 .size(13.5)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
-                        theme::pill_badge(
-                            ui,
-                            &format!("{visible_entries}/{total_entries}"),
-                            theme::accent_hover(),
-                            theme::accent_subtle(),
-                        );
                     });
                     ui.label(
-                        RichText::new(t(lang, "settings.privacy_friends_hint"))
+                        RichText::new(t(lang, "settings.privacy_lock_hint"))
                             .size(11.5)
                             .color(theme::TEXT_SECONDARY),
                     );
                 });
-            });
-        };
-        let draw_bulk_actions = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        visible_entries < total_entries,
-                        theme::secondary_button(t(lang, "settings.privacy_show_all")),
-                    )
-                    .clicked()
-                {
-                    app.set_all_library_visible_to_friends(true);
+            };
+            let draw_switch = |ui: &mut egui::Ui| {
+                if theme::glass_toggle_switch(ui, &mut locked).changed() {
+                    lock_changed = true;
                 }
-                if ui
-                    .add_enabled(
-                        visible_entries > 0,
-                        theme::secondary_button(t(lang, "settings.privacy_hide_all")),
-                    )
-                    .clicked()
-                {
-                    app.set_all_library_visible_to_friends(false);
-                }
-            });
-        };
-        if rtl {
-            egui::Sides::new().show(ui, draw_bulk_actions, draw_header_info);
-        } else {
-            egui::Sides::new().show(ui, draw_header_info, draw_bulk_actions);
+            };
+            if rtl {
+                egui::Sides::new().show(ui, draw_switch, draw_info);
+            } else {
+                egui::Sides::new().show(ui, draw_info, draw_switch);
+            }
+            if lock_changed {
+                app.set_profile_locked(locked);
+            }
+        });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(t(lang, "settings.privacy_friends_hint"))
+            .size(11.5)
+            .color(theme::TEXT_SECONDARY),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                visible_entries < total_entries,
+                theme::secondary_button(t(lang, "settings.privacy_show_all")),
+            )
+            .clicked()
+        {
+            app.set_all_library_visible_to_friends(true);
         }
+        if ui
+            .add_enabled(
+                visible_entries > 0,
+                theme::secondary_button(t(lang, "settings.privacy_hide_all")),
+            )
+            .clicked()
+        {
+            app.set_all_library_visible_to_friends(false);
+        }
+    });
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
 
+    ui.label(
+        RichText::new(t(lang, "nav.lists"))
+            .size(11.5)
+            .strong()
+            .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+    for (idx, (id, name, count, visible)) in list_rows.into_iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(4.0);
+        }
+        let display_name = localize_list_name(lang, &id, &name);
+        if let Some(next_vis) =
+            render_privacy_toggle_row(ui, lang, rtl, &display_name, count, visible)
+        {
+            app.set_status_list_visible_to_friends(&id, next_vis);
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(t(lang, "nav.collections"))
+            .size(11.5)
+            .strong()
+            .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+    if col_rows.is_empty() {
         ui.label(
-            RichText::new(t(lang, "nav.lists"))
-                .size(11.5)
-                .strong()
+            RichText::new(t(lang, "friends.empty_collections"))
+                .size(12.0)
                 .color(theme::TEXT_MUTED),
         );
-        ui.add_space(4.0);
-        for (idx, (id, name, count, visible)) in list_rows.into_iter().enumerate() {
+    } else {
+        for (idx, (id, name, count, visible)) in col_rows.into_iter().enumerate() {
             if idx > 0 {
                 ui.add_space(4.0);
             }
-            let display_name = localize_list_name(lang, &id, &name);
+            let display_name = localize_collection_name(lang, &id, &name);
             if let Some(next_vis) =
                 render_privacy_toggle_row(ui, lang, rtl, &display_name, count, visible)
             {
-                app.set_status_list_visible_to_friends(&id, next_vis);
+                app.set_collection_visible_to_friends(&id, next_vis);
             }
         }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        ui.label(
-            RichText::new(t(lang, "nav.collections"))
-                .size(11.5)
-                .strong()
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add_space(4.0);
-        if col_rows.is_empty() {
-            ui.label(
-                RichText::new(t(lang, "friends.empty_collections"))
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-            );
-        } else {
-            for (idx, (id, name, count, visible)) in col_rows.into_iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(4.0);
-                }
-                let display_name = localize_collection_name(lang, &id, &name);
-                if let Some(next_vis) =
-                    render_privacy_toggle_row(ui, lang, rtl, &display_name, count, visible)
-                {
-                    app.set_collection_visible_to_friends(&id, next_vis);
-                }
-            }
-        }
-    });
+    }
 }
 
-pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+pub fn render_profile(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     let rtl = app.is_rtl();
-    let is_admin = app.is_admin_logged_in();
 
     egui::ScrollArea::vertical()
-        .id_salt("settings_scroll")
+        .id_salt("profile_scroll")
         .show(ui, |ui| {
         let avail_w = ui.available_width();
         let col_w = avail_w.min(760.0);
@@ -3224,48 +3498,63 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 // Header
                 let draw_title = |ui: &mut egui::Ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icons::GEAR).size(20.0).color(theme::accent_hover()));
+                        ui.label(RichText::new(icons::USER_CIRCLE).size(20.0).color(theme::accent_hover()));
                         ui.label(
-                            RichText::new(t(lang, "nav.settings"))
+                            RichText::new(t(lang, "nav.profile"))
                                 .size(22.0)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
                     });
                 };
-                let draw_ver = |ui: &mut egui::Ui| {
-                    theme::pill_badge(
-                        ui,
-                        &format!("v{}", crate::models::VERSION_NUMBER),
-                        theme::TEXT_SECONDARY,
-                        theme::BG_ELEVATED,
-                    );
+                let draw_settings_jump = |ui: &mut egui::Ui| {
+                    if ui
+                        .add(theme::secondary_button(icon_label(
+                            lang,
+                            icons::GEAR,
+                            t_raw(lang, "nav.settings"),
+                        )))
+                        .clicked()
+                    {
+                        app.tab = NavTab::Settings;
+                    }
                 };
                 if rtl {
-                    egui::Sides::new().show(ui, draw_ver, draw_title);
+                    egui::Sides::new().show(ui, draw_settings_jump, draw_title);
                 } else {
-                    egui::Sides::new().show(ui, draw_title, draw_ver);
+                    egui::Sides::new().show(ui, draw_title, draw_settings_jump);
                 }
                 ui.add_space(12.0);
 
-                // 1. Account (All users)
                 if let Some(active_user) = app.logged_in_user.clone() {
-                    settings_group_label(ui, rtl, t(lang, "settings.account"));
-                    ui.add_space(5.0);
+                    let sync_url = app.sync_config.normalized_url();
+                    let avatar_expand_id = egui::Id::new(("settings_expand", "account_avatar"));
+
+                    // 1. Profile Hero Card
                     theme::surface_card().show(ui, |ui| {
-                        let mut draw_user_header = |ui: &mut egui::Ui| {
+                        let mut draw_hero_left = |ui: &mut egui::Ui| {
                             crate::views::accounts::draw_profile_avatar(
                                 ui,
                                 &mut app.avatar_textures,
                                 &active_user,
-                                52.0,
+                                64.0,
                             );
-                            ui.add_space(10.0);
+                            if ui
+                                .add(theme::secondary_button(icons::IMAGE))
+                                .on_hover_text(t(lang, "settings.edit_avatar"))
+                                .clicked()
+                            {
+                                ui.ctx().data_mut(|d| {
+                                    let cur = d.get_temp::<bool>(avatar_expand_id).unwrap_or(false);
+                                    d.insert_temp(avatar_expand_id, !cur);
+                                });
+                            }
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(shape_for_egui(&active_user.name))
-                                            .size(16.5)
+                                            .size(18.0)
                                             .strong()
                                             .color(theme::TEXT_PRIMARY),
                                     );
@@ -3277,10 +3566,25 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                             theme::accent_subtle(),
                                         );
                                     }
+                                    if sync_url.is_some() {
+                                        theme::pill_badge(
+                                            ui,
+                                            &t(lang, "accounts.cloud_sync"),
+                                            theme::BADGE_ARABIC,
+                                            theme::BG_ELEVATED,
+                                        );
+                                    } else {
+                                        theme::pill_badge(
+                                            ui,
+                                            &t(lang, "accounts.local_profiles"),
+                                            theme::TEXT_SECONDARY,
+                                            theme::BG_ELEVATED,
+                                        );
+                                    }
                                 });
-                                if let Some(url) = app.sync_config.normalized_url() {
+                                if let Some(ref url) = sync_url {
                                     ui.label(
-                                        RichText::new(ltr_iso(&url))
+                                        RichText::new(ltr_iso(url))
                                             .size(11.0)
                                             .color(theme::TEXT_MUTED),
                                     );
@@ -3289,15 +3593,58 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         };
                         if rtl {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                draw_user_header(ui);
+                                draw_hero_left(ui);
                             });
                         } else {
-                            ui.horizontal(|ui| draw_user_header(ui));
+                            ui.horizontal_wrapped(|ui| draw_hero_left(ui));
                         }
+                    });
+                    ui.add_space(14.0);
 
-                        ui.add_space(8.0);
+                    // 2. Watch Stats Card
+                    let own_stats = crate::stats::compute_watch_stats(
+                        &app.library,
+                        &app.history,
+                        &app.cw_hidden,
+                    );
+                    crate::views::stats::render_watch_stats_card(app, ui, &own_stats, ctx);
+                    ui.add_space(14.0);
+
+                    // 3. Saved Moments
+                    crate::views::stats::render_bookmarks_showcase(app, ui, ctx);
+                    ui.add_space(14.0);
+
+                    // 4. Account & Privacy (Collapsible card, Friend Library Visibility collapsed by default)
+                    let (_, total_entries, visible_entries) = collect_privacy_rows(app);
+                    settings_group_label(ui, rtl, t(lang, "settings.account_privacy"));
+                    ui.add_space(5.0);
+                    theme::surface_card().show(ui, |ui| {
+                        let privacy_badge = Some(if app.library.profile_locked {
+                            (
+                                t_raw(lang, "settings.privacy_locked_badge").to_string(),
+                                Color32::from_rgb(252, 165, 165),
+                            )
+                        } else {
+                            (
+                                format!("{visible_entries}/{total_entries} {}", t_raw(lang, "settings.privacy_visible")),
+                                theme::accent_hover(),
+                            )
+                        });
+                        settings_expandable_row(
+                            ui,
+                            "account_privacy",
+                            rtl,
+                            icons::EYE,
+                            theme::accent_hover(),
+                            t(lang, "settings.privacy_friends_title"),
+                            Some(t(lang, "settings.privacy_friends_hint")),
+                            privacy_badge,
+                            |ui| {
+                                render_privacy_settings_body(app, ui);
+                            },
+                        );
+
                         ui.separator();
-                        ui.add_space(4.0);
 
                         settings_expandable_row(
                             ui,
@@ -3441,17 +3788,92 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             },
                         );
                     });
-                    ui.add_space(14.0);
 
-                    // Privacy (All logged-in users)
-                    settings_group_label(ui, rtl, t(lang, "settings.privacy"));
-                    ui.add_space(5.0);
-                    render_privacy_settings_card(app, ui);
-                    ui.add_space(14.0);
+                    // 5. Log Out
+                    ui.add_space(16.0);
+                    let mut draw_logout = |ui: &mut egui::Ui| {
+                        if ui
+                            .add(theme::destructive_button(icon_label(
+                                lang,
+                                icons::SIGN_OUT,
+                                t_raw(lang, "accounts.log_out"),
+                            )))
+                            .clicked()
+                        {
+                            app.switch_user_logout(ctx.clone());
+                        }
+                    };
+                    if rtl {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            draw_logout(ui);
+                        });
+                    } else {
+                        draw_logout(ui);
+                    }
+                } else {
+                    theme::surface_card().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t(lang, "accounts.local_profiles"))
+                                .size(14.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
                 }
 
-                // 2. Appearance (All users)
-                settings_group_label(ui, rtl, t(lang, "settings.appearance"));
+                ui.add_space(48.0);
+            });
+        });
+    });
+}
+
+pub fn render_settings(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let is_admin = app.is_admin_logged_in();
+
+    egui::ScrollArea::vertical()
+        .id_salt("settings_scroll")
+        .show(ui, |ui| {
+        let avail_w = ui.available_width();
+        let col_w = avail_w.min(760.0);
+        let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            if pad_x > 0.0 {
+                ui.add_space(pad_x);
+            }
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+
+                // Header
+                let draw_title = |ui: &mut egui::Ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icons::GEAR).size(20.0).color(theme::accent_hover()));
+                        ui.label(
+                            RichText::new(t(lang, "nav.settings"))
+                                .size(22.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                };
+                let draw_ver = |ui: &mut egui::Ui| {
+                    theme::pill_badge(
+                        ui,
+                        &format!("v{}", crate::models::VERSION_NUMBER),
+                        theme::TEXT_SECONDARY,
+                        theme::BG_ELEVATED,
+                    );
+                };
+                if rtl {
+                    egui::Sides::new().show(ui, draw_ver, draw_title);
+                } else {
+                    egui::Sides::new().show(ui, draw_title, draw_ver);
+                }
+                ui.add_space(12.0);
+
+                // 1. Appearance & Language (All users)
+                settings_group_label(ui, rtl, t(lang, "settings.appearance_lang"));
                 ui.add_space(5.0);
                 theme::surface_card().show(ui, |ui| {
                     let draw_lang_label = |ui: &mut egui::Ui| {
@@ -3501,7 +3923,271 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 });
                 ui.add_space(14.0);
 
-                // 2.5. Notifications (All users)
+                // 2. Playback (All users)
+                settings_group_label(ui, rtl, t(lang, "settings.playback"));
+                ui.add_space(5.0);
+                theme::surface_card().show(ui, |ui| {
+                    egui::Grid::new("playback_settings_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(t(lang, "settings.audio_mode"));
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut app.settings.mode,
+                                    WatchMode::Sub,
+                                    "SUB (Arabic)",
+                                );
+                                ui.selectable_value(&mut app.settings.mode, WatchMode::Dub, "DUB");
+                            });
+                            ui.end_row();
+
+                            ui.label(t(lang, "settings.video_quality"));
+                            egui::ComboBox::from_id_salt("settings_quality_combo")
+                                .selected_text(&app.settings.quality)
+                                .show_ui(ui, |ui| {
+                                    for q in ["best", "1080p", "720p", "480p", "360p", "worst"] {
+                                        ui.selectable_value(&mut app.settings.quality, q.to_string(), q);
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t(lang, "settings.player_backend"));
+                            egui::ComboBox::from_id_salt("player_kind_combo")
+                                .selected_text(app.settings.player.label())
+                                .show_ui(ui, |ui| {
+                                    for &pk in PlayerKind::all() {
+                                        ui.selectable_value(&mut app.settings.player, pk, pk.label());
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t(lang, "settings.options"));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut app.settings.exact_match, t(lang, "settings.exact_match"));
+                                ui.checkbox(&mut app.settings.skip_intro, t(lang, "settings.ani_skip"));
+                                #[cfg(not(windows))]
+                                ui.checkbox(&mut app.settings.log_episode, t(lang, "settings.syslog"));
+                                ui.checkbox(&mut app.settings.no_detach, t(lang, "settings.no_detach"));
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
+                    settings_expandable_row(
+                        ui,
+                        "playback_advanced",
+                        rtl,
+                        icons::SLIDERS,
+                        theme::TEXT_SECONDARY,
+                        t(lang, "settings.advanced"),
+                        Some(ltr_iso(&app.settings.miruro_base)),
+                        None,
+                        |ui| {
+                            egui::Grid::new("playback_advanced_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 10.0])
+                                .show(ui, |ui| {
+                                    let field_w = ui.available_width().clamp(140.0, 340.0);
+                                    ui.label(t(lang, "settings.extra_flags"));
+                                    ui.add_sized(
+                                        [field_w, 26.0],
+                                        egui::TextEdit::singleline(&mut app.settings.player_extra_flags)
+                                            .hint_text("e.g. --fs --sub-scale=1.15"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(t(lang, "settings.miruro_url"));
+                                    ui.add_sized(
+                                        [field_w, 26.0],
+                                        egui::TextEdit::singleline(&mut app.settings.miruro_base),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(t(lang, "settings.caption_timing"));
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.selectable_value(
+                                                &mut app.settings.auto_sub_sync,
+                                                true,
+                                                t(lang, "settings.sub_mode_auto"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut app.settings.auto_sub_sync,
+                                                false,
+                                                t(lang, "settings.sub_mode_manual"),
+                                            );
+                                        });
+                                        if !app.settings.auto_sub_sync {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut app.settings.default_sub_delay_secs)
+                                                        .range(-30.0..=30.0)
+                                                        .speed(0.05)
+                                                        .fixed_decimals(2)
+                                                        .suffix("s"),
+                                                );
+                                                for (lbl, delta) in [
+                                                    (t(lang, "settings.sub_offset_earlier_1"), -1.0_f32),
+                                                    ("-0.25s".to_string(), -0.25),
+                                                    ("+0.25s".to_string(), 0.25),
+                                                    (t(lang, "settings.sub_offset_later_1"), 1.0),
+                                                ] {
+                                                    if ui.add(theme::secondary_button(lbl)).clicked() {
+                                                        app.settings.default_sub_delay_secs =
+                                                            (app.settings.default_sub_delay_secs + delta)
+                                                                .clamp(-30.0, 30.0);
+                                                    }
+                                                }
+                                                if ui
+                                                    .add(theme::secondary_button(t(
+                                                        lang,
+                                                        "settings.sub_offset_reset",
+                                                    )))
+                                                    .clicked()
+                                                {
+                                                    app.settings.default_sub_delay_secs = 0.0;
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(t(lang, "settings.sub_offset_hint"))
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(t(lang, "settings.developer_debug_mode"));
+                                    ui.vertical(|ui| {
+                                        ui.checkbox(
+                                            &mut app.settings.developer_debug_mode,
+                                            t(lang, "settings.developer_debug_mode_hint"),
+                                        );
+                                    });
+                                    ui.end_row();
+                                });
+                        },
+                    );
+
+                    ui.add_space(8.0);
+                    if ui.add(theme::primary_button(t(lang, "settings.save_btn"))).clicked() {
+                        app.save_settings_action();
+                    }
+                });
+                ui.add_space(14.0);
+
+                // 3. Storage & Downloads (All users)
+                settings_group_label(ui, rtl, t(lang, "settings.storage_downloads"));
+                ui.add_space(5.0);
+                theme::surface_card().show(ui, |ui| {
+                    let dl_count = app.saved_downloads.len();
+                    let dl_bytes: u64 = app.saved_downloads.iter().map(|d| d.file_size_bytes).sum();
+                    let draw_storage_info = |ui: &mut egui::Ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(icons::DOWNLOAD_SIMPLE)
+                                    .size(16.0)
+                                    .color(theme::accent_hover()),
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(t(lang, "settings.storage_used"))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(ltr_iso(&format_file_size(dl_bytes)))
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                    };
+                    let draw_storage_badge = |ui: &mut egui::Ui| {
+                        theme::pill_badge(
+                            ui,
+                            &dl_count.to_string(),
+                            theme::accent_hover(),
+                            theme::accent_subtle(),
+                        );
+                    };
+                    if rtl {
+                        egui::Sides::new().show(ui, draw_storage_badge, draw_storage_info);
+                    } else {
+                        egui::Sides::new().show(ui, draw_storage_info, draw_storage_badge);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let mut auto_clean_set = app.settings.auto_clean_downloads;
+                    let draw_ac_set_text = |ui: &mut egui::Ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(t(lang, "dl.auto_clean_title"))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(t(lang, "dl.auto_clean_desc"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                    };
+                    if rtl {
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| {
+                                if theme::glass_toggle_switch(ui, &mut auto_clean_set).changed() {
+                                    app.settings.auto_clean_downloads = auto_clean_set;
+                                    app.save_settings_action();
+                                }
+                            },
+                            draw_ac_set_text,
+                        );
+                    } else {
+                        egui::Sides::new().show(
+                            ui,
+                            draw_ac_set_text,
+                            |ui| {
+                                if theme::glass_toggle_switch(ui, &mut auto_clean_set).changed() {
+                                    app.settings.auto_clean_downloads = auto_clean_set;
+                                    app.save_settings_action();
+                                }
+                            },
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    settings_expandable_row(
+                        ui,
+                        "storage_dir",
+                        rtl,
+                        icons::FOLDER_OPEN,
+                        theme::accent_hover(),
+                        t(lang, "settings.download_dir"),
+                        Some(ltr_iso(&app.settings.download_dir)),
+                        None,
+                        |ui| {
+                            render_download_directory_editor(app, ui, ctx, false);
+                        },
+                    );
+                });
+                ui.add_space(14.0);
+
+                // 4. Notifications (All users)
                 settings_group_label(ui, rtl, t(lang, "settings.notifications"));
                 ui.add_space(5.0);
                 theme::surface_card().show(ui, |ui| {
@@ -3547,27 +4233,10 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 });
                 ui.add_space(14.0);
 
-                // 3. Storage & Updates (All users)
-                settings_group_label(ui, rtl, t(lang, "settings.storage_app"));
+                // 5. Updates & About (All users)
+                settings_group_label(ui, rtl, t(lang, "settings.updates_about"));
                 ui.add_space(5.0);
                 theme::surface_card().show(ui, |ui| {
-                    settings_expandable_row(
-                        ui,
-                        "storage_dir",
-                        rtl,
-                        icons::FOLDER_OPEN,
-                        theme::accent_hover(),
-                        t(lang, "settings.download_dir"),
-                        Some(ltr_iso(&app.settings.download_dir)),
-                        None,
-                        |ui| {
-                            render_download_directory_editor(app, ui, ctx, false);
-                        },
-                    );
-
-                    ui.separator();
-                    ui.add_space(6.0);
-
                     let draw_update_info = |ui: &mut egui::Ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -3626,161 +4295,22 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     }
                 });
 
-                // 4. Playback (Admin only)
+                // 6. Admin Tools (Admin only, collapsed by default)
                 if is_admin {
-                    ui.add_space(14.0);
-                    settings_group_label(ui, rtl, t(lang, "settings.playback"));
-                    ui.add_space(5.0);
-                    theme::surface_card().show(ui, |ui| {
-                        egui::Grid::new("playback_settings_grid")
-                            .num_columns(2)
-                            .spacing([16.0, 10.0])
-                            .show(ui, |ui| {
-                                ui.label(t(lang, "settings.audio_mode"));
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(
-                                        &mut app.settings.mode,
-                                        WatchMode::Sub,
-                                        "SUB (Arabic)",
-                                    );
-                                    ui.selectable_value(&mut app.settings.mode, WatchMode::Dub, "DUB");
-                                });
-                                ui.end_row();
-
-                                ui.label(t(lang, "settings.video_quality"));
-                                egui::ComboBox::from_id_salt("settings_quality_combo")
-                                    .selected_text(&app.settings.quality)
-                                    .show_ui(ui, |ui| {
-                                        for q in ["best", "1080p", "720p", "480p", "360p", "worst"] {
-                                            ui.selectable_value(&mut app.settings.quality, q.to_string(), q);
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(t(lang, "settings.player_backend"));
-                                egui::ComboBox::from_id_salt("player_kind_combo")
-                                    .selected_text(app.settings.player.label())
-                                    .show_ui(ui, |ui| {
-                                        for &pk in PlayerKind::all() {
-                                            ui.selectable_value(&mut app.settings.player, pk, pk.label());
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(t(lang, "settings.options"));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.checkbox(&mut app.settings.exact_match, t(lang, "settings.exact_match"));
-                                    ui.checkbox(&mut app.settings.skip_intro, t(lang, "settings.ani_skip"));
-                                    #[cfg(not(windows))]
-                                    ui.checkbox(&mut app.settings.log_episode, t(lang, "settings.syslog"));
-                                    ui.checkbox(&mut app.settings.no_detach, t(lang, "settings.no_detach"));
-                                });
-                                ui.end_row();
-                            });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(2.0);
-
-                        settings_expandable_row(
-                            ui,
-                            "playback_advanced",
-                            rtl,
-                            icons::SLIDERS,
-                            theme::TEXT_SECONDARY,
-                            t(lang, "settings.advanced"),
-                            Some(ltr_iso(&app.settings.miruro_base)),
-                            None,
-                            |ui| {
-                                egui::Grid::new("playback_advanced_grid")
-                                    .num_columns(2)
-                                    .spacing([16.0, 10.0])
-                                    .show(ui, |ui| {
-                                        let field_w = ui.available_width().clamp(140.0, 340.0);
-                                        ui.label(t(lang, "settings.extra_flags"));
-                                        ui.add_sized(
-                                            [field_w, 26.0],
-                                            egui::TextEdit::singleline(&mut app.settings.player_extra_flags)
-                                                .hint_text("e.g. --fs --sub-scale=1.15"),
-                                        );
-                                        ui.end_row();
-
-                                        ui.label(t(lang, "settings.miruro_url"));
-                                        ui.add_sized(
-                                            [field_w, 26.0],
-                                            egui::TextEdit::singleline(&mut app.settings.miruro_base),
-                                        );
-                                        ui.end_row();
-
-                                        ui.label(t(lang, "settings.caption_timing"));
-                                        ui.vertical(|ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.selectable_value(
-                                                    &mut app.settings.auto_sub_sync,
-                                                    true,
-                                                    t(lang, "settings.sub_mode_auto"),
-                                                );
-                                                ui.selectable_value(
-                                                    &mut app.settings.auto_sub_sync,
-                                                    false,
-                                                    t(lang, "settings.sub_mode_manual"),
-                                                );
-                                            });
-                                            if !app.settings.auto_sub_sync {
-                                                ui.add_space(4.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(&mut app.settings.default_sub_delay_secs)
-                                                            .range(-30.0..=30.0)
-                                                            .speed(0.05)
-                                                            .fixed_decimals(2)
-                                                            .suffix("s"),
-                                                    );
-                                                    for (lbl, delta) in [
-                                                        (t(lang, "settings.sub_offset_earlier_1"), -1.0_f32),
-                                                        ("-0.25s".to_string(), -0.25),
-                                                        ("+0.25s".to_string(), 0.25),
-                                                        (t(lang, "settings.sub_offset_later_1"), 1.0),
-                                                    ] {
-                                                        if ui.add(theme::secondary_button(lbl)).clicked() {
-                                                            app.settings.default_sub_delay_secs =
-                                                                (app.settings.default_sub_delay_secs + delta)
-                                                                    .clamp(-30.0, 30.0);
-                                                        }
-                                                    }
-                                                    if ui
-                                                        .add(theme::secondary_button(t(
-                                                            lang,
-                                                            "settings.sub_offset_reset",
-                                                        )))
-                                                        .clicked()
-                                                    {
-                                                        app.settings.default_sub_delay_secs = 0.0;
-                                                    }
-                                                });
-                                                ui.label(
-                                                    RichText::new(t(lang, "settings.sub_offset_hint"))
-                                                        .size(11.5)
-                                                        .color(theme::TEXT_MUTED),
-                                                );
-                                            }
-                                        });
-                                        ui.end_row();
-                                    });
-                            },
-                        );
-
-                        ui.add_space(8.0);
-                        if ui.add(theme::primary_button(t(lang, "settings.save_btn"))).clicked() {
-                            app.save_settings_action();
-                        }
-                    });
-
-                    // 5. Admin Tools (Admin only)
                     ui.add_space(14.0);
                     settings_group_label(ui, rtl, t(lang, "settings.admin_tools"));
                     ui.add_space(5.0);
                     theme::surface_card().show(ui, |ui| {
+                        settings_expandable_row(
+                            ui,
+                            "admin_tools_root",
+                            rtl,
+                            icons::SLIDERS,
+                            theme::BADGE_ARABIC,
+                            t(lang, "settings.admin_tools"),
+                            app.sync_config.normalized_url().map(|u| ltr_iso(&u)),
+                            None,
+                            |ui| {
                         settings_expandable_row(
                             ui,
                             "admin_sync",
@@ -4017,34 +4547,12 @@ pub fn render_settings(app: &mut AniGuiApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                 }
                             },
                         );
+                            },
+                        );
                     });
                 }
 
-                // 6. Sign Out (All users)
-                if app.logged_in_user.is_some() {
-                    ui.add_space(16.0);
-                    let mut draw_logout = |ui: &mut egui::Ui| {
-                        if ui
-                            .add(theme::destructive_button(icon_label(
-                                lang,
-                                icons::SIGN_OUT,
-                                t_raw(lang, "accounts.log_out"),
-                            )))
-                            .clicked()
-                        {
-                            app.switch_user_logout(ctx.clone());
-                        }
-                    };
-                    if rtl {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            draw_logout(ui);
-                        });
-                    } else {
-                        draw_logout(ui);
-                    }
-                }
-
-                ui.add_space(18.0);
+                ui.add_space(48.0);
             });
         });
     });

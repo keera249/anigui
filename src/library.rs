@@ -60,6 +60,10 @@ pub struct LibraryState {
     pub collection_removals: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     pub deleted_collection_ids: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub profile_locked: bool,
+    #[serde(default)]
+    pub profile_locked_updated_at: u64,
 }
 
 impl Default for LibraryState {
@@ -73,6 +77,8 @@ impl Default for LibraryState {
             deleted_list_ids: BTreeMap::new(),
             collection_removals: BTreeMap::new(),
             deleted_collection_ids: BTreeMap::new(),
+            profile_locked: false,
+            profile_locked_updated_at: 0,
         }
     }
 }
@@ -427,12 +433,54 @@ impl LibraryState {
             || name_l.contains("محذوف")
     }
 
+    pub fn is_plan_to_watch_status_list(list: &StatusList) -> bool {
+        let id_norm = list.id.trim().to_ascii_lowercase();
+        let name_norm = list.name.trim().to_lowercase();
+        matches!(
+            id_norm.as_str(),
+            "plan_to_watch"
+                | "planning"
+                | "ptw"
+                | "planned"
+                | "plan-to-watch"
+                | "plantowatch"
+                | "want_to_watch"
+                | "want-to-watch"
+                | "wanttowatch"
+        ) || matches!(
+            name_norm.as_str(),
+            "plan to watch"
+                | "planning"
+                | "ptw"
+                | "planned"
+                | "أنوي مشاهدته"
+                | "أنوي مشاهدتها"
+                | "سأشاهدها"
+                | "سأشاهده"
+                | "أريد مشاهدته"
+                | "للمشاهدة لاحقاً"
+                | "قائمة الانتظار"
+        ) || name_norm.contains("plan to watch")
+            || name_norm.contains("أنوي مشاهد")
+            || name_norm.contains("سأشاهد")
+    }
+
+    pub fn is_watching_status_list(list: &StatusList) -> bool {
+        let id_norm = list.id.trim().to_ascii_lowercase();
+        let name_norm = list.name.trim().to_lowercase();
+        id_norm == "watching"
+            || name_norm == "watching"
+            || name_norm.contains("أشاهدها")
+            || name_norm.contains("أشاهده")
+            || name_norm.contains("قيد المشاهدة")
+    }
+
     pub fn dropped_anime_ids(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         for list in &self.status_lists {
             if Self::is_dropped_status_list(list) {
                 for id in &list.items {
-                    let al = extract_anilist_id(id).to_string();
+                    let al = extract_anilist_id(id).trim().to_string();
                     if !al.is_empty() {
                         out.insert(al);
                     }
@@ -442,42 +490,67 @@ impl LibraryState {
         out
     }
 
-    /// Collects all non-dropped status list anime IDs plus all collection anime IDs
-    /// (excluding Movies/Series `mv_`/`tv_` IDs and explicitly dropped titles).
-    pub fn tracked_latest_anime_ids(&self) -> Vec<String> {
-        let dropped = self.dropped_anime_ids();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+    pub fn plan_to_watch_anime_ids(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
         for list in &self.status_lists {
-            if Self::is_dropped_status_list(list) {
-                continue;
-            }
-            for id in &list.items {
-                let al = extract_anilist_id(id).to_string();
-                if !al.is_empty()
-                    && !al.starts_with("mv_")
-                    && !al.starts_with("tv_")
-                    && !dropped.contains(&al)
-                    && seen.insert(al.clone())
-                {
-                    out.push(al);
-                }
-            }
-        }
-        for col in &self.collections {
-            for id in &col.items {
-                let al = extract_anilist_id(id).to_string();
-                if !al.is_empty()
-                    && !al.starts_with("mv_")
-                    && !al.starts_with("tv_")
-                    && !dropped.contains(&al)
-                    && seen.insert(al.clone())
-                {
-                    out.push(al);
+            if Self::is_plan_to_watch_status_list(list) {
+                for id in &list.items {
+                    let al = extract_anilist_id(id).trim().to_string();
+                    if !al.is_empty() {
+                        out.insert(al);
+                    }
                 }
             }
         }
         out
+    }
+
+    /// Collects anime IDs to track for personal Latest Episodes strictly from active watching sources
+    /// (`Watching` status list + active Continue Watching), explicitly excluding `Plan to Watch`,
+    /// `Dropped`, `Completed`, and Movies/Series (`mv_`/`tv_`).
+    pub fn tracked_latest_anime_ids_with_cw(&self, active_cw_ids: &[String]) -> Vec<String> {
+        let dropped = self.dropped_anime_ids();
+        let ptw = self.plan_to_watch_anime_ids();
+        let completed: HashSet<String> = self
+            .status_lists
+            .iter()
+            .filter(|l| l.id.trim().eq_ignore_ascii_case("completed"))
+            .flat_map(|l| l.items.iter())
+            .map(|id| extract_anilist_id(id).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let is_eligible = |al: &str| -> bool {
+            !al.is_empty()
+                && !al.starts_with("mv_")
+                && !al.starts_with("tv_")
+                && !dropped.contains(al)
+                && !ptw.contains(al)
+                && !completed.contains(al)
+        };
+        for list in &self.status_lists {
+            if !Self::is_watching_status_list(list) {
+                continue;
+            }
+            for id in &list.items {
+                let al = extract_anilist_id(id).trim().to_string();
+                if is_eligible(&al) && seen.insert(al.clone()) {
+                    out.push(al);
+                }
+            }
+        }
+        for raw in active_cw_ids {
+            let al = extract_anilist_id(raw).trim().to_string();
+            if is_eligible(&al) && seen.insert(al.clone()) {
+                out.push(al);
+            }
+        }
+        out
+    }
+
+    pub fn tracked_latest_anime_ids(&self) -> Vec<String> {
+        self.tracked_latest_anime_ids_with_cw(&[])
     }
 
     pub fn watching_anime_ids(&self) -> Vec<String> {
@@ -656,6 +729,17 @@ impl LibraryState {
         changed
     }
 
+    pub fn set_profile_locked(&mut self, locked: bool) -> bool {
+        if self.profile_locked == locked {
+            return false;
+        }
+        self.profile_locked = locked;
+        self.profile_locked_updated_at = unix_now()
+            .max(self.profile_locked_updated_at.saturating_add(1))
+            .max(1);
+        true
+    }
+
     pub fn has_any_meaningful_data(&self) -> bool {
         self.status_lists
             .iter()
@@ -666,6 +750,8 @@ impl LibraryState {
                     || !c.visible_to_friends
                     || c.privacy_updated_at > 0
             })
+            || self.profile_locked
+            || self.profile_locked_updated_at > 0
             || !self.catalog.is_empty()
             || !self.status_tombstones.is_empty()
             || !self.deleted_list_ids.is_empty()
@@ -933,6 +1019,15 @@ pub fn merge_libraries(local: &LibraryState, remote: &LibraryState) -> LibrarySt
     }
     merged.collection_removals.retain(|_, m| !m.is_empty());
 
+    merged.profile_locked_updated_at = local
+        .profile_locked_updated_at
+        .max(remote.profile_locked_updated_at);
+    merged.profile_locked = if remote.profile_locked_updated_at >= local.profile_locked_updated_at {
+        remote.profile_locked
+    } else {
+        local.profile_locked
+    };
+
     merged.ensure_defaults_and_invariants();
     merged
 }
@@ -1005,7 +1100,7 @@ mod tests {
 
     #[test]
     fn persists_library_json_round_trip() {
-        let tmp = std::env::temp_dir().join(format!("ani_gui_lib_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("e_ma_lib_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let path = tmp.join("library.json");
 
@@ -1196,5 +1291,22 @@ mod tests {
         assert!(merged.set_all_visible_to_friends(false));
         assert!(merged.status_lists.iter().all(|l| !l.visible_to_friends));
         assert!(merged.collections.iter().all(|c| !c.visible_to_friends));
+    }
+
+    #[test]
+    fn profile_locked_defaults_false_and_merges_lww() {
+        let mut local = LibraryState::default();
+        assert!(!local.profile_locked);
+        assert!(local.set_profile_locked(true));
+        assert!(local.has_any_meaningful_data());
+        local.profile_locked_updated_at = 100;
+
+        let mut remote = LibraryState::default();
+        remote.profile_locked = false;
+        remote.profile_locked_updated_at = 200;
+
+        let merged = merge_libraries(&local, &remote);
+        assert!(!merged.profile_locked);
+        assert_eq!(merged.profile_locked_updated_at, 200);
     }
 }

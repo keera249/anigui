@@ -15,8 +15,14 @@ local RESUME_DIR = mp.get_opt("ani_resume_dir")
     or os.getenv("ANI_CLI_RESUME_DIR")
     or utils.join_path(state_home, "mpv/resume")
 local WATCH_LATER_DIR = utils.join_path(state_home, "mpv/watch_later")
+local CACHE_HOME = os.getenv("XDG_CACHE_HOME")
+    or (is_windows and os.getenv("LOCALAPPDATA"))
+    or utils.join_path(home, ".cache")
+local DL_PROGRESS_DIR = utils.join_path(CACHE_HOME, "ani-cli")
+local DL_PROGRESS_FILE = utils.join_path(DL_PROGRESS_DIR, "dl_watch_progress.tsv")
 
 local current_file = nil
+local current_key = nil
 local current_pos = nil
 local current_duration = nil
 local loaded_ok = false
@@ -154,12 +160,64 @@ local function read_resume(filepath)
     return pos
 end
 
+local function resolve_resume_key_raw()
+    local script_opts = mp.get_property_native("script-opts") or {}
+    local explicit_key = script_opts["ani_resume_key"] or mp.get_opt("ani_resume_key")
+    if explicit_key and explicit_key ~= "" then
+        return explicit_key
+    end
+    local forced_title = mp.get_property("options/force-media-title")
+    if forced_title and forced_title ~= "" then
+        return forced_title
+    end
+    return nil
+end
+
+local function record_local_dl_progress(key, ratio)
+    if not key or key == "" or not is_finite_number(ratio) then
+        return
+    end
+    local clean_key = tostring(key):gsub("[\t\r\n]", " ")
+    local clamped = math.max(0.0, math.min(1.0, ratio))
+    ensure_dir(DL_PROGRESS_DIR)
+    local entries = {}
+    local f_in = io.open(DL_PROGRESS_FILE, "r")
+    if f_in then
+        for line in f_in:lines() do
+            local k, r, ts = line:match("^([^\t]+)\t([^\t]+)\t([^\t]+)$")
+            if k and k ~= "" and k ~= clean_key then
+                entries[#entries + 1] = k .. "\t" .. r .. "\t" .. ts
+            end
+        end
+        f_in:close()
+    end
+    -- Keep file bounded (at most ~250 recent keys)
+    local start_idx = math.max(1, #entries - 240)
+    local tmp = DL_PROGRESS_FILE .. ".tmp"
+    local f_out = io.open(tmp, "w")
+    if not f_out then
+        return
+    end
+    for i = start_idx, #entries do
+        f_out:write(entries[i] .. "\n")
+    end
+    f_out:write(string.format("%s\t%.4f\t%d\n", clean_key, clamped, os.time()))
+    f_out:close()
+    if is_windows then
+        os.remove(DL_PROGRESS_FILE)
+    end
+    if not os.rename(tmp, DL_PROGRESS_FILE) then
+        os.remove(tmp)
+    end
+end
+
 local function write_or_clear(end_reason, trigger)
     if not current_file or not loaded_ok or not current_pos then
         return
     end
     if end_reason == "eof" then
         completed_current = true
+        record_local_dl_progress(current_key, 1.0)
         os.remove(current_file)
         return
     end
@@ -168,8 +226,13 @@ local function write_or_clear(end_reason, trigger)
         local remaining = current_duration - current_pos
         if ratio >= FINISH_RATIO or (current_duration > 180 and remaining <= 60) then
             completed_current = true
+            local effective_ratio = (ratio >= FINISH_RATIO) and ratio or 0.91
+            record_local_dl_progress(current_key, effective_ratio)
             os.remove(current_file)
             return
+        end
+        if current_pos >= MIN_SAVE_POS and trigger ~= "periodic" then
+            record_local_dl_progress(current_key, ratio)
         end
     end
     if completed_current then
@@ -228,6 +291,7 @@ mp.add_hook("on_load", 50, function()
         restore_timer = nil
     end
     current_file = resolve_resume_path()
+    current_key = resolve_resume_key_raw()
     current_pos = nil
     current_duration = nil
     loaded_ok = false
@@ -309,6 +373,7 @@ mp.register_event("end-file", function(ev)
     end
     write_or_clear(ev and ev.reason or nil, "exit")
     current_file = nil
+    current_key = nil
     current_pos = nil
     current_duration = nil
     loaded_ok = false

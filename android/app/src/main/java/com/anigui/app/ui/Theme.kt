@@ -6,14 +6,23 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import android.util.Base64
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -66,6 +76,8 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.anigui.app.data.AppTheme
 import com.anigui.app.data.BUILTIN_AVATARS
+import com.anigui.app.data.MediaFilter
+import com.anigui.app.data.MediaKind
 
 val LocalAppTheme = compositionLocalOf { AppTheme.Crimson }
 val LocalLiquidGlassEnabled = compositionLocalOf { true }
@@ -154,7 +166,7 @@ object AniColors {
 }
 
 @Composable
-fun AniGuiTheme(
+fun EmaTheme(
     appTheme: AppTheme = AppTheme.Crimson,
     liquidGlassEnabled: Boolean = true,
     content: @Composable () -> Unit
@@ -204,9 +216,11 @@ fun AniGuiTheme(
             extraLarge = RoundedCornerShape(AniRadii.Modal)
         )
     }
+    val motionEnabled = rememberLiquidMotionEnabled()
     CompositionLocalProvider(
         LocalAppTheme provides appTheme,
-        LocalLiquidGlassEnabled provides liquidGlassEnabled
+        LocalLiquidGlassEnabled provides liquidGlassEnabled,
+        LocalLiquidGlassMotionEnabled provides motionEnabled
     ) {
         MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes, content = content)
     }
@@ -263,6 +277,55 @@ fun LiquidGlassBackdrop(
 @Composable
 fun Modifier.screenCanvasBackground(): Modifier =
     background(if (LocalLiquidGlassEnabled.current) Color.Transparent else AniColors.BgCanvas)
+
+/**
+ * GPU-composited spring press feedback (scale + alpha via graphicsLayer only, zero layout reflow).
+ */
+fun Modifier.liquidPressEffect(
+    enabled: Boolean = true,
+    interactionSource: MutableInteractionSource? = null
+): Modifier = composed {
+    if (!enabled) return@composed this
+    val glassOn = LocalLiquidGlassEnabled.current
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+    val src = interactionSource ?: remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val animSpec = if (motionEnabled) {
+        spring<Float>(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow)
+    } else {
+        tween(0)
+    }
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) (if (glassOn) 0.96f else 0.975f) else 1f,
+        animationSpec = animSpec,
+        label = "liquid_press_scale"
+    )
+    val alpha by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = animSpec,
+        label = "liquid_press_alpha"
+    )
+    this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+        this.alpha = alpha
+    }
+}
+
+fun Modifier.liquidClickable(
+    enabled: Boolean = true,
+    onClick: () -> Unit
+): Modifier = composed {
+    val src = remember { MutableInteractionSource() }
+    this
+        .liquidPressEffect(enabled = enabled, interactionSource = src)
+        .clickable(
+            interactionSource = src,
+            indication = LocalIndication.current,
+            enabled = enabled,
+            onClick = onClick
+        )
+}
 
 fun Modifier.liquidGlassSurface(
     tier: GlassTier = GlassTier.Card,
@@ -349,9 +412,11 @@ fun FrostedChromeBackdrop(
 
     val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Modifier.graphicsLayer {
-            renderEffect = AndroidRenderEffect
-                .createBlurEffect(22f, 22f, Shader.TileMode.CLAMP)
-                .asComposeRenderEffect()
+            runCatching {
+                renderEffect = AndroidRenderEffect
+                    .createBlurEffect(22f, 22f, Shader.TileMode.CLAMP)
+                    .asComposeRenderEffect()
+            }
         }
     } else {
         Modifier
@@ -367,14 +432,14 @@ fun FrostedChromeBackdrop(
                     brush = Brush.radialGradient(
                         colors = listOf(theme.primaryAccent.copy(alpha = 0.22f), Color.Transparent),
                         center = Offset(size.width * 0.22f, size.height * 0.15f),
-                        radius = size.maxDimension * 0.72f
+                        radius = size.maxDimension.coerceAtLeast(1f) * 0.72f
                     )
                 )
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(theme.accentHover.copy(alpha = 0.14f), Color.Transparent),
                         center = Offset(size.width * 0.82f, size.height * 0.85f),
-                        radius = size.maxDimension * 0.65f
+                        radius = size.maxDimension.coerceAtLeast(1f) * 0.65f
                     )
                 )
             }
@@ -479,7 +544,28 @@ fun PosterCard(
     onClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val clickMod = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
+    val motionEnabled = LocalLiquidGlassMotionEnabled.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && onClick != null && motionEnabled) 0.965f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+        label = "posterPressScale"
+    )
+    val clickMod = if (onClick != null) {
+        modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+    } else {
+        modifier
+    }
     val reqWidth = if (compact) 180 else 360
     val reqHeight = if (compact) 270 else 540
     var imageLoaded by remember(coverUrl) { mutableStateOf(false) }
@@ -674,6 +760,96 @@ fun AvatarCircle(
                 color = if (isAdmin) AniColors.OnAccent else Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = (size.value * 0.36f).sp
+            )
+        }
+    }
+}
+
+data class MediaFilterCounts(
+    val all: Int,
+    val anime: Int,
+    val movie: Int,
+    val series: Int
+) {
+    fun countFor(filter: MediaFilter): Int = when (filter) {
+        MediaFilter.All -> all
+        MediaFilter.Anime -> anime
+        MediaFilter.Movie -> movie
+        MediaFilter.Series -> series
+    }
+}
+
+fun computeMediaFilterCounts(
+    ids: List<String>,
+    resolveKind: (String) -> MediaKind
+): MediaFilterCounts {
+    var anime = 0
+    var movie = 0
+    var series = 0
+    for (id in ids) {
+        when (resolveKind(id)) {
+            MediaKind.Anime -> anime++
+            MediaKind.Movie -> movie++
+            MediaKind.Series -> series++
+        }
+    }
+    return MediaFilterCounts(
+        all = ids.size,
+        anime = anime,
+        movie = movie,
+        series = series
+    )
+}
+
+@Composable
+fun MediaFilterPillsBar(
+    selected: MediaFilter,
+    onSelect: (MediaFilter) -> Unit,
+    modifier: Modifier = Modifier,
+    counts: MediaFilterCounts? = null,
+    contentPadding: PaddingValues = PaddingValues(vertical = 2.dp)
+) {
+    val s = LocalStrings.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(contentPadding),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (f in MediaFilter.entries) {
+            val isSelected = selected == f
+            val lbl = when (f) {
+                MediaFilter.All -> s.mediaAll
+                MediaFilter.Anime -> s.mediaAnime
+                MediaFilter.Movie -> s.mediaMovies
+                MediaFilter.Series -> s.mediaSeries
+            }
+            val displayText = if (counts != null) "$lbl (${counts.countFor(f)})" else lbl
+            Text(
+                text = displayText,
+                color = if (isSelected) AniColors.OnAccent else AniColors.TextSecondary,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 12.5.sp,
+                modifier = Modifier
+                    .then(
+                        if (isSelected) {
+                            Modifier
+                                .clip(RoundedCornerShape(AniRadii.Pill))
+                                .background(AniColors.Accent)
+                                .border(1.dp, AniColors.AccentHover, RoundedCornerShape(AniRadii.Pill))
+                        } else {
+                            Modifier.liquidGlassSurface(
+                                tier = GlassTier.Chip,
+                                shape = RoundedCornerShape(AniRadii.Pill),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = AniColors.BorderSubtle
+                            )
+                        }
+                    )
+                    .clickable { onSelect(f) }
+                    .padding(horizontal = 13.dp, vertical = 6.dp)
             )
         }
     }

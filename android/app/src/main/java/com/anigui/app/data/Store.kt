@@ -54,6 +54,12 @@ class Store(private val context: Context) {
     val rootDir: File = File(context.filesDir, "ani-cli").apply { mkdirs() }
     val profilesRoot: File = File(rootDir, "profiles").apply { mkdirs() }
     val subsCacheDir: File = File(context.cacheDir, "subs-ar").apply { mkdirs() }
+    val bookmarkThumbsDir: File = File(context.cacheDir, "bookmark_thumbs").apply { mkdirs() }
+
+    fun bookmarkThumbFile(bookmarkId: String): File {
+        val safe = bookmarkId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "bm" }
+        return File(bookmarkThumbsDir, "$safe.jpg")
+    }
 
     /**
      * Default download location creates an `E-MA` folder inside the public system Downloads
@@ -110,6 +116,7 @@ class Store(private val context: Context) {
     private val sessionFile = File(rootDir, "session.dat")
     private val broadcastStateFile = File(rootDir, "broadcast-state.json")
     private val updateNotificationStateFile = File(rootDir, "notified-update.json")
+    private val hideFillerFile = File(rootDir, "hide-filler.json")
 
     fun profileDir(profileId: String): File = File(profilesRoot, sanitizeId(profileId)).apply { mkdirs() }
     fun resumeDir(profileId: String): File = File(profileDir(profileId), "mpv/resume").apply { mkdirs() }
@@ -119,6 +126,8 @@ class Store(private val context: Context) {
     fun syncSnapshotFile(profileId: String): File = File(profileDir(profileId), "sync-snapshot.json")
     fun notifiedEpisodesFile(profileId: String): File = File(profileDir(profileId), "notified-episodes.json")
     fun notifiedSocialFile(profileId: String): File = File(profileDir(profileId), "notified-social.json")
+    fun bookmarksFile(profileId: String): File = File(profileDir(profileId), "bookmarks.json")
+    fun bookmarkTombstonesFile(profileId: String): File = File(profileDir(profileId), "bookmark-tombstones.json")
 
     private fun sanitizeId(id: String): String =
         id.lowercase().replace(Regex("[^a-z0-9_-]"), "_").ifBlank { "user" }
@@ -145,6 +154,23 @@ class Store(private val context: Context) {
 
     fun saveSettings(settings: AppSettings) {
         writeAtomic(settingsFile, settings.toJson().toString(2))
+    }
+
+    fun loadHideFillerIds(): Set<String> {
+        if (!hideFillerFile.exists()) return emptySet()
+        return runCatching {
+            val arr = JSONArray(hideFillerFile.readText(Charsets.UTF_8))
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i, "").trim().takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    fun saveHideFillerIds(ids: Set<String>) {
+        val arr = JSONArray().apply { ids.sorted().forEach { put(it) } }
+        writeAtomic(hideFillerFile, arr.toString())
     }
 
     // --- Sync Server Config ---
@@ -296,6 +322,38 @@ class Store(private val context: Context) {
 
     fun saveLibrary(profileId: String, lib: LibraryState) {
         writeAtomic(libraryFile(profileId), lib.toJsonString())
+    }
+
+    // --- Timestamp Bookmarks (sync-safe) ---
+    fun loadBookmarks(profileId: String): List<TimestampBookmark> {
+        val f = bookmarksFile(profileId)
+        if (!f.exists()) return emptyList()
+        return runCatching { TimestampBookmark.listFromJsonString(f.readText(Charsets.UTF_8)) }
+            .getOrDefault(emptyList())
+    }
+
+    fun saveBookmarks(profileId: String, items: List<TimestampBookmark>) {
+        writeAtomic(bookmarksFile(profileId), TimestampBookmark.listToJsonString(items))
+    }
+
+    fun loadBookmarkTombstones(profileId: String): Map<String, Long> {
+        val f = bookmarkTombstonesFile(profileId)
+        if (!f.exists()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val out = linkedMapOf<String, Long>()
+            obj.keys().forEach { k ->
+                val ts = obj.optLong(k, 0L)
+                if (k.isNotBlank() && ts > 0L) out[k] = ts
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveBookmarkTombstones(profileId: String, map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.toSortedMap().forEach { (k, v) -> if (k.isNotBlank() && v > 0L) obj.put(k, v) }
+        writeAtomic(bookmarkTombstonesFile(profileId), obj.toString())
     }
 
     // --- Watch History (ani-hsts) & Resume & Continue Watching Hidden ---

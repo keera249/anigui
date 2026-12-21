@@ -465,7 +465,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                         settings,
                                         mediaKind = resolvedAnime.inferredMediaKind(),
                                         imdbId = CinemaClient.extractImdbId(resolvedAnime),
-                                        titleAliases = SubtitleEngine.buildTitleAliases(resolvedAnime)
+                                        titleAliases = SubtitleEngine.buildTitleAliases(resolvedAnime),
+                                        tmdbId = resolvedAnime.tmdbId?.takeIf { it.isNotBlank() }
                                     )
                                     stageCompanionSubtitle(resolvedSub, stage, stem, candidate)
                                 }.getOrNull()
@@ -690,6 +691,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
                         // Merge skip times (Miruro + AniSkip v2 fallback)
                         val mergedSkip = buildMergedSkipTimes(currentCandidate.skipTimes, resolvedAnime.malId, epNo)
+                        val dlNow = nowUnix()
                         val sidecarFile = File(targetDir, "$stem.ani.json")
                         val sidecar = EpisodeSidecarMeta(
                             animeId = resolvedAnime.animeId,
@@ -700,7 +702,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             episode = epNo,
                             skipTimes = mergedSkip,
                             durationSecs = 0.0,
-                            hasEmbeddedSubtitle = hasEmbeddedSub
+                            hasEmbeddedSubtitle = hasEmbeddedSub,
+                            progressPercent = 0f,
+                            lastOpenedAt = dlNow,
+                            reached90At = null,
+                            pinned = false
                         )
                         store.writeAtomic(sidecarFile, sidecar.toJson().toString(2))
 
@@ -721,7 +727,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             fileSizeBytes = finalVideo.length() + (finalAudio?.length() ?: 0L),
                             skipTimes = mergedSkip,
                             coverUrl = resolvedAnime.coverUrl,
-                            hasEmbeddedSubtitle = hasEmbeddedSub
+                            hasEmbeddedSubtitle = hasEmbeddedSub,
+                            progressPercent = 0f,
+                            lastOpenedAt = dlNow,
+                            reached90At = null,
+                            pinned = false
                         )
 
                         _savedDownloads.update { cur ->
@@ -1656,7 +1666,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         skipTimes = meta?.skipTimes.orEmpty(),
                         durationSecs = meta?.durationSecs ?: 0.0,
                         coverUrl = catEntry?.coverUrl,
-                        hasEmbeddedSubtitle = meta?.hasEmbeddedSubtitle ?: false
+                        hasEmbeddedSubtitle = meta?.hasEmbeddedSubtitle ?: false,
+                        progressPercent = meta?.progressPercent ?: 0f,
+                        lastOpenedAt = meta?.lastOpenedAt ?: 0L,
+                        reached90At = meta?.reached90At,
+                        pinned = meta?.pinned ?: false
                     )
                 }
             }
@@ -1709,10 +1723,140 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     }
 
     private fun removeSavedItemFiles(item: SavedDownload) {
-        runCatching { File(item.videoPath).delete() }
+        val videoFile = File(item.videoPath)
+        val stem = videoFile.nameWithoutExtension
+        val parentDir = videoFile.parentFile
+        runCatching { videoFile.delete() }
         item.audioPath?.let { runCatching { File(it).delete() } }
         item.subtitlePath?.let { runCatching { File(it).delete() } }
         item.sidecarPath?.let { runCatching { File(it).delete() } }
+        // Clean all companion subtitle files sharing the episode video stem
+        if (parentDir != null && stem.isNotBlank()) {
+            listOf("vtt", "srt", "ass", "ssa", "sub").forEach { ext ->
+                runCatching { File(parentDir, "$stem.$ext").takeIf { it.isFile }?.delete() }
+            }
+        }
+    }
+
+    private fun persistSavedItemSidecar(item: SavedDownload) {
+        val sp = item.sidecarPath?.takeIf { it.isNotBlank() } ?: return
+        val file = File(sp)
+        val existing = file.takeIf { it.isFile }?.let {
+            runCatching { EpisodeSidecarMeta.fromJson(JSONObject(it.readText())) }.getOrNull()
+        }
+        val nextSidecar = (existing ?: EpisodeSidecarMeta(
+            animeId = item.animeId,
+            anilistId = item.anilistId,
+            malId = item.malId,
+            title = item.title,
+            seasonName = item.seasonName,
+            episode = item.episode,
+            skipTimes = item.skipTimes,
+            durationSecs = item.durationSecs,
+            hasEmbeddedSubtitle = item.hasEmbeddedSubtitle
+        )).copy(
+            progressPercent = item.progressPercent,
+            lastOpenedAt = item.lastOpenedAt,
+            reached90At = item.reached90At,
+            pinned = item.pinned
+        )
+        runCatching { store.writeAtomic(file, nextSidecar.toJson().toString(2)) }
+    }
+
+    fun markDownloadOpened(videoPath: String, nowSec: Long = nowUnix()) {
+        var updatedItem: SavedDownload? = null
+        _savedDownloads.update { cur ->
+            val next = cur.map { item ->
+                if (item.videoPath == videoPath) {
+                    val u = item.copy(lastOpenedAt = nowSec)
+                    updatedItem = u
+                    u
+                } else item
+            }
+            if (updatedItem != null) {
+                store.saveSavedDownloadsManifest(next)
+            }
+            next
+        }
+        updatedItem?.let { persistSavedItemSidecar(it) }
+    }
+
+    fun updateDownloadProgress(
+        anilistId: String,
+        title: String,
+        epNo: String,
+        progressFraction: Float,
+        nowSec: Long = nowUnix()
+    ) {
+        var changedItem: SavedDownload? = null
+        _savedDownloads.update { cur ->
+            val next = cur.map { item ->
+                val match = item.episode == epNo && (
+                    (anilistId.isNotBlank() && item.anilistId == anilistId) ||
+                        item.title.equals(title, ignoreCase = true)
+                    )
+                if (match) {
+                    val updated = updateProgressState(item, progressFraction, nowSec)
+                    if (updated != item) {
+                        changedItem = updated
+                    }
+                    updated
+                } else item
+            }
+            if (changedItem != null) {
+                store.saveSavedDownloadsManifest(next)
+            }
+            next
+        }
+        changedItem?.let { persistSavedItemSidecar(it) }
+    }
+
+    fun toggleDownloadPinned(item: SavedDownload): Boolean {
+        var nowPinned = !item.pinned
+        var changed: SavedDownload? = null
+        _savedDownloads.update { cur ->
+            val next = cur.map { s ->
+                if (s.videoPath == item.videoPath) {
+                    nowPinned = !s.pinned
+                    val u = s.copy(pinned = nowPinned)
+                    changed = u
+                    u
+                } else s
+            }
+            store.saveSavedDownloadsManifest(next)
+            next
+        }
+        changed?.let { persistSavedItemSidecar(it) }
+        return nowPinned
+    }
+
+    fun runAutoClean(
+        autoCleanEnabled: Boolean,
+        activePlayingKey: Pair<String, String>? = null,
+        nowSec: Long = nowUnix()
+    ): Int {
+        if (!autoCleanEnabled) return 0
+        val toDelete = _savedDownloads.value.filter { item ->
+            val isPlaying = activePlayingKey != null &&
+                item.episode == activePlayingKey.second &&
+                item.anilistId == activePlayingKey.first
+            shouldAutoClean(item, autoCleanEnabled = true, isCurrentlyPlaying = isPlaying, nowSec = nowSec)
+        }
+        if (toDelete.isEmpty()) return 0
+        deleteSavedDownloads(toDelete)
+        return toDelete.size
+    }
+
+    fun cleanCompletedDownloadsNow(activePlayingKey: Pair<String, String>? = null): Int {
+        val toDelete = _savedDownloads.value.filter { item ->
+            val isPlaying = activePlayingKey != null &&
+                item.episode == activePlayingKey.second &&
+                item.anilistId == activePlayingKey.first
+            !isPlaying && !item.pinned && item.progressPercent > 0.90f
+        }
+        if (toDelete.isEmpty()) return 0
+        deleteSavedDownloads(toDelete)
+        return toDelete.size
     }
 
     fun deleteSavedDownload(item: SavedDownload) {
@@ -1851,6 +1995,35 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 }
                 else -> throw IOException("Unsupported HLS encryption method: $method")
             }
+        }
+
+        internal const val AUTO_CLEAN_UNOPENED_SECS = 86_400L
+
+        internal fun updateProgressState(
+            item: SavedDownload,
+            progressFraction: Float,
+            nowSec: Long
+        ): SavedDownload {
+            val clamped = progressFraction.coerceIn(0f, 1f)
+            val nextReached90 = when {
+                clamped > 0.90f -> item.reached90At ?: nowSec
+                clamped < 0.90f -> null
+                else -> item.reached90At
+            }
+            return item.copy(progressPercent = clamped, reached90At = nextReached90)
+        }
+
+        internal fun shouldAutoClean(
+            item: SavedDownload,
+            autoCleanEnabled: Boolean,
+            isCurrentlyPlaying: Boolean,
+            nowSec: Long
+        ): Boolean {
+            if (!autoCleanEnabled || isCurrentlyPlaying || item.pinned) return false
+            if (item.progressPercent <= 0.90f) return false
+            val reached = item.reached90At ?: return false
+            val idleSince = maxOf(reached, item.lastOpenedAt)
+            return (nowSec - idleSince) >= AUTO_CLEAN_UNOPENED_SECS
         }
 
         internal fun validateOrInitHlsMeta(

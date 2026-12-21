@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,27 +49,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.data.AnimeSearchResult
+import com.anigui.app.data.MediaFilter
+import com.anigui.app.data.resolveMediaKindForFilter
 import com.anigui.app.state.UiState
 
 @Composable
 fun ListsScreen(
     ui: UiState,
+    onSelectList: (String) -> Unit = {},
     onCreateList: (String) -> Unit,
     onRenameList: (String, String) -> Unit,
     onDeleteList: (String) -> Unit,
     onMoveAnime: (AnimeSearchResult, String?) -> Unit,
-    onOpenDetails: (AnimeSearchResult) -> Unit
+    onOpenDetails: (AnimeSearchResult) -> Unit,
+    onOpenUpcoming: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     val lists = ui.library.statusLists
-    var selectedId by remember(lists.map { it.id }) {
-        mutableStateOf(lists.firstOrNull()?.id ?: "watching")
-    }
-    val activeList = lists.firstOrNull { it.id == selectedId } ?: lists.firstOrNull()
+    val activeList = lists.firstOrNull { it.id == ui.selectedStatusListId } ?: lists.firstOrNull()
     var newListName by remember { mutableStateOf("") }
     var showCreate by remember { mutableStateOf(false) }
     var renameInput by remember(activeList?.id) { mutableStateOf(activeList?.name.orEmpty()) }
     var confirmDelete by remember(activeList?.id) { mutableStateOf(false) }
+    var mediaFilter by rememberSaveable { mutableStateOf(MediaFilter.All) }
 
     Column(
         modifier = Modifier
@@ -140,7 +143,7 @@ fun ListsScreen(
                                 )
                             }
                         )
-                        .clickable { selectedId = sl.id }
+                        .clickable { onSelectList(sl.id) }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Text("${s.localizeListName(sl.id, sl.name)} (${sl.items.size})", color = if (active) AniColors.OnAccent else Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
@@ -193,7 +196,49 @@ fun ListsScreen(
             }
         }
 
-        val itemsList = activeList?.items.orEmpty()
+        val itemsList = remember(activeList?.id, activeList?.items) {
+            activeList?.items.orEmpty().asSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().toList()
+        }
+        val filterCounts = remember(itemsList, ui.library.catalog) {
+            computeMediaFilterCounts(itemsList) { alId ->
+                val clean = alId.removePrefix("al:").trim()
+                val cat = ui.library.catalog[alId] ?: ui.library.catalog[clean]
+                resolveMediaKindForFilter(alId, cat)
+            }
+        }
+        MediaFilterPillsBar(
+            selected = mediaFilter,
+            onSelect = { mediaFilter = it },
+            counts = filterCounts
+        )
+        val filteredItems = remember(itemsList, mediaFilter, ui.library.catalog) {
+            if (mediaFilter == MediaFilter.All) {
+                itemsList
+            } else {
+                itemsList.filter { alId ->
+                    val clean = alId.removePrefix("al:").trim()
+                    val cat = ui.library.catalog[alId] ?: ui.library.catalog[clean]
+                    mediaFilter.matches(resolveMediaKindForFilter(alId, cat))
+                }
+            }
+        }
+        val showUpcoming = activeList?.id == "watching" || activeList?.id == "plan_to_watch"
+        if (showUpcoming && ui.nextEpisodeMap.isNotEmpty()) {
+            val listSet = remember(itemsList) { itemsList.map { it.removePrefix("al:").trim() }.toSet() }
+            val upcomingForList = remember(ui.nextEpisodeMap, listSet) {
+                ui.nextEpisodeMap.values
+                    .filter { it.anilistId.removePrefix("al:").trim() in listSet }
+                    .sortedBy { it.airingAtUnix }
+            }
+            if (upcomingForList.isNotEmpty()) {
+                UpcomingWatchlistStrip(
+                    items = upcomingForList,
+                    catalog = ui.library.catalog,
+                    onOpenDetails = onOpenDetails,
+                    onSeeAll = onOpenUpcoming
+                )
+            }
+        }
         if (itemsList.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -203,15 +248,32 @@ fun ListsScreen(
             ) {
                 Text(s.emptyList, color = AniColors.TextSecondary, fontSize = 14.sp)
             }
+        } else if (filteredItems.isEmpty()) {
+            val emptyFilterMsg = when (mediaFilter) {
+                MediaFilter.Anime -> s.emptyFilterAnimeList
+                MediaFilter.Movie -> s.emptyFilterMoviesList
+                MediaFilter.Series -> s.emptyFilterSeriesList
+                MediaFilter.All -> s.emptyList
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(emptyFilterMsg, color = AniColors.TextSecondary, fontSize = 14.sp)
+            }
         } else {
+            val gridState = rememberPreservedLazyGridState(key = "lists:${activeList?.id.orEmpty()}:${mediaFilter.name}")
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 148.dp),
                 contentPadding = PaddingValues(top = 2.dp, bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                items(itemsList, key = { it }) { alId ->
+                items(filteredItems, key = { it }) { alId ->
                     val anime = ui.library.catalog[alId] ?: AnimeSearchResult("$alId::", alId, title = "Anime #$alId")
                     var moveMenu by remember(alId) { mutableStateOf(false) }
                     Column(
@@ -286,6 +348,7 @@ fun ListsScreen(
 @Composable
 fun CollectionsScreen(
     ui: UiState,
+    onSelectCollection: (String) -> Unit = {},
     onCreateCollection: (String) -> Unit,
     onRenameCollection: (String, String) -> Unit,
     onDeleteCollection: (String) -> Unit,
@@ -294,16 +357,14 @@ fun CollectionsScreen(
 ) {
     val s = LocalStrings.current
     val cols = ui.library.collections
-    var selectedId by remember(cols.map { it.id }) {
-        mutableStateOf(cols.firstOrNull()?.id.orEmpty())
-    }
-    val activeCol = cols.firstOrNull { it.id == selectedId } ?: cols.firstOrNull()
+    val activeCol = cols.firstOrNull { it.id == ui.selectedCollectionId } ?: cols.firstOrNull()
     var newColName by remember { mutableStateOf("") }
     var showCreate by remember { mutableStateOf(false) }
     var renameInput by remember(activeCol?.id, s.isArabic) {
         mutableStateOf(activeCol?.let { s.localizeCollectionName(it.id, it.name) }.orEmpty())
     }
     var confirmDelete by remember(activeCol?.id) { mutableStateOf(false) }
+    var mediaFilter by rememberSaveable { mutableStateOf(MediaFilter.All) }
 
     Column(
         modifier = Modifier
@@ -374,7 +435,7 @@ fun CollectionsScreen(
                                 )
                             }
                         )
-                        .clickable { selectedId = col.id }
+                        .clickable { onSelectCollection(col.id) }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
                     Text(
@@ -431,7 +492,32 @@ fun CollectionsScreen(
             }
         }
 
-        val itemsList = activeCol?.items.orEmpty()
+        val itemsList = remember(activeCol?.id, activeCol?.items) {
+            activeCol?.items.orEmpty().asSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().toList()
+        }
+        val filterCounts = remember(itemsList, ui.library.catalog) {
+            computeMediaFilterCounts(itemsList) { alId ->
+                val clean = alId.removePrefix("al:").trim()
+                val cat = ui.library.catalog[alId] ?: ui.library.catalog[clean]
+                resolveMediaKindForFilter(alId, cat)
+            }
+        }
+        MediaFilterPillsBar(
+            selected = mediaFilter,
+            onSelect = { mediaFilter = it },
+            counts = filterCounts
+        )
+        val filteredItems = remember(itemsList, mediaFilter, ui.library.catalog) {
+            if (mediaFilter == MediaFilter.All) {
+                itemsList
+            } else {
+                itemsList.filter { alId ->
+                    val clean = alId.removePrefix("al:").trim()
+                    val cat = ui.library.catalog[alId] ?: ui.library.catalog[clean]
+                    mediaFilter.matches(resolveMediaKindForFilter(alId, cat))
+                }
+            }
+        }
         if (itemsList.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -441,15 +527,32 @@ fun CollectionsScreen(
             ) {
                 Text(s.emptyList, color = AniColors.TextSecondary, fontSize = 14.sp)
             }
+        } else if (filteredItems.isEmpty()) {
+            val emptyFilterMsg = when (mediaFilter) {
+                MediaFilter.Anime -> s.emptyFilterAnimeCollection
+                MediaFilter.Movie -> s.emptyFilterMoviesCollection
+                MediaFilter.Series -> s.emptyFilterSeriesCollection
+                MediaFilter.All -> s.emptyList
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = LocalFloatingNavBottomPadding.current),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(emptyFilterMsg, color = AniColors.TextSecondary, fontSize = 14.sp)
+            }
         } else {
+            val gridState = rememberPreservedLazyGridState(key = "collections:${activeCol?.id.orEmpty()}:${mediaFilter.name}")
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 148.dp),
                 contentPadding = PaddingValues(top = 2.dp, bottom = LocalFloatingNavBottomPadding.current),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                items(itemsList, key = { it }) { alId ->
+                items(filteredItems, key = { it }) { alId ->
                     val anime = ui.library.catalog[alId] ?: AnimeSearchResult("$alId::", alId, title = "Anime #$alId")
                     val statusBadge = ui.library.statusListFor(alId)?.let { s.localizeListName(it.id, it.name) }
                     Column(

@@ -35,7 +35,7 @@ const EMBEDDED_FILES: &[(&str, &[u8])] = &[
 pub fn managed_mpv_config_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(crate::accounts::global_state_home_dir)
-        .join("ani-gui")
+        .join("e-ma")
         .join("mpv")
 }
 
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn materializes_all_mpv_config_files_and_fonts_idempotently() {
         let tmp = std::env::temp_dir().join(format!(
-            "ani_gui_mpv_cfg_test_{}",
+            "e_ma_mpv_cfg_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);

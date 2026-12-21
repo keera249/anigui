@@ -1,4 +1,4 @@
-# E-MA (`ani-gui`) Project Map
+# E-MA Project Map
 
 > **Codebase Separation Rule:** Android (`android/`) and Desktop (`src/`, `mpv-config/`, `linux/`, `windows/`) are completely separate codebases. **Never scan, read, or edit one when working on the other** unless explicitly asked to touch both.
 
@@ -9,7 +9,7 @@ Kotlin + Jetpack Compose + Media3 ExoPlayer (`android/app/src/main/java/com/anig
 
 - **Entry, Shell & Navigation**:
   - `android/app/src/main/java/com/anigui/app/MainActivity.kt` — Activity entry, fullscreen/PIP, back handling
-  - `android/app/src/main/java/com/anigui/app/AniGuiApp.kt` — Application class & Coil/app init
+  - `android/app/src/main/java/com/anigui/app/EmaApp.kt` — Application class & Coil/app init
   - `android/app/src/main/java/com/anigui/app/ui/MainAppShell.kt` — Floating pill nav bar & top-level screen routing
   - `android/app/src/main/AndroidManifest.xml` — Permissions, foreground service, 5 dynamic launcher icon aliases
 - **Home / Latest Episodes**:
@@ -64,7 +64,7 @@ Rust + `eframe`/`egui` GUI + embedded `mpv` Lua OSC (`Cargo.toml`).
   - `src/theme.rs`, `src/i18n.rs`, `src/arabic_text.rs`, `src/posters.rs` — 5 themes, EN/AR i18n, RTL Arabic shaping, poster cache
 - **mpv Player & Custom OSC Controls**:
   - `src/player.rs` — `mpv`/VLC/Syncplay launcher, mpv IPC socket/pipe (live sub attach/delay), offline download + FFmpeg single-file MKV muxer
-  - `src/mpv_config.rs` — Embeds `mpv-config/*` & Arabic fonts via `include_bytes!`, materializes to `~/.local/share/ani-gui/mpv/` (Linux) / `%LOCALAPPDATA%\ani-gui\mpv\` (Windows)
+  - `src/mpv_config.rs` — Embeds `mpv-config/*` & Arabic fonts via `include_bytes!`, materializes to `~/.local/share/e-ma/mpv/` (Linux) / `%LOCALAPPDATA%\e-ma\mpv\` (Windows)
   - `mpv-config/scripts/ani_controls.lua` — Custom VLC-inspired ASS OSD control bar, seek/hover/auto-hide, CC sync menu, Skip Intro/Outro & Next Episode
   - `mpv-config/scripts/hold_space_2x.lua` — Tap Space pause, hold Space 2x speed
   - `mpv-config/scripts/resume_playback.lua` — Per-episode playback resume & 30-day cleanup
@@ -83,9 +83,9 @@ Rust + `eframe`/`egui` GUI + embedded `mpv` Lua OSC (`Cargo.toml`).
   - `src/updater.rs` — GitHub release update checker
   - `server/cloudflare-worker.js` — Shared Cloudflare Worker backend for Desktop & Android cloud sync
 - **Packaging & Install**:
-  - `install.sh` — Builds release binary & installs `~/.local/bin/ani-gui` + `.desktop`
+  - `install.sh` — Builds release binary & installs `~/.local/bin/e-ma` + `.desktop`
   - `linux/build_deb.sh` — Builds Debian `.deb` package
-  - `windows/build.sh`, `windows/ani-gui.nsi` — Windows cross-build & NSIS installer
+  - `windows/build.sh`, `windows/e-ma.nsi` — Windows cross-build & NSIS installer
 
 ---
 

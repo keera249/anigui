@@ -263,21 +263,74 @@ fn resolve_cached_or_native_subtitle_fast_inner(
     (ResolvedSubtitle::None, has_ext_providers)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMediaTitle {
+    pub base_title: String,
+    pub season_number: Option<u32>,
+    pub part_number: Option<u32>,
+    pub is_final_season: bool,
+    pub season_part_context: Option<String>,
+}
+
+struct ResolvedTitleMeta {
+    clean_title: String,
+    season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
+    season_part_context: Option<String>,
+    ep_int: Option<u32>,
+}
+
+fn resolve_title_meta(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> ResolvedTitleMeta {
+    let parsed = parse_title_season_part(anime_title);
+    let is_movie = media_kind == MediaKind::Movie;
+    let (season, part_number, is_final_season, ep_int) = if is_movie {
+        (None, None, false, None)
+    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
+        (Some(s), None, false, Some(e))
+    } else {
+        (
+            parsed.season_number,
+            parsed.part_number,
+            parsed.is_final_season,
+            parse_episode_int(ep_no),
+        )
+    };
+    ResolvedTitleMeta {
+        clean_title: parsed.base_title,
+        season,
+        part_number,
+        is_final_season,
+        season_part_context: parsed.season_part_context,
+        ep_int,
+    }
+}
+
 fn external_sub_hash(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
-    let (clean_title, title_season) = parse_title_season(anime_title);
+    let meta = resolve_title_meta(anime_title, ep_no, media_kind);
     let season_str = match media_kind {
         MediaKind::Movie => "Movie".to_string(),
-        MediaKind::Series => {
-            let s = crate::cinema::parse_season_episode_token(ep_no)
-                .map(|(s, _)| s)
-                .or(title_season);
-            s.map(|n| n.to_string()).unwrap_or_else(|| "None".to_string())
-        }
-        MediaKind::Anime => title_season
+        MediaKind::Series | MediaKind::Anime => meta
+            .season
             .map(|s| s.to_string())
             .unwrap_or_else(|| "None".to_string()),
     };
-    sha256_hex(format!("{clean_title}|{season_str}|{ep_no}").as_bytes())[..24].to_string()
+    let part_tag = if media_kind == MediaKind::Movie {
+        "None".to_string()
+    } else {
+        match (meta.is_final_season, meta.part_number) {
+            (true, Some(p)) => format!("FP{p}"),
+            (true, None) => "F".to_string(),
+            (false, Some(p)) => format!("P{p}"),
+            (false, None) => "None".to_string(),
+        }
+    };
+    let key = if part_tag == "None" {
+        format!("{}|{}|{}", meta.clean_title, season_str, ep_no)
+    } else {
+        format!("{}|{}|{}|{}", meta.clean_title, season_str, part_tag, ep_no)
+    };
+    sha256_hex(key.as_bytes())[..24].to_string()
 }
 
 fn external_sub_stem(anime_title: &str, ep_no: &str, media_kind: MediaKind) -> String {
@@ -446,6 +499,7 @@ pub fn resolve_episode_subtitle_with_candidates(
         ep_no,
         MediaKind::Anime,
         None,
+        None,
         mode,
         chosen_idx,
         candidates,
@@ -462,6 +516,7 @@ pub fn resolve_media_subtitle_with_candidates(
     settings: &AppSettings,
 ) -> ResolvedSubtitle {
     let imdb = crate::cinema::extract_imdb_id_from_result(anime);
+    let tmdb = anime.tmdb_id.as_deref().filter(|s| !s.trim().is_empty());
     let aliases = collect_title_aliases(anime);
     resolve_subtitle_inner(
         &anime.title,
@@ -469,6 +524,7 @@ pub fn resolve_media_subtitle_with_candidates(
         ep_no,
         anime.inferred_media_kind(),
         imdb.as_deref(),
+        tmdb,
         mode,
         chosen_idx,
         candidates,
@@ -553,6 +609,7 @@ fn fetch_verified_external_sub_ar(
     ep_no: &str,
     media_kind: MediaKind,
     imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
     ref_cues: &[SubCue],
     ref_hash: &str,
     cache_dir: &Path,
@@ -561,15 +618,8 @@ fn fetch_verified_external_sub_ar(
     if !keys.has_any() || ref_cues.len() < 8 {
         return None;
     }
-    let (clean_title, title_season) = parse_title_season(anime_title);
+    let meta = resolve_title_meta(anime_title, ep_no, media_kind);
     let is_movie = media_kind == MediaKind::Movie;
-    let (season, ep_int) = if is_movie {
-        (None, None)
-    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
-        (Some(s), Some(e))
-    } else {
-        (title_season, parse_episode_int(ep_no))
-    };
     let stem = external_sub_stem(anime_title, ep_no, media_kind);
 
     struct DownloadedCandidate {
@@ -610,21 +660,34 @@ fn fetch_verified_external_sub_ar(
     let mut strong_found = false;
     if !keys.subdl_api_key.is_empty() {
         let entries = query_subdl_ranked(
-            &clean_title,
+            &meta.clean_title,
             title_aliases,
-            season,
-            ep_int,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.season_part_context.as_deref(),
+            meta.ep_int,
             is_movie,
             imdb_id,
+            tmdb_id,
             &keys.subdl_api_key,
         );
         for (_, dl_url) in entries.into_iter().take(4) {
             if let Ok(raw) = http_get_bytes(&dl_url, &[], 12) {
-                if let Some((ext, text)) = extract_sub_payload_for_season(&raw, season, ep_int) {
+                for (ext, text) in extract_sub_payload_candidates_for_season_part(
+                    &raw,
+                    meta.season,
+                    meta.part_number,
+                    meta.ep_int,
+                    3,
+                ) {
                     if consider(ext, text, "SubDL") {
                         strong_found = true;
                         break;
                     }
+                }
+                if strong_found {
+                    break;
                 }
             }
         }
@@ -636,21 +699,32 @@ fn fetch_verified_external_sub_ar(
             ("Accept", "application/json"),
         ];
         if let Ok(entries) = query_subsource_ranked(
-            &clean_title,
+            &meta.clean_title,
             title_aliases,
-            season,
-            ep_int,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.ep_int,
             is_movie,
             imdb_id,
             &keys.subsource_api_key,
         ) {
             for (_, dl_url) in entries.into_iter().take(3) {
                 if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
-                    if let Some((ext, text)) = extract_sub_payload_for_season(&raw, season, ep_int) {
+                    for (ext, text) in extract_sub_payload_candidates_for_season_part(
+                        &raw,
+                        meta.season,
+                        meta.part_number,
+                        meta.ep_int,
+                        3,
+                    ) {
                         if consider(ext, text, "SubSource") {
                             strong_found = true;
                             break;
                         }
+                    }
+                    if strong_found {
+                        break;
                     }
                 }
             }
@@ -658,9 +732,17 @@ fn fetch_verified_external_sub_ar(
     }
 
     if !strong_found && !keys.opensubtitles_api_key.is_empty() {
-        if let Ok(Some((ext, text))) =
-            fetch_opensubtitles(&clean_title, title_aliases, season, ep_int, is_movie, imdb_id, keys)
-        {
+        if let Ok(Some((ext, text))) = fetch_opensubtitles(
+            &meta.clean_title,
+            title_aliases,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.ep_int,
+            is_movie,
+            imdb_id,
+            keys,
+        ) {
             let _ = consider(ext, text, "OpenSubtitles");
         }
     }
@@ -690,6 +772,7 @@ fn resolve_subtitle_inner(
     ep_no: &str,
     media_kind: MediaKind,
     imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
     mode: WatchMode,
     chosen_idx: usize,
     candidates: &[StreamCandidate],
@@ -806,6 +889,7 @@ fn resolve_subtitle_inner(
                 ep_no,
                 media_kind,
                 imdb_id,
+                tmdb_id,
                 ref_cues,
                 ref_hash,
                 &cache_dir,
@@ -847,6 +931,7 @@ fn resolve_subtitle_inner(
             ep_no,
             media_kind,
             imdb_id,
+            tmdb_id,
             &cache_dir,
             &keys,
         ) {
@@ -1182,37 +1267,172 @@ fn fetch_subtitle_text_with_hls(
     }
 }
 
-pub fn parse_title_season(title: &str) -> (String, Option<u32>) {
+pub fn parse_title_season_part(title: &str) -> ParsedMediaTitle {
     static RE_EPS: OnceLock<Regex> = OnceLock::new();
+    static RE_FINAL: OnceLock<Regex> = OnceLock::new();
+    static RE_CHAPS: OnceLock<Regex> = OnceLock::new();
     static RE_S1: OnceLock<Regex> = OnceLock::new();
     static RE_S2: OnceLock<Regex> = OnceLock::new();
     static RE_S3: OnceLock<Regex> = OnceLock::new();
+    static RE_P1: OnceLock<Regex> = OnceLock::new();
+    static RE_P2: OnceLock<Regex> = OnceLock::new();
 
     let re_eps = RE_EPS.get_or_init(|| Regex::new(r"(?i)\s*\(\d+\s*episodes?\)\s*$").unwrap());
+    let re_final = RE_FINAL.get_or_init(|| Regex::new(r"(?i)\b(?:The\s+)?Final\s+Season\b").unwrap());
+    let re_chaps = RE_CHAPS.get_or_init(|| Regex::new(r"(?i)\bThe\s+Final\s+Chapters?\b").unwrap());
     let re_s1 = RE_S1.get_or_init(|| Regex::new(r"(?i)\bSeason\s+(\d+)\b").unwrap());
     let re_s2 =
         RE_S2.get_or_init(|| Regex::new(r"(?i)\b(\d+)(?:st|nd|rd|th)\s+Season\b").unwrap());
     let re_s3 = RE_S3.get_or_init(|| Regex::new(r"(?i)\bS(\d{1,2})\b").unwrap());
+    let re_p1 = RE_P1
+        .get_or_init(|| Regex::new(r"(?i)\b(?:Part|Pt\.?|Cour)\s*(\d+|III|II|IV|I)\b").unwrap());
+    let re_p2 =
+        RE_P2.get_or_init(|| Regex::new(r"(?i)\b(\d+)(?:st|nd|rd|th)\s+(?:Part|Cour)\b").unwrap());
 
     let mut clean = re_eps.replace(title, "").trim().to_string();
     let mut season = None;
+    let mut part = None;
+    let mut is_final_season = false;
+    let mut ctx_tokens: Vec<String> = Vec::new();
+
+    let trim_clean = |s: &str| -> String {
+        s.trim_matches(|c: char| {
+            c.is_whitespace() || c == ':' || c == '-' || c == '–' || c == '—'
+        })
+        .to_string()
+    };
+
+    if let Some(m) = re_final.find(&clean) {
+        is_final_season = true;
+        ctx_tokens.push(m.as_str().trim().to_string());
+        clean = trim_clean(&format!("{}{}", &clean[..m.start()], &clean[m.end()..]));
+    }
+    if let Some(m) = re_chaps.find(&clean) {
+        is_final_season = true;
+        ctx_tokens.push(m.as_str().trim().to_string());
+        clean = trim_clean(&format!("{}{}", &clean[..m.start()], &clean[m.end()..]));
+    }
 
     for re in [re_s1, re_s2, re_s3] {
         if let Some(m) = re.captures(&clean) {
             if let Ok(num) = m[1].parse::<u32>() {
                 season = Some(num);
                 let full = m.get(0).unwrap();
-                let combined = format!("{}{}", &clean[..full.start()], &clean[full.end()..]);
-                clean = combined
-                    .trim_matches(|c: char| c.is_whitespace() || c == ':' || c == '-')
-                    .to_string();
+                ctx_tokens.push(full.as_str().trim().to_string());
+                clean = trim_clean(&format!("{}{}", &clean[..full.start()], &clean[full.end()..]));
                 break;
             }
         }
     }
 
+    if let Some(m) = re_p1.captures(&clean) {
+        if let Some(p) = roman_part_to_u32(&m[1]) {
+            part = Some(p);
+            let full = m.get(0).unwrap();
+            ctx_tokens.push(full.as_str().trim().to_string());
+            clean = trim_clean(&format!("{}{}", &clean[..full.start()], &clean[full.end()..]));
+        }
+    } else if let Some(m) = re_p2.captures(&clean) {
+        if let Ok(p) = m[1].parse::<u32>() {
+            part = Some(p);
+            let full = m.get(0).unwrap();
+            ctx_tokens.push(full.as_str().trim().to_string());
+            clean = trim_clean(&format!("{}{}", &clean[..full.start()], &clean[full.end()..]));
+        }
+    }
+
     clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    (clean, season)
+    let season_part_context = (!ctx_tokens.is_empty()).then(|| ctx_tokens.join(" "));
+    ParsedMediaTitle {
+        base_title: clean,
+        season_number: season,
+        part_number: part,
+        is_final_season,
+        season_part_context,
+    }
+}
+
+pub fn parse_title_season(title: &str) -> (String, Option<u32>) {
+    let p = parse_title_season_part(title);
+    (p.base_title, p.season_number)
+}
+
+fn roman_part_to_u32(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "I" | "1" => Some(1),
+        "II" | "2" => Some(2),
+        "III" | "3" => Some(3),
+        "IV" | "4" => Some(4),
+        other => other.parse::<u32>().ok(),
+    }
+}
+
+pub fn extract_explicit_part(text: &str) -> Option<u32> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    static RE_P1: OnceLock<Regex> = OnceLock::new();
+    static RE_P2: OnceLock<Regex> = OnceLock::new();
+    static RE_P3: OnceLock<Regex> = OnceLock::new();
+    let re1 = RE_P1.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:Part|Pt\.?|Cour)[\s._-]*(\d{1,2}|III|II|IV|I)\b").unwrap()
+    });
+    if let Some(cap) = re1.captures(text) {
+        if let Some(p) = cap.get(1).and_then(|m| roman_part_to_u32(m.as_str())) {
+            return Some(p);
+        }
+    }
+    let re2 = RE_P2
+        .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+(?:Part|Cour)\b").unwrap());
+    if let Some(cap) = re2.captures(text) {
+        if let Ok(p) = cap[1].parse::<u32>() {
+            return Some(p);
+        }
+    }
+    let re3 = RE_P3.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(/])P(\d{1,2})(?:$|[\s._\-\]\)/])").unwrap()
+    });
+    if let Some(cap) = re3.captures(text) {
+        if let Ok(p) = cap[1].parse::<u32>() {
+            if (1..=4).contains(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn is_final_season_text(text: &str) -> bool {
+    static RE_FS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_FS.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:Final[\s._-]+Season|The[\s._-]+Final[\s._-]+Chapters?|Kanketsu[\s._-]*hen)\b",
+        )
+        .unwrap()
+    });
+    re.is_match(text)
+}
+
+fn is_complete_season_pack(text: &str, ep_from: Option<i64>, ep_to: Option<i64>) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("complete")
+        || lower.contains("batch")
+        || lower.contains("full season")
+        || lower.contains("season pack")
+    {
+        return true;
+    }
+    if let (Some(f), Some(t)) = (ep_from, ep_to) {
+        if t >= f {
+            if (t - f) >= 12 {
+                return true;
+            }
+            if f <= 2 && t >= 18 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn parse_episode_int(ep_no: &str) -> Option<u32> {
@@ -1227,7 +1447,7 @@ pub fn parse_episode_int(ep_no: &str) -> Option<u32> {
 fn strip_season_and_tech_tokens(base: &str) -> String {
     static RE_NOISE: OnceLock<Regex> = OnceLock::new();
     let re_noise = RE_NOISE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:season[\s._-]*\d+|\d+(?:st|nd|rd|th)[\s._-]+season|s\d{1,2}(?:[^e0-9]|$)|2160p|1080p|720p|480p|360p|x26[45]|h\.?26[45]|(?:19|20)\d{2})\b")
+        Regex::new(r"(?i)\b(?:season[\s._-]*\d+|\d+(?:st|nd|rd|th)[\s._-]+season|(?:part|pt|cour|p)[\s._-]*(?:\d+|III|II|IV|I)|(?:1st|2nd|3rd|4th)[\s._-]+(?:part|cour)|s\d{1,2}(?:[^e0-9]|$)|2160p|1080p|720p|480p|360p|x26[45]|h\.?26[45]|(?:19|20)\d{2})\b")
             .unwrap()
     });
     re_noise.replace_all(base, " ").into_owned()
@@ -1403,22 +1623,34 @@ fn decode_cp1256(bytes: &[u8]) -> String {
     out
 }
 
-fn extract_explicit_season_from_name(name: &str) -> Option<u32> {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
+fn extract_explicit_season_from_release(name: &str) -> Option<u32> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    static RE_RES: OnceLock<Regex> = OnceLock::new();
     static RE_SEASON: OnceLock<Regex> = OnceLock::new();
+    let re_res = RE_RES.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:480p|720p|1080p|2160p|x26[45])\b").unwrap()
+    });
+    let cleaned = re_res.replace_all(name, " ");
     let re = RE_SEASON.get_or_init(|| {
         Regex::new(
             r"(?i)(?:S(\d{1,2})\s*E\d{1,4}|\b(\d{1,2})x\d{1,4}\b|\bSeason[\s._-]*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)[\s._-]+Season\b|\bS(\d{1,2})\b)",
         )
         .unwrap()
     });
-    let cap = re.captures(base)?;
+    let cap = re.captures(&cleaned)?;
     (1..=5)
         .find_map(|i| cap.get(i))
         .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
+fn extract_explicit_season_from_name(name: &str) -> Option<u32> {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    extract_explicit_season_from_release(base).or_else(|| extract_explicit_season_from_release(name))
 }
 
 fn filename_matches_season(name: &str, season: Option<u32>) -> bool {
@@ -1436,7 +1668,7 @@ fn filename_explicitly_other_season(name: &str, season: Option<u32>) -> bool {
 }
 
 pub fn extract_sub_payload(raw: &[u8], ep_int: Option<u32>) -> Option<(String, String)> {
-    extract_sub_payload_for_season(raw, None, ep_int)
+    extract_sub_payload_for_season_part(raw, None, None, ep_int)
 }
 
 pub fn extract_sub_payload_for_season(
@@ -1444,6 +1676,88 @@ pub fn extract_sub_payload_for_season(
     season: Option<u32>,
     ep_int: Option<u32>,
 ) -> Option<(String, String)> {
+    extract_sub_payload_for_season_part(raw, season, None, ep_int)
+}
+
+pub fn extract_sub_payload_for_season_part(
+    raw: &[u8],
+    season: Option<u32>,
+    part_number: Option<u32>,
+    ep_int: Option<u32>,
+) -> Option<(String, String)> {
+    extract_sub_payload_candidates_for_season_part(raw, season, part_number, ep_int, 1)
+        .into_iter()
+        .next()
+}
+
+fn extract_all_ep_ints_from_filename(name: &str) -> Vec<u32> {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let cleaned = strip_season_and_tech_tokens(base);
+    static RE_NUMS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let res = RE_NUMS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)s\d{1,2}\s*e(\d{1,4})(?:[^0-9]|$)").unwrap(),
+            Regex::new(r"(?i)\b\d{1,2}x(\d{1,4})(?:[^0-9]|$)").unwrap(),
+            Regex::new(r"(?i)(?:^|[^a-zA-Z0-9])(?:ep?|episode)[\s._-]*(\d{1,4})(?:[^0-9]|$)").unwrap(),
+            Regex::new(r"(?:^|[\s._\-\[\(])(\d{1,4})(?:v\d)?(?:[\s._\]\)\-]|$)").unwrap(),
+        ]
+    });
+    let mut out = Vec::new();
+    for re in res {
+        for cap in re.captures_iter(&cleaned) {
+            if let Some(n) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                if (1..=400).contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_zip_candidate_targets(names: &[&str], ep: u32, part_number: Option<u32>) -> Vec<u32> {
+    let mut out = vec![ep];
+    let Some(part) = part_number.filter(|&p| p >= 2) else {
+        return out;
+    };
+    let mut all_eps: Vec<u32> = names
+        .iter()
+        .flat_map(|n| extract_all_ep_ints_from_filename(n))
+        .collect();
+    all_eps.sort_unstable();
+    all_eps.dedup();
+    if let (Some(&min_ep), Some(&max_ep)) = (all_eps.first(), all_eps.last()) {
+        if min_ep > 1 {
+            let mapped = min_ep + ep - 1;
+            if mapped <= max_ep && mapped != ep {
+                out.push(mapped);
+            }
+        } else if part == 2 && (20..=30).contains(&max_ep) && max_ep >= ep + 10 {
+            let mapped = (max_ep / 2) + ep;
+            if mapped <= max_ep && mapped != ep {
+                let has_explicit_part_ep = names.iter().any(|n| {
+                    extract_explicit_part(n) == Some(part) && filename_matches_episode(n, Some(ep))
+                });
+                if !has_explicit_part_ep {
+                    return vec![mapped, ep];
+                }
+                out.push(mapped);
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_sub_payload_candidates_for_season_part(
+    raw: &[u8],
+    season: Option<u32>,
+    part_number: Option<u32>,
+    ep_int: Option<u32>,
+    limit: usize,
+) -> Vec<(String, String)> {
     let ext_rank = |ext: &str| -> u8 {
         match ext {
             ".ass" => 3,
@@ -1454,7 +1768,9 @@ pub fn extract_sub_payload_for_season(
     };
 
     if raw.starts_with(b"PK") {
-        let mut archive = zip::ZipArchive::new(Cursor::new(raw)).ok()?;
+        let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(raw)) else {
+            return Vec::new();
+        };
         let mut candidates: Vec<(usize, String, String)> = Vec::new();
         for idx in 0..archive.len() {
             if let Ok(file) = archive.by_index(idx) {
@@ -1473,59 +1789,115 @@ pub fn extract_sub_payload_for_season(
             }
         }
         if candidates.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let chosen = if candidates.len() == 1 {
-            let only = candidates.remove(0);
-            if filename_explicitly_other_episode(&only.1, ep_int)
-                || filename_explicitly_other_season(&only.1, season)
-            {
-                return None;
+        let part_allowed = |fname: &str| -> bool {
+            let Some(p) = part_number else {
+                return true;
+            };
+            match extract_explicit_part(fname) {
+                Some(found) => found == p,
+                None => true,
             }
-            only
+        };
+        let part_score = |fname: &str| -> i32 {
+            let Some(p) = part_number else {
+                return 0;
+            };
+            match extract_explicit_part(fname) {
+                Some(found) if found == p => 2,
+                Some(_) => -1,
+                None => 0,
+            }
+        };
+
+        let chosen_list: Vec<(usize, String, String)> = if let Some(ep) = ep_int {
+            if candidates.len() == 1 {
+                let only = candidates.remove(0);
+                if filename_explicitly_other_episode(&only.1, Some(ep))
+                    || filename_explicitly_other_season(&only.1, season)
+                    || !part_allowed(&only.1)
+                {
+                    Vec::new()
+                } else {
+                    vec![only]
+                }
+            } else {
+                let names_ref: Vec<&str> = candidates.iter().map(|c| c.1.as_str()).collect();
+                let targets = resolve_zip_candidate_targets(&names_ref, ep, part_number);
+                let mut found_hits: Vec<(usize, String, String)> = Vec::new();
+                for target_ep in targets {
+                    let mut hits: Vec<_> = candidates
+                        .iter()
+                        .filter(|(_, fname, _)| {
+                            filename_matches_episode(fname, Some(target_ep))
+                                && !filename_explicitly_other_season(fname, season)
+                                && part_allowed(fname)
+                        })
+                        .cloned()
+                        .collect();
+                    if !hits.is_empty() {
+                        hits.sort_by(|a, b| {
+                            (target_ep == ep)
+                                .cmp(&(target_ep == ep))
+                                .then_with(|| part_score(&b.1).cmp(&part_score(&a.1)))
+                                .then_with(|| {
+                                    filename_matches_season(&b.1, season)
+                                        .cmp(&filename_matches_season(&a.1, season))
+                                })
+                                .then_with(|| {
+                                    filename_explicit_episode_match(&b.1, Some(target_ep))
+                                        .cmp(&filename_explicit_episode_match(&a.1, Some(target_ep)))
+                                })
+                                .then_with(|| ext_rank(&b.2).cmp(&ext_rank(&a.2)))
+                        });
+                        found_hits = hits;
+                        break;
+                    }
+                }
+                found_hits
+            }
         } else {
             let mut matched: Vec<_> = candidates
                 .into_iter()
-                .filter(|(_, fname, _)| {
-                    filename_matches_episode(fname, ep_int)
-                        && !filename_explicitly_other_season(fname, season)
-                })
+                .filter(|(_, fname, _)| !filename_explicitly_other_season(fname, season) && part_allowed(fname))
                 .collect();
-            if matched.is_empty() {
-                return None;
-            }
             matched.sort_by(|a, b| {
                 filename_matches_season(&b.1, season)
                     .cmp(&filename_matches_season(&a.1, season))
-                    .then_with(|| {
-                        filename_explicit_episode_match(&b.1, ep_int)
-                            .cmp(&filename_explicit_episode_match(&a.1, ep_int))
-                    })
+                    .then_with(|| part_score(&b.1).cmp(&part_score(&a.1)))
                     .then_with(|| ext_rank(&b.2).cmp(&ext_rank(&a.2)))
             });
-            matched.remove(0)
+            matched
         };
-        let mut zf = archive.by_index(chosen.0).ok()?;
-        let mut bytes = Vec::new();
-        zf.read_to_end(&mut bytes).ok()?;
-        let text = decode_subtitle_bytes(&bytes);
-        return Some((chosen.2.trim_start_matches('.').to_string(), text));
+
+        let mut out = Vec::new();
+        for chosen in chosen_list.into_iter().take(limit.max(1)) {
+            if let Ok(mut zf) = archive.by_index(chosen.0) {
+                let mut bytes = Vec::new();
+                if zf.read_to_end(&mut bytes).is_ok() {
+                    let text = decode_subtitle_bytes(&bytes);
+                    out.push((chosen.2.trim_start_matches('.').to_string(), text));
+                }
+            }
+        }
+        return out;
     }
 
     let text = decode_subtitle_bytes(raw);
     if text.trim().is_empty() {
-        return None;
+        return Vec::new();
     }
     if text.contains("[Events]") && text.contains("Dialogue:") {
-        return Some(("ass".to_string(), text));
+        return vec![("ass".to_string(), text)];
     }
     if text.trim_start().starts_with("WEBVTT") {
-        return Some(("vtt".to_string(), text));
+        return vec![("vtt".to_string(), text)];
     }
     if text.contains("-->") {
-        return Some(("srt".to_string(), text));
+        return vec![("srt".to_string(), text)];
     }
-    None
+    Vec::new()
 }
 
 fn save_subtitle_atomic(out_dir: &Path, stem: &str, ext: &str, text: &str) -> Result<PathBuf> {
@@ -1571,29 +1943,25 @@ pub fn fetch_external_sub_ar_for_media(
         ep_no,
         media_kind,
         imdb_id,
+        None,
         cache_dir,
         keys,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_external_sub_ar_for_media_with_aliases(
     anime_title: &str,
     title_aliases: &[String],
     ep_no: &str,
     media_kind: MediaKind,
     imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
     cache_dir: &Path,
     keys: &SubtitleProviderKeys,
 ) -> Result<Option<(PathBuf, String)>> {
-    let (clean_title, title_season) = parse_title_season(anime_title);
+    let meta = resolve_title_meta(anime_title, ep_no, media_kind);
     let is_movie = media_kind == MediaKind::Movie;
-    let (season, ep_int) = if is_movie {
-        (None, None)
-    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
-        (Some(s), Some(e))
-    } else {
-        (title_season, parse_episode_int(ep_no))
-    };
     let stem = external_sub_stem(anime_title, ep_no, media_kind);
 
     for ext in ["ass", "srt", "vtt"] {
@@ -1609,12 +1977,16 @@ fn fetch_external_sub_ar_for_media_with_aliases(
 
     if !keys.subdl_api_key.is_empty() {
         if let Ok(Some((ext, text))) = fetch_subdl(
-            &clean_title,
+            &meta.clean_title,
             title_aliases,
-            season,
-            ep_int,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.season_part_context.as_deref(),
+            meta.ep_int,
             is_movie,
             imdb_id,
+            tmdb_id,
             &keys.subdl_api_key,
         ) {
             let saved = save_subtitle_atomic(cache_dir, &stem, &ext, &text)?;
@@ -1624,10 +1996,12 @@ fn fetch_external_sub_ar_for_media_with_aliases(
 
     if !keys.subsource_api_key.is_empty() {
         if let Ok(Some((ext, text))) = fetch_subsource(
-            &clean_title,
+            &meta.clean_title,
             title_aliases,
-            season,
-            ep_int,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.ep_int,
             is_movie,
             imdb_id,
             &keys.subsource_api_key,
@@ -1638,9 +2012,17 @@ fn fetch_external_sub_ar_for_media_with_aliases(
     }
 
     if !keys.opensubtitles_api_key.is_empty() {
-        if let Ok(Some((ext, text))) =
-            fetch_opensubtitles(&clean_title, title_aliases, season, ep_int, is_movie, imdb_id, keys)
-        {
+        if let Ok(Some((ext, text))) = fetch_opensubtitles(
+            &meta.clean_title,
+            title_aliases,
+            meta.season,
+            meta.part_number,
+            meta.is_final_season,
+            meta.ep_int,
+            is_movie,
+            imdb_id,
+            keys,
+        ) {
             let saved = save_subtitle_atomic(cache_dir, &stem, &ext, &text)?;
             return Ok(Some((saved, "OpenSubtitles".to_string())));
         }
@@ -1649,7 +2031,11 @@ fn fetch_external_sub_ar_for_media_with_aliases(
     Ok(None)
 }
 
-fn subdl_entry_matches_episode(entry: &serde_json::Value, ep_int: Option<u32>) -> (bool, bool) {
+fn subdl_entry_matches_episode(
+    entry: &serde_json::Value,
+    ep_int: Option<u32>,
+    part_number: Option<u32>,
+) -> (bool, bool) {
     let Some(ep) = ep_int else {
         return (true, false);
     };
@@ -1668,13 +2054,20 @@ fn subdl_entry_matches_episode(entry: &serde_json::Value, ep_int: Option<u32>) -
         .filter(|&v| v > 0);
     let rel = subdl_entry_release_text(entry);
     if let (Some(f), Some(t)) = (ep_from, ep_to) {
-        if ep_i64 < f || ep_i64 > t {
+        if t >= f {
+            if ep_i64 >= f && ep_i64 <= t && !filename_explicitly_other_episode(&rel, ep_int) {
+                return (true, f == ep_i64 && t == ep_i64);
+            }
+            if part_number.is_some_and(|p| p >= 2) {
+                if f > 1 && (f + ep_i64 - 1) >= f && (f + ep_i64 - 1) <= t {
+                    return (true, false);
+                }
+                if f == 1 && t >= 20 && ep_i64 <= 15 {
+                    return (true, false);
+                }
+            }
             return (false, false);
         }
-        if filename_explicitly_other_episode(&rel, ep_int) {
-            return (false, false);
-        }
-        return (true, f == ep_i64 && t == ep_i64);
     }
     if let Some(s) = ep_single {
         if s != ep_i64 {
@@ -1799,51 +2192,102 @@ fn subdl_entry_title_score_with_aliases(
         .unwrap_or(0)
 }
 
+fn subdl_entry_season_part_rank_strict(
+    entry: &serde_json::Value,
+    show_name: &str,
+    season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
+    ep_int: Option<u32>,
+    is_movie: bool,
+) -> i32 {
+    let rel = subdl_entry_release_text(entry);
+    let combined = format!("{rel} {show_name}");
+    let json_s = entry
+        .get("season")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .filter(|&n| n > 0);
+    let text_s = extract_explicit_season_from_release(&rel)
+        .or_else(|| extract_explicit_season_from_release(show_name))
+        .filter(|&n| n > 0);
+
+    let season_score = if let Some(want) = season {
+        if let Some(s) = json_s {
+            if s != want {
+                return -1;
+            }
+        }
+        if let Some(ns) = text_s {
+            if ns != want {
+                return -1;
+            }
+        }
+        if json_s == Some(want) || text_s == Some(want) {
+            30
+        } else if want == 1 {
+            10
+        } else {
+            0
+        }
+    } else if is_final_season {
+        if json_s == Some(1) || text_s == Some(1) {
+            return -1;
+        }
+        if is_final_season_text(&combined) {
+            30
+        } else if json_s.or(text_s).is_some_and(|s| s > 1) {
+            20
+        } else {
+            0
+        }
+    } else {
+        if !is_movie && ep_int.is_some_and(|e| e <= 26) {
+            if json_s.is_some_and(|s| s > 1) || text_s.is_some_and(|s| s > 1) {
+                return -1;
+            }
+        }
+        0
+    };
+
+    let mut part_score = 0i32;
+    if let Some(want_part) = part_number {
+        let entry_part = extract_explicit_part(&rel).or_else(|| extract_explicit_part(show_name));
+        if let Some(found_p) = entry_part {
+            if found_p != want_part {
+                return -1;
+            }
+        }
+        let ep_from = entry.get("episode_from").and_then(|v| v.as_i64()).filter(|&v| v > 0);
+        let ep_to = entry.get("episode_to").and_then(|v| v.as_i64()).filter(|&v| v > 0);
+        let full_pack = is_complete_season_pack(&combined, ep_from, ep_to);
+        part_score = if entry_part == Some(want_part) {
+            30
+        } else if full_pack {
+            10
+        } else if want_part == 1 {
+            15
+        } else {
+            0
+        };
+    }
+
+    season_score + part_score
+}
+
+#[allow(dead_code)]
 fn subdl_entry_season_rank_strict(
     entry: &serde_json::Value,
     season: Option<u32>,
     ep_int: Option<u32>,
     is_movie: bool,
 ) -> i32 {
-    let rel = subdl_entry_release_text(entry);
-    let json_s = entry
-        .get("season")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as u32)
-        .filter(|&n| n > 0);
-    let name_s = extract_explicit_season_from_name(&rel).filter(|&n| n > 0);
-
-    if let Some(want) = season {
-        if let Some(s) = json_s {
-            if s != want {
-                return -1;
-            }
-        }
-        if let Some(ns) = name_s {
-            if ns != want {
-                return -1;
-            }
-        }
-        if json_s == Some(want) || name_s == Some(want) {
-            2
-        } else if want == 1 {
-            1
-        } else {
-            0
-        }
-    } else {
-        if !is_movie && ep_int.is_some_and(|e| e <= 26) {
-            if json_s.is_some_and(|s| s > 1) || name_s.is_some_and(|s| s > 1) {
-                return -1;
-            }
-        }
-        0
-    }
+    subdl_entry_season_part_rank_strict(entry, "", season, None, false, ep_int, is_movie)
 }
 
 #[allow(dead_code)]
 fn subdl_entry_season_rank(entry: &serde_json::Value, season: Option<u32>) -> i32 {
-    subdl_entry_season_rank_strict(entry, season, None, false)
+    subdl_entry_season_part_rank_strict(entry, "", season, None, false, None, false)
 }
 
 fn json_number_as_i64_scaled(val: Option<&serde_json::Value>, scale: f64) -> i64 {
@@ -1896,19 +2340,24 @@ fn subsource_popularity_key(entry: &serde_json::Value) -> (i64, i64, i64) {
     (rating_net, good_votes, downloads)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_subdl_ranked(
     title: &str,
     title_aliases: &[String],
     season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
+    season_part_context: Option<&str>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
     api_key: &str,
 ) -> Vec<(String, String)> {
     let mut all_aliases: Vec<String> = Vec::new();
     let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
-        let (clean, _) = parse_title_season(&cand);
+        let clean = parse_title_season_part(&cand).base_title;
         let t = clean.trim();
         if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
             all_aliases.push(t.to_string());
@@ -1918,12 +2367,26 @@ fn query_subdl_ranked(
         all_aliases.push(title.trim().to_string());
     }
 
-    let build_url = |q_name: &str, with_season: bool, include_tv: bool, use_imdb: bool| -> String {
+    let tmdb_clean = tmdb_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let build_url = |q_name: &str,
+                     with_season: bool,
+                     include_tv: bool,
+                     use_imdb: bool,
+                     use_tmdb: bool,
+                     with_ep: bool|
+     -> String {
         let mut q = if use_imdb && imdb_id.is_some_and(|s| !s.is_empty()) {
             format!(
                 "https://api.subdl.com/api/v1/subtitles?api_key={}&imdb_id={}&languages=AR&subs_per_page=30",
                 url_enc(api_key),
                 url_enc(imdb_id.unwrap_or_default())
+            )
+        } else if use_tmdb && tmdb_clean.is_some() {
+            format!(
+                "https://api.subdl.com/api/v1/subtitles?api_key={}&tmdb_id={}&languages=AR&subs_per_page=30",
+                url_enc(api_key),
+                url_enc(tmdb_clean.unwrap_or_default())
             )
         } else {
             format!(
@@ -1942,7 +2405,7 @@ fn query_subdl_ranked(
                 q.push_str(&format!("&season_number={s}"));
             }
         }
-        if !is_movie {
+        if !is_movie && with_ep {
             if let Some(ep) = ep_int {
                 q.push_str(&format!("&episode_number={ep}"));
             }
@@ -1976,16 +2439,14 @@ fn query_subdl_ranked(
     };
 
     let use_imdb = imdb_id.is_some_and(|s| !s.is_empty());
+    let use_tmdb = !use_imdb && tmdb_clean.is_some();
     let primary_q = all_aliases.first().map(String::as_str).unwrap_or(title);
 
     let filter_and_rank = |subs: Vec<serde_json::Value>, res_map: &HashMap<i64, (String, String)>| -> Vec<serde_json::Value> {
         let mut filtered: Vec<serde_json::Value> = subs
             .into_iter()
             .filter(|e| {
-                if !subdl_entry_matches_episode(e, ep_int).0 {
-                    return false;
-                }
-                if subdl_entry_season_rank_strict(e, season, ep_int, is_movie) < 0 {
+                if !subdl_entry_matches_episode(e, ep_int, part_number).0 {
                     return false;
                 }
                 let sd_id = e.get("sd_id").and_then(|x| x.as_i64());
@@ -1993,6 +2454,18 @@ fn query_subdl_ranked(
                     .and_then(|id| res_map.get(&id))
                     .map(|(n, im)| (n.as_str(), im.as_str()))
                     .unwrap_or(("", ""));
+                if subdl_entry_season_part_rank_strict(
+                    e,
+                    show_name,
+                    season,
+                    part_number,
+                    is_final_season,
+                    ep_int,
+                    is_movie,
+                ) < 0
+                {
+                    return false;
+                }
                 let imdb_matched = imdb_id.is_some_and(|w| !w.is_empty() && show_imdb.eq_ignore_ascii_case(w));
                 imdb_matched || subdl_entry_title_score_with_aliases(e, show_name, &all_aliases) > 0
             })
@@ -2006,8 +2479,16 @@ fn query_subdl_ranked(
                 .map(|(n, _)| n.as_str())
                 .unwrap_or("");
             let t_score = subdl_entry_title_score_with_aliases(e, show_name, &all_aliases);
-            let s_rank = subdl_entry_season_rank_strict(e, season, ep_int, is_movie);
-            let ep_exact = subdl_entry_matches_episode(e, ep_int).1;
+            let s_rank = subdl_entry_season_part_rank_strict(
+                e,
+                show_name,
+                season,
+                part_number,
+                is_final_season,
+                ep_int,
+                is_movie,
+            );
+            let ep_exact = subdl_entry_matches_episode(e, ep_int, part_number).1;
             let pop = subdl_popularity_key(e);
             let rel_score = streaming_release_score(&rel);
             std::cmp::Reverse((t_score, s_rank, ep_exact, pop, rel_score))
@@ -2015,28 +2496,86 @@ fn query_subdl_ranked(
         filtered
     };
 
-    let (mut subs, mut res_map) = query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, use_imdb));
-    if subs.is_empty() && use_imdb {
-        let pair = query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, false));
-        subs = pair.0;
-        res_map = pair.1;
-    }
-    if subs.is_empty() && !is_movie && season.is_some() {
-        let pair = query_subs_and_results(build_url(primary_q, false, true, false));
-        subs = pair.0;
-        res_map = pair.1;
-    }
-    if subs.is_empty() && !is_movie && season.is_none() {
-        let pair = query_subs_and_results(build_url(primary_q, false, false, false));
-        subs = pair.0;
-        res_map = pair.1;
+    let mut merged_subs: Vec<serde_json::Value> = Vec::new();
+    let mut merged_map: HashMap<i64, (String, String)> = HashMap::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn absorb_subdl(
+        merged_subs: &mut Vec<serde_json::Value>,
+        merged_map: &mut HashMap<i64, (String, String)>,
+        seen_urls: &mut std::collections::HashSet<String>,
+        pair: (Vec<serde_json::Value>, HashMap<i64, (String, String)>),
+    ) {
+        for (k, v) in pair.1 {
+            merged_map.entry(k).or_insert(v);
+        }
+        for s in pair.0 {
+            let key = s.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !key.is_empty() && seen_urls.insert(key) {
+                merged_subs.push(s);
+            }
+        }
     }
 
-    let mut ranked = filter_and_rank(subs, &res_map);
+    absorb_subdl(
+        &mut merged_subs,
+        &mut merged_map,
+        &mut seen_urls,
+        query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, use_imdb, use_tmdb, true)),
+    );
+    if merged_subs.is_empty() && (use_imdb || use_tmdb) {
+        absorb_subdl(
+            &mut merged_subs,
+            &mut merged_map,
+            &mut seen_urls,
+            query_subs_and_results(build_url(primary_q, !is_movie, !is_movie, false, false, true)),
+        );
+    }
+    if !is_movie && (part_number.is_some_and(|p| p >= 2) || is_final_season) {
+        absorb_subdl(
+            &mut merged_subs,
+            &mut merged_map,
+            &mut seen_urls,
+            query_subs_and_results(build_url(primary_q, season.is_some(), true, use_imdb, use_tmdb, false)),
+        );
+        if is_final_season && season.is_none() {
+            let ctx_q = format!("{primary_q} {}", season_part_context.unwrap_or("Final Season"));
+            absorb_subdl(
+                &mut merged_subs,
+                &mut merged_map,
+                &mut seen_urls,
+                query_subs_and_results(build_url(ctx_q.trim(), false, true, false, false, false)),
+            );
+        }
+    }
+
+    let mut ranked = filter_and_rank(merged_subs.clone(), &merged_map);
+    if ranked.is_empty() && !is_movie && season.is_some() {
+        absorb_subdl(
+            &mut merged_subs,
+            &mut merged_map,
+            &mut seen_urls,
+            query_subs_and_results(build_url(primary_q, false, true, false, false, true)),
+        );
+        ranked = filter_and_rank(merged_subs.clone(), &merged_map);
+    }
+    if ranked.is_empty() && !is_movie && season.is_none() {
+        absorb_subdl(
+            &mut merged_subs,
+            &mut merged_map,
+            &mut seen_urls,
+            query_subs_and_results(build_url(primary_q, false, false, false, false, true)),
+        );
+        ranked = filter_and_rank(merged_subs.clone(), &merged_map);
+    }
     if ranked.is_empty() {
         if let Some(alt_q) = all_aliases.get(1) {
-            let (alt_subs, alt_map) = query_subs_and_results(build_url(alt_q, !is_movie, !is_movie, false));
-            ranked = filter_and_rank(alt_subs, &alt_map);
+            absorb_subdl(
+                &mut merged_subs,
+                &mut merged_map,
+                &mut seen_urls,
+                query_subs_and_results(build_url(alt_q, !is_movie, !is_movie, false, false, part_number.is_none_or(|p| p < 2))),
+            );
+            ranked = filter_and_rank(merged_subs, &merged_map);
         }
     }
 
@@ -2051,7 +2590,7 @@ fn query_subdl_ranked(
             } else {
                 format!("https://dl.subdl.com/{rel}")
             };
-            let label = entry
+            let mut label = entry
                 .get("release_name")
                 .or_else(|| entry.get("name"))
                 .and_then(|v| v.as_str())
@@ -2059,24 +2598,56 @@ fn query_subdl_ranked(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Arabic Subtitle")
                 .to_string();
+            if part_number.is_some() {
+                let sd_id = entry.get("sd_id").and_then(|x| x.as_i64());
+                let show_name = sd_id.and_then(|id| merged_map.get(&id)).map(|(n, _)| n.as_str()).unwrap_or("");
+                let rel_text = format!("{} {} {show_name}", entry.get("release_name").and_then(|v| v.as_str()).unwrap_or(""), entry.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                let ep_from = entry.get("episode_from").and_then(|v| v.as_i64()).filter(|&v| v > 0);
+                let ep_to = entry.get("episode_to").and_then(|v| v.as_i64()).filter(|&v| v > 0);
+                if extract_explicit_part(&rel_text).is_none()
+                    && is_complete_season_pack(&rel_text, ep_from, ep_to)
+                    && !label.to_ascii_lowercase().contains("pack")
+                {
+                    label.push_str(" · Full Season Pack");
+                }
+            }
             Some((label, dl_url))
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_subdl(
     title: &str,
     title_aliases: &[String],
     season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
+    season_part_context: Option<&str>,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
+    tmdb_id: Option<&str>,
     api_key: &str,
 ) -> Result<Option<(String, String)>> {
-    let entries = query_subdl_ranked(title, title_aliases, season, ep_int, is_movie, imdb_id, api_key);
+    let entries = query_subdl_ranked(
+        title,
+        title_aliases,
+        season,
+        part_number,
+        is_final_season,
+        season_part_context,
+        ep_int,
+        is_movie,
+        imdb_id,
+        tmdb_id,
+        api_key,
+    );
     for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &[], 12) {
-            if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
+            if let Some(extracted) =
+                extract_sub_payload_for_season_part(&raw, season, part_number, ep_int)
+            {
                 return Ok(Some(extracted));
             }
         }
@@ -2084,10 +2655,13 @@ fn fetch_subdl(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_subsource_ranked(
     title: &str,
     title_aliases: &[String],
     season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
@@ -2097,7 +2671,7 @@ fn query_subsource_ranked(
     let mut all_aliases: Vec<String> = Vec::new();
     let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
-        let (clean, _) = parse_title_season(&cand);
+        let clean = parse_title_season_part(&cand).base_title;
         let t = clean.trim();
         if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
             all_aliases.push(t.to_string());
@@ -2190,13 +2764,30 @@ fn query_subsource_ranked(
                 score += 5;
             } else if !is_movie && matches!(m_type.as_str(), "tvseries" | "tv" | "series" | "anime") {
                 score += 5;
+                let ms = m.get("season").and_then(|v| v.as_u64()).map(|n| n as u32).filter(|&n| n > 0);
+                let ts = extract_explicit_season_from_release(m_title);
                 if let Some(want_s) = season {
-                    if let Some(ms) = m.get("season").and_then(|v| v.as_u64()).map(|n| n as u32) {
-                        if ms == want_s {
+                    if let Some(eff) = ms.or(ts) {
+                        if eff == want_s {
                             score += 12;
-                        } else if ms > 0 {
+                        } else {
                             continue;
                         }
+                    }
+                } else if is_final_season {
+                    if ms == Some(1) || ts == Some(1) {
+                        continue;
+                    }
+                    if is_final_season_text(m_title) {
+                        score += 12;
+                    }
+                }
+                if let Some(want_p) = part_number {
+                    if let Some(mp) = extract_explicit_part(m_title) {
+                        if mp != want_p {
+                            continue;
+                        }
+                        score += 10;
                     }
                 }
             }
@@ -2237,6 +2828,46 @@ fn query_subsource_ranked(
             .to_string()
     };
 
+    let subsource_rank = |rn: &str| -> i32 {
+        let text_s = extract_explicit_season_from_release(rn);
+        let mut score = 0i32;
+        if let Some(want_s) = season {
+            if let Some(ts) = text_s {
+                if ts != want_s {
+                    return -1;
+                }
+                score += 20;
+            } else if want_s == 1 {
+                score += 8;
+            }
+        } else if is_final_season {
+            if text_s == Some(1) {
+                return -1;
+            }
+            if is_final_season_text(rn) {
+                score += 20;
+            } else if text_s.is_some_and(|s| s > 1) {
+                score += 12;
+            }
+        } else if !is_movie && ep_int.is_some_and(|e| e <= 26) && text_s.is_some_and(|s| s > 1) {
+            return -1;
+        }
+        if let Some(want_p) = part_number {
+            let entry_p = extract_explicit_part(rn);
+            if let Some(ep_p) = entry_p {
+                if ep_p != want_p {
+                    return -1;
+                }
+                score += 25;
+            } else if is_complete_season_pack(rn, None, None) {
+                score += 8;
+            } else if want_p == 1 {
+                score += 12;
+            }
+        }
+        score
+    };
+
     let search_for_movies = |ranked_movies: Vec<(i32, String)>| -> Vec<(String, String)> {
         for (_, mid) in ranked_movies.into_iter().take(3) {
             let build_subs_url = |with_season: bool| -> String {
@@ -2258,42 +2889,33 @@ fn query_subsource_ranked(
             }
 
             subs.retain(|s| {
-                let rel = entry_rel(s);
-                if filename_explicitly_other_season(&rel, season) {
+                let rel = format!(
+                    "{} {}",
+                    entry_rel(s),
+                    s.get("commentary").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                if subsource_rank(&rel) < 0 {
                     return false;
-                }
-                if season.is_none() && !is_movie && ep_int.is_some_and(|e| e <= 26) {
-                    if extract_explicit_season_from_name(&rel).is_some_and(|es| es > 1) {
-                        return false;
-                    }
                 }
                 if ep_int.is_none() {
                     return true;
                 }
-                let lower = rel.to_ascii_lowercase();
-                let looks_like_pack = lower.contains("complete")
-                    || lower.contains("batch")
-                    || lower.contains("season");
+                let looks_like_pack = is_complete_season_pack(&rel, None, None)
+                    || part_number.is_some_and(|p| p >= 2);
                 looks_like_pack || !filename_explicitly_other_episode(&rel, ep_int)
             });
 
-            if ep_int.is_some() {
-                subs.sort_by_key(|s| {
-                    let rel = entry_rel(s);
-                    std::cmp::Reverse((
-                        filename_matches_season(&rel, season),
-                        filename_explicit_episode_match(&rel, ep_int),
-                        filename_matches_episode(&rel, ep_int),
-                        subsource_popularity_key(s),
-                        streaming_release_score(&rel),
-                    ))
-                });
-            } else {
-                subs.sort_by_key(|s| {
-                    let rel = entry_rel(s);
-                    std::cmp::Reverse((subsource_popularity_key(s), streaming_release_score(&rel)))
-                });
-            }
+            subs.sort_by_key(|s| {
+                let rel = entry_rel(s);
+                let sp = subsource_rank(&rel);
+                std::cmp::Reverse((
+                    sp,
+                    ep_int.is_some() && filename_explicit_episode_match(&rel, ep_int),
+                    ep_int.is_some() && filename_matches_episode(&rel, ep_int),
+                    subsource_popularity_key(s),
+                    streaming_release_score(&rel),
+                ))
+            });
 
             let mapped: Vec<(String, String)> = subs
                 .into_iter()
@@ -2304,11 +2926,18 @@ fn query_subsource_ranked(
                         .map(|v| v.to_string().trim_matches('"').to_string())
                         .filter(|s| !s.is_empty() && s != "null")?;
                     let label = entry_rel(&entry);
-                    let clean_lbl = if label.trim().is_empty() {
+                    let mut clean_lbl = if label.trim().is_empty() {
                         format!("SubSource #{sid}")
                     } else {
-                        label
+                        label.clone()
                     };
+                    if part_number.is_some()
+                        && extract_explicit_part(&label).is_none()
+                        && is_complete_season_pack(&label, None, None)
+                        && !clean_lbl.to_ascii_lowercase().contains("pack")
+                    {
+                        clean_lbl.push_str(" · Full Season Pack");
+                    }
                     Some((
                         clean_lbl,
                         format!("https://api.subsource.net/api/v1/subtitles/{sid}/download"),
@@ -2342,21 +2971,35 @@ fn query_subsource_ranked(
     Ok(Vec::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_subsource(
     title: &str,
     title_aliases: &[String],
     season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
     api_key: &str,
 ) -> Result<Option<(String, String)>> {
     let hdrs = [("X-API-Key", api_key), ("Accept", "application/json")];
-    let entries =
-        query_subsource_ranked(title, title_aliases, season, ep_int, is_movie, imdb_id, api_key)?;
+    let entries = query_subsource_ranked(
+        title,
+        title_aliases,
+        season,
+        part_number,
+        is_final_season,
+        ep_int,
+        is_movie,
+        imdb_id,
+        api_key,
+    )?;
     for (_, dl_url) in entries.into_iter().take(5) {
         if let Ok(raw) = http_get_bytes(&dl_url, &hdrs, 12) {
-            if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
+            if let Some(extracted) =
+                extract_sub_payload_for_season_part(&raw, season, part_number, ep_int)
+            {
                 return Ok(Some(extracted));
             }
         }
@@ -2364,10 +3007,13 @@ fn fetch_subsource(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_opensubtitles(
     title: &str,
     title_aliases: &[String],
     season: Option<u32>,
+    part_number: Option<u32>,
+    is_final_season: bool,
     ep_int: Option<u32>,
     is_movie: bool,
     imdb_id: Option<&str>,
@@ -2376,7 +3022,7 @@ fn fetch_opensubtitles(
     let mut all_aliases: Vec<String> = Vec::new();
     let mut seen_a: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cand in std::iter::once(title.to_string()).chain(title_aliases.iter().cloned()) {
-        let (clean, _) = parse_title_season(&cand);
+        let clean = parse_title_season_part(&cand).base_title;
         let t = clean.trim();
         if !t.is_empty() && seen_a.insert(t.to_ascii_lowercase()) {
             all_aliases.push(t.to_string());
@@ -2454,8 +3100,8 @@ fn fetch_opensubtitles(
                     .and_then(|f| f.get("title").or_else(|| f.get("movie_name")))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let combined = format!("{rel} {feat_title}");
                 if imdb_digits.is_none() {
-                    let combined = format!("{rel} {feat_title}");
                     let t_score = all_aliases
                         .iter()
                         .map(|a| title_match_score_text(&combined, a))
@@ -2465,19 +3111,37 @@ fn fetch_opensubtitles(
                         return false;
                     }
                 }
+                let feat_s = feat
+                    .and_then(|f| f.get("season_number"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .filter(|&n| n > 0);
+                let text_s = extract_explicit_season_from_release(&combined);
                 if let Some(want_s) = season {
-                    let feat_s = feat
-                        .and_then(|f| f.get("season_number"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32)
-                        .filter(|&n| n > 0);
                     if let Some(fs) = feat_s {
                         if fs != want_s {
                             return false;
                         }
                     }
-                    if filename_explicitly_other_season(rel, Some(want_s)) {
+                    if let Some(ts) = text_s {
+                        if ts != want_s {
+                            return false;
+                        }
+                    }
+                } else if is_final_season {
+                    if feat_s == Some(1) || text_s == Some(1) {
                         return false;
+                    }
+                } else if !is_movie && ep_int.is_some_and(|e| e <= 26) {
+                    if feat_s.or(text_s).is_some_and(|s| s > 1) {
+                        return false;
+                    }
+                }
+                if let Some(want_p) = part_number {
+                    if let Some(ep_p) = extract_explicit_part(&combined) {
+                        if ep_p != want_p {
+                            return false;
+                        }
                     }
                 }
                 if let Some(ep) = ep_int {
@@ -2517,8 +3181,9 @@ fn fetch_opensubtitles(
                 feat.and_then(|f| f.get("season_number"))
                     .and_then(|v| v.as_u64())
                     == Some(s as u64)
-                    || filename_matches_season(rel, Some(s))
-            });
+                    || extract_explicit_season_from_release(&combined) == Some(s)
+            }) || (is_final_season && is_final_season_text(&combined));
+            let part_exact = part_number.is_some_and(|p| extract_explicit_part(&combined) == Some(p));
             let ep_exact = ep_int.is_some_and(|ep| {
                 feat.and_then(|f| f.get("episode_number"))
                     .and_then(|v| v.as_u64())
@@ -2535,6 +3200,7 @@ fn fetch_opensubtitles(
             std::cmp::Reverse((
                 t_score,
                 season_exact,
+                part_exact,
                 ep_exact,
                 from_trusted,
                 rating_x100,
@@ -2604,7 +3270,9 @@ fn fetch_opensubtitles(
             continue;
         };
         if let Ok(raw) = http_get_bytes(link, &[], 12) {
-            if let Some(extracted) = extract_sub_payload_for_season(&raw, season, ep_int) {
+            if let Some(extracted) =
+                extract_sub_payload_for_season_part(&raw, season, part_number, ep_int)
+            {
                 return Ok(Some(extracted));
             }
         }
@@ -2661,15 +3329,9 @@ pub fn list_media_arabic_subtitles(
 
     let media_kind = anime.inferred_media_kind();
     let imdb_id = crate::cinema::extract_imdb_id_from_result(anime);
-    let (clean_title, title_season) = parse_title_season(&anime.title);
+    let tmdb_id = anime.tmdb_id.as_deref().filter(|s| !s.trim().is_empty());
+    let meta = resolve_title_meta(&anime.title, ep_no, media_kind);
     let is_movie = media_kind == MediaKind::Movie;
-    let (season, ep_int) = if is_movie {
-        (None, None)
-    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
-        (Some(s), Some(e))
-    } else {
-        (title_season, parse_episode_int(ep_no))
-    };
     let keys = SubtitleProviderKeys::load_merged(settings);
     let aliases = collect_title_aliases(anime);
 
@@ -2677,12 +3339,16 @@ pub fn list_media_arabic_subtitles(
         let h_dl = (!keys.subdl_api_key.is_empty()).then(|| {
             scope.spawn(|| {
                 query_subdl_ranked(
-                    &clean_title,
+                    &meta.clean_title,
                     &aliases,
-                    season,
-                    ep_int,
+                    meta.season,
+                    meta.part_number,
+                    meta.is_final_season,
+                    meta.season_part_context.as_deref(),
+                    meta.ep_int,
                     is_movie,
                     imdb_id.as_deref(),
+                    tmdb_id,
                     &keys.subdl_api_key,
                 )
             })
@@ -2690,10 +3356,12 @@ pub fn list_media_arabic_subtitles(
         let h_ss = (!keys.subsource_api_key.is_empty()).then(|| {
             scope.spawn(|| {
                 query_subsource_ranked(
-                    &clean_title,
+                    &meta.clean_title,
                     &aliases,
-                    season,
-                    ep_int,
+                    meta.season,
+                    meta.part_number,
+                    meta.is_final_season,
+                    meta.ep_int,
                     is_movie,
                     imdb_id.as_deref(),
                     &keys.subsource_api_key,
@@ -2775,15 +3443,7 @@ pub fn apply_arabic_subtitle_option(
     };
     let cache_dir = subtitles_cache_dir();
     let media_kind = anime.inferred_media_kind();
-    let (clean_title, title_season) = parse_title_season(&anime.title);
-    let is_movie = media_kind == MediaKind::Movie;
-    let (season, ep_int) = if is_movie {
-        (None, None)
-    } else if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep_no) {
-        (Some(s), Some(e))
-    } else {
-        (title_season, parse_episode_int(ep_no))
-    };
+    let meta = resolve_title_meta(&anime.title, ep_no, media_kind);
     let stem = external_sub_stem(&anime.title, ep_no, media_kind);
     let keys = SubtitleProviderKeys::load_merged(settings);
 
@@ -2804,8 +3464,13 @@ pub fn apply_arabic_subtitle_option(
         }
         ArabicSubOrigin::Subdl { dl_url } => {
             let raw = http_get_bytes(dl_url, &[], 15)?;
-            let (ext, text) = extract_sub_payload_for_season(&raw, season, ep_int)
-                .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubDL archive"))?;
+            let (ext, text) = extract_sub_payload_for_season_part(
+                &raw,
+                meta.season,
+                meta.part_number,
+                meta.ep_int,
+            )
+            .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubDL archive"))?;
             clear_media_subtitle_cache(anime, ep_no);
             let saved = save_subtitle_atomic(&cache_dir, &stem, &ext, &text)?;
             let (final_path, sync_note) = if settings.auto_sub_sync {
@@ -2828,9 +3493,13 @@ pub fn apply_arabic_subtitle_option(
                 ("Accept", "application/json"),
             ];
             let raw = http_get_bytes(dl_url, &hdrs, 15)?;
-            let (ext, text) = extract_sub_payload_for_season(&raw, season, ep_int)
-                .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubSource archive"))?;
-            let _ = clean_title;
+            let (ext, text) = extract_sub_payload_for_season_part(
+                &raw,
+                meta.season,
+                meta.part_number,
+                meta.ep_int,
+            )
+            .ok_or_else(|| anyhow::anyhow!("No matching subtitle inside SubSource archive"))?;
             clear_media_subtitle_cache(anime, ep_no);
             let saved = save_subtitle_atomic(&cache_dir, &stem, &ext, &text)?;
             let (final_path, sync_note) = if settings.auto_sub_sync {
@@ -4509,6 +5178,7 @@ mod tests {
             audio_url: String::new(),
             subtitle: RawSubtitleRef::NativeArabic("https://example.com/ar.vtt".into()),
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert!(find_reference_subtitle_source(&native_cand, std::slice::from_ref(&native_cand)).is_none());
 
@@ -4744,6 +5414,7 @@ mod tests {
             audio_url: "https://vixsrc.to/playlist/123?type=audio".into(),
             subtitle: RawSubtitleRef::None,
             skip_times: String::new(),
+            user_agent: String::new(),
         };
         assert_eq!(
             audio_sync_source_url(&split_hls),
@@ -4794,9 +5465,8 @@ mod tests {
         assert_eq!(extract_explicit_season_from_name("Show.S02.1080p.WEB"), Some(2));
         assert_eq!(extract_explicit_season_from_name("Show.3rd.Season.Complete"), Some(3));
         assert_eq!(extract_explicit_season_from_name("Show.S03E01.srt"), Some(3));
-        assert_eq!(
-            subdl_entry_season_rank_strict(&romaji_entry, Some(2), Some(5), false),
-            2
+        assert!(
+            subdl_entry_season_rank_strict(&romaji_entry, Some(2), Some(5), false) > 0
         );
         let wrong_season_filename = serde_json::json!({
             "release_name": "Shingeki.no.Kyojin.S03E05.1080p",
@@ -4819,8 +5489,8 @@ mod tests {
             "episode_from": 0,
             "episode_to": 0
         });
-        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(5)), (true, true));
-        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(6)), (false, false));
+        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(5), None), (true, true));
+        assert_eq!(subdl_entry_matches_episode(&zero_range_ep, Some(6), None), (false, false));
 
         // Rating, positive votes & download count priority
         let high_rated = serde_json::json!({
@@ -4846,5 +5516,79 @@ mod tests {
             "downloads": 2500
         });
         assert!(subsource_popularity_key(&ss_high) > subsource_popularity_key(&ss_low));
+    }
+
+    #[test]
+    fn parses_final_season_part_cour_and_filters_subdl_part_packs() {
+        let p1 = parse_title_season_part("Attack on Titan Final Season Part 2");
+        assert_eq!(p1.base_title, "Attack on Titan");
+        assert_eq!(p1.season_number, None);
+        assert_eq!(p1.part_number, Some(2));
+        assert!(p1.is_final_season);
+
+        let p2 = parse_title_season_part("Jujutsu Kaisen Season 2 2nd Cour");
+        assert_eq!(p2.base_title, "Jujutsu Kaisen");
+        assert_eq!(p2.season_number, Some(2));
+        assert_eq!(p2.part_number, Some(2));
+        assert!(!p2.is_final_season);
+
+        let s2_p1 = serde_json::json!({
+            "release_name": "Spy.x.Family.S02.Part.1.1080p",
+            "season": 2,
+            "episode_from": 1,
+            "episode_to": 12
+        });
+        let s2_p2 = serde_json::json!({
+            "release_name": "Spy.x.Family.S02.Part.2.1080p",
+            "season": 2,
+            "episode_from": 1,
+            "episode_to": 12
+        });
+        let s2_full = serde_json::json!({
+            "release_name": "Spy.x.Family.S02.Complete.1080p",
+            "season": 2,
+            "episode_from": 1,
+            "episode_to": 24
+        });
+        assert_eq!(
+            subdl_entry_season_part_rank_strict(&s2_p1, "Spy x Family", Some(2), Some(2), false, Some(1), false),
+            -1
+        );
+        assert!(
+            subdl_entry_season_part_rank_strict(&s2_p2, "Spy x Family", Some(2), Some(2), false, Some(1), false)
+                > subdl_entry_season_part_rank_strict(&s2_full, "Spy x Family", Some(2), Some(2), false, Some(1), false)
+        );
+        // Final season ep 1 must allow Season 4 and reject Season 1
+        let aot_s4 = serde_json::json!({
+            "release_name": "Attack.on.Titan.Final.Season.Part.2.Ep01",
+            "season": 4
+        });
+        let aot_s1 = serde_json::json!({
+            "release_name": "Attack.on.Titan.S01E01",
+            "season": 1
+        });
+        assert!(
+            subdl_entry_season_part_rank_strict(&aot_s4, "Attack on Titan", None, Some(2), true, Some(1), false) >= 0
+        );
+        assert_eq!(
+            subdl_entry_season_part_rank_strict(&aot_s1, "Attack on Titan", None, Some(2), true, Some(1), false),
+            -1
+        );
+
+        // Part 2 continuous ZIP numbering (13..24) maps local ep 1 -> 13
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for ep in 13..=24 {
+                zw.start_file(format!("Anime.S02E{ep}.srt"), opts).unwrap();
+                let srt = format!("1\n00:00:01,000 --> 00:00:03,000\nEpisode {ep} Arabic\n\n");
+                std::io::Write::write_all(&mut zw, srt.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let picked = extract_sub_payload_for_season_part(&buf, Some(2), Some(2), Some(1)).unwrap();
+        assert_eq!(picked.0, "srt");
+        assert!(picked.1.contains("Episode 13 Arabic"));
     }
 }

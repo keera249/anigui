@@ -108,7 +108,7 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".ani_gui_write_probe_{}", std::process::id()));
+    let probe = dir.join(format!(".e_ma_write_probe_{}", std::process::id()));
     match std::fs::write(&probe, b"ok") {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
@@ -179,7 +179,7 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(12))
-        .user_agent(&format!("ani-gui-updater/{VERSION_NUMBER}"))
+        .user_agent(&format!("e-ma-updater/{VERSION_NUMBER}"))
         .build();
 
     let resp = agent
@@ -227,7 +227,7 @@ pub fn download_and_install_update(
     info: &UpdateInfo,
     progress: Arc<UpdateProgress>,
 ) -> Result<()> {
-    let update_dir = std::env::temp_dir().join("ani-gui-self-update");
+    let update_dir = std::env::temp_dir().join("e-ma-self-update");
     std::fs::create_dir_all(&update_dir)?;
     let safe_name: String = info
         .asset_name
@@ -246,7 +246,7 @@ pub fn download_and_install_update(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
-        .user_agent(&format!("ani-gui-updater/{VERSION_NUMBER}"))
+        .user_agent(&format!("e-ma-updater/{VERSION_NUMBER}"))
         .build();
 
     let resp = agent
@@ -313,9 +313,13 @@ fn apply_downloaded_update(
             if !status.success() {
                 bail!("dpkg-deb failed extracting update package");
             }
-            let extracted = extract_dir.join("usr/bin/ani-gui");
+            let extracted = if extract_dir.join("usr/bin/e-ma").is_file() {
+                extract_dir.join("usr/bin/e-ma")
+            } else {
+                extract_dir.join("usr/bin/ani-gui")
+            };
             if !extracted.is_file() {
-                bail!("Extracted .deb did not contain usr/bin/ani-gui");
+                bail!("Extracted .deb did not contain usr/bin/e-ma");
             }
             extracted
         } else {
@@ -331,7 +335,7 @@ fn apply_downloaded_update(
         return Ok(());
     }
 
-    // System-wide install (e.g. /usr/bin/ani-gui via .deb): elevate via pkexec
+    // System-wide install (e.g. /usr/bin/e-ma via .deb): elevate via pkexec
     if is_installer && downloaded.extension().and_then(|e| e.to_str()) == Some("deb") {
         let status = Command::new("pkexec")
             .args(["dpkg", "-i"])
@@ -379,7 +383,7 @@ fn apply_downloaded_update(
     let exe_s = esc(&current_exe);
 
     if is_installer {
-        // Run NSIS installer silently (/S) after current process exits, then relaunch ani-gui.exe
+        // Run NSIS installer silently (/S) after current process exits, then relaunch e-ma.exe
         let ps = format!(
             "Start-Sleep -Milliseconds 1200\n\
              try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\n\
@@ -403,7 +407,7 @@ fn apply_downloaded_update(
         return Ok(());
     }
 
-    // Standalone ani-gui.exe self-replacement
+    // Standalone e-ma.exe self-replacement
     let ps = format!(
         "Start-Sleep -Milliseconds 1000\n\
          try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\n\
@@ -427,7 +431,7 @@ fn apply_downloaded_update(
             .spawn()
             .context("Failed launching Windows self-updater")?;
     } else {
-        // Install dir (e.g. C:\Program Files\Ani-GUI) requires a single UAC prompt
+        // Install dir (e.g. C:\Program Files\E-MA) requires a single UAC prompt
         let sp_s = esc(&script_path);
         let elevate = format!(
             "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{sp_s}'"
@@ -460,22 +464,22 @@ mod tests {
     fn selects_best_asset_per_platform() {
         let assets = vec![
             GitHubAsset {
-                name: "ani-gui_5.3.0_amd64.deb".to_string(),
+                name: "e-ma_5.3.0_amd64.deb".to_string(),
                 browser_download_url: "https://example.com/app.deb".to_string(),
                 size: 8_000_000,
             },
             GitHubAsset {
-                name: "ani-gui-linux-x86_64".to_string(),
+                name: "e-ma-linux-x86_64".to_string(),
                 browser_download_url: "https://example.com/linux".to_string(),
                 size: 12_000_000,
             },
             GitHubAsset {
-                name: "Ani-GUI-Setup-5.3.0.exe".to_string(),
+                name: "E-MA-Setup-5.3.0.exe".to_string(),
                 browser_download_url: "https://example.com/setup.exe".to_string(),
                 size: 97_000_000,
             },
             GitHubAsset {
-                name: "ani-gui-windows-x86_64.exe".to_string(),
+                name: "e-ma-windows-x86_64.exe".to_string(),
                 browser_download_url: "https://example.com/win.exe".to_string(),
                 size: 12_000_000,
             },
@@ -483,17 +487,17 @@ mod tests {
 
         // Linux user-writable prefers standalone binary
         let (a, is_inst) = select_asset_for_platform(&assets, false, true).unwrap();
-        assert_eq!(a.name, "ani-gui-linux-x86_64");
+        assert_eq!(a.name, "e-ma-linux-x86_64");
         assert!(!is_inst);
 
         // Linux system-installed prefers .deb
         let (a, is_inst) = select_asset_for_platform(&assets, false, false).unwrap();
-        assert_eq!(a.name, "ani-gui_5.3.0_amd64.deb");
+        assert_eq!(a.name, "e-ma_5.3.0_amd64.deb");
         assert!(is_inst);
 
         // Windows prefers fast standalone exe over 97MB setup
         let (a, is_inst) = select_asset_for_platform(&assets, true, false).unwrap();
-        assert_eq!(a.name, "ani-gui-windows-x86_64.exe");
+        assert_eq!(a.name, "e-ma-windows-x86_64.exe");
         assert!(!is_inst);
     }
 }

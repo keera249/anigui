@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Ani-GUI-Android"
+rootProject.name = "E-MA-Android"
 include(":app")

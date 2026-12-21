@@ -1,6 +1,6 @@
 -- ani_controls.lua
 -- VLC-for-Windows-inspired Player UI/UX + In-player Next/Previous episode switching
--- + Auto "Skip Intro" / "Skip Recap" / "Skip Outro" / "Next Episode" for ani-cli / ani-gui.
+-- + Auto "Skip Intro" / "Skip Recap" / "Skip Outro" / "Next Episode" for E-MA.
 
 local mp = require("mp")
 local utils = require("mp.utils")
@@ -43,6 +43,19 @@ local audio_delay = 0.0
 local sub_sync_manual = false
 local cc_menu_open = false
 local wp_menu_open = false
+local ep_menu_open = false
+local bm_menu_open = false
+local bm_pending_pos = 0
+local bm_pending_thumb = ""
+local bm_was_playing = false
+local bm_trigger_file = ""
+local bm_thumb_dir = ""
+local bm_keys_bound = false
+local ep_menu_off = 0
+local dl_set = {}
+local filler_set = {}
+local skip_filler = false
+local OFFLINE_MSG = "الحلقة التالية غير منزّلة، يرجى الاتصال بالإنترنت لتشغيلها أونلاين"
 local wp_cmd_seq = 0
 local wp_state = {
     active = false,
@@ -174,16 +187,37 @@ local function parse_kv_string(str)
     return kv
 end
 
+local function is_ep_skipped(ep)
+    return skip_filler and ep ~= nil and filler_set[tostring(ep)] == true
+end
+
+local function find_stepped_ep_idx(delta)
+    if not ep_idx or #episodes == 0 then
+        return nil
+    end
+    local step = (delta >= 0) and 1 or -1
+    local idx = ep_idx + step
+    while idx >= 1 and idx <= #episodes do
+        if not is_ep_skipped(episodes[idx]) then
+            return idx
+        end
+        idx = idx + step
+    end
+    return nil
+end
+
 local function get_prev_ep()
-    if ep_idx and ep_idx > 1 then
-        return episodes[ep_idx - 1]
+    local idx = find_stepped_ep_idx(-1)
+    if idx then
+        return episodes[idx]
     end
     return nil
 end
 
 local function get_next_ep()
-    if ep_idx and ep_idx < #episodes then
-        return episodes[ep_idx + 1]
+    local idx = find_stepped_ep_idx(1)
+    if idx then
+        return episodes[idx]
     end
     return nil
 end
@@ -503,7 +537,7 @@ end
 
 local bar_timer = mp.add_timeout(BAR_HIDE_DELAY, function()
     safe_call("bar_timer", function()
-        if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open or wp_menu_open then
+        if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open then
             return
         end
         bar_visible = false
@@ -587,7 +621,7 @@ local function seek_relative(delta_sec)
     render(true)
 end
 
-switch_episode = function(delta)
+local function switch_to_episode_index(target_idx)
     if wp_guest_locked() then
         show_wp_guest_locked_toast()
         return
@@ -599,8 +633,7 @@ switch_episode = function(delta)
         mp.osd_message(loading_label, 1.5)
         return
     end
-    local target_idx = (ep_idx or 0) + delta
-    if target_idx < 1 then
+    if not target_idx or target_idx < 1 then
         mp.osd_message("Already on first episode", 1.8)
         return
     end
@@ -638,7 +671,14 @@ switch_episode = function(delta)
             if err_msg ~= "" then
                 err_msg = err_msg:match("([^\r\n]+)$") or err_msg
             end
-            mp.osd_message("Failed to load Ep " .. target_ep .. (err_msg ~= "" and (": " .. err_msg) or ""), 3.5)
+            if err_msg:find("%[offline%]") then
+                -- Next episode is not downloaded and there is no internet: pause cleanly, no spinner.
+                mp.set_property_bool("pause", true)
+                mp.osd_message(OFFLINE_MSG, 5.0)
+            else
+                mp.osd_message("Failed to load Ep " .. target_ep .. (err_msg ~= "" and (": " .. err_msg) or ""), 3.5)
+            end
+            show_bar_temporarily(BAR_HIDE_DELAY)
             render(true)
             return
         end
@@ -652,7 +692,7 @@ switch_episode = function(delta)
 
         ep_idx = target_idx
         session.ep_no = target_ep
-        if wp_state.active and (wp_state.is_host or wp_state.allow_guests_control) then
+        if not wp_state.active or wp_state.is_host or wp_state.allow_guests_control then
             send_wp_cmd("ep_switched:" .. tostring(target_ep))
         end
         session.skip_times = kv.skip_times or ""
@@ -718,8 +758,29 @@ switch_episode = function(delta)
         show_bar_temporarily(3.2)
         render(true)
 
+        mp.set_property("keep-open", get_next_ep() and "yes" or "no")
         mp.commandv("loadfile", kv.video_link, "replace")
     end)
+end
+
+switch_episode = function(delta)
+    if wp_guest_locked() then
+        show_wp_guest_locked_toast()
+        return
+    end
+    if not session or #episodes == 0 then
+        return
+    end
+    if delta == 1 or delta == -1 then
+        local stepped = find_stepped_ep_idx(delta)
+        if not stepped then
+            mp.osd_message(delta > 0 and "No next episode available" or "Already on first episode", 1.8)
+            return
+        end
+        switch_to_episode_index(stepped)
+    else
+        switch_to_episode_index((ep_idx or 0) + delta)
+    end
 end
 
 local function skip_active_segment()
@@ -814,8 +875,9 @@ local C_BAR_BG = "181513"      -- Deep VLC Windows dark toolbar (#131518)
 local C_BAR_TOP = "38322D"     -- Crisp top hairline border
 local C_BTN_HOV = "3A332D"     -- Button hover slate
 local C_BTN_ACT = "2A2521"     -- Button resting subtle fill
-local C_ORANGE = "0088FF"      -- VLC iconic orange (#FF8800)
-local C_ORANGE_HI = "33A0FF"   -- VLC hover orange (#FFA033)
+local C_ORANGE = "0088FF"      -- VLC iconic orange (#FF8800) / active theme accent
+local C_ORANGE_HI = "33A0FF"   -- VLC hover orange (#FFA033) / active theme hover
+local glass_enabled = true
 local C_TRACK = "453D36"       -- Timeline background track
 local C_CHAPTER = "55B8E8"     -- Intro/Outro segment marker on timeline
 local C_WHITE = "F5F4F2"
@@ -1157,6 +1219,105 @@ local function format_sub_track_label(tracks)
     sub_track_label = truncate_text(lbl, 14)
 end
 
+local function json_escape(str)
+    local out = tostring(str or "")
+    out = out:gsub("\\", "\\\\")
+    out = out:gsub('"', '\\"')
+    out = out:gsub("\n", "\\n")
+    out = out:gsub("\r", "\\r")
+    return out
+end
+
+local function unbind_bm_keys()
+    if bm_keys_bound then
+        mp.remove_key_binding("ani-bm-quick")
+        mp.remove_key_binding("ani-bm-note")
+        bm_keys_bound = false
+    end
+end
+
+local function close_bookmark_menu(resume_playback)
+    unbind_bm_keys()
+    bm_menu_open = false
+    if resume_playback and bm_was_playing then
+        mp.set_property_bool("pause", false)
+    end
+    bm_was_playing = false
+    sync_click_binding()
+    show_bar_temporarily(BAR_HIDE_DELAY)
+    render(true)
+end
+
+local function submit_bookmark_trigger(action_kind)
+    local tfile = bm_trigger_file
+    if tfile ~= "" and session then
+        local payload = string.format(
+            '{"action":"%s","anime_id":"%s","al_id":"%s","ep_no":"%s","title":"%s","timestamp_sec":%d,"thumb_path":"%s"}',
+            json_escape(action_kind),
+            json_escape(session.anime_id or ""),
+            json_escape(session.al_id or ""),
+            json_escape(session.ep_no or ""),
+            json_escape(session.anime_title or media_title or ""),
+            math.floor(bm_pending_pos or 0),
+            json_escape(bm_pending_thumb or "")
+        )
+        local tmp = tfile .. ".tmp"
+        local f = io.open(tmp, "wb")
+        if f then
+            f:write(payload)
+            f:close()
+            os.remove(tfile)
+            os.rename(tmp, tfile)
+        end
+    end
+    local pos_txt = format_time(bm_pending_pos or 0)
+    if action_kind == "note" then
+        close_bookmark_menu(false)
+        show_wp_toast("أضف ملاحظتك في نافذة التطبيق (" .. pos_txt .. ")", 2.8)
+    else
+        close_bookmark_menu(true)
+        show_wp_toast("تم حفظ اللقطة (" .. pos_txt .. ")", 2.2)
+    end
+end
+
+local function open_bookmark_quick_save()
+    bm_was_playing = (not is_paused)
+    if bm_was_playing then
+        mp.set_property_bool("pause", true)
+    end
+    local live = mp.get_property_number("time-pos")
+    bm_pending_pos = math.floor(math.max(0, safe_number(live, safe_number(cur_pos, 0))))
+    bm_pending_thumb = ""
+    if bm_thumb_dir ~= "" then
+        local p = bm_thumb_dir .. "/pending_" .. tostring(math.floor(os.time())) .. ".png"
+        local ok = pcall(function()
+            mp.commandv("screenshot-to-file", p, "video")
+        end)
+        if ok then
+            local check = io.open(p, "rb")
+            if check then
+                check:close()
+                bm_pending_thumb = p
+            end
+        end
+    end
+    cc_menu_open = false
+    wp_menu_open = false
+    ep_menu_open = false
+    bm_menu_open = true
+    if not bm_keys_bound then
+        mp.add_forced_key_binding("1", "ani-bm-quick", function()
+            safe_call("bm-1", submit_bookmark_trigger, "quick")
+        end)
+        mp.add_forced_key_binding("2", "ani-bm-note", function()
+            safe_call("bm-2", submit_bookmark_trigger, "note")
+        end)
+        bm_keys_bound = true
+    end
+    sync_click_binding()
+    render(true)
+end
+
 sync_click_binding = function()
     local want_bind = (hovered_id ~= nil or dragging ~= nil)
     if want_bind and not click_bound then
@@ -1169,18 +1330,23 @@ sync_click_binding = function()
         click_bound = false
     end
 
-    if (cc_menu_open or wp_menu_open) and not esc_bound then
+    if (cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open) and not esc_bound then
         mp.add_forced_key_binding("ESC", "ani-vlc-cc-esc", function()
             safe_call("ESC", function()
+                if bm_menu_open then
+                    close_bookmark_menu(true)
+                    return
+                end
                 cc_menu_open = false
                 wp_menu_open = false
+                ep_menu_open = false
                 sync_click_binding()
                 show_bar_temporarily(BAR_HIDE_DELAY)
                 render(true)
             end)
         end)
         esc_bound = true
-    elseif not (cc_menu_open or wp_menu_open) and esc_bound then
+    elseif not (cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open) and esc_bound then
         mp.remove_key_binding("ani-vlc-cc-esc")
         esc_bound = false
     end
@@ -1233,7 +1399,7 @@ local function render_impl(force)
     local prev_ep = get_prev_ep()
     local next_ep = get_next_ep()
     local near_end = (next_ep ~= nil and cur_dur > 120 and cur_pos > 0 and (cur_dur - cur_pos) <= NEAR_END_SECONDS)
-    local show_vlc_bar = (bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open)
+    local show_vlc_bar = (bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open)
 
     local bar_h = math.floor(82 * s)
     local seek_hover_bucket = (hovered_id == "seekbar" or dragging == "seekbar") and math.floor(mouse_x / 4) or -1
@@ -1249,7 +1415,7 @@ local function render_impl(force)
         tostring(is_loading), loading_label,
         tostring(is_fullscreen),
         tostring(sub_visible), tostring(has_sub_tracks), sub_track_label,
-        tostring(cc_menu_open), tostring(wp_menu_open),
+        tostring(cc_menu_open), tostring(wp_menu_open), tostring(ep_menu_open), tostring(ep_menu_off),
         tostring(wp_state.active), wp_state.room_id, tostring(wp_state.is_host),
         tostring(wp_state.allow_guests_control), tostring(wp_state.member_count),
         tostring(wp_toast_visible), wp_toast_text,
@@ -1283,7 +1449,8 @@ local function render_impl(force)
     -- -----------------------------------------------------------------------
     if show_vlc_bar then
         local top_h = 46 * s
-        draw_rect(lines, 0, 0, w, top_h, 0, C_BAR_BG, "36", C_BAR_TOP, "80", 1.0)
+        local top_bg_alpha = glass_enabled and "38" or "20"
+        draw_rect(lines, 0, 0, w, top_h, 0, C_BAR_BG, top_bg_alpha, C_BAR_TOP, "88", 0.8)
 
         local title_txt = media_title ~= "" and media_title or (session and (session.anime_title .. " — Episode " .. session.ep_no) or "Playing")
         if is_loading and loading_label ~= "" then
@@ -1302,8 +1469,90 @@ local function render_impl(force)
         if session and #episodes > 1 then
             local ep_badge = "Ep " .. tostring(session.ep_no) .. " / " .. tostring(#episodes)
             local bw = math.max(82 * s, (#ep_badge * 8.2 + 20) * s)
-            draw_rect(lines, rx - bw, 10 * s, rx, top_h - 10 * s, 5 * s, C_BTN_ACT, "30", C_BAR_TOP, "40", 1.0)
-            draw_label(lines, rx - bw / 2, top_h / 2, ep_badge, 14 * s, C_MUTED, false, 5)
+            local badge_hov = (hovered_id == "ep_badge") or ep_menu_open
+            draw_rect(lines, rx - bw, 10 * s, rx, top_h - 10 * s, 5 * s, badge_hov and C_BTN_HOV or C_BTN_ACT, "30", badge_hov and C_ORANGE or C_BAR_TOP, "40", 1.0)
+            draw_label(lines, rx - bw / 2, top_h / 2, ep_badge .. " ▾", 14 * s, badge_hov and C_ORANGE_HI or C_MUTED, false, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "ep_badge", x1 = rx - bw, y1 = 10 * s, x2 = rx, y2 = top_h - 10 * s,
+                action = function()
+                    ep_menu_open = not ep_menu_open
+                    if ep_menu_open then
+                        cc_menu_open = false
+                        wp_menu_open = false
+                        ep_menu_off = math.max(0, (ep_idx or 1) - 4)
+                    end
+                    sync_click_binding()
+                    if not ep_menu_open then show_bar_temporarily(BAR_HIDE_DELAY) end
+                    render(true)
+                end,
+            }
+        end
+
+        if ep_menu_open then
+            local vis_indices = {}
+            for i = 1, #episodes do
+                if i == ep_idx or not is_ep_skipped(episodes[i]) then
+                    vis_indices[#vis_indices + 1] = i
+                end
+            end
+            local row_h = 30 * s
+            local avail_menu_h = math.max(row_h + 60 * s, h - top_h - bar_h - 24 * s)
+            local rows_max = math.max(1, math.min(8, math.floor((avail_menu_h - 60 * s) / row_h)))
+            local menu_w = math.min(w - 28 * s, 350 * s)
+            local menu_x2 = w - 14 * s
+            local menu_x1 = menu_x2 - menu_w
+            local menu_y1 = top_h + 8 * s
+            local shown_rows = math.min(rows_max, math.max(1, #vis_indices))
+            local menu_h = math.min(avail_menu_h, (shown_rows * row_h) + 60 * s)
+            local menu_y2 = menu_y1 + menu_h
+            ep_menu_off = clamp(ep_menu_off, 0, math.max(0, #vis_indices - rows_max))
+            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.0 * s)
+            active_buttons[#active_buttons + 1] = {
+                id = "ep_menu_bg", x1 = menu_x1, y1 = menu_y1, x2 = menu_x2, y2 = menu_y2,
+            }
+            local mx1 = menu_x1 + 12 * s
+            local mx2 = menu_x2 - 12 * s
+            draw_label(lines, mx1, menu_y1 + 18 * s, skip_filler and "EPISODES (CANON)" or "EPISODES", 12.5 * s, C_ORANGE_HI, true, 4)
+            local function pager(id, x1, label, delta)
+                local hov = (hovered_id == id)
+                draw_rect(lines, x1, menu_y1 + 6 * s, x1 + 28 * s, menu_y1 + 30 * s, 5 * s, hov and C_BTN_HOV or C_BTN_ACT, "20", hov and C_ORANGE or C_BAR_TOP, "50", 1.0 * s)
+                draw_label(lines, x1 + 14 * s, menu_y1 + 18 * s, label, 13 * s, C_WHITE, true, 5)
+                active_buttons[#active_buttons + 1] = {
+                    id = id, x1 = x1, y1 = menu_y1 + 6 * s, x2 = x1 + 28 * s, y2 = menu_y1 + 30 * s,
+                    action = function()
+                        ep_menu_off = clamp(ep_menu_off + delta, 0, math.max(0, #vis_indices - rows_max))
+                        render(true)
+                    end,
+                }
+            end
+            pager("ep_pg_dn", mx2 - 28 * s, "▼", rows_max - 1)
+            pager("ep_pg_up", mx2 - 62 * s, "▲", -(rows_max - 1))
+            for i = 1, rows_max do
+                local idx = vis_indices[ep_menu_off + i]
+                local ep = idx and episodes[idx] or nil
+                if not ep then break end
+                local ry1 = menu_y1 + 40 * s + (i - 1) * row_h
+                local ry2 = ry1 + row_h - 3 * s
+                local cy = (ry1 + ry2) / 2
+                local is_cur = (idx == ep_idx)
+                local is_dl = dl_set[ep] == true
+                local is_fl = filler_set[ep] == true
+                local id = "ep_row_" .. tostring(idx)
+                local hov = (hovered_id == id)
+                draw_rect(lines, mx1, ry1, mx2, ry2, 6 * s, is_cur and C_ORANGE or (hov and C_BTN_HOV or C_BTN_ACT), is_cur and "50" or "25", is_cur and C_ORANGE_HI or C_BAR_TOP, "40", 1.0 * s)
+                local ep_txt = is_fl and ("Episode " .. ep .. "  [FILLER]") or ("Episode " .. ep)
+                draw_label(lines, mx1 + 10 * s, cy, ep_txt, 13 * s, is_cur and C_ORANGE_HI or (is_fl and "FBBF24" or C_WHITE), is_cur, 4)
+                draw_label(lines, mx2 - 10 * s, cy, is_dl and "● DOWNLOADED" or "ONLINE", 10.5 * s, is_dl and C_VOL_GREEN or C_MUTED, is_dl, 6)
+                active_buttons[#active_buttons + 1] = {
+                    id = id, x1 = mx1, y1 = ry1, x2 = mx2, y2 = ry2,
+                    action = function()
+                        ep_menu_open = false
+                        sync_click_binding()
+                        if not is_cur then switch_to_episode_index(idx) end
+                        render(true)
+                    end,
+                }
+            end
         end
     end
 
@@ -1312,9 +1561,10 @@ local function render_impl(force)
     -- -----------------------------------------------------------------------
     if show_vlc_bar then
         local bar_y1 = h - bar_h
-        draw_rect(lines, 0, bar_y1, w, h, 0, C_BAR_BG, "14", C_BAR_BG, "FF", 0)
-        -- Top border line
-        draw_rect(lines, 0, bar_y1, w, bar_y1 + 1.2 * s, 0, C_BAR_TOP, "20", C_BAR_TOP, "FF", 0)
+        local bar_y2 = h
+        local bot_bg_alpha = glass_enabled and "32" or "12"
+        draw_rect(lines, 0, bar_y1, w, h, 0, C_BAR_BG, bot_bg_alpha, C_BAR_BG, "FF", 0)
+        draw_rect(lines, 0, bar_y1, w, bar_y1 + 1.0 * s, 0, C_BAR_TOP, "45", C_BAR_TOP, "FF", 0)
 
         local pad_x = 16 * s
         local row1_cy = bar_y1 + 19 * s
@@ -1410,7 +1660,7 @@ local function render_impl(force)
             local tx = clamp(mouse_x, sb_x1 + tw / 2, sb_x2 - tw / 2)
             local ty2 = bar_y1 - 8 * s
             local ty1 = ty2 - 26 * s
-            draw_rect(lines, tx - tw / 2, ty1, tx + tw / 2, ty2, 5 * s, C_BAR_BG, "10", C_BAR_TOP, "20", 1.0)
+            draw_rect(lines, tx - tw / 2, ty1, tx + tw / 2, ty2, 7 * s, C_BAR_BG, "10", glass_enabled and C_ORANGE_HI or C_BAR_TOP, "35", 1.0)
             draw_label(lines, tx, (ty1 + ty2) / 2, tip, 13.5 * s, C_WHITE, true, 5)
         end
 
@@ -1418,7 +1668,7 @@ local function render_impl(force)
         -- Row 2: Transport Cluster (Left) + Utility & Volume Cluster (Right)
         -- -------------------------------------------------------------------
         local row2_y1 = bar_y1 + 37 * s
-        local row2_y2 = h - 10 * s
+        local row2_y2 = bar_y2 - 10 * s
         local row2_cy = (row2_y1 + row2_y2) / 2
         local btn_h = row2_y2 - row2_y1
         local x = pad_x
@@ -1603,6 +1853,27 @@ local function render_impl(force)
         }
         rx = spd_x1 - 8 * s
 
+        -- Bookmark Quick-Save Moment button
+        local bm_w = 54 * s
+        local bm_x1 = rx - bm_w
+        if bm_x1 > x + 12 * s then
+            local bm_hov = (hovered_id == "bm_btn")
+            draw_rect(
+                lines, bm_x1, row2_y1, rx, row2_y2, 6 * s,
+                (bm_hov or bm_menu_open) and C_BTN_HOV or C_BTN_ACT,
+                (bm_hov or bm_menu_open) and "08" or "40",
+                (bm_hov or bm_menu_open) and C_ORANGE or C_BAR_TOP,
+                (bm_hov or bm_menu_open) and "10" or "75",
+                1.0 * s
+            )
+            draw_label(lines, (bm_x1 + rx) / 2, row2_cy, "حفظ", 12.5 * s, (bm_hov or bm_menu_open) and C_ORANGE_HI or C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "bm_btn", x1 = bm_x1, y1 = row2_y1, x2 = rx, y2 = row2_y2,
+                action = open_bookmark_quick_save,
+            }
+            rx = bm_x1 - 8 * s
+        end
+
         -- Watch Party ("مشاهدة مشتركة") active session pill + quick guest "انتظروني" button
         local wp_x2 = rx
         if wp_state.active then
@@ -1663,12 +1934,14 @@ local function render_impl(force)
         -- Watch Party Popover Overlay (only when already inside an active session)
         if wp_menu_open and wp_state.active then
             local menu_w = math.min(w - 28 * s, 326 * s)
-            local menu_h = 216 * s
+            local avail_h = math.max(150 * s, bar_y1 - 56 * s)
+            local menu_h = math.min(216 * s, avail_h)
+            local vs = menu_h / 216
             local menu_x2 = clamp(wp_x2 + 24 * s, 14 * s + menu_w, w - 14 * s)
             local menu_x1 = menu_x2 - menu_w
             local menu_y2 = bar_y1 - 10 * s
-            local menu_y1 = math.max(54 * s, menu_y2 - menu_h)
-            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.2 * s)
+            local menu_y1 = math.max(48 * s, menu_y2 - menu_h)
+            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.0 * s)
             active_buttons[#active_buttons + 1] = {
                 id = "wp_menu_bg", x1 = menu_x1, y1 = menu_y1, x2 = menu_x2, y2 = menu_y2,
             }
@@ -1676,7 +1949,7 @@ local function render_impl(force)
             local mpad = 14 * s
             local mx1 = menu_x1 + mpad
             local mx2 = menu_x2 - mpad
-            local cy = menu_y1 + 20 * s
+            local cy = menu_y1 + 20 * vs
 
             draw_label(lines, mx1, cy, "المشاهدة المشتركة", 13.5 * s, C_ORANGE_HI, true, 4)
             local cls_sz = 22 * s
@@ -1696,8 +1969,8 @@ local function render_impl(force)
             }
 
             -- Room Code + Copy + Invite Friends row
-            cy = cy + 30 * s
-            local row_h = 28 * s
+            cy = cy + 30 * vs
+            local row_h = 28 * vs
             local half_gap = 8 * s
             local half_w = ((mx2 - mx1) - half_gap) / 2
 
@@ -1727,14 +2000,14 @@ local function render_impl(force)
             }
 
             -- Member & Host Summary
-            cy = cy + 28 * s
+            cy = cy + 28 * vs
             local role_txt = wp_state.is_host
                 and ("أنت المضيف · المتصلون: " .. tostring(wp_state.member_count))
                 or ("المضيف: " .. tostring(wp_state.host_name) .. " · المتصلون: " .. tostring(wp_state.member_count))
             draw_label(lines, (mx1 + mx2) / 2, cy, role_txt, 11.5 * s, C_MUTED, false, 5)
 
             -- Host Control Toggle OR Guest Wait Button
-            cy = cy + 28 * s
+            cy = cy + 28 * vs
             if wp_state.is_host then
                 local tog_hov = (hovered_id == "wp_toggle_ctrl")
                 local tog_on = (wp_state.allow_guests_control == true)
@@ -1769,7 +2042,7 @@ local function render_impl(force)
             end
 
             -- Leave Watch Party button
-            cy = cy + 36 * s
+            cy = cy + 36 * vs
             local lv_hov = (hovered_id == "wp_leave")
             draw_rect(lines, mx1, cy - row_h / 2, mx2, cy + row_h / 2, 6 * s, lv_hov and C_VOL_RED or C_BTN_ACT, lv_hov and "20" or "25", C_VOL_RED, "40", 1.0 * s)
             draw_label(lines, (mx1 + mx2) / 2, cy, wp_state.is_host and "إنهاء المشاهدة المشتركة" or "مغادرة الغرفة", 12 * s, C_WHITE, true, 5)
@@ -1787,12 +2060,14 @@ local function render_impl(force)
         -- Caption & Subtitle Settings Popover Menu (above CC button)
         if cc_menu_open then
             local menu_w = math.min(w - 28 * s, 356 * s)
-            local menu_h = 286 * s
+            local avail_h = math.max(190 * s, bar_y1 - 56 * s)
+            local menu_h = math.min(286 * s, avail_h)
+            local vs = menu_h / 286
             local menu_x2 = clamp(sub_x2 + 64 * s, 14 * s + menu_w, w - 14 * s)
             local menu_x1 = menu_x2 - menu_w
             local menu_y2 = bar_y1 - 10 * s
-            local menu_y1 = math.max(54 * s, menu_y2 - menu_h)
-            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.2 * s)
+            local menu_y1 = math.max(48 * s, menu_y2 - menu_h)
+            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 10 * s, "1E1A18", "0A", C_BAR_TOP, "20", 1.0 * s)
             -- Prevent clicks inside menu body from passing through
             active_buttons[#active_buttons + 1] = {
                 id = "cc_menu_bg", x1 = menu_x1, y1 = menu_y1, x2 = menu_x2, y2 = menu_y2,
@@ -1802,7 +2077,7 @@ local function render_impl(force)
             local mx1 = menu_x1 + mpad
             local mx2 = menu_x2 - mpad
             local mw = mx2 - mx1
-            local cy = menu_y1 + 20 * s
+            local cy = menu_y1 + 20 * vs
 
             -- Row 1: Header + Close X
             draw_label(lines, mx1, cy, "CAPTION / SUBTITLE SETTINGS", 12.5 * s, C_ORANGE_HI, true, 4)
@@ -1823,10 +2098,10 @@ local function render_impl(force)
             }
 
             -- Row 2: Visibility toggle & Subtitle Track cycler
-            cy = cy + 28 * s
+            cy = cy + 28 * vs
             local half_gap = 8 * s
             local half_w = (mw - half_gap) / 2
-            local row_h = 28 * s
+            local row_h = 28 * vs
             local vis_hov = (hovered_id == "cc_vis")
             local vis_txt = sub_visible and "Captions: ON" or "Captions: OFF"
             draw_rect(
@@ -1853,11 +2128,11 @@ local function render_impl(force)
             end
 
             -- Divider
-            cy = cy + 23 * s
+            cy = cy + 23 * vs
             draw_rect(lines, mx1, cy, mx2, cy + 1 * s, 0, C_BAR_TOP, "70", C_BAR_TOP, "FF", 0)
 
             -- Row 3: Timing Mode header + live offset readout
-            cy = cy + 16 * s
+            cy = cy + 16 * vs
             draw_label(lines, mx1, cy, "Subtitle Timing", 12 * s, C_MUTED, true, 4)
             local is_auto_active = (not sub_sync_manual and math.abs(sub_delay) < 0.02)
             local status_txt
@@ -1878,7 +2153,7 @@ local function render_impl(force)
             draw_label(lines, mx2, cy, status_txt, 12 * s, status_col, true, 6)
 
             -- Row 4: Automatic vs Manual mode pills
-            cy = cy + 25 * s
+            cy = cy + 25 * vs
             local auto_hov = (hovered_id == "cc_mode_auto")
             local man_hov = (hovered_id == "cc_mode_man")
             draw_rect(
@@ -1911,11 +2186,11 @@ local function render_impl(force)
             }
 
             -- Row 5: Appear Earlier (-)
-            cy = cy + 36 * s
+            cy = cy + 36 * vs
             local lbl_w = 56 * s
             local btn_gap = 6 * s
             local step_w = (mw - lbl_w - btn_gap * 2) / 3
-            local step_h = 26 * s
+            local step_h = 26 * vs
             draw_label(lines, mx1, cy, "Earlier:", 12 * s, C_MUTED, false, 4)
             local early_steps = {
                 { id = "cc_e20", lbl = "-2.0s", delta = -2.0 },
@@ -1935,7 +2210,7 @@ local function render_impl(force)
             end
 
             -- Row 6: Latency / Delay (+)
-            cy = cy + 33 * s
+            cy = cy + 33 * vs
             draw_label(lines, mx1, cy, "Latency:", 12 * s, C_MUTED, false, 4)
             local late_steps = {
                 { id = "cc_l01", lbl = "+0.1s", delta = 0.1 },
@@ -1955,7 +2230,7 @@ local function render_impl(force)
             end
 
             -- Row 7: Voice / Audio Sync (fixes A-V drift if voice lags behind video)
-            cy = cy + 34 * s
+            cy = cy + 34 * vs
             local aud_lbl = math.abs(audio_delay) >= 0.02 and string.format("Voice %+.1fs:", audio_delay) or "Voice Sync:"
             draw_label(lines, mx1, cy, aud_lbl, 11.5 * s, math.abs(audio_delay) >= 0.02 and C_ORANGE_HI or C_MUTED, false, 4)
             local aud_gap = 6 * s
@@ -1979,7 +2254,7 @@ local function render_impl(force)
             end
 
             -- Row 8: Footer reset / tip
-            cy = cy + 32 * s
+            cy = cy + 32 * vs
             if not is_auto_active then
                 local rst_hov = (hovered_id == "cc_reset")
                 draw_rect(lines, mx1, cy - 12 * s, mx2, cy + 12 * s, 5 * s, rst_hov and C_BTN_HOV or C_BTN_ACT, "20", rst_hov and C_ORANGE or C_BAR_TOP, "45", 1.0 * s)
@@ -1991,6 +2266,59 @@ local function render_impl(force)
             else
                 draw_label(lines, (mx1 + mx2) / 2, cy, "Auto sync active · Right-click CC: quick On/Off", 10.5 * s, C_MUTED, false, 5)
             end
+        end
+
+        -- Bookmark Quick-Save Fullscreen-Safe ASS Modal
+        if bm_menu_open then
+            local menu_w = math.min(w - 32 * s, 320 * s)
+            local avail_h = math.max(115 * s, bar_y1 - 56 * s)
+            local menu_h = math.min(148 * s, avail_h)
+            local vs = menu_h / 148
+            local menu_x1 = (w - menu_w) / 2
+            local menu_x2 = menu_x1 + menu_w
+            local menu_y2 = bar_y1 - 14 * s
+            local menu_y1 = math.max(48 * s, menu_y2 - menu_h)
+            draw_rect(lines, menu_x1, menu_y1, menu_x2, menu_y2, 12 * s, C_BAR_BG, glass_enabled and "22" or "0A", C_BAR_TOP, "35", 1.0 * s)
+            active_buttons[#active_buttons + 1] = {
+                id = "bm_menu_bg", x1 = menu_x1, y1 = menu_y1, x2 = menu_x2, y2 = menu_y2,
+            }
+
+            local mpad = 14 * s
+            local mx1 = menu_x1 + mpad
+            local mx2 = menu_x2 - mpad
+            local cy = menu_y1 + 22 * vs
+            local ts_lbl = format_time(bm_pending_pos or 0)
+            draw_label(lines, mx1, cy, "حفظ اللقطة  •  " .. ts_lbl, 13 * s, C_ORANGE_HI, true, 4)
+
+            local cls_sz = 22 * s
+            local cls_x1 = mx2 - cls_sz
+            local cls_y1 = cy - cls_sz / 2
+            local cls_hov = (hovered_id == "bm_close")
+            draw_rect(lines, cls_x1, cls_y1, mx2, cls_y1 + cls_sz, 5 * s, cls_hov and C_BTN_HOV or C_BTN_ACT, "20", cls_hov and C_ORANGE or C_BAR_TOP, "50", 1.0 * s)
+            draw_label(lines, cls_x1 + cls_sz / 2, cy, "×", 15 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "bm_close", x1 = cls_x1, y1 = cls_y1, x2 = mx2, y2 = cls_y1 + cls_sz,
+                action = function() close_bookmark_menu(true) end,
+            }
+
+            cy = cy + 34 * vs
+            local bh = 32 * vs
+            local q_hov = (hovered_id == "bm_quick")
+            draw_rect(lines, mx1, cy - bh / 2, mx2, cy + bh / 2, 7 * s, q_hov and C_BTN_HOV or C_ORANGE, q_hov and "12" or "22", C_ORANGE_HI, "10", 1.1 * s)
+            draw_label(lines, (mx1 + mx2) / 2, cy, "[1]  حفظ سريع فوراً", 12.5 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "bm_quick", x1 = mx1, y1 = cy - bh / 2, x2 = mx2, y2 = cy + bh / 2,
+                action = function() submit_bookmark_trigger("quick") end,
+            }
+
+            cy = cy + 40 * vs
+            local n_hov = (hovered_id == "bm_note")
+            draw_rect(lines, mx1, cy - bh / 2, mx2, cy + bh / 2, 7 * s, n_hov and C_BTN_HOV or C_BTN_ACT, "18", n_hov and C_ORANGE or C_BAR_TOP, "55", 1.0 * s)
+            draw_label(lines, (mx1 + mx2) / 2, cy, "[2]  حفظ مع إضافة ملاحظة", 12 * s, C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "bm_note", x1 = mx1, y1 = cy - bh / 2, x2 = mx2, y2 = cy + bh / 2,
+                action = function() submit_bookmark_trigger("note") end,
+            }
         end
     end
 
@@ -2032,7 +2360,7 @@ local function render_impl(force)
         }
     end
 
-    if not is_loading and not cc_menu_open and not wp_menu_open then
+    if not is_loading and not cc_menu_open and not wp_menu_open and not ep_menu_open and not bm_menu_open then
         if seg and (seg.kind == "op" or seg.kind == "recap") then
             local y1 = math.floor(mid_y - p_h / 2)
             draw_prompt_btn(
@@ -2179,6 +2507,9 @@ local function rebind_controls()
     mp.add_forced_key_binding("TAB", "ani-skip-intro", function()
         safe_call("TAB", handle_tab_skip)
     end)
+    mp.add_key_binding("Ctrl+b", "ani-bookmark-moment", function()
+        safe_call("Ctrl+b", open_bookmark_quick_save)
+    end)
 
     if #episodes > 1 then
         mp.add_key_binding("Shift+N", "ani-next-episode", function() safe_call("Shift+N", switch_episode, 1) end)
@@ -2202,6 +2533,36 @@ local function load_session()
     session = kv
     episodes = {}
     ep_idx = nil
+    dl_set = {}
+    filler_set = {}
+    skip_filler = (kv.skip_filler == "1")
+    glass_enabled = (kv.liquid_glass ~= "0")
+    if glass_enabled then
+        C_BAR_BG = "1C1510"
+        C_BAR_TOP = "4A4038"
+    else
+        C_BAR_BG = "181513"
+        C_BAR_TOP = "38322D"
+    end
+    local abgr = trim(kv.accent_bgr)
+    if abgr:match("^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$") then
+        C_ORANGE = abgr:upper()
+    end
+    local ahbgr = trim(kv.accent_hi_bgr)
+    if ahbgr:match("^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$") then
+        C_ORANGE_HI = ahbgr:upper()
+    end
+    bm_trigger_file = trim(kv.bookmark_trigger_file)
+    bm_thumb_dir = trim(kv.bookmark_thumb_dir)
+    for ep in (kv.dl_list or ""):gmatch("[^,]+") do
+        dl_set[trim(ep)] = true
+    end
+    for ep in (kv.filler_eps or ""):gmatch("[^,]+") do
+        ep = trim(ep)
+        if ep ~= "" then
+            filler_set[ep] = true
+        end
+    end
     for ep in (kv.ep_list or ""):gmatch("[^,]+") do
         ep = trim(ep)
         if ep ~= "" then
@@ -2211,6 +2572,7 @@ local function load_session()
             end
         end
     end
+    mp.set_property("keep-open", get_next_ep() and "yes" or "no")
     rebind_controls()
 end
 
@@ -2242,7 +2604,7 @@ end)
 mp.observe_property("demuxer-cache-time", "number", function(_, val)
     if is_finite_number(val) and val >= 0 then
         cur_cache_time = val
-        if bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open then
+        if bar_visible or is_loading or dragging ~= nil or is_bar_hovered() or cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open then
             render(false)
         end
     end
@@ -2364,7 +2726,7 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
         local had_hov = (hovered_id ~= nil)
         hovered_id = nil
         sync_click_binding()
-        if bar_visible and not is_loading and not cc_menu_open and not wp_menu_open then
+        if bar_visible and not is_loading and not cc_menu_open and not wp_menu_open and not ep_menu_open and not bm_menu_open then
             bar_timer.timeout = BAR_HIDE_DELAY
             bar_timer:kill()
             bar_timer:resume()
@@ -2538,3 +2900,13 @@ mp.register_script_message("wp-toast", function(msg_txt)
 end)
 
 load_session()
+
+-- Auto-Next: when an episode finishes (keep-open pauses at EOF), continue local-first / online fallback.
+mp.observe_property("eof-reached", "bool", function(_, val)
+    if val ~= true then return end
+    safe_call("auto-next", function()
+        if session and get_next_ep() and not is_loading and not wp_guest_locked() then
+            switch_episode(1)
+        end
+    end)
+end)

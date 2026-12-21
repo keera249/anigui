@@ -1,5 +1,8 @@
 package com.anigui.app.data
 
+import java.util.Calendar
+import java.util.TimeZone
+
 data class GenreDef(
     val key: String,
     val labelAr: String,
@@ -137,22 +140,51 @@ enum class MinRatingFilter(val threshold100: Int?, val anilistGreater: Int?, val
     EightPlus(80, 79, "+8")
 }
 
+enum class AnimeFormatFilter {
+    Any,
+    Tv,
+    Ova,
+    Ona,
+    Special,
+    ExcludeOva
+}
+
+fun normalizeAnimeFormat(raw: String?): String {
+    val clean = raw?.trim()?.uppercase()?.replace('-', '_')?.replace(Regex("""\s+"""), "_").orEmpty()
+    return when (clean) {
+        "TV", "TV_SHORT" -> "TV"
+        "OVA" -> "OVA"
+        "ONA" -> "ONA"
+        "SPECIAL", "TV_SPECIAL", "SPECIALS" -> "SPECIAL"
+        "MOVIE" -> "MOVIE"
+        "MUSIC" -> "MUSIC"
+        "RECAP" -> "RECAP"
+        else -> clean
+    }
+}
+
 data class SearchFilters(
     val mediaType: MediaFilter = MediaFilter.All,
     val genres: List<String> = emptyList(),
     val sort: SearchSort = SearchSort.MostPopular,
     val year: YearFilter = YearFilter.Any,
     val status: MediaStatusFilter = MediaStatusFilter.Any,
-    val minRating: MinRatingFilter = MinRatingFilter.Any
+    val minRating: MinRatingFilter = MinRatingFilter.Any,
+    val animeFormat: AnimeFormatFilter = AnimeFormatFilter.Any
 ) {
     fun supportsStatus(): Boolean =
         mediaType == MediaFilter.Anime || mediaType == MediaFilter.Series
 
+    fun supportsAnimeFormat(): Boolean =
+        mediaType == MediaFilter.All || mediaType == MediaFilter.Anime
+
     fun withMediaType(nextType: MediaFilter): SearchFilters {
         val keepStatus = nextType == MediaFilter.Anime || nextType == MediaFilter.Series
+        val keepFormat = nextType == MediaFilter.All || nextType == MediaFilter.Anime
         return copy(
             mediaType = nextType,
-            status = if (keepStatus) status else MediaStatusFilter.Any
+            status = if (keepStatus) status else MediaStatusFilter.Any,
+            animeFormat = if (keepFormat) animeFormat else AnimeFormatFilter.Any
         )
     }
 
@@ -173,6 +205,7 @@ data class SearchFilters(
         if (year != YearFilter.Any) count++
         if (supportsStatus() && status != MediaStatusFilter.Any) count++
         if (minRating != MinRatingFilter.Any) count++
+        if (supportsAnimeFormat() && animeFormat != AnimeFormatFilter.Any) count++
         return count
     }
 
@@ -189,6 +222,7 @@ data class SearchFilters(
         year = YearFilter.Any,
         status = MediaStatusFilter.Any,
         minRating = MinRatingFilter.Any,
+        animeFormat = AnimeFormatFilter.Any,
         sort = if (hasQuery) SearchSort.Relevance else SearchSort.MostPopular
     )
 
@@ -220,6 +254,127 @@ data class DiscoverCursor(
     val seriesSkip: Int = 0
 )
 
+private val UNRELEASED_STATUSES = setOf(
+    "NOT_YET_RELEASED",
+    "NOT YET RELEASED",
+    "UNRELEASED",
+    "UPCOMING",
+    "PLANNED",
+    "POST PRODUCTION",
+    "POST_PRODUCTION",
+    "PRE_PRODUCTION",
+    "PRE-PRODUCTION",
+    "RUMORED",
+    "ANNOUNCED",
+    "TENTATIVE",
+    "TBA"
+)
+
+private val RELEASED_STATUSES = setOf(
+    "RELEASING",
+    "FINISHED",
+    "COMPLETED",
+    "AIRING",
+    "RELEASED"
+)
+
+private val CONTINUING_OR_ENDED_STATUSES = setOf(
+    "ENDED",
+    "RETURNING SERIES",
+    "CONTINUING"
+)
+
+private val DATE_YMD_RE = Regex("""^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?""")
+
+fun currentUtcYmd(): Triple<Int, Int, Int> {
+    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+    return Triple(
+        cal.get(Calendar.YEAR),
+        cal.get(Calendar.MONTH) + 1,
+        cal.get(Calendar.DAY_OF_MONTH)
+    )
+}
+
+fun parseReleaseDateYmd(raw: String?): Triple<Int, Int?, Int?>? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return null
+    val m = DATE_YMD_RE.find(clean) ?: return null
+    val y = m.groupValues[1].toIntOrNull()?.takeIf { it in 1900..2100 } ?: return null
+    val mo = m.groupValues[2].toIntOrNull()?.takeIf { it in 1..12 }
+    val d = if (mo != null) m.groupValues[3].toIntOrNull()?.takeIf { it in 1..31 } else null
+    return Triple(y, mo, d)
+}
+
+private fun isDateInFuture(
+    parsedDate: Triple<Int, Int?, Int?>,
+    todayYmd: Triple<Int, Int, Int>
+): Boolean {
+    val (y, m, d) = parsedDate
+    val (ty, tm, td) = todayYmd
+    if (y != ty) return y > ty
+    if (m == null) return false
+    if (m != tm) return m > tm
+    if (d == null) return false
+    return d > td
+}
+
+private fun isDateOnOrBeforeToday(
+    parsedDate: Triple<Int, Int?, Int?>,
+    todayYmd: Triple<Int, Int, Int>
+): Boolean {
+    val (y, m, d) = parsedDate
+    val (ty, tm, td) = todayYmd
+    if (m == null || d == null) return false
+    return (y < ty) || (y == ty && (m < tm || (m == tm && d <= td)))
+}
+
+fun isUnreleasedMedia(
+    rawStatus: String?,
+    releaseDate: String?,
+    seasonYear: Int?,
+    hasRating: Boolean,
+    todayYmd: Triple<Int, Int, Int> = currentUtcYmd(),
+    strictMissingDate: Boolean = true
+): Boolean {
+    val normStatus = rawStatus?.trim()?.uppercase().orEmpty()
+    val parsedDate = parseReleaseDateYmd(releaseDate)
+
+    if (normStatus in UNRELEASED_STATUSES) return true
+
+    if (normStatus in RELEASED_STATUSES) return false
+
+    if (normStatus in CONTINUING_OR_ENDED_STATUSES) {
+        val hasFullFutureDate = parsedDate != null && parsedDate.third != null && isDateInFuture(parsedDate, todayYmd)
+        return hasFullFutureDate && !hasRating
+    }
+
+    if (normStatus == "IN PRODUCTION" || normStatus == "IN_PRODUCTION") {
+        if (parsedDate != null && parsedDate.third != null && isDateInFuture(parsedDate, todayYmd)) {
+            return true
+        }
+        val hasPastFullDate = parsedDate != null && isDateOnOrBeforeToday(parsedDate, todayYmd)
+        return !hasPastFullDate && (seasonYear == null || seasonYear >= todayYmd.first) && !hasRating
+    }
+
+    if (parsedDate != null) {
+        return isDateInFuture(parsedDate, todayYmd)
+    }
+    if (seasonYear != null) {
+        return seasonYear > todayYmd.first
+    }
+    // No date, no year, no confirming status: cannot prove it is released.
+    return strictMissingDate && !hasRating
+}
+
+fun AnimeSearchResult.isUnreleased(todayYmd: Triple<Int, Int, Int> = currentUtcYmd()): Boolean =
+    isUnreleasedMedia(
+        rawStatus = mediaStatus,
+        releaseDate = releaseDate,
+        seasonYear = seasonYear,
+        hasRating = averageScore != null,
+        todayYmd = todayYmd
+    )
+
 object SearchFilterEngine {
     fun normalizeStatus(raw: String?): MediaStatusFilter? {
         val s = raw?.trim()?.uppercase().orEmpty()
@@ -234,6 +389,7 @@ object SearchFilterEngine {
     }
 
     fun matches(item: AnimeSearchResult, filters: SearchFilters): Boolean {
+        if (item.isUnreleased()) return false
         if (!filters.mediaType.matches(item.inferredMediaKind())) return false
 
         if (filters.genres.isNotEmpty()) {
@@ -257,6 +413,19 @@ object SearchFilterEngine {
 
         if (filters.supportsStatus() && filters.status != MediaStatusFilter.Any) {
             if (normalizeStatus(item.mediaStatus) != filters.status) return false
+        }
+
+        if (filters.supportsAnimeFormat() && filters.animeFormat != AnimeFormatFilter.Any) {
+            val isAnime = item.inferredMediaKind() == MediaKind.Anime
+            val normFmt = normalizeAnimeFormat(item.format)
+            when (filters.animeFormat) {
+                AnimeFormatFilter.Tv -> if (!isAnime || normFmt != "TV") return false
+                AnimeFormatFilter.Ova -> if (!isAnime || normFmt != "OVA") return false
+                AnimeFormatFilter.Ona -> if (!isAnime || normFmt != "ONA") return false
+                AnimeFormatFilter.Special -> if (!isAnime || normFmt != "SPECIAL") return false
+                AnimeFormatFilter.ExcludeOva -> if (isAnime && normFmt in setOf("OVA", "ONA", "SPECIAL", "MUSIC", "RECAP")) return false
+                AnimeFormatFilter.Any -> Unit
+            }
         }
 
         return true

@@ -514,7 +514,7 @@ object SyncBackend {
         return "custom:$b64"
     }
 
-    // --- Bidirectional Sync & Exact Ani-GUI v2 Merge ---
+    // --- Bidirectional Sync & Exact E-MA v2 Merge ---
     fun buildLocalBundle(store: Store, profileId: String): ProfileSyncBundle {
         val snap = store.loadSyncSnapshot(profileId)
         val lib = store.loadLibrary(profileId)
@@ -568,6 +568,16 @@ object SyncBackend {
             tombstones[staleKey] = maxOf(tombstones[staleKey] ?: 0L, tombTs)
         }
 
+        val bookTombs = mergeMaxMap(
+            snap.bookmarkTombstones,
+            store.loadBookmarkTombstones(profileId)
+        ).filterValues { it >= cutoff }.toMutableMap()
+        val rawBookmarks = store.loadBookmarks(profileId)
+        val filteredBookmarks = rawBookmarks.filter { bm ->
+            val tomb = bookTombs[bm.id] ?: 0L
+            tomb == 0L || bm.updatedAt > tomb
+        }
+
         return ProfileSyncBundle(
             profileId = profileId,
             schemaVersion = PROFILE_SYNC_SCHEMA_V2,
@@ -579,7 +589,9 @@ object SyncBackend {
             resumeFiles = diskResumes,
             resumeTombstones = tombstones,
             deletedContinueWatching = deletedCw,
-            historyTombstones = histTombs
+            historyTombstones = histTombs,
+            bookmarksJson = TimestampBookmark.listToJsonString(filteredBookmarks),
+            bookmarkTombstones = bookTombs
         )
     }
 
@@ -614,6 +626,15 @@ object SyncBackend {
             store.writeAtomic(File(rDir, name), text)
             knownTs[name] = store.parseResumeConf(text)?.savedAt ?: nowUnix()
         }
+        if (bundle.bookmarksJson != null || bundle.bookmarkTombstones.isNotEmpty()) {
+            val activeBookmarks = TimestampBookmark.listFromJsonString(bundle.bookmarksJson)
+                .filter { bm ->
+                    val tomb = bundle.bookmarkTombstones[bm.id] ?: 0L
+                    tomb == 0L || bm.updatedAt > tomb
+                }
+            store.saveBookmarks(profileId, activeBookmarks)
+            store.saveBookmarkTombstones(profileId, bundle.bookmarkTombstones)
+        }
         store.saveSyncSnapshot(
             profileId,
             ProfileSyncSnapshot(
@@ -621,7 +642,8 @@ object SyncBackend {
                 knownResumeFiles = knownTs,
                 resumeTombstones = bundle.resumeTombstones,
                 deletedContinueWatching = bundle.deletedContinueWatching,
-                historyTombstones = bundle.historyTombstones
+                historyTombstones = bundle.historyTombstones,
+                bookmarkTombstones = bundle.bookmarkTombstones
             )
         )
     }
@@ -789,6 +811,13 @@ object SyncBackend {
         val prunedDeletedCols = deletedCols.filterValues { it >= cutoff }
         val prunedColRemovals = colRemovals.mapValues { (_, m) -> m.filterValues { it >= cutoff } }.filterValues { it.isNotEmpty() }
 
+        val lockUpdatedAt = maxOf(local.profileLockedUpdatedAt, remote.profileLockedUpdatedAt)
+        val mergedProfileLocked = if (remote.profileLockedUpdatedAt >= local.profileLockedUpdatedAt) {
+            remote.profileLocked
+        } else {
+            local.profileLocked
+        }
+
         return LibraryState(
             version = 1,
             statusLists = mergedStatusLists,
@@ -797,7 +826,9 @@ object SyncBackend {
             statusTombstones = prunedStatusTombs,
             deletedListIds = prunedDeletedLists,
             collectionRemovals = prunedColRemovals,
-            deletedCollectionIds = prunedDeletedCols
+            deletedCollectionIds = prunedDeletedCols,
+            profileLocked = mergedProfileLocked,
+            profileLockedUpdatedAt = lockUpdatedAt
         ).ensureDefaults()
     }
 
@@ -953,6 +984,32 @@ object SyncBackend {
         }
         val mergedHiddenJson = JSONObject().apply { hidden.toSortedMap().forEach { (k, v) -> put(k, v.toJson()) } }.toString(2)
 
+        // 7. Timestamp bookmarks + bookmarkTombstones (LWW honoring tombstones)
+        val mergedBookmarkTombs = mergeMaxMap(local.bookmarkTombstones, remote.bookmarkTombstones)
+            .filterValues { it >= cutoff }
+            .toMutableMap()
+        val bookmarkMap = linkedMapOf<String, TimestampBookmark>()
+        fun considerBookmarks(raw: String?, isRemote: Boolean) {
+            for (bm in TimestampBookmark.listFromJsonString(raw)) {
+                val tomb = mergedBookmarkTombs[bm.id] ?: 0L
+                if (tomb > 0L && tomb >= bm.updatedAt) continue
+                val cur = bookmarkMap[bm.id]
+                val takeNew = cur == null ||
+                    bm.updatedAt > cur.updatedAt ||
+                    (bm.updatedAt == cur.updatedAt && (isRemote || bm.note.length >= cur.note.length))
+                if (takeNew) {
+                    bookmarkMap[bm.id] = bm
+                }
+            }
+        }
+        considerBookmarks(local.bookmarksJson, false)
+        considerBookmarks(remote.bookmarksJson, true)
+        bookmarkMap.forEach { (id, bm) ->
+            val tomb = mergedBookmarkTombs[id] ?: 0L
+            if (tomb in 1L until bm.updatedAt) mergedBookmarkTombs.remove(id)
+        }
+        val mergedBookmarksJson = TimestampBookmark.listToJsonString(bookmarkMap.values.toList())
+
         return ProfileSyncBundle(
             profileId = local.profileId,
             schemaVersion = PROFILE_SYNC_SCHEMA_V2,
@@ -964,7 +1021,9 @@ object SyncBackend {
             resumeFiles = mergedResumes,
             resumeTombstones = mergedTombs,
             deletedContinueWatching = mergedDeletedCw,
-            historyTombstones = mergedHistTombs
+            historyTombstones = mergedHistTombs,
+            bookmarksJson = mergedBookmarksJson,
+            bookmarkTombstones = mergedBookmarkTombs
         )
     }
 
@@ -1008,6 +1067,9 @@ object SyncBackend {
         }.getOrDefault(emptyMap())
     }
 
+    private fun normalizeBookmarksForCompare(raw: String?): List<TimestampBookmark> =
+        TimestampBookmark.listFromJsonString(raw).sortedBy { it.id }
+
     fun bundlesEqual(a: ProfileSyncBundle, b: ProfileSyncBundle?): Boolean {
         if (b == null) return false
         return normalizeLibraryForCompare(a.libraryJson) == normalizeLibraryForCompare(b.libraryJson) &&
@@ -1016,7 +1078,9 @@ object SyncBackend {
             a.resumeFiles == b.resumeFiles &&
             a.resumeTombstones == b.resumeTombstones &&
             a.deletedContinueWatching == b.deletedContinueWatching &&
-            a.historyTombstones == b.historyTombstones
+            a.historyTombstones == b.historyTombstones &&
+            normalizeBookmarksForCompare(a.bookmarksJson) == normalizeBookmarksForCompare(b.bookmarksJson) &&
+            a.bookmarkTombstones == b.bookmarkTombstones
     }
 
     private fun hasNewerMapEntry(existing: Map<String, Long>, incoming: Map<String, Long>): Boolean =
@@ -1051,7 +1115,8 @@ object SyncBackend {
                 local.historyTombstones.isNotEmpty() ||
                 local.resumeTombstones.isNotEmpty() ||
                 localHiddenTs.isNotEmpty() ||
-                localLibTombs.isNotEmpty()
+                localLibTombs.isNotEmpty() ||
+                local.bookmarkTombstones.isNotEmpty()
         }
         val remoteHiddenTs = parseCwHiddenMap(remote.cwHiddenJson)
             .mapValues { it.value.effectiveHiddenAt() }
@@ -1061,7 +1126,8 @@ object SyncBackend {
             hasNewerMapEntry(remote.historyTombstones, local.historyTombstones) ||
             hasNewerMapEntry(remote.resumeTombstones, local.resumeTombstones) ||
             hasNewerMapEntry(remoteHiddenTs, localHiddenTs) ||
-            hasNewerMapEntry(remoteLibTombs, localLibTombs)
+            hasNewerMapEntry(remoteLibTombs, localLibTombs) ||
+            hasNewerMapEntry(remote.bookmarkTombstones, local.bookmarkTombstones)
     }
 
     fun syncProfileBidirectional(

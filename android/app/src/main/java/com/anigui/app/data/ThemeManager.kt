@@ -19,8 +19,21 @@ enum class AppTheme(
     val accentSubtle: Color,
     val onAccent: Color,
     @DrawableRes val logoDrawableRes: Int,
-    val aliasClassName: String
+    val aliasClassName: String,
+    val isOledBlack: Boolean = false
 ) {
+    Obsidian(
+        id = "obsidian",
+        englishName = "Obsidian Black",
+        primaryAccent = Color(0xFFFFFFFF),
+        softTint = Color(0x1EFFFFFF),
+        accentHover = Color(0xFFE4E4E7),
+        accentSubtle = Color(0xFF18181D),
+        onAccent = Color(0xFF09090B),
+        logoDrawableRes = R.drawable.ema_logo_obsidian,
+        aliasClassName = "com.anigui.app.LauncherObsidian",
+        isOledBlack = true
+    ),
     Crimson(
         id = "crimson",
         englishName = "Crimson",
@@ -78,8 +91,10 @@ enum class AppTheme(
     );
 
     companion object {
-        fun fromId(id: String?): AppTheme =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Crimson
+        fun fromId(id: String?): AppTheme {
+            if (id.equals("black", ignoreCase = true)) return Obsidian
+            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Obsidian
+        }
     }
 }
 
@@ -87,9 +102,27 @@ class ThemeManager(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _activeTheme = MutableStateFlow(
-        AppTheme.fromId(prefs.getString(KEY_THEME_ID, AppTheme.Crimson.id))
-    )
+    private fun resolveInitialTheme(): AppTheme {
+        val migrated = prefs.getBoolean(KEY_DEFAULT_THEME_MIGRATED_OBSIDIAN, false)
+        val savedId = prefs.getString(KEY_THEME_ID, null)
+        if (!migrated) {
+            // One-time default migration: fresh installs and legacy default (Crimson) boot cleanly into Obsidian Black,
+            // while preserving any explicitly customized non-default theme (Cyan, Purple, Gold, Emerald).
+            val target = if (savedId.isNullOrBlank() || savedId.equals(AppTheme.Crimson.id, ignoreCase = true)) {
+                AppTheme.Obsidian
+            } else {
+                AppTheme.fromId(savedId)
+            }
+            prefs.edit()
+                .putString(KEY_THEME_ID, target.id)
+                .putBoolean(KEY_DEFAULT_THEME_MIGRATED_OBSIDIAN, true)
+                .apply()
+            return target
+        }
+        return AppTheme.fromId(savedId ?: AppTheme.Obsidian.id)
+    }
+
+    private val _activeTheme = MutableStateFlow(resolveInitialTheme())
     val activeTheme: StateFlow<AppTheme> = _activeTheme.asStateFlow()
 
     private val _liquidGlassEnabled = MutableStateFlow(prefs.getBoolean(KEY_LIQUID_GLASS, true))
@@ -107,7 +140,10 @@ class ThemeManager(context: Context) {
 
     /** In-app colors change immediately; the launcher icon swap is only scheduled. */
     fun selectTheme(theme: AppTheme) {
-        prefs.edit().putString(KEY_THEME_ID, theme.id).apply()
+        prefs.edit()
+            .putString(KEY_THEME_ID, theme.id)
+            .putBoolean(KEY_DEFAULT_THEME_MIGRATED_OBSIDIAN, true)
+            .apply()
         _activeTheme.value = theme
         if (_launcherIconFollowsTheme.value) scheduleLauncherAlias(theme)
     }
@@ -116,7 +152,7 @@ class ThemeManager(context: Context) {
         prefs.edit().putBoolean(KEY_ICON_FOLLOWS, enabled).apply()
         _launcherIconFollowsTheme.value = enabled
         // ON -> follow current theme; OFF -> clean revert to default icon.
-        scheduleLauncherAlias(if (enabled) _activeTheme.value else AppTheme.Crimson)
+        scheduleLauncherAlias(if (enabled) _activeTheme.value else AppTheme.Obsidian)
     }
 
     private fun scheduleLauncherAlias(theme: AppTheme) {
@@ -136,13 +172,13 @@ class ThemeManager(context: Context) {
     private fun isEnabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
         val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
         return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
-            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry == AppTheme.Crimson)
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry == AppTheme.Obsidian)
     }
 
     private fun isDisabledInLauncher(pm: PackageManager, pkg: String, entry: AppTheme): Boolean {
         val state = pm.getComponentEnabledSetting(ComponentName(pkg, entry.aliasClassName))
         return state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
-            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry != AppTheme.Crimson)
+            (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && entry != AppTheme.Obsidian)
     }
 
     fun applyLauncherIconNow(targetTheme: AppTheme) {
@@ -178,6 +214,7 @@ class ThemeManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "anigui_theme_prefs"
         private const val KEY_THEME_ID = "theme_id"
+        private const val KEY_DEFAULT_THEME_MIGRATED_OBSIDIAN = "default_theme_migrated_obsidian_v1"
         private const val KEY_LIQUID_GLASS = "liquid_glass_enabled"
         private const val KEY_ICON_FOLLOWS = "launcher_icon_follows_theme"
         private const val KEY_PENDING_ALIAS = "pending_launcher_alias"

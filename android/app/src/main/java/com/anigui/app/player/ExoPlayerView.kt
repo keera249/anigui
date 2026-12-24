@@ -1876,9 +1876,12 @@ fun NowPlayingScreen(
                                 modifier = Modifier
                                     .size(if (isFullscreen) 60.dp else 52.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0x6E0B101C))
-                                    .background(theme.primaryAccent.copy(alpha = if (glassOn) 0.24f else 0.30f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                    .background(if (theme.isOledBlack) Color(0x99060608) else Color(0x6E0B101C))
+                                    .background(
+                                        if (theme.isOledBlack) Color(0xFFA1A1AA).copy(alpha = if (glassOn) 0.16f else 0.12f)
+                                        else theme.primaryAccent.copy(alpha = if (glassOn) 0.24f else 0.30f)
+                                    )
+                                    .border(1.dp, Color.White.copy(alpha = if (theme.isOledBlack) 0.32f else 0.28f), CircleShape)
                                     .liquidClickable {
                                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                     },
@@ -2075,7 +2078,7 @@ fun NowPlayingScreen(
                                             .padding(horizontal = 9.dp, vertical = 5.dp)
                                     ) {
                                         if (watchPartyBusy) {
-                                            CircularProgressIndicator(color = Color.White, strokeWidth = 1.6.dp, modifier = Modifier.size(13.dp))
+                                            CircularProgressIndicator(color = AniColors.OnAccent, strokeWidth = 1.6.dp, modifier = Modifier.size(13.dp))
                                         } else {
                                             Icon(
                                                 Icons.Rounded.Group,

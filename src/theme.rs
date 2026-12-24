@@ -28,6 +28,8 @@ pub const RADIUS_LG: u8 = 10; // modals, hero/section panels, nav capsule, autoc
 #[serde(rename_all = "lowercase")]
 pub enum AppTheme {
     #[default]
+    #[serde(alias = "black")]
+    Obsidian,
     Crimson,
     Cyan,
     Purple,
@@ -36,7 +38,8 @@ pub enum AppTheme {
 }
 
 impl AppTheme {
-    pub const ALL: [AppTheme; 5] = [
+    pub const ALL: [AppTheme; 6] = [
+        AppTheme::Obsidian,
         AppTheme::Crimson,
         AppTheme::Cyan,
         AppTheme::Purple,
@@ -44,8 +47,13 @@ impl AppTheme {
         AppTheme::Emerald,
     ];
 
+    pub fn is_oled_black(self) -> bool {
+        matches!(self, AppTheme::Obsidian)
+    }
+
     pub fn id(self) -> &'static str {
         match self {
+            AppTheme::Obsidian => "obsidian",
             AppTheme::Crimson => "crimson",
             AppTheme::Cyan => "cyan",
             AppTheme::Purple => "purple",
@@ -56,6 +64,7 @@ impl AppTheme {
 
     pub fn i18n_key(self) -> &'static str {
         match self {
+            AppTheme::Obsidian => "theme.obsidian",
             AppTheme::Crimson => "theme.crimson",
             AppTheme::Cyan => "theme.cyan",
             AppTheme::Purple => "theme.purple",
@@ -66,50 +75,58 @@ impl AppTheme {
 
     pub fn primary_accent(self) -> Color32 {
         match self {
-            AppTheme::Crimson => Color32::from_rgb(229, 9, 20),   // #E50914
-            AppTheme::Cyan => Color32::from_rgb(0, 229, 255),     // #00E5FF
-            AppTheme::Purple => Color32::from_rgb(168, 85, 247),  // #A855F7
-            AppTheme::Gold => Color32::from_rgb(245, 158, 11),    // #F59E0B
-            AppTheme::Emerald => Color32::from_rgb(16, 185, 129), // #10B981
+            AppTheme::Obsidian => Color32::from_rgb(255, 255, 255), // #FFFFFF Platinum White
+            AppTheme::Crimson => Color32::from_rgb(229, 9, 20),     // #E50914
+            AppTheme::Cyan => Color32::from_rgb(0, 229, 255),       // #00E5FF
+            AppTheme::Purple => Color32::from_rgb(168, 85, 247),    // #A855F7
+            AppTheme::Gold => Color32::from_rgb(245, 158, 11),      // #F59E0B
+            AppTheme::Emerald => Color32::from_rgb(16, 185, 129),   // #10B981
         }
     }
 
     pub fn accent_hover(self) -> Color32 {
         match self {
-            AppTheme::Crimson => Color32::from_rgb(255, 59, 69),  // #FF3B45
-            AppTheme::Cyan => Color32::from_rgb(92, 242, 255),    // #5CF2FF
-            AppTheme::Purple => Color32::from_rgb(192, 132, 252), // #C084FC
-            AppTheme::Gold => Color32::from_rgb(251, 191, 36),    // #FBBF24
-            AppTheme::Emerald => Color32::from_rgb(52, 211, 153), // #34D399
+            AppTheme::Obsidian => Color32::from_rgb(228, 228, 231), // #E4E4E7 Platinum Silver
+            AppTheme::Crimson => Color32::from_rgb(255, 59, 69),    // #FF3B45
+            AppTheme::Cyan => Color32::from_rgb(92, 242, 255),      // #5CF2FF
+            AppTheme::Purple => Color32::from_rgb(192, 132, 252),   // #C084FC
+            AppTheme::Gold => Color32::from_rgb(251, 191, 36),      // #FBBF24
+            AppTheme::Emerald => Color32::from_rgb(52, 211, 153),   // #34D399
         }
     }
 
     pub fn accent_subtle(self) -> Color32 {
         match self {
-            AppTheme::Crimson => Color32::from_rgb(51, 17, 21), // #331115
-            AppTheme::Cyan => Color32::from_rgb(13, 43, 51),    // #0D2B33
-            AppTheme::Purple => Color32::from_rgb(40, 22, 58),  // #28163A
-            AppTheme::Gold => Color32::from_rgb(51, 35, 10),    // #33230A
-            AppTheme::Emerald => Color32::from_rgb(12, 46, 36), // #0C2E24
+            AppTheme::Obsidian => Color32::from_rgb(24, 24, 29),  // #18181D
+            AppTheme::Crimson => Color32::from_rgb(51, 17, 21),   // #331115
+            AppTheme::Cyan => Color32::from_rgb(13, 43, 51),      // #0D2B33
+            AppTheme::Purple => Color32::from_rgb(40, 22, 58),    // #28163A
+            AppTheme::Gold => Color32::from_rgb(51, 35, 10),      // #33230A
+            AppTheme::Emerald => Color32::from_rgb(12, 46, 36),   // #0C2E24
         }
     }
 
     pub fn soft_tint(self) -> Color32 {
+        if self.is_oled_black() {
+            return Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+        }
         let c = self.primary_accent();
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 42)
     }
 
     pub fn on_accent(self) -> Color32 {
         match self {
+            AppTheme::Obsidian => Color32::from_rgb(9, 9, 11), // #09090B dark ink
             AppTheme::Crimson | AppTheme::Purple => Color32::WHITE,
-            AppTheme::Cyan => Color32::from_rgb(6, 19, 24),   // #061318
-            AppTheme::Gold => Color32::from_rgb(20, 13, 2),   // #140D02
+            AppTheme::Cyan => Color32::from_rgb(6, 19, 24),    // #061318
+            AppTheme::Gold => Color32::from_rgb(20, 13, 2),    // #140D02
             AppTheme::Emerald => Color32::from_rgb(4, 26, 18), // #041A12
         }
     }
 
     pub fn logo_png_bytes(self) -> &'static [u8] {
         match self {
+            AppTheme::Obsidian => include_bytes!("../assets/ema_logo_obsidian.png"),
             AppTheme::Crimson => include_bytes!("../assets/ema_logo_crimson.png"),
             AppTheme::Cyan => include_bytes!("../assets/ema_logo_cyan.png"),
             AppTheme::Purple => include_bytes!("../assets/ema_logo_purple.png"),
@@ -121,6 +138,7 @@ impl AppTheme {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn icon_ico_bytes(self) -> &'static [u8] {
         match self {
+            AppTheme::Obsidian => include_bytes!("../assets/e-ma-obsidian.ico"),
             AppTheme::Crimson => include_bytes!("../assets/e-ma-crimson.ico"),
             AppTheme::Cyan => include_bytes!("../assets/e-ma-cyan.ico"),
             AppTheme::Purple => include_bytes!("../assets/e-ma-purple.ico"),
@@ -131,21 +149,23 @@ impl AppTheme {
 
     fn to_u8(self) -> u8 {
         match self {
-            AppTheme::Crimson => 0,
-            AppTheme::Cyan => 1,
-            AppTheme::Purple => 2,
-            AppTheme::Gold => 3,
-            AppTheme::Emerald => 4,
+            AppTheme::Obsidian => 0,
+            AppTheme::Crimson => 1,
+            AppTheme::Cyan => 2,
+            AppTheme::Purple => 3,
+            AppTheme::Gold => 4,
+            AppTheme::Emerald => 5,
         }
     }
 
     fn from_u8(v: u8) -> Self {
         match v {
-            1 => AppTheme::Cyan,
-            2 => AppTheme::Purple,
-            3 => AppTheme::Gold,
-            4 => AppTheme::Emerald,
-            _ => AppTheme::Crimson,
+            1 => AppTheme::Crimson,
+            2 => AppTheme::Cyan,
+            3 => AppTheme::Purple,
+            4 => AppTheme::Gold,
+            5 => AppTheme::Emerald,
+            _ => AppTheme::Obsidian,
         }
     }
 }
@@ -167,6 +187,36 @@ pub fn active_theme() -> AppTheme {
 
 pub fn set_active_theme(theme: AppTheme) {
     ACTIVE_THEME.store(theme.to_u8(), Ordering::Relaxed);
+}
+
+pub fn is_oled_black() -> bool {
+    active_theme().is_oled_black()
+}
+
+pub fn canvas_bg() -> Color32 {
+    if is_oled_black() {
+        Color32::from_rgb(0, 0, 0) // #000000 True OLED Black
+    } else if is_liquid_glass() {
+        Color32::from_rgb(7, 9, 15)
+    } else {
+        BG_CANVAS
+    }
+}
+
+pub fn elevated_bg() -> Color32 {
+    if is_oled_black() {
+        Color32::from_rgb(21, 21, 25) // #151519 Elevated Charcoal
+    } else {
+        BG_ELEVATED
+    }
+}
+
+pub fn hover_bg() -> Color32 {
+    if is_oled_black() {
+        Color32::from_rgb(30, 30, 36) // #1E1E24
+    } else {
+        BG_HOVER
+    }
 }
 
 pub fn accent() -> Color32 {
@@ -235,12 +285,13 @@ pub fn draw_ema_brand_logo_at(
         painter.rect_filled(rect, rounding, theme.primary_accent().gamma_multiply(a));
     }
     let c = theme.primary_accent();
+    let border_alpha = if theme.is_oled_black() { 64.0 } else { 122.0 };
     painter.rect_stroke(
         rect,
         rounding,
         Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (122.0 * a).round() as u8),
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (border_alpha * a).round() as u8),
         ),
         StrokeKind::Inside,
     );
@@ -258,26 +309,43 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
 
     let glass = is_liquid_glass();
+    let oled = is_oled_black();
     let mut visuals = egui::Visuals::dark();
     let radius = CornerRadius::same(RADIUS_SM);
     visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
-    visuals.panel_fill = if glass {
+    visuals.panel_fill = if oled {
+        Color32::from_rgb(0, 0, 0)
+    } else if glass {
         Color32::from_rgb(7, 9, 15)
     } else {
         BG_CANVAS
     };
-    visuals.window_fill = if glass {
+    visuals.window_fill = if oled {
+        if glass {
+            Color32::from_rgba_unmultiplied(14, 14, 17, 232)
+        } else {
+            Color32::from_rgb(14, 14, 17)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(16, 21, 34, 224)
     } else {
         BG_SURFACE
     };
-    visuals.extreme_bg_color = if glass {
+    visuals.extreme_bg_color = if oled {
+        Color32::from_rgb(5, 5, 7)
+    } else if glass {
         Color32::from_rgba_unmultiplied(8, 10, 18, 210)
     } else {
         Color32::from_rgb(8, 9, 13)
     };
-    visuals.faint_bg_color = if glass {
+    visuals.faint_bg_color = if oled {
+        if glass {
+            Color32::from_rgba_unmultiplied(21, 21, 25, 195)
+        } else {
+            Color32::from_rgb(21, 21, 25)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(24, 30, 46, 175)
     } else {
         BG_ELEVATED
@@ -286,18 +354,33 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = accent_subtle();
     visuals.selection.stroke = Stroke::new(1.0, accent());
 
-    let subtle_stroke = if glass {
+    let subtle_stroke = if oled {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+    } else if glass {
         Color32::from_rgba_unmultiplied(255, 255, 255, 36)
     } else {
         BORDER_SUBTLE
     };
-    let strong_stroke = if glass {
+    let strong_stroke = if oled {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 56)
+    } else if glass {
         Color32::from_rgba_unmultiplied(255, 255, 255, 72)
     } else {
         BORDER_STRONG
     };
+    let primary_text = if oled {
+        Color32::from_rgb(249, 250, 251) // #F9FAFB
+    } else {
+        TEXT_PRIMARY
+    };
 
-    visuals.widgets.noninteractive.bg_fill = if glass {
+    visuals.widgets.noninteractive.bg_fill = if oled {
+        if glass {
+            Color32::from_rgba_unmultiplied(14, 14, 17, 184)
+        } else {
+            Color32::from_rgb(14, 14, 17)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(19, 24, 36, 175)
     } else {
         BG_SURFACE
@@ -306,16 +389,28 @@ pub fn apply_cinematic_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
     visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = if glass {
+    visuals.widgets.inactive.bg_fill = if oled {
+        if glass {
+            Color32::from_rgba_unmultiplied(21, 21, 25, 204)
+        } else {
+            Color32::from_rgb(21, 21, 25)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(26, 32, 48, 185)
     } else {
         BG_ELEVATED
     };
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, subtle_stroke);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, primary_text);
     visuals.widgets.inactive.corner_radius = radius;
 
-    visuals.widgets.hovered.bg_fill = if glass {
+    visuals.widgets.hovered.bg_fill = if oled {
+        if glass {
+            Color32::from_rgba_unmultiplied(32, 32, 38, 224)
+        } else {
+            Color32::from_rgb(30, 30, 36)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(38, 46, 68, 215)
     } else {
         BG_HOVER
@@ -342,7 +437,13 @@ fn blend_tint(base: Color32, tint: Color32, tint_weight: f32, alpha: u8) -> Colo
 }
 
 pub fn glass_card_fill() -> Color32 {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        if is_liquid_glass() {
+            Color32::from_rgba_unmultiplied(14, 14, 17, 184) // rgba(14, 14, 17, 0.72)
+        } else {
+            Color32::from_rgb(14, 14, 17) // #0E0E11
+        }
+    } else if is_liquid_glass() {
         blend_tint(Color32::from_rgb(18, 23, 36), accent(), 0.05, 178)
     } else {
         BG_SURFACE
@@ -350,7 +451,13 @@ pub fn glass_card_fill() -> Color32 {
 }
 
 pub fn glass_elevated_fill() -> Color32 {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        if is_liquid_glass() {
+            Color32::from_rgba_unmultiplied(21, 21, 25, 204)
+        } else {
+            Color32::from_rgb(21, 21, 25) // #151519
+        }
+    } else if is_liquid_glass() {
         blend_tint(Color32::from_rgb(26, 32, 48), accent(), 0.06, 194)
     } else {
         BG_ELEVATED
@@ -358,7 +465,9 @@ pub fn glass_elevated_fill() -> Color32 {
 }
 
 pub fn glass_border_subtle() -> Color32 {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20) // rgba(255,255,255,0.08)
+    } else if is_liquid_glass() {
         Color32::from_rgba_unmultiplied(255, 255, 255, 42)
     } else {
         BORDER_SUBTLE
@@ -366,7 +475,9 @@ pub fn glass_border_subtle() -> Color32 {
 }
 
 pub fn glass_border_strong() -> Color32 {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 56) // rgba(255,255,255,0.22)
+    } else if is_liquid_glass() {
         Color32::from_rgba_unmultiplied(255, 255, 255, 72)
     } else {
         BORDER_STRONG
@@ -411,8 +522,42 @@ pub(crate) fn draw_radial_glow(
 /// Paints the deep obsidian + theme-tinted radial ambient backdrop behind Liquid Glass surfaces,
 /// or solid `BG_CANVAS` when Liquid Glass is disabled.
 pub fn draw_ambient_backdrop(painter: &egui::Painter, rect: Rect) {
+    let oled = is_oled_black();
     if !is_liquid_glass() {
-        painter.rect_filled(rect, CornerRadius::ZERO, BG_CANVAS);
+        painter.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            if oled { Color32::from_rgb(0, 0, 0) } else { BG_CANVAS },
+        );
+        return;
+    }
+    if oled {
+        // True OLED Black canvas with whisper-soft cool silver (#A1A1AA) obsidian sheen
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0, 0, 0));
+        let w = rect.width().max(1.0);
+        let h = rect.height().max(1.0);
+        let silver = Color32::from_rgb(161, 161, 170);
+        draw_radial_glow(
+            painter,
+            Pos2::new(rect.left() + w * 0.16, rect.top() + h * 0.14),
+            w.max(h) * 0.52,
+            silver,
+            16,
+        );
+        draw_radial_glow(
+            painter,
+            Pos2::new(rect.left() + w * 0.86, rect.top() + h * 0.30),
+            w.min(h) * 0.58,
+            silver,
+            9,
+        );
+        draw_radial_glow(
+            painter,
+            Pos2::new(rect.left() + w * 0.78, rect.top() + h * 0.88),
+            w.max(h) * 0.48,
+            silver,
+            12,
+        );
         return;
     }
     painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(7, 9, 15));
@@ -534,6 +679,8 @@ pub fn glass_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
     let track_fill = if *on {
         accent()
+    } else if is_oled_black() {
+        Color32::from_rgba_unmultiplied(32, 32, 38, 220)
     } else if is_liquid_glass() {
         Color32::from_rgba_unmultiplied(36, 44, 62, 200)
     } else {
@@ -561,7 +708,13 @@ pub fn glass_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 }
 
 pub fn surface_card() -> egui::Frame {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        egui::Frame::NONE
+            .fill(glass_card_fill())
+            .corner_radius(CornerRadius::same(RADIUS_MD))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.0, glass_border_subtle()))
+    } else if is_liquid_glass() {
         egui::Frame::NONE
             .fill(glass_card_fill())
             .corner_radius(CornerRadius::same(RADIUS_MD))
@@ -577,7 +730,17 @@ pub fn surface_card() -> egui::Frame {
 }
 
 pub fn active_card() -> egui::Frame {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        egui::Frame::NONE
+            .fill(if is_liquid_glass() {
+                Color32::from_rgba_unmultiplied(21, 21, 25, 212)
+            } else {
+                Color32::from_rgb(21, 21, 25)
+            })
+            .corner_radius(CornerRadius::same(RADIUS_MD))
+            .inner_margin(Margin::symmetric(14, 12))
+            .stroke(Stroke::new(1.1, Color32::from_rgba_unmultiplied(255, 255, 255, 76)))
+    } else if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(20, 26, 40), accent(), 0.09, 196))
             .corner_radius(CornerRadius::same(RADIUS_MD))
@@ -593,7 +756,17 @@ pub fn active_card() -> egui::Frame {
 }
 
 pub fn modal_frame() -> egui::Frame {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        egui::Frame::NONE
+            .fill(if is_liquid_glass() {
+                Color32::from_rgba_unmultiplied(14, 14, 17, 236)
+            } else {
+                Color32::from_rgb(14, 14, 17)
+            })
+            .corner_radius(CornerRadius::same(RADIUS_LG))
+            .inner_margin(Margin::same(18))
+            .stroke(Stroke::new(1.0, glass_border_strong()))
+    } else if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(15, 20, 32), accent(), 0.06, 232))
             .corner_radius(CornerRadius::same(RADIUS_LG))
@@ -615,7 +788,17 @@ pub fn chrome_bar_frame() -> egui::Frame {
         sw: RADIUS_MD,
         se: RADIUS_MD,
     };
-    if is_liquid_glass() {
+    if is_oled_black() {
+        egui::Frame::NONE
+            .fill(if is_liquid_glass() {
+                Color32::from_rgba_unmultiplied(10, 10, 13, 214)
+            } else {
+                Color32::from_rgb(14, 14, 17)
+            })
+            .corner_radius(bottom_round)
+            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0, glass_border_subtle()))
+    } else if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(14, 19, 31), accent(), 0.05, 212))
             .corner_radius(bottom_round)
@@ -631,7 +814,17 @@ pub fn chrome_bar_frame() -> egui::Frame {
 }
 
 pub fn floating_nav_capsule_frame() -> egui::Frame {
-    if is_liquid_glass() {
+    if is_oled_black() {
+        egui::Frame::NONE
+            .fill(if is_liquid_glass() {
+                Color32::from_rgba_unmultiplied(14, 14, 17, 216)
+            } else {
+                Color32::from_rgb(14, 14, 17)
+            })
+            .corner_radius(CornerRadius::same(RADIUS_LG))
+            .inner_margin(Margin::symmetric(8, 12))
+            .stroke(Stroke::new(1.0, glass_border_strong()))
+    } else if is_liquid_glass() {
         egui::Frame::NONE
             .fill(blend_tint(Color32::from_rgb(15, 20, 34), accent(), 0.06, 206))
             .corner_radius(CornerRadius::same(RADIUS_LG))
@@ -778,11 +971,12 @@ pub fn draw_ema_medallion(
     let medallion_rounding = CornerRadius::same(rounding_val);
 
     if glass_on {
-        painter.rect_filled(
-            medallion_rect,
-            medallion_rounding,
-            Color32::from_rgba_unmultiplied(24, 29, 43, (182.0 * alpha).round() as u8),
-        );
+        let med_fill = if theme.is_oled_black() {
+            Color32::from_rgba_unmultiplied(14, 14, 17, (215.0 * alpha).round() as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 29, 43, (182.0 * alpha).round() as u8)
+        };
+        painter.rect_filled(medallion_rect, medallion_rounding, med_fill);
         let cp = painter.with_clip_rect(medallion_rect);
         let sheen_h = medallion_size * 0.36;
         let mut sheen_mesh = egui::Mesh::default();
@@ -876,7 +1070,11 @@ pub fn draw_ema_medallion(
         painter.rect_filled(
             medallion_rect,
             medallion_rounding,
-            Color32::from_rgba_unmultiplied(20, 23, 32, (255.0 * alpha).round() as u8),
+            if theme.is_oled_black() {
+                Color32::from_rgba_unmultiplied(14, 14, 17, (255.0 * alpha).round() as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(20, 23, 32, (255.0 * alpha).round() as u8)
+            },
         );
         painter.rect_stroke(
             medallion_rect,
@@ -1008,7 +1206,10 @@ pub fn render_launch_intro_overlay(
                 clicked_skip = true;
             }
             let painter = ui.painter();
-            let base_col = if glass_on {
+            let oled = theme.is_oled_black();
+            let base_col = if oled {
+                Color32::from_rgb(0, 0, 0)
+            } else if glass_on {
                 Color32::from_rgb(7, 9, 15)
             } else {
                 BG_CANVAS
@@ -1030,32 +1231,40 @@ pub fn render_launch_intro_overlay(
             let center = Pos2::new(rect.center().x, rect.top() + h * 0.46);
             let primary = theme.primary_accent();
             let hover = theme.accent_hover();
+            let glow_primary = if oled { Color32::from_rgb(161, 161, 170) } else { primary };
+            let glow_hover = if oled { Color32::from_rgb(228, 228, 231) } else { hover };
 
             if glass_on {
                 draw_radial_glow(
                     painter,
                     Pos2::new(rect.left() + w * 0.16, rect.top() + h * 0.14),
                     min_dim * 0.72,
-                    primary,
-                    (46.0 * bloom_p * overlay_alpha).round() as u8,
+                    glow_primary,
+                    ((if oled { 20.0 } else { 46.0 }) * bloom_p * overlay_alpha).round() as u8,
                 );
                 draw_radial_glow(
                     painter,
                     Pos2::new(rect.left() + w * 0.84, rect.top() + h * 0.86),
                     min_dim * 0.68,
-                    hover,
-                    (32.0 * bloom_p * overlay_alpha).round() as u8,
+                    glow_hover,
+                    ((if oled { 14.0 } else { 32.0 }) * bloom_p * overlay_alpha).round() as u8,
                 );
             }
 
             // Center hero radial aurora behind medallion
             let glow_radius = min_dim * (0.28 + 0.32 * bloom_p);
-            let center_alpha = if glass_on { 68.0 } else { 46.0 };
+            let center_alpha = if oled {
+                if glass_on { 30.0 } else { 22.0 }
+            } else if glass_on {
+                68.0
+            } else {
+                46.0
+            };
             draw_radial_glow(
                 painter,
                 center,
                 glow_radius.max(80.0),
-                hover,
+                glow_hover,
                 (center_alpha * bloom_p * overlay_alpha).round() as u8,
             );
 

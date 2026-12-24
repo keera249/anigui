@@ -875,8 +875,9 @@ local C_BAR_BG = "181513"      -- Deep VLC Windows dark toolbar (#131518)
 local C_BAR_TOP = "38322D"     -- Crisp top hairline border
 local C_BTN_HOV = "3A332D"     -- Button hover slate
 local C_BTN_ACT = "2A2521"     -- Button resting subtle fill
-local C_ORANGE = "0088FF"      -- VLC iconic orange (#FF8800) / active theme accent
-local C_ORANGE_HI = "33A0FF"   -- VLC hover orange (#FFA033) / active theme hover
+local C_ORANGE = "FFFFFF"      -- Active theme accent (Obsidian Platinum White default)
+local C_ORANGE_HI = "E7E4E4"   -- Active theme hover (Platinum Silver)
+local C_ON_ACCENT = "0B0909"   -- High-contrast ink on filled accent surfaces
 local glass_enabled = true
 local C_TRACK = "453D36"       -- Timeline background track
 local C_CHAPTER = "55B8E8"     -- Intro/Outro segment marker on timeline
@@ -1539,7 +1540,7 @@ local function render_impl(force)
                 local is_fl = filler_set[ep] == true
                 local id = "ep_row_" .. tostring(idx)
                 local hov = (hovered_id == id)
-                draw_rect(lines, mx1, ry1, mx2, ry2, 6 * s, is_cur and C_ORANGE or (hov and C_BTN_HOV or C_BTN_ACT), is_cur and "50" or "25", is_cur and C_ORANGE_HI or C_BAR_TOP, "40", 1.0 * s)
+                draw_rect(lines, mx1, ry1, mx2, ry2, 6 * s, is_cur and C_ORANGE or (hov and C_BTN_HOV or C_BTN_ACT), is_cur and "B8" or "25", is_cur and C_ORANGE_HI or C_BAR_TOP, "40", 1.0 * s)
                 local ep_txt = is_fl and ("Episode " .. ep .. "  [FILLER]") or ("Episode " .. ep)
                 draw_label(lines, mx1 + 10 * s, cy, ep_txt, 13 * s, is_cur and C_ORANGE_HI or (is_fl and "FBBF24" or C_WHITE), is_cur, 4)
                 draw_label(lines, mx2 - 10 * s, cy, is_dl and "● DOWNLOADED" or "ONLINE", 10.5 * s, is_dl and C_VOL_GREEN or C_MUTED, is_dl, 6)
@@ -2305,7 +2306,7 @@ local function render_impl(force)
             local bh = 32 * vs
             local q_hov = (hovered_id == "bm_quick")
             draw_rect(lines, mx1, cy - bh / 2, mx2, cy + bh / 2, 7 * s, q_hov and C_BTN_HOV or C_ORANGE, q_hov and "12" or "22", C_ORANGE_HI, "10", 1.1 * s)
-            draw_label(lines, (mx1 + mx2) / 2, cy, "[1]  حفظ سريع فوراً", 12.5 * s, C_WHITE, true, 5)
+            draw_label(lines, (mx1 + mx2) / 2, cy, "[1]  حفظ سريع فوراً", 12.5 * s, q_hov and C_WHITE or C_ON_ACCENT, true, 5)
             active_buttons[#active_buttons + 1] = {
                 id = "bm_quick", x1 = mx1, y1 = cy - bh / 2, x2 = mx2, y2 = cy + bh / 2,
                 action = function() submit_bookmark_trigger("quick") end,
@@ -2551,6 +2552,10 @@ local function load_session()
     local ahbgr = trim(kv.accent_hi_bgr)
     if ahbgr:match("^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$") then
         C_ORANGE_HI = ahbgr:upper()
+    end
+    local oabgr = trim(kv.on_accent_bgr)
+    if oabgr:match("^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$") then
+        C_ON_ACCENT = oabgr:upper()
     end
     bm_trigger_file = trim(kv.bookmark_trigger_file)
     bm_thumb_dir = trim(kv.bookmark_thumb_dir)

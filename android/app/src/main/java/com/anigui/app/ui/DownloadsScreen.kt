@@ -1247,6 +1247,7 @@ private fun FolderEpisodeRow(
                 onCheckedChange = { onToggleSelect() },
                 colors = CheckboxDefaults.colors(
                     checkedColor = AniColors.Accent,
+                    checkmarkColor = AniColors.OnAccent,
                     uncheckedColor = AniColors.TextSecondary
                 )
             )

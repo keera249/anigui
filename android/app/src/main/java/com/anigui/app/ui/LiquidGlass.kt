@@ -587,12 +587,13 @@ fun LiquidGlassProgressBar(
         -1f
     }
 
+    val glassTrackBg = if (LocalAppTheme.current.isOledBlack) Color(0xB3151519) else Color(0x88131926)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
             .clip(trackShape)
-            .background(if (glassOn) Color(0x88131926) else AniColors.TrackBg)
+            .background(if (glassOn) glassTrackBg else AniColors.TrackBg)
             .border(
                 width = 0.75.dp,
                 color = if (glassOn) Color.White.copy(alpha = 0.14f) else AniColors.BorderSubtle,

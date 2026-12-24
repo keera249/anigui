@@ -12,4 +12,4 @@ cp "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/e-ma.exe" "$SCRIPT_DIR/bundle
 
 echo "Packaging NSIS installer..."
 makensis "$SCRIPT_DIR/e-ma.nsi"
-echo "Done: $SCRIPT_DIR/E-MA-Setup-2.2.0.exe"
+echo "Done: $SCRIPT_DIR/E-MA-Setup-2.2.1.exe"

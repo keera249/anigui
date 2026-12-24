@@ -84,12 +84,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anigui.app.BuildConfig
@@ -1843,6 +1845,69 @@ private fun ExpandableSettingsRow(
 }
 
 @Composable
+private fun ThemeSwatchCircle(
+    theme: AppTheme,
+    selected: Boolean,
+    size: Dp,
+    iconSize: Dp,
+    contentDescription: String? = null,
+    onClick: (() -> Unit)? = null
+) {
+    val clickMod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    if (theme.isOledBlack) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF000000), Color(0xFF151519), Color(0xFF3F3F46))
+                    )
+                )
+                .border(
+                    width = if (selected) 2.5.dp else 1.4.dp,
+                    color = if (selected) Color.White else Color(0xFFE4E4E7).copy(alpha = 0.65f),
+                    shape = CircleShape
+                )
+                .then(clickMod),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = contentDescription,
+                    tint = Color(0xFFF9FAFB),
+                    modifier = Modifier.size(iconSize)
+                )
+            }
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(theme.primaryAccent)
+                .border(
+                    width = if (selected) 2.5.dp else 1.dp,
+                    color = if (selected) Color.White else Color.White.copy(alpha = 0.22f),
+                    shape = CircleShape
+                )
+                .then(clickMod),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = contentDescription,
+                    tint = theme.onAccent,
+                    modifier = Modifier.size(iconSize)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CompactThemeSwatchRow(
     activeTheme: AppTheme,
     onSelectTheme: (AppTheme) -> Unit
@@ -1880,28 +1945,14 @@ private fun CompactThemeSwatchRow(
         ) {
             for (theme in AppTheme.entries) {
                 val selected = theme == activeTheme
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(theme.primaryAccent)
-                        .border(
-                            width = if (selected) 2.5.dp else 1.dp,
-                            color = if (selected) Color.White else Color.White.copy(alpha = 0.22f),
-                            shape = CircleShape
-                        )
-                        .clickable { onSelectTheme(theme) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (selected) {
-                        Icon(
-                            Icons.Rounded.Check,
-                            contentDescription = themeDisplayLabel(theme, s),
-                            tint = theme.onAccent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
+                ThemeSwatchCircle(
+                    theme = theme,
+                    selected = selected,
+                    size = 36.dp,
+                    iconSize = 17.dp,
+                    contentDescription = themeDisplayLabel(theme, s),
+                    onClick = { onSelectTheme(theme) }
+                )
             }
         }
     }
@@ -2030,6 +2081,7 @@ fun ScheduleScreen(
 
 @Composable
 private fun themeDisplayLabel(theme: AppTheme, s: AppStrings): String = when (theme) {
+    AppTheme.Obsidian -> s.themeObsidian
     AppTheme.Crimson -> s.themeCrimson
     AppTheme.Cyan -> s.themeCyan
     AppTheme.Purple -> s.themePurple
@@ -2105,23 +2157,12 @@ fun AppearanceThemeCard(
                         .clickable { onSelectTheme(theme) }
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(theme.primaryAccent)
-                            .border(2.dp, Color.White.copy(alpha = if (selected) 0.9f else 0.25f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (selected) {
-                            Icon(
-                                Icons.Default.Check,
-                                contentDescription = null,
-                                tint = theme.onAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
+                    ThemeSwatchCircle(
+                        theme = theme,
+                        selected = selected,
+                        size = 30.dp,
+                        iconSize = 16.dp
+                    )
                     EmaBrandLogo(size = 24.dp, theme = theme)
                     Text(
                         themeDisplayLabel(theme, s),
@@ -2352,17 +2393,12 @@ fun AppearanceThemeDialog(
                         .liquidClickable { onSelectTheme(theme) }
                         .padding(horizontal = 10.dp, vertical = 9.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(theme.primaryAccent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (selected) {
-                            Icon(Icons.Default.Check, null, tint = theme.onAccent, modifier = Modifier.size(14.dp))
-                        }
-                    }
+                    ThemeSwatchCircle(
+                        theme = theme,
+                        selected = selected,
+                        size = 24.dp,
+                        iconSize = 14.dp
+                    )
                     EmaBrandLogo(size = 20.dp, theme = theme)
                     Text(
                         themeDisplayLabel(theme, s),

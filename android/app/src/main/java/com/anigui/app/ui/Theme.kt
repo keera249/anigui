@@ -79,7 +79,7 @@ import com.anigui.app.data.BUILTIN_AVATARS
 import com.anigui.app.data.MediaFilter
 import com.anigui.app.data.MediaKind
 
-val LocalAppTheme = compositionLocalOf { AppTheme.Crimson }
+val LocalAppTheme = compositionLocalOf { AppTheme.Obsidian }
 val LocalLiquidGlassEnabled = compositionLocalOf { true }
 val LocalFloatingNavBottomPadding = compositionLocalOf { 104.dp }
 
@@ -104,30 +104,49 @@ enum class GlassTier {
 }
 
 object AniColors {
-    val BgCanvas = Color(0xFF0B0D12)
-    val BgSurface = Color(0xFF12141C)
-    val BgElevated = Color(0xFF181B26)
-    val BgHover = Color(0xFF212532)
-    val ExtremeBg = Color(0xFF08090D)
-    val BorderSubtle = Color(0xFF242836)
-    val BorderStrong = Color(0xFF363C50)
-    val TextPrimary = Color(0xFFF3F4F6)
+    var BgCanvas by mutableStateOf(Color(0xFF000000))
+        private set
+    var BgSurface by mutableStateOf(Color(0xFF0E0E11))
+        private set
+    var BgElevated by mutableStateOf(Color(0xFF151519))
+        private set
+    var BgHover by mutableStateOf(Color(0xFF1E1E24))
+        private set
+    var ExtremeBg by mutableStateOf(Color(0xFF050507))
+        private set
+    var BorderSubtle by mutableStateOf(Color(0x14FFFFFF))
+        private set
+    var BorderStrong by mutableStateOf(Color(0x38FFFFFF))
+        private set
+    var TextPrimary by mutableStateOf(Color(0xFFF9FAFB))
+        private set
     val TextSecondary = Color(0xFF9CA3AF)
     val TextMuted = Color(0xFF6B7280)
 
-    var Accent by mutableStateOf(AppTheme.Crimson.primaryAccent)
+    var Accent by mutableStateOf(AppTheme.Obsidian.primaryAccent)
         private set
-    var AccentHover by mutableStateOf(AppTheme.Crimson.accentHover)
+    var AccentHover by mutableStateOf(AppTheme.Obsidian.accentHover)
         private set
-    var AccentSubtle by mutableStateOf(AppTheme.Crimson.accentSubtle)
+    var AccentSubtle by mutableStateOf(AppTheme.Obsidian.accentSubtle)
         private set
-    var AccentSoftTint by mutableStateOf(AppTheme.Crimson.softTint)
+    var AccentSoftTint by mutableStateOf(AppTheme.Obsidian.softTint)
         private set
-    var OnAccent by mutableStateOf(AppTheme.Crimson.onAccent)
+    var OnAccent by mutableStateOf(AppTheme.Obsidian.onAccent)
         private set
-    var NetflixRed by mutableStateOf(AppTheme.Crimson.primaryAccent)
+    var NetflixRed by mutableStateOf(AppTheme.Obsidian.primaryAccent)
         private set
-    var NetflixRedHover by mutableStateOf(AppTheme.Crimson.accentHover)
+    var NetflixRedHover by mutableStateOf(AppTheme.Obsidian.accentHover)
+        private set
+
+    var NetflixCardBg by mutableStateOf(Color(0xFF0E0E11))
+        private set
+    var HeroBg by mutableStateOf(Color(0xFF050507))
+        private set
+    var SectionBg by mutableStateOf(Color(0xFF08080A))
+        private set
+    var TileBg by mutableStateOf(Color(0xFF151519))
+        private set
+    var TrackBg by mutableStateOf(Color(0xFF27272A))
         private set
 
     fun applyTheme(theme: AppTheme) {
@@ -138,17 +157,40 @@ object AniColors {
         if (OnAccent != theme.onAccent) OnAccent = theme.onAccent
         if (NetflixRed != theme.primaryAccent) NetflixRed = theme.primaryAccent
         if (NetflixRedHover != theme.accentHover) NetflixRedHover = theme.accentHover
+
+        val canvas = if (theme.isOledBlack) Color(0xFF000000) else Color(0xFF0B0D12)
+        val surface = if (theme.isOledBlack) Color(0xFF0E0E11) else Color(0xFF12141C)
+        val elevated = if (theme.isOledBlack) Color(0xFF151519) else Color(0xFF181B26)
+        val hover = if (theme.isOledBlack) Color(0xFF1E1E24) else Color(0xFF212532)
+        val extreme = if (theme.isOledBlack) Color(0xFF050507) else Color(0xFF08090D)
+        val bSubtle = if (theme.isOledBlack) Color(0x14FFFFFF) else Color(0xFF242836)
+        val bStrong = if (theme.isOledBlack) Color(0x38FFFFFF) else Color(0xFF363C50)
+        val tPrimary = if (theme.isOledBlack) Color(0xFFF9FAFB) else Color(0xFFF3F4F6)
+        val cardBg = if (theme.isOledBlack) Color(0xFF0E0E11) else Color(0xFF141418)
+        val heroBg = if (theme.isOledBlack) Color(0xFF050507) else Color(0xFF101117)
+        val sectionBg = if (theme.isOledBlack) Color(0xFF08080A) else Color(0xFF0F1016)
+        val tileBg = if (theme.isOledBlack) Color(0xFF151519) else Color(0xFF181922)
+        val trackBg = if (theme.isOledBlack) Color(0xFF27272A) else Color(0xFF383A44)
+
+        if (BgCanvas != canvas) BgCanvas = canvas
+        if (BgSurface != surface) BgSurface = surface
+        if (BgElevated != elevated) BgElevated = elevated
+        if (BgHover != hover) BgHover = hover
+        if (ExtremeBg != extreme) ExtremeBg = extreme
+        if (BorderSubtle != bSubtle) BorderSubtle = bSubtle
+        if (BorderStrong != bStrong) BorderStrong = bStrong
+        if (TextPrimary != tPrimary) TextPrimary = tPrimary
+        if (NetflixCardBg != cardBg) NetflixCardBg = cardBg
+        if (HeroBg != heroBg) HeroBg = heroBg
+        if (SectionBg != sectionBg) SectionBg = sectionBg
+        if (TileBg != tileBg) TileBg = tileBg
+        if (TrackBg != trackBg) TrackBg = trackBg
     }
 
     val BadgeArabic = Color(0xFF22C55E)
     val BadgeWarn = Color(0xFFF59E0B)
     val BadgeBlue = Color(0xFF3B82F6)
     val NetflixGreen = Color(0xFF46D369)
-    val NetflixCardBg = Color(0xFF141418)
-    val HeroBg = Color(0xFF101117)
-    val SectionBg = Color(0xFF0F1016)
-    val TileBg = Color(0xFF181922)
-    val TrackBg = Color(0xFF383A44)
     val ErrorText = Color(0xFFFCA5A5)
     val DestructiveFill = Color(0xFF4C181E)
     val ModalBackdrop = Color(0xB906080C)
@@ -167,7 +209,7 @@ object AniColors {
 
 @Composable
 fun EmaTheme(
-    appTheme: AppTheme = AppTheme.Crimson,
+    appTheme: AppTheme = AppTheme.Obsidian,
     liquidGlassEnabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
@@ -236,6 +278,40 @@ fun LiquidGlassBackdrop(
     if (!glassOn) {
         Box(
             modifier = modifier.background(AniColors.BgCanvas),
+            content = content
+        )
+        return
+    }
+    if (theme.isOledBlack) {
+        Box(
+            modifier = modifier
+                .background(Color(0xFF000000))
+                .drawBehind {
+                    val silver = Color(0xFFA1A1AA)
+                    val minDim = size.minDimension.coerceAtLeast(1f)
+                    val maxDim = size.maxDimension.coerceAtLeast(1f)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(silver.copy(alpha = 0.06f), Color.Transparent),
+                            center = Offset(size.width * 0.14f, size.height * 0.12f),
+                            radius = maxDim * 0.56f
+                        )
+                    )
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(silver.copy(alpha = 0.035f), Color.Transparent),
+                            center = Offset(size.width * 0.88f, size.height * 0.34f),
+                            radius = minDim * 0.66f
+                        )
+                    )
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(silver.copy(alpha = 0.045f), Color.Transparent),
+                            center = Offset(size.width * 0.76f, size.height * 0.90f),
+                            radius = maxDim * 0.52f
+                        )
+                    )
+                },
             content = content
         )
         return
@@ -351,28 +427,52 @@ fun Modifier.liquidGlassSurface(
             .border(1.dp, borderCol, shape)
     }
 
-    val baseFill = when (tier) {
-        GlassTier.Card -> Color(0xA6131824)
-        GlassTier.Elevated -> Color(0xB81A2030)
-        GlassTier.Chip -> Color(0x9E192030)
-        GlassTier.Modal -> Color(0xE00F1420)
-        GlassTier.Chrome -> Color(0xCC111623)
+    val isOled = theme.isOledBlack
+    val baseFill = if (isOled) {
+        when (tier) {
+            GlassTier.Card -> Color(0xB80E0E11)      // rgba(14, 14, 17, 0.72)
+            GlassTier.Elevated -> Color(0xCC151519)  // elevated obsidian glass
+            GlassTier.Chip -> Color(0xB8151519)
+            GlassTier.Modal -> Color(0xEB0E0E11)
+            GlassTier.Chrome -> Color(0xD90A0A0D)
+        }
+    } else {
+        when (tier) {
+            GlassTier.Card -> Color(0xA6131824)
+            GlassTier.Elevated -> Color(0xB81A2030)
+            GlassTier.Chip -> Color(0x9E192030)
+            GlassTier.Modal -> Color(0xE00F1420)
+            GlassTier.Chrome -> Color(0xCC111623)
+        }
     }
-    val tintAlpha = when (tier) {
-        GlassTier.Card -> 0.045f
-        GlassTier.Elevated -> 0.055f
-        GlassTier.Chip -> 0.045f
-        GlassTier.Modal -> 0.065f
-        GlassTier.Chrome -> 0.06f
+    val tintAlpha = if (isOled) {
+        when (tier) {
+            GlassTier.Card -> 0.018f
+            GlassTier.Elevated -> 0.024f
+            GlassTier.Chip -> 0.020f
+            GlassTier.Modal -> 0.028f
+            GlassTier.Chrome -> 0.024f
+        }
+    } else {
+        when (tier) {
+            GlassTier.Card -> 0.045f
+            GlassTier.Elevated -> 0.055f
+            GlassTier.Chip -> 0.045f
+            GlassTier.Modal -> 0.065f
+            GlassTier.Chrome -> 0.06f
+        }
     }
-    val topRim = accentBorder?.copy(alpha = 0.78f) ?: Color.White.copy(
-        alpha = when (tier) {
-            GlassTier.Modal, GlassTier.Chrome -> 0.30f
+    val topRim = accentBorder?.copy(alpha = if (isOled) 0.45f else 0.78f) ?: Color.White.copy(
+        alpha = when {
+            isOled && (tier == GlassTier.Modal || tier == GlassTier.Chrome) -> 0.22f
+            isOled -> 0.14f
+            tier == GlassTier.Modal || tier == GlassTier.Chrome -> 0.30f
             else -> 0.24f
         }
     )
-    val midRim = accentBorder?.copy(alpha = 0.36f) ?: theme.accentHover.copy(alpha = 0.16f)
-    val bottomRim = accentBorder?.copy(alpha = 0.18f) ?: Color.White.copy(alpha = 0.06f)
+    val midRim = accentBorder?.copy(alpha = if (isOled) 0.24f else 0.36f)
+        ?: if (isOled) Color(0xFFA1A1AA).copy(alpha = 0.10f) else theme.accentHover.copy(alpha = 0.16f)
+    val bottomRim = accentBorder?.copy(alpha = 0.14f) ?: Color.White.copy(alpha = if (isOled) 0.05f else 0.06f)
 
     this
         .clip(shape)
@@ -427,21 +527,40 @@ fun FrostedChromeBackdrop(
             .clip(shape)
             .then(blurMod)
             .drawBehind {
-                drawRect(Color(0x9A0E1320))
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(theme.primaryAccent.copy(alpha = 0.22f), Color.Transparent),
-                        center = Offset(size.width * 0.22f, size.height * 0.15f),
-                        radius = size.maxDimension.coerceAtLeast(1f) * 0.72f
+                if (theme.isOledBlack) {
+                    drawRect(Color(0xB80E0E11))
+                    val silver = Color(0xFFA1A1AA)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(silver.copy(alpha = 0.09f), Color.Transparent),
+                            center = Offset(size.width * 0.22f, size.height * 0.15f),
+                            radius = size.maxDimension.coerceAtLeast(1f) * 0.72f
+                        )
                     )
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(theme.accentHover.copy(alpha = 0.14f), Color.Transparent),
-                        center = Offset(size.width * 0.82f, size.height * 0.85f),
-                        radius = size.maxDimension.coerceAtLeast(1f) * 0.65f
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(silver.copy(alpha = 0.05f), Color.Transparent),
+                            center = Offset(size.width * 0.82f, size.height * 0.85f),
+                            radius = size.maxDimension.coerceAtLeast(1f) * 0.65f
+                        )
                     )
-                )
+                } else {
+                    drawRect(Color(0x9A0E1320))
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(theme.primaryAccent.copy(alpha = 0.22f), Color.Transparent),
+                            center = Offset(size.width * 0.22f, size.height * 0.15f),
+                            radius = size.maxDimension.coerceAtLeast(1f) * 0.72f
+                        )
+                    )
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(theme.accentHover.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(size.width * 0.82f, size.height * 0.85f),
+                            radius = size.maxDimension.coerceAtLeast(1f) * 0.65f
+                        )
+                    )
+                }
             }
     )
 }
@@ -526,7 +645,11 @@ fun EmaBrandLogo(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(AniRadii.Tile))
-            .border(1.dp, theme.primaryAccent.copy(alpha = 0.48f), RoundedCornerShape(AniRadii.Tile))
+            .border(
+                1.dp,
+                theme.primaryAccent.copy(alpha = if (theme.isOledBlack) 0.24f else 0.48f),
+                RoundedCornerShape(AniRadii.Tile)
+            )
     )
 }
 
@@ -574,9 +697,15 @@ fun PosterCard(
     val theme = LocalAppTheme.current
     val posterShape = RoundedCornerShape(AniRadii.Poster)
     val posterBorder = if (glassOn) {
-        Brush.linearGradient(
-            listOf(Color.White.copy(alpha = 0.24f), theme.accentHover.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
-        )
+        if (theme.isOledBlack) {
+            Brush.linearGradient(
+                listOf(Color.White.copy(alpha = 0.18f), Color(0xFFA1A1AA).copy(alpha = 0.10f), Color.White.copy(alpha = 0.05f))
+            )
+        } else {
+            Brush.linearGradient(
+                listOf(Color.White.copy(alpha = 0.24f), theme.accentHover.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+            )
+        }
     } else {
         Brush.linearGradient(listOf(AniColors.BorderSubtle, AniColors.BorderSubtle))
     }
@@ -585,7 +714,7 @@ fun PosterCard(
         modifier = clickMod
             .aspectRatio(2f / 3f)
             .clip(posterShape)
-            .background(if (glassOn) Color(0xB3161B28) else AniColors.BgElevated)
+            .background(if (glassOn) (if (theme.isOledBlack) Color(0xCC0E0E11) else Color(0xB3161B28)) else AniColors.BgElevated)
             .border(if (glassOn) 0.85.dp else 1.dp, posterBorder, posterShape)
     ) {
         if (!coverUrl.isNullOrBlank()) {

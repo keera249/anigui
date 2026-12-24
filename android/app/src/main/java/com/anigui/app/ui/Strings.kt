@@ -313,6 +313,7 @@ interface AppStrings {
     val privacyHidden: String
     val privacyShowAll: String
     val privacyHideAll: String
+    val themeObsidian: String
     val themeCrimson: String
     val themeCyan: String
     val themePurple: String
@@ -881,6 +882,7 @@ object EnglishStrings : AppStrings {
     override val privacyHidden = "Private"
     override val privacyShowAll = "Show All"
     override val privacyHideAll = "Hide All"
+    override val themeObsidian = "Obsidian Black"
     override val themeCrimson = "Crimson"
     override val themeCyan = "Cyan"
     override val themePurple = "Phantom Purple"
@@ -1405,6 +1407,7 @@ object ArabicStrings : AppStrings {
     override val privacyHidden = "خاصة"
     override val privacyShowAll = "إظهار الكل"
     override val privacyHideAll = "إخفاء الكل"
+    override val themeObsidian = "أسود حالك"
     override val themeCrimson = "أحمر قرمزي"
     override val themeCyan = "سماوي"
     override val themePurple = "بنفسجي"

@@ -65,6 +65,7 @@ fn write_mpv_session_file(
     let _ = std::fs::create_dir_all(&bm_thumb_dir);
     let accent_bgr = crate::theme::ass_bgr(settings.theme.primary_accent());
     let accent_hi_bgr = crate::theme::ass_bgr(settings.theme.accent_hover());
+    let on_accent_bgr = crate::theme::ass_bgr(settings.theme.on_accent());
     let liquid_glass_flag = if settings.liquid_glass { "1" } else { "0" };
     let body = format!(
         "anime_id={}\n\
@@ -83,6 +84,7 @@ fn write_mpv_session_file(
          bookmark_thumb_dir={}\n\
          accent_bgr={accent_bgr}\n\
          accent_hi_bgr={accent_hi_bgr}\n\
+         on_accent_bgr={on_accent_bgr}\n\
          liquid_glass={liquid_glass_flag}\n\
          ani_cli_bin={bin_path}\n",
         anime.anime_id,

@@ -613,6 +613,8 @@ pub struct AppSettings {
     pub language: AppLanguage,
     #[serde(default)]
     pub theme: AppTheme,
+    #[serde(default)]
+    pub theme_default_migrated_obsidian: bool,
     #[serde(default = "default_true")]
     pub liquid_glass: bool,
     #[serde(default)]
@@ -696,6 +698,7 @@ impl Default for AppSettings {
             default_sub_delay_secs: 0.0,
             language: AppLanguage::English,
             theme: AppTheme::default(),
+            theme_default_migrated_obsidian: true,
             liquid_glass: true,
             downloads_view_mode: DownloadsViewMode::Grid,
             notify_social: true,

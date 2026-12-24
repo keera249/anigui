@@ -6084,6 +6084,7 @@ impl EmaApp {
 
     pub fn select_theme_action(&mut self, chosen: crate::theme::AppTheme, ctx: &egui::Context) {
         self.settings.theme = chosen;
+        self.settings.theme_default_migrated_obsidian = true;
         theme::set_active_theme(chosen);
         theme::apply_cinematic_theme(ctx);
         if let Ok(icon) = eframe::icon_data::from_png_bytes(chosen.logo_png_bytes()) {
@@ -8592,11 +8593,7 @@ impl EmaApp {
         }
         let fade = 1.0 - theme::ease_out_cubic(t);
         let screen_rect = ctx.input(|i| i.content_rect());
-        let bg = if theme::is_liquid_glass() {
-            Color32::from_rgb(7, 9, 15)
-        } else {
-            theme::BG_CANVAS
-        };
+        let bg = theme::canvas_bg();
         egui::Area::new(egui::Id::new("post_login_reveal_overlay"))
             .order(egui::Order::Tooltip)
             .interactable(false)
@@ -9862,7 +9859,7 @@ impl EmaApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(if glass_on { Color32::TRANSPARENT } else { theme::BG_CANVAS })
+                    .fill(if glass_on { Color32::TRANSPARENT } else { theme::canvas_bg() })
                     .inner_margin(central_margin),
             )
             .show(root_ui, |ui| {
@@ -9911,6 +9908,11 @@ impl EmaApp {
 }
 
 impl eframe::App for EmaApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = theme::canvas_bg();
+        egui::Rgba::from(c).to_array()
+    }
+
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_app_frame(root_ui);
     }
@@ -12287,7 +12289,20 @@ pub fn apply_saved_gui_settings(settings: &mut AppSettings) {
         settings.auto_sub_sync = saved.auto_sub_sync;
         settings.default_sub_delay_secs = saved.default_sub_delay_secs;
         settings.language = saved.language;
-        settings.theme = saved.theme;
+        if !saved.theme_default_migrated_obsidian {
+            // One-time migration: legacy default (Crimson) moves cleanly to Obsidian Black;
+            // explicit non-default themes (Cyan, Purple, Gold, Emerald) are preserved.
+            settings.theme = if saved.theme == crate::theme::AppTheme::Crimson {
+                crate::theme::AppTheme::Obsidian
+            } else {
+                saved.theme
+            };
+            settings.theme_default_migrated_obsidian = true;
+            let _ = save_gui_settings_file(settings);
+        } else {
+            settings.theme = saved.theme;
+            settings.theme_default_migrated_obsidian = true;
+        }
         settings.liquid_glass = saved.liquid_glass;
         if std::env::var("ANI_CLI_QUALITY").is_err() {
             settings.quality = saved.quality;
@@ -13516,7 +13531,11 @@ mod tests {
             (false, AppLanguage::Arabic),
         ] {
             theme::set_liquid_glass(glass);
-            for theme_opt in [theme::AppTheme::Crimson, theme::AppTheme::Cyan] {
+            for theme_opt in [
+                theme::AppTheme::Obsidian,
+                theme::AppTheme::Crimson,
+                theme::AppTheme::Cyan,
+            ] {
                 theme::set_active_theme(theme_opt);
                 for (elapsed, expected_active) in [
                     (0.0_f32, true),

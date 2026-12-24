@@ -267,10 +267,11 @@ fun EmaRoot(
                                     modifier = Modifier.matchParentSize()
                                 )
                             }
+                            val topBarGlassFill = if (LocalAppTheme.current.isOledBlack) Color(0xB80A0A0D) else Color(0x9E0F1420)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(if (glassOn) Color(0x9E0F1420) else AniColors.BgSurface)
+                                    .background(if (glassOn) topBarGlassFill else AniColors.BgSurface)
                                     .statusBarsPadding()
                             ) {
                                 Row(

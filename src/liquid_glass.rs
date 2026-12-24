@@ -154,14 +154,18 @@ pub fn liquid_glass_button(
     } else {
         let fill = if glass {
             if hov {
-                Color32::from_rgba_unmultiplied(40, 48, 70, 200)
+                if theme::is_oled_black() {
+                    Color32::from_rgba_unmultiplied(36, 36, 42, 220)
+                } else {
+                    Color32::from_rgba_unmultiplied(40, 48, 70, 200)
+                }
             } else {
                 theme::glass_elevated_fill()
             }
         } else if hov {
-            theme::BG_HOVER
+            theme::hover_bg()
         } else {
-            theme::BG_ELEVATED
+            theme::elevated_bg()
         };
         ui.painter().rect_filled(draw_rect, corner, fill);
         if glass {
@@ -292,7 +296,13 @@ pub fn liquid_glass_progress_bar(
     let r = (height * 0.5).round().clamp(2.0, 16.0) as u8;
     let corner = CornerRadius::same(r);
 
-    let track_fill = if glass {
+    let track_fill = if theme::is_oled_black() {
+        if glass {
+            Color32::from_rgba_unmultiplied(24, 24, 29, 205)
+        } else {
+            Color32::from_rgb(39, 39, 42)
+        }
+    } else if glass {
         Color32::from_rgba_unmultiplied(18, 24, 38, 170)
     } else {
         Color32::from_rgb(38, 42, 56)

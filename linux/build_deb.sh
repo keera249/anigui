@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-VERSION="2.2.0"
+VERSION="2.2.1"
 ARCH="amd64"
 PKG_DIR="$SCRIPT_DIR/pkg"
 OUT_DEB="$SCRIPT_DIR/e-ma_${VERSION}_${ARCH}.deb"
@@ -31,7 +31,7 @@ else
     rmdir -p "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" 2>/dev/null || true
 fi
 
-for THEME_ID in crimson cyan purple gold emerald; do
+for THEME_ID in obsidian crimson cyan purple gold emerald; do
     SRC_PNG="$ROOT_DIR/assets/ema_logo_${THEME_ID}.png"
     DST_PNG="$PKG_DIR/usr/share/icons/hicolor/256x256/apps/e-ma-${THEME_ID}.png"
     if [ -f "$SRC_PNG" ] && python3 -c "from PIL import Image; Image.open('$SRC_PNG').resize((256, 256)).save('$DST_PNG')" 2>/dev/null; then

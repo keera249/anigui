@@ -382,7 +382,7 @@ fun <T> StackedDeckCarousel(
                         val edgeDim = (0.18f * (1f - focusAmount)).coerceIn(0f, 0.20f)
                         if (edgeDim > 0.005f) {
                             drawRoundRect(
-                                color = Color(0xFF07090F).copy(alpha = edgeDim),
+                                color = (if (theme.isOledBlack) Color(0xFF000000) else Color(0xFF07090F)).copy(alpha = edgeDim),
                                 cornerRadius = CornerRadius(cornerPx, cornerPx)
                             )
                         }
@@ -509,7 +509,7 @@ fun <T> StackedDeckCarousel(
                     val dimAlpha = (0.34f * primaryDepth + 0.10f * extraDepth).coerceIn(0f, 0.46f)
                     if (dimAlpha > 0.005f) {
                         drawRoundRect(
-                            color = Color(0xFF07090F).copy(alpha = dimAlpha),
+                            color = (if (theme.isOledBlack) Color(0xFF000000) else Color(0xFF07090F)).copy(alpha = dimAlpha),
                             cornerRadius = CornerRadius(cornerPx, cornerPx)
                         )
                     }

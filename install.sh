@@ -9,8 +9,8 @@ cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/e-ma/icons"
 install -Dm755 "$BIN_SRC" "$HOME/.local/bin/e-ma"
-ICON_PATH="$HOME/.local/share/e-ma/icons/e-ma-crimson.png"
-install -Dm644 "$SCRIPT_DIR/assets/ema_logo_crimson.png" "$ICON_PATH"
+ICON_PATH="$HOME/.local/share/e-ma/icons/e-ma-obsidian.png"
+install -Dm644 "$SCRIPT_DIR/assets/ema_logo_obsidian.png" "$ICON_PATH"
 sed -e "s|Exec=e-ma|Exec=$HOME/.local/bin/e-ma|" \
     -e "s|Icon=multimedia-video-player|Icon=$ICON_PATH|" \
     "$SCRIPT_DIR/assets/e-ma.desktop" > "$HOME/.local/share/applications/e-ma.desktop"

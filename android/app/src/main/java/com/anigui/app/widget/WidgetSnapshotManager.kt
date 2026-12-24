@@ -161,42 +161,48 @@ data class WidgetThemePalette(
     val posterBorderDrawableRes: Int
 ) {
     companion object {
-        fun fromTheme(theme: AppTheme): WidgetThemePalette = WidgetThemePalette(
-            themeId = theme.id,
-            bgCanvas = AniColors.BgCanvas.toArgb(),
-            bgSurface = AniColors.BgSurface.toArgb(),
-            bgElevated = AniColors.BgElevated.toArgb(),
-            borderSubtle = AniColors.BorderSubtle.toArgb(),
-            accent = theme.primaryAccent.toArgb(),
-            accentHover = theme.accentHover.toArgb(),
-            accentSubtle = theme.accentSubtle.toArgb(),
-            onAccent = theme.onAccent.toArgb(),
-            textPrimary = AniColors.TextPrimary.toArgb(),
-            textSecondary = AniColors.TextSecondary.toArgb(),
-            trackBg = AniColors.TrackBg.toArgb(),
-            logoDrawableRes = theme.logoDrawableRes,
-            surfaceDrawableRes = when (theme) {
-                AppTheme.Crimson -> R.drawable.widget_surface_crimson
-                AppTheme.Cyan -> R.drawable.widget_surface_cyan
-                AppTheme.Purple -> R.drawable.widget_surface_purple
-                AppTheme.Gold -> R.drawable.widget_surface_gold
-                AppTheme.Emerald -> R.drawable.widget_surface_emerald
-            },
-            capsuleDrawableRes = when (theme) {
-                AppTheme.Crimson -> R.drawable.widget_capsule_crimson
-                AppTheme.Cyan -> R.drawable.widget_capsule_cyan
-                AppTheme.Purple -> R.drawable.widget_capsule_purple
-                AppTheme.Gold -> R.drawable.widget_capsule_gold
-                AppTheme.Emerald -> R.drawable.widget_capsule_emerald
-            },
-            posterBorderDrawableRes = when (theme) {
-                AppTheme.Crimson -> R.drawable.widget_poster_border_crimson
-                AppTheme.Cyan -> R.drawable.widget_poster_border_cyan
-                AppTheme.Purple -> R.drawable.widget_poster_border_purple
-                AppTheme.Gold -> R.drawable.widget_poster_border_gold
-                AppTheme.Emerald -> R.drawable.widget_poster_border_emerald
-            }
-        )
+        fun fromTheme(theme: AppTheme): WidgetThemePalette {
+            val isOled = theme.isOledBlack
+            return WidgetThemePalette(
+                themeId = theme.id,
+                bgCanvas = if (isOled) 0xFF000000.toInt() else 0xFF0B0D12.toInt(),
+                bgSurface = if (isOled) 0xFF0E0E11.toInt() else 0xFF12141C.toInt(),
+                bgElevated = if (isOled) 0xFF151519.toInt() else 0xFF181B26.toInt(),
+                borderSubtle = if (isOled) 0x2EFFFFFF else 0xFF242836.toInt(),
+                accent = theme.primaryAccent.toArgb(),
+                accentHover = theme.accentHover.toArgb(),
+                accentSubtle = theme.accentSubtle.toArgb(),
+                onAccent = theme.onAccent.toArgb(),
+                textPrimary = if (isOled) 0xFFF9FAFB.toInt() else 0xFFF3F4F6.toInt(),
+                textSecondary = AniColors.TextSecondary.toArgb(),
+                trackBg = if (isOled) 0xFF27272A.toInt() else 0xFF383A44.toInt(),
+                logoDrawableRes = theme.logoDrawableRes,
+                surfaceDrawableRes = when (theme) {
+                    AppTheme.Obsidian -> R.drawable.widget_surface_obsidian
+                    AppTheme.Crimson -> R.drawable.widget_surface_crimson
+                    AppTheme.Cyan -> R.drawable.widget_surface_cyan
+                    AppTheme.Purple -> R.drawable.widget_surface_purple
+                    AppTheme.Gold -> R.drawable.widget_surface_gold
+                    AppTheme.Emerald -> R.drawable.widget_surface_emerald
+                },
+                capsuleDrawableRes = when (theme) {
+                    AppTheme.Obsidian -> R.drawable.widget_capsule_obsidian
+                    AppTheme.Crimson -> R.drawable.widget_capsule_crimson
+                    AppTheme.Cyan -> R.drawable.widget_capsule_cyan
+                    AppTheme.Purple -> R.drawable.widget_capsule_purple
+                    AppTheme.Gold -> R.drawable.widget_capsule_gold
+                    AppTheme.Emerald -> R.drawable.widget_capsule_emerald
+                },
+                posterBorderDrawableRes = when (theme) {
+                    AppTheme.Obsidian -> R.drawable.widget_poster_border_obsidian
+                    AppTheme.Crimson -> R.drawable.widget_poster_border_crimson
+                    AppTheme.Cyan -> R.drawable.widget_poster_border_cyan
+                    AppTheme.Purple -> R.drawable.widget_poster_border_purple
+                    AppTheme.Gold -> R.drawable.widget_poster_border_gold
+                    AppTheme.Emerald -> R.drawable.widget_poster_border_emerald
+                }
+            )
+        }
     }
 }
 
@@ -272,7 +278,7 @@ data class WidgetHighlightItem(
 
 data class WidgetSnapshot(
     val signedIn: Boolean = false,
-    val themeId: String = AppTheme.Crimson.id,
+    val themeId: String = AppTheme.Obsidian.id,
     val isArabic: Boolean = true,
     val updatedAt: Long = 0L,
     val items: List<WidgetCwItem> = emptyList(),
@@ -331,7 +337,7 @@ data class WidgetSnapshot(
             val airObj = if (o.isNull("airing_highlight")) null else o.optJSONObject("airing_highlight")
             return WidgetSnapshot(
                 signedIn = o.optBoolean("signed_in", false),
-                themeId = o.optString("theme_id", AppTheme.Crimson.id).ifBlank { AppTheme.Crimson.id },
+                themeId = o.optString("theme_id", AppTheme.Obsidian.id).ifBlank { AppTheme.Obsidian.id },
                 isArabic = o.optBoolean("is_arabic", true),
                 updatedAt = o.optLong("updated_at", 0L),
                 items = parsed,
@@ -1018,7 +1024,17 @@ object WidgetSnapshotManager {
         val clamped = fraction.coerceIn(0f, 1f)
         if (clamped > 0f) {
             val fillW = (widthPx * clamped).coerceAtLeast(heightPx.toFloat())
-            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.accent }
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f,
+                    0f,
+                    fillW,
+                    heightPx.toFloat(),
+                    palette.accent,
+                    palette.accentHover,
+                    Shader.TileMode.CLAMP
+                )
+            }
             canvas.drawRoundRect(RectF(0f, 0f, fillW, heightPx.toFloat()), r, r, fillPaint)
         }
         return bmp

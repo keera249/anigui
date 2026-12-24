@@ -81,22 +81,37 @@ fun EmaHeroMedallion(
             .then(
                 if (glassOn) {
                     Modifier
-                        .background(Color(0xFF181D2B).copy(alpha = 0.68f))
+                        .background(
+                            if (theme.isOledBlack) Color(0xFF0E0E11).copy(alpha = 0.84f)
+                            else Color(0xFF181D2B).copy(alpha = 0.68f)
+                        )
                         .border(
                             width = 1.2.dp,
                             brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.48f),
-                                    theme.accentHover.copy(alpha = 0.44f),
-                                    theme.primaryAccent.copy(alpha = 0.16f)
-                                )
+                                colors = if (theme.isOledBlack) {
+                                    listOf(
+                                        Color.White.copy(alpha = 0.34f),
+                                        Color(0xFFA1A1AA).copy(alpha = 0.22f),
+                                        Color.White.copy(alpha = 0.08f)
+                                    )
+                                } else {
+                                    listOf(
+                                        Color.White.copy(alpha = 0.48f),
+                                        theme.accentHover.copy(alpha = 0.44f),
+                                        theme.primaryAccent.copy(alpha = 0.16f)
+                                    )
+                                }
                             ),
                             shape = medallionShape
                         )
                 } else {
                     Modifier
-                        .background(Color(0xFF141720))
-                        .border(1.dp, theme.primaryAccent.copy(alpha = 0.52f), medallionShape)
+                        .background(if (theme.isOledBlack) Color(0xFF0E0E11) else Color(0xFF141720))
+                        .border(
+                            1.dp,
+                            theme.primaryAccent.copy(alpha = if (theme.isOledBlack) 0.26f else 0.52f),
+                            medallionShape
+                        )
                 }
             ),
         contentAlignment = Alignment.Center
@@ -188,7 +203,10 @@ fun AppLaunchIntroOverlay(
     val ring1P = ((t - 0.08f) / 0.64f).coerceIn(0f, 1f)
     val ring2P = ((t - 0.20f) / 0.62f).coerceIn(0f, 1f)
 
-    val baseCanvas = if (glassOn) Color(0xFF07090F) else Color(0xFF0B0D12)
+    val isOled = theme.isOledBlack
+    val baseCanvas = if (isOled) Color(0xFF000000) else if (glassOn) Color(0xFF07090F) else Color(0xFF0B0D12)
+    val glowPrimary = if (isOled) Color(0xFFA1A1AA) else theme.primaryAccent
+    val glowHover = if (isOled) Color(0xFFE4E4E7) else theme.accentHover
     val medallionShape = RoundedCornerShape(16.dp)
 
     Box(
@@ -210,7 +228,7 @@ fun AppLaunchIntroOverlay(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            theme.primaryAccent.copy(alpha = 0.20f * bloomP),
+                            glowPrimary.copy(alpha = (if (isOled) 0.08f else 0.20f) * bloomP),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.16f, size.height * 0.14f),
@@ -222,7 +240,7 @@ fun AppLaunchIntroOverlay(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            theme.accentHover.copy(alpha = 0.14f * bloomP),
+                            glowHover.copy(alpha = (if (isOled) 0.055f else 0.14f) * bloomP),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.86f, size.height * 0.84f),
@@ -238,8 +256,8 @@ fun AppLaunchIntroOverlay(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        theme.accentHover.copy(alpha = (if (glassOn) 0.34f else 0.24f) * bloomP),
-                        theme.primaryAccent.copy(alpha = (if (glassOn) 0.16f else 0.10f) * bloomP),
+                        glowHover.copy(alpha = (if (isOled) (if (glassOn) 0.14f else 0.10f) else if (glassOn) 0.34f else 0.24f) * bloomP),
+                        glowPrimary.copy(alpha = (if (isOled) (if (glassOn) 0.07f else 0.05f) else if (glassOn) 0.16f else 0.10f) * bloomP),
                         Color.Transparent
                     ),
                     center = center,

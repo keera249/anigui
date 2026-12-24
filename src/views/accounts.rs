@@ -254,7 +254,7 @@ pub fn render_login_loading_screen(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(if glass_on { Color32::TRANSPARENT } else { theme::BG_CANVAS })
+                .fill(if glass_on { Color32::TRANSPARENT } else { theme::canvas_bg() })
                 .inner_margin(Margin::symmetric(24, 24)),
         )
         .show(root_ui, |ui| {
@@ -489,7 +489,7 @@ pub fn render_login_screen(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(if theme::is_liquid_glass() { Color32::TRANSPARENT } else { theme::BG_CANVAS })
+                .fill(if theme::is_liquid_glass() { Color32::TRANSPARENT } else { theme::canvas_bg() })
                 .inner_margin(Margin::symmetric(24, 24)),
         )
         .show(root_ui, |ui| {
@@ -625,7 +625,13 @@ fn render_private_login_card(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Co
                 );
             });
             ui.add_space(5.0);
-            let field_bg = if glass_on {
+            let field_bg = if theme::is_oled_black() {
+                if glass_on {
+                    Color32::from_rgba_unmultiplied(10, 10, 13, 210)
+                } else {
+                    Color32::from_rgb(5, 5, 7)
+                }
+            } else if glass_on {
                 Color32::from_rgba_unmultiplied(10, 14, 24, 185)
             } else {
                 theme::BG_CANVAS

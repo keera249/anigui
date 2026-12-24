@@ -715,7 +715,7 @@ private fun ContinueWatchingCard(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Brush.verticalGradient(listOf(Color(0x44000000), Color.Transparent, Color(0xCC0B0D12))))
+                    .background(Brush.verticalGradient(listOf(Color(0x44000000), Color.Transparent, AniColors.BgCanvas.copy(alpha = 0.85f))))
             )
 
             // Top-right quick Info & Remove buttons
@@ -729,7 +729,7 @@ private fun ContinueWatchingCard(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(Color(0xBB0B0D12))
+                        .background(AniColors.BgCanvas.copy(alpha = 0.78f))
                         .then(if (actionsEnabled) Modifier.clickable(onClick = onInfo) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
@@ -739,7 +739,7 @@ private fun ContinueWatchingCard(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(Color(0xBB0B0D12))
+                        .background(AniColors.BgCanvas.copy(alpha = 0.78f))
                         .then(if (actionsEnabled) Modifier.clickable(onClick = onRemove) else Modifier),
                     contentAlignment = Alignment.Center
                 ) {

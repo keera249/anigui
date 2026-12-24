@@ -178,6 +178,13 @@ class WidgetSnapshotManagerTest {
             assertEquals(theme.primaryAccent.toArgb(), palette.accent)
             assertEquals(theme.logoDrawableRes, palette.logoDrawableRes)
         }
+        assertEquals(AppTheme.Obsidian, AppTheme.entries.first())
+        assertEquals(AppTheme.Obsidian, AppTheme.fromId(null))
+        assertEquals(AppTheme.Obsidian, AppTheme.fromId("obsidian"))
+        assertEquals(AppTheme.Obsidian, AppTheme.fromId("black"))
+        val obsidianPalette = WidgetThemePalette.fromTheme(AppTheme.Obsidian)
+        assertEquals(0xFF000000.toInt(), obsidianPalette.bgCanvas)
+        assertEquals(0xFF09090B.toInt(), obsidianPalette.onAccent)
     }
 
     @Test

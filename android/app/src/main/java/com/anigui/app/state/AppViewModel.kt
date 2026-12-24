@@ -255,7 +255,7 @@ data class UiState(
     val notificationPermissionPromptNonce: Int = 0,
 
     // Theme & Appearance
-    val activeTheme: AppTheme = AppTheme.Crimson,
+    val activeTheme: AppTheme = AppTheme.Obsidian,
     val liquidGlassEnabled: Boolean = true,
     val launcherIconFollowsTheme: Boolean = true,
     val showLaunchIntro: Boolean = true,

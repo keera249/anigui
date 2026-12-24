@@ -2737,7 +2737,7 @@ pub fn render_appearance_theme_rows(
         } else if theme::is_liquid_glass() {
             theme::glass_card_fill()
         } else {
-            theme::BG_ELEVATED
+            theme::elevated_bg()
         };
         let row_border = if selected {
             egui::Stroke::new(1.5, t_opt.primary_accent())
@@ -2757,28 +2757,63 @@ pub fn render_appearance_theme_rows(
                 let draw_row = |ui: &mut egui::Ui| {
                     let (swatch_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    ui.painter().circle_filled(
-                        swatch_rect.center(),
-                        14.0,
-                        t_opt.primary_accent(),
-                    );
-                    let border_alpha = if selected { 230u8 } else { 64u8 };
-                    ui.painter().circle_stroke(
-                        swatch_rect.center(),
-                        14.0,
-                        egui::Stroke::new(
-                            2.0,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
-                        ),
-                    );
-                    if selected {
-                        ui.painter().text(
+                    if t_opt.is_oled_black() {
+                        // Crisp OLED Black + Silver metallic swatch
+                        ui.painter().circle_filled(
                             swatch_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            icons::CHECK,
-                            egui::FontId::proportional(14.0),
-                            t_opt.on_accent(),
+                            14.0,
+                            Color32::from_rgb(5, 5, 7),
                         );
+                        ui.painter().circle_stroke(
+                            swatch_rect.center(),
+                            11.0,
+                            egui::Stroke::new(
+                                1.5,
+                                Color32::from_rgba_unmultiplied(228, 228, 231, 165),
+                            ),
+                        );
+                        let border_alpha = if selected { 245u8 } else { 145u8 };
+                        ui.painter().circle_stroke(
+                            swatch_rect.center(),
+                            14.0,
+                            egui::Stroke::new(
+                                2.0,
+                                Color32::from_rgba_unmultiplied(228, 228, 231, border_alpha),
+                            ),
+                        );
+                        if selected {
+                            ui.painter().text(
+                                swatch_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::CHECK,
+                                egui::FontId::proportional(14.0),
+                                Color32::from_rgb(249, 250, 251),
+                            );
+                        }
+                    } else {
+                        ui.painter().circle_filled(
+                            swatch_rect.center(),
+                            14.0,
+                            t_opt.primary_accent(),
+                        );
+                        let border_alpha = if selected { 230u8 } else { 64u8 };
+                        ui.painter().circle_stroke(
+                            swatch_rect.center(),
+                            14.0,
+                            egui::Stroke::new(
+                                2.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
+                            ),
+                        );
+                        if selected {
+                            ui.painter().text(
+                                swatch_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::CHECK,
+                                egui::FontId::proportional(14.0),
+                                t_opt.on_accent(),
+                            );
+                        }
                     }
 
                     ui.add_space(4.0);
@@ -3200,25 +3235,59 @@ fn render_compact_theme_swatches(
                     0.12,
                 );
                 let r = 13.5 + hover_t * 1.5;
-                ui.painter().circle_filled(s_rect.center(), r, t_opt.primary_accent());
-                let ring_col = if selected {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (60.0 + 130.0 * hover_t).round() as u8)
-                };
-                ui.painter().circle_stroke(
-                    s_rect.center(),
-                    r,
-                    Stroke::new(if selected { 2.2 } else { 1.2 }, ring_col),
-                );
-                if selected {
-                    ui.painter().text(
+                if t_opt.is_oled_black() {
+                    ui.painter()
+                        .circle_filled(s_rect.center(), r, Color32::from_rgb(5, 5, 7));
+                    ui.painter().circle_stroke(
                         s_rect.center(),
-                        Align2::CENTER_CENTER,
-                        icons::CHECK,
-                        egui::FontId::proportional(13.0),
-                        t_opt.on_accent(),
+                        r - 2.6,
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(228, 228, 231, 155)),
                     );
+                    let ring_col = if selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            228,
+                            228,
+                            231,
+                            (120.0 + 110.0 * hover_t).round() as u8,
+                        )
+                    };
+                    ui.painter().circle_stroke(
+                        s_rect.center(),
+                        r,
+                        Stroke::new(if selected { 2.2 } else { 1.4 }, ring_col),
+                    );
+                    if selected {
+                        ui.painter().text(
+                            s_rect.center(),
+                            Align2::CENTER_CENTER,
+                            icons::CHECK,
+                            egui::FontId::proportional(13.0),
+                            Color32::from_rgb(249, 250, 251),
+                        );
+                    }
+                } else {
+                    ui.painter().circle_filled(s_rect.center(), r, t_opt.primary_accent());
+                    let ring_col = if selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (60.0 + 130.0 * hover_t).round() as u8)
+                    };
+                    ui.painter().circle_stroke(
+                        s_rect.center(),
+                        r,
+                        Stroke::new(if selected { 2.2 } else { 1.2 }, ring_col),
+                    );
+                    if selected {
+                        ui.painter().text(
+                            s_rect.center(),
+                            Align2::CENTER_CENTER,
+                            icons::CHECK,
+                            egui::FontId::proportional(13.0),
+                            t_opt.on_accent(),
+                        );
+                    }
                 }
                 if s_resp
                     .on_hover_text(t(lang, t_opt.i18n_key()))

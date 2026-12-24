@@ -1,6 +1,6 @@
 [package]
 name = "e-ma"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 description = "E-MA — Native Desktop Anime, Movies & Series Streamer & Downloader"
 license = "GPL-3.0-or-later"

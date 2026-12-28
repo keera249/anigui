@@ -1194,6 +1194,11 @@ impl EmaApp {
         self.sync_active_profile_with_force(ctx, true, None);
     }
 
+    pub fn schedule_debounced_sync(&mut self, ctx: &egui::Context) {
+        self.pending_sync_debounce_at = Some(Instant::now());
+        ctx.request_repaint_after(Duration::from_millis(1250));
+    }
+
     pub fn sync_active_profile_with_force(
         &mut self,
         ctx: egui::Context,
@@ -2925,11 +2930,13 @@ impl EmaApp {
         }
 
         if lost_focus
-            && self.active_session.is_some()
             && self.logged_in_user.is_some()
             && self.sync_config.normalized_url().is_some()
         {
-            if let Some(ref session) = self.active_session {
+            if self.pending_sync_debounce_at.take().is_some() {
+                let mark = self.pending_playback_sync_mark.take();
+                self.sync_active_profile_with_force(ctx.clone(), true, mark);
+            } else if let Some(ref session) = self.active_session {
                 let al = extract_anilist_id(&session.anime.anilist_id).to_string();
                 let fname = format!("al_{al}_ep_{}.conf", session.episode);
                 let mark = snapshot_resume_files()
@@ -2942,12 +2949,18 @@ impl EmaApp {
         }
 
         if let Some(debounce_at) = self.pending_sync_debounce_at {
-            if debounce_at.elapsed() >= Duration::from_secs(2) && self.logged_in_user.is_some() {
+            let debounce_dur = Duration::from_millis(1200);
+            let elapsed = debounce_at.elapsed();
+            if elapsed >= debounce_dur && self.logged_in_user.is_some() {
                 self.pending_sync_debounce_at = None;
                 if self.sync_config.normalized_url().is_some() {
                     let mark = self.pending_playback_sync_mark.take();
                     self.sync_active_profile_with_force(ctx.clone(), true, mark);
                 }
+            } else if self.logged_in_user.is_some() {
+                ctx.request_repaint_after(
+                    debounce_dur.saturating_sub(elapsed) + Duration::from_millis(50),
+                );
             }
         }
 
@@ -3049,9 +3062,10 @@ impl EmaApp {
                 && self.sync_config.normalized_url().is_some()
                 && self
                     .last_cloud_sync_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
-                self.sync_active_profile_now(ctx.clone());
+                let force_retry = self.pending_offline_sync;
+                self.sync_active_profile_with_force(ctx.clone(), force_retry, None);
             }
         } else if has_pending_finished_check {
             self.reconcile_continue_watching();
@@ -7393,6 +7407,11 @@ impl EmaApp {
                                 self.refresh_history();
                                 self.check_missing_history_episodes(ctx.clone());
                                 self.request_missing_posters(&ctx);
+                                ctx.request_repaint();
+                            } else if is_active && outcome.pushed {
+                                self.watched_episodes = load_watched_episodes(&profile_id);
+                                self.episode_resumes = load_all_resumes_by_anime();
+                                ctx.request_repaint();
                             }
                             self.last_sync_status = Some(if outcome.throttled {
                                 "Cloud sync deferred (throttled).".to_string()
@@ -10685,7 +10704,11 @@ impl EmaApp {
 
     pub fn is_episode_watched(&self, anilist_id: &str, ep: &str) -> bool {
         let key = watched_episode_key(anilist_id, ep);
-        !key.is_empty() && self.watched_episodes.contains_key(&key)
+        !key.is_empty()
+            && self
+                .watched_episodes
+                .get(&key)
+                .is_some_and(|e| e.watched)
     }
 
     pub fn watched_episodes_set_for(&self, anilist_id: &str) -> HashSet<String> {
@@ -10695,8 +10718,9 @@ impl EmaApp {
         }
         let prefix = format!("{clean}::");
         self.watched_episodes
-            .keys()
-            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .iter()
+            .filter(|(_, entry)| entry.watched)
+            .filter_map(|(k, _)| k.strip_prefix(&prefix).map(str::to_string))
             .collect()
     }
 
@@ -10744,7 +10768,7 @@ impl EmaApp {
         anilist_id: &str,
         ep: &str,
         season_eps: &[String],
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
     ) {
         let Some(user_id) = self.logged_in_user.as_ref().map(|u| u.id.clone()) else {
             return;
@@ -10772,6 +10796,7 @@ impl EmaApp {
                 map.insert(
                     target_key.clone(),
                     WatchedEpisodeEntry {
+                        watched: true,
                         completed_at: ts,
                         auto_cascaded: false,
                     },
@@ -10786,7 +10811,7 @@ impl EmaApp {
             // Cascade earlier episodes WITHOUT touching ani-hsts or Watch Stats!
             for prev_ep in prev_eps {
                 let pk = watched_episode_key(&clean_al, &prev_ep);
-                if pk.is_empty() || map.contains_key(&pk) {
+                if pk.is_empty() || map.get(&pk).is_some_and(|e| e.watched) {
                     continue;
                 }
                 let ptomb = tombs.remove(&pk).unwrap_or(0);
@@ -10794,6 +10819,7 @@ impl EmaApp {
                 map.insert(
                     pk,
                     WatchedEpisodeEntry {
+                        watched: true,
                         completed_at: ts,
                         auto_cascaded: true,
                     },
@@ -10819,7 +10845,7 @@ impl EmaApp {
 
         if changed {
             bump_local_mutation_gen();
-            self.mark_profile_dirty_and_sync();
+            self.schedule_debounced_sync(ctx);
         }
     }
 
@@ -10828,7 +10854,7 @@ impl EmaApp {
         anilist_id: &str,
         eps: &[String],
         watched: bool,
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
     ) {
         let Some(user_id) = self.logged_in_user.as_ref().map(|u| u.id.clone()) else {
             return;
@@ -10858,6 +10884,7 @@ impl EmaApp {
                     map.insert(
                         key,
                         WatchedEpisodeEntry {
+                            watched: true,
                             completed_at: ts,
                             auto_cascaded: false,
                         },
@@ -10892,11 +10919,7 @@ impl EmaApp {
 
         if changed {
             bump_local_mutation_gen();
-            if !watched {
-                self.sync_active_profile_with_force(self.egui_ctx_cache.clone(), true, None);
-            } else {
-                self.mark_profile_dirty_and_sync();
-            }
+            self.schedule_debounced_sync(ctx);
         }
     }
 

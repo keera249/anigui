@@ -718,6 +718,207 @@ function extractLibraryTombstones(rawLibraryJson) {
   return out;
 }
 
+const SEASON_EP_TOKEN_RE = /^(?:s(\d{1,3})\s*e(\d{1,4})|(\d{1,3})x(\d{1,4}))$/i;
+
+function normalizeWatchedMediaId(raw) {
+  const trimmed = String(raw ?? "").trim();
+  const noPrefix = trimmed.replace(/^al:/, "");
+  return noPrefix.split("::")[0].split(":")[0].trim();
+}
+
+function normalizeWatchedEpisodeToken(raw) {
+  const ascii = normalizeDigits(raw).trim();
+  if (!ascii) return "";
+  const m = ascii.match(SEASON_EP_TOKEN_RE);
+  if (m) {
+    const s = Number(m[1] ?? m[3]);
+    const e = Number(m[2] ?? m[4]);
+    if (Number.isFinite(s) && Number.isFinite(e)) {
+      return `S${String(s).padStart(2, "0")}E${String(e).padStart(2, "0")}`;
+    }
+  }
+  return ascii;
+}
+
+function normalizeWatchedEpisodeKey(raw) {
+  const s = String(raw ?? "");
+  const idx = s.indexOf("::");
+  if (idx <= 0) return "";
+  const cleanId = normalizeWatchedMediaId(s.slice(0, idx));
+  const cleanEp = normalizeWatchedEpisodeToken(s.slice(idx + 2));
+  if (!cleanId || !cleanEp) return "";
+  return `${cleanId}::${cleanEp}`;
+}
+
+function shouldPreferWatchedEntry(candidate, current) {
+  if (!current) return true;
+  if (candidate.updatedAt > current.updatedAt) return true;
+  if (candidate.updatedAt < current.updatedAt) return false;
+  // Tie on updatedAt: watched: false wins to prevent same-second resurrection
+  if (!candidate.watched && current.watched) return true;
+  if (candidate.watched && !current.watched) return false;
+  // Both watched with equal updatedAt: explicit (non-auto_cascaded) wins
+  if (candidate.watched && current.watched) {
+    if (!candidate.auto_cascaded && current.auto_cascaded) return true;
+  }
+  return false;
+}
+
+function parseWatchedEntryObj(rawEntry) {
+  if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
+  const watched = typeof rawEntry.watched === "boolean" ? rawEntry.watched : true;
+  const tsCandidate =
+    rawEntry.updatedAt ??
+    rawEntry.updated_at ??
+    rawEntry.completed_at ??
+    rawEntry.watched_at ??
+    0;
+  const parsedTs = Number(tsCandidate);
+  const updatedAt = Number.isFinite(parsedTs) && parsedTs > 0 ? Math.floor(parsedTs) : 0;
+  const autoCascaded = watched && Boolean(rawEntry.auto_cascaded);
+  const out = { watched, updatedAt };
+  if (autoCascaded) {
+    out.auto_cascaded = true;
+  }
+  return out;
+}
+
+function extractCanonicalWatchedEpisodes(state) {
+  const out = {};
+  if (!state || typeof state !== "object" || Array.isArray(state)) return out;
+
+  const consider = (rawKey, entry) => {
+    if (!entry) return;
+    const nk = normalizeWatchedEpisodeKey(rawKey);
+    if (!nk) return;
+    if (shouldPreferWatchedEntry(entry, out[nk])) {
+      out[nk] = entry;
+    }
+  };
+
+  // 1. Legacy watched_episodes_json (string or object)
+  let legacyJson = state.watched_episodes_json;
+  if (typeof legacyJson === "string") {
+    const trimmed = legacyJson.trim();
+    if (trimmed) {
+      try {
+        legacyJson = JSON.parse(trimmed);
+      } catch {
+        legacyJson = null;
+      }
+    } else {
+      legacyJson = null;
+    }
+  }
+  if (legacyJson && typeof legacyJson === "object" && !Array.isArray(legacyJson)) {
+    for (const [k, v] of Object.entries(legacyJson)) {
+      consider(k, parseWatchedEntryObj(v));
+    }
+  }
+
+  // 2. Legacy watched_episode_tombstones
+  const legacyTombs = extractTimestampMap(state.watched_episode_tombstones);
+  for (const [k, ts] of Object.entries(legacyTombs)) {
+    consider(k, { watched: false, updatedAt: Math.floor(ts) });
+  }
+
+  // 3. Canonical watchedEpisodes / watched_episodes
+  for (const field of [state.watched_episodes, state.watchedEpisodes]) {
+    if (field && typeof field === "object" && !Array.isArray(field)) {
+      for (const [k, v] of Object.entries(field)) {
+        consider(k, parseWatchedEntryObj(v));
+      }
+    }
+  }
+
+  return out;
+}
+
+function mergeCanonicalWatchedEpisodes(existingMap, incomingMap) {
+  const merged = {};
+  for (const [k, v] of Object.entries(existingMap || {})) {
+    const nk = normalizeWatchedEpisodeKey(k);
+    if (!nk) continue;
+    if (shouldPreferWatchedEntry(v, merged[nk])) {
+      merged[nk] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(incomingMap || {})) {
+    const nk = normalizeWatchedEpisodeKey(k);
+    if (!nk) continue;
+    if (shouldPreferWatchedEntry(v, merged[nk])) {
+      merged[nk] = v;
+    }
+  }
+  return merged;
+}
+
+function hasAnyWatchedField(state) {
+  if (!state || typeof state !== "object") return false;
+  return (
+    state.watchedEpisodes !== undefined ||
+    state.watched_episodes !== undefined ||
+    state.watched_episodes_json !== undefined ||
+    state.watched_episode_tombstones !== undefined
+  );
+}
+
+function applyCanonicalWatchedToState(targetState, mergedMap, hadAnyField) {
+  if (!targetState || typeof targetState !== "object") return targetState;
+  const keys = Object.keys(mergedMap || {}).sort();
+  if (keys.length > 0) {
+    const canonicalObj = {};
+    const activeLegacy = {};
+    const tombstones = {};
+    for (const k of keys) {
+      const entry = mergedMap[k];
+      const canonicalEntry = {
+        watched: Boolean(entry.watched),
+        updatedAt: Number(entry.updatedAt || 0),
+      };
+      if (canonicalEntry.watched && entry.auto_cascaded) {
+        canonicalEntry.auto_cascaded = true;
+      }
+      canonicalObj[k] = canonicalEntry;
+      if (canonicalEntry.watched) {
+        activeLegacy[k] = {
+          completed_at: canonicalEntry.updatedAt,
+          auto_cascaded: Boolean(canonicalEntry.auto_cascaded),
+        };
+      } else if (canonicalEntry.updatedAt > 0) {
+        tombstones[k] = canonicalEntry.updatedAt;
+      }
+    }
+    targetState.watchedEpisodes = canonicalObj;
+    targetState.watched_episodes_json = JSON.stringify(activeLegacy);
+    targetState.watched_episode_tombstones = tombstones;
+  } else if (hadAnyField) {
+    targetState.watchedEpisodes = {};
+    targetState.watched_episodes_json = null;
+    targetState.watched_episode_tombstones = {};
+  }
+  return targetState;
+}
+
+function extractWatchedUnwatchTimestamps(state) {
+  const canonical = extractCanonicalWatchedEpisodes(state);
+  const out = {};
+  for (const [k, entry] of Object.entries(canonical)) {
+    if (!entry.watched && entry.updatedAt > 0) {
+      out[k] = entry.updatedAt;
+    }
+  }
+  return out;
+}
+
+function enrichStateForResponse(state) {
+  if (!state || typeof state !== "object") return state;
+  if (!hasAnyWatchedField(state)) return state;
+  const copy = { ...state };
+  const canonical = extractCanonicalWatchedEpisodes(state);
+  return applyCanonicalWatchedToState(copy, canonical, true);
+}
+
 function isPlanToWatchStatusList(rawList) {
   if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)) return false;
   const idNorm = String(rawList.id ?? "").trim().toLowerCase();
@@ -1059,7 +1260,8 @@ function hasNewerTombstones(existingState, incomingState) {
       Object.keys(extractTimestampMap(incomingState.resume_tombstones)).length > 0 ||
       Object.keys(extractTimestampMap(incomingState.bookmark_tombstones)).length > 0 ||
       Object.keys(extractCwHiddenTimestamps(incomingState.cw_hidden_json)).length > 0 ||
-      Object.keys(extractLibraryTombstones(incomingState.library_json)).length > 0
+      Object.keys(extractLibraryTombstones(incomingState.library_json)).length > 0 ||
+      Object.keys(extractWatchedUnwatchTimestamps(incomingState)).length > 0
     );
   }
   return (
@@ -1086,6 +1288,10 @@ function hasNewerTombstones(existingState, incomingState) {
     hasNewerTombstoneEntry(
       extractLibraryTombstones(existingState.library_json),
       extractLibraryTombstones(incomingState.library_json),
+    ) ||
+    hasNewerTombstoneEntry(
+      extractWatchedUnwatchTimestamps(existingState),
+      extractWatchedUnwatchTimestamps(incomingState),
     )
   );
 }
@@ -1700,7 +1906,7 @@ export default {
           {
             ok: true,
             profile: toPublicProfile(user, env),
-            state: row ? row.state : null,
+            state: row ? enrichStateForResponse(row.state) : null,
             ...meta,
           },
           200,
@@ -1725,7 +1931,7 @@ export default {
           {
             ok: true,
             profile: toPublicProfile(auth.user, env),
-            state: row ? row.state : null,
+            state: row ? enrichStateForResponse(row.state) : null,
             ...meta,
           },
           200,
@@ -1762,7 +1968,7 @@ export default {
               error: "Sync conflict",
               conflict: true,
               current_rev: existingRev,
-              state: existing,
+              state: enrichStateForResponse(existing),
             },
             409,
             env,
@@ -1794,6 +2000,12 @@ export default {
             env,
           );
         }
+
+        const existingWatched = extractCanonicalWatchedEpisodes(existing);
+        const incomingWatched = extractCanonicalWatchedEpisodes(state);
+        const mergedWatched = mergeCanonicalWatchedEpisodes(existingWatched, incomingWatched);
+        const hadWatched = hasAnyWatchedField(existing) || hasAnyWatchedField(state);
+        applyCanonicalWatchedToState(state, mergedWatched, hadWatched);
 
         const newRev = existingRev + 1;
         const updatedAt = Number(state.updated_at || nowSec);

@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !define APP_NAME "E-MA"
-!define APP_VERSION "2.3.0"
+!define APP_VERSION "2.3.1"
 !define APP_EXE "e-ma.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\E-MA"
 

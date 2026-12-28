@@ -746,12 +746,33 @@ fn default_bookmark_media_type() -> String {
     "anime".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_watched_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchedEpisodeEntry {
-    #[serde(default, alias = "watched_at")]
+    #[serde(default = "default_watched_true")]
+    pub watched: bool,
+    #[serde(
+        default,
+        alias = "updatedAt",
+        alias = "updated_at",
+        alias = "watched_at"
+    )]
     pub completed_at: u64,
     #[serde(default)]
     pub auto_cascaded: bool,
+}
+
+impl Default for WatchedEpisodeEntry {
+    fn default() -> Self {
+        Self {
+            watched: true,
+            completed_at: 0,
+            auto_cascaded: false,
+        }
+    }
 }
 
 pub fn normalize_watched_media_id(raw: &str) -> String {
@@ -768,9 +789,30 @@ pub fn normalize_watched_media_id(raw: &str) -> String {
         .to_string()
 }
 
+pub fn normalize_watched_episode_token(ep_no: &str) -> String {
+    let ascii: String = ep_no
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
+            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+            _ => c,
+        })
+        .collect();
+    let clean = ascii.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if let Some((s, e)) = crate::cinema::parse_season_episode_token(clean) {
+        return format!("S{s:02}E{e:02}");
+    }
+    clean.to_string()
+}
+
 pub fn watched_episode_key(media_id: &str, ep_no: &str) -> String {
     let clean_id = normalize_watched_media_id(media_id);
-    let clean_ep = ep_no.trim();
+    let clean_ep = normalize_watched_episode_token(ep_no);
     if clean_id.is_empty() || clean_ep.is_empty() {
         return String::new();
     }

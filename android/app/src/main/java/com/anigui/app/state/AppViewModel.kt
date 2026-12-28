@@ -464,6 +464,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (syncUrl.isNotBlank()) {
+                    lastResumeSyncAtMs = System.currentTimeMillis()
                     syncNow(silent = true)
                     if (savedSession.profile.isAdmin) {
                         refreshProfilesFromServer()
@@ -1195,10 +1196,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun scheduleDebouncedSync() {
+    fun scheduleDebouncedSync(delayMs: Long = 1200L) {
         debouncedSyncJob?.cancel()
         debouncedSyncJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(2000L)
+            delay(delayMs)
             syncNow(silent = true, force = true)
         }
     }
@@ -1413,13 +1414,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResumed() {
         if (_ui.value.activeProfile == null || _ui.value.syncServerUrl.isBlank()) return
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastResumeSyncAtMs >= 20_000L) {
+        if (nowMs - lastResumeSyncAtMs >= 5_000L) {
             lastResumeSyncAtMs = nowMs
             syncNow(silent = true, force = false)
         }
     }
 
     fun onAppBackgrounded() {
+        if (debouncedSyncJob?.isActive == true && _ui.value.activeProfile != null && _ui.value.syncServerUrl.isNotBlank()) {
+            debouncedSyncJob?.cancel()
+            debouncedSyncJob = null
+            syncNow(silent = true, force = true)
+        }
         val prof = _ui.value.activeProfile ?: return
         val s = _ui.value.activeSession ?: return
         if (s.anime.anilistId.isBlank()) return
@@ -4571,11 +4577,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         history = store.loadHistory(prof.id)
                     )
                 }
-                if (!watched) {
-                    syncNow(silent = true, force = true)
-                } else {
-                    scheduleDebouncedSync()
-                }
+                scheduleDebouncedSync()
             }
         }
     }

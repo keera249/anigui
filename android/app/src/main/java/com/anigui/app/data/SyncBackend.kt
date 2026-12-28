@@ -578,16 +578,30 @@ object SyncBackend {
             tomb == 0L || bm.updatedAt > tomb
         }
 
-        // Watched episodes + permanent unwatch tombstones (pruned only when completedAt > tomb)
-        val watchedTombs = mergeMaxMap(
+        // Watched episodes + permanent unwatch tombstones (canonical LWW map + mirrored legacy fields)
+        val canonicalWatched = sortedMapOf<String, WatchedEpisodeEntry>()
+        for ((k, entry) in store.loadWatchedEpisodes(profileId)) {
+            putCanonicalWatchedLww(
+                canonicalWatched,
+                k,
+                entry.copy(autoCascaded = entry.watched && entry.autoCascaded)
+            )
+        }
+        val watchedTombsRaw = mergeMaxMap(
             snap.watchedEpisodeTombstones,
             store.loadWatchedEpisodeTombstones(profileId)
-        ).toMutableMap()
-        val rawWatched = store.loadWatchedEpisodes(profileId)
-        val filteredWatched = rawWatched.filter { (k, entry) ->
-            val tomb = watchedTombs[k] ?: 0L
-            tomb == 0L || entry.completedAt > tomb
+        )
+        for ((k, ts) in watchedTombsRaw) {
+            if (ts > 0L) {
+                putCanonicalWatchedLww(
+                    canonicalWatched,
+                    k,
+                    WatchedEpisodeEntry(completedAt = ts, autoCascaded = false, watched = false)
+                )
+            }
         }
+        val (activeWatched, watchedTombs) = splitCanonicalWatched(canonicalWatched)
+        val hasWatchedFile = canonicalWatched.isNotEmpty() || store.watchedEpisodesFile(profileId).exists()
 
         return ProfileSyncBundle(
             profileId = profileId,
@@ -603,10 +617,11 @@ object SyncBackend {
             historyTombstones = histTombs,
             bookmarksJson = TimestampBookmark.listToJsonString(filteredBookmarks),
             bookmarkTombstones = bookTombs,
-            watchedEpisodesJson = if (filteredWatched.isEmpty() && !store.watchedEpisodesFile(profileId).exists()) {
+            watchedEpisodes = canonicalWatched,
+            watchedEpisodesJson = if (activeWatched.isEmpty() && !hasWatchedFile) {
                 null
             } else {
-                WatchedEpisodeEntry.mapToJsonString(filteredWatched)
+                WatchedEpisodeEntry.mapToJsonString(activeWatched)
             },
             watchedEpisodeTombstones = watchedTombs
         )
@@ -652,14 +667,17 @@ object SyncBackend {
             store.saveBookmarks(profileId, activeBookmarks)
             store.saveBookmarkTombstones(profileId, bundle.bookmarkTombstones)
         }
-        if (bundle.watchedEpisodesJson != null || bundle.watchedEpisodeTombstones.isNotEmpty()) {
-            val activeWatched = WatchedEpisodeEntry.mapFromJsonString(bundle.watchedEpisodesJson)
-                .filter { (k, entry) ->
-                    val tomb = bundle.watchedEpisodeTombstones[k] ?: 0L
-                    tomb == 0L || entry.completedAt > tomb
-                }
+        val canonicalWatched = canonicalWatchedEpisodesFromBundle(bundle)
+        var snapshotWatchedTombs = bundle.watchedEpisodeTombstones
+        if (canonicalWatched.isNotEmpty() ||
+            bundle.watchedEpisodes.isNotEmpty() ||
+            bundle.watchedEpisodesJson != null ||
+            bundle.watchedEpisodeTombstones.isNotEmpty()
+        ) {
+            val (activeWatched, tombs) = splitCanonicalWatched(canonicalWatched)
             store.saveWatchedEpisodes(profileId, activeWatched)
-            store.saveWatchedEpisodeTombstones(profileId, bundle.watchedEpisodeTombstones)
+            store.saveWatchedEpisodeTombstones(profileId, tombs)
+            snapshotWatchedTombs = tombs
         }
         store.saveSyncSnapshot(
             profileId,
@@ -670,7 +688,7 @@ object SyncBackend {
                 deletedContinueWatching = bundle.deletedContinueWatching,
                 historyTombstones = bundle.historyTombstones,
                 bookmarkTombstones = bundle.bookmarkTombstones,
-                watchedEpisodeTombstones = bundle.watchedEpisodeTombstones
+                watchedEpisodeTombstones = snapshotWatchedTombs
             )
         )
     }
@@ -859,6 +877,73 @@ object SyncBackend {
         ).ensureDefaults()
     }
 
+    private fun shouldPreferWatchedEntry(candidate: WatchedEpisodeEntry, current: WatchedEpisodeEntry?): Boolean {
+        if (current == null) return true
+        if (candidate.completedAt > current.completedAt) return true
+        if (candidate.completedAt < current.completedAt) return false
+        if (!candidate.watched && current.watched) return true
+        if (candidate.watched && !current.watched) return false
+        return candidate.watched && current.watched && !candidate.autoCascaded && current.autoCascaded
+    }
+
+    private fun putCanonicalWatchedLww(
+        target: MutableMap<String, WatchedEpisodeEntry>,
+        rawKey: String,
+        entry: WatchedEpisodeEntry
+    ) {
+        val nk = normalizeWatchedEpisodeKey(rawKey)
+        if (nk.isBlank()) return
+        val normalized = if (entry.watched) entry else entry.copy(autoCascaded = false)
+        if (shouldPreferWatchedEntry(normalized, target[nk])) {
+            target[nk] = normalized
+        }
+    }
+
+    fun canonicalWatchedEpisodesFromBundle(bundle: ProfileSyncBundle): Map<String, WatchedEpisodeEntry> {
+        val out = sortedMapOf<String, WatchedEpisodeEntry>()
+        WatchedEpisodeEntry.mapFromJsonString(bundle.watchedEpisodesJson).forEach { (k, v) ->
+            putCanonicalWatchedLww(out, k, v)
+        }
+        bundle.watchedEpisodeTombstones.forEach { (k, ts) ->
+            if (ts > 0L) {
+                putCanonicalWatchedLww(
+                    out,
+                    k,
+                    WatchedEpisodeEntry(completedAt = ts, autoCascaded = false, watched = false)
+                )
+            }
+        }
+        bundle.watchedEpisodes.forEach { (k, v) ->
+            putCanonicalWatchedLww(out, k, v)
+        }
+        return out
+    }
+
+    fun mergeCanonicalWatchedMaps(
+        local: Map<String, WatchedEpisodeEntry>,
+        remote: Map<String, WatchedEpisodeEntry>
+    ): Map<String, WatchedEpisodeEntry> {
+        val out = sortedMapOf<String, WatchedEpisodeEntry>()
+        local.forEach { (k, v) -> putCanonicalWatchedLww(out, k, v) }
+        remote.forEach { (k, v) -> putCanonicalWatchedLww(out, k, v) }
+        return out
+    }
+
+    private fun splitCanonicalWatched(
+        map: Map<String, WatchedEpisodeEntry>
+    ): Pair<Map<String, WatchedEpisodeEntry>, Map<String, Long>> {
+        val active = sortedMapOf<String, WatchedEpisodeEntry>()
+        val tombs = sortedMapOf<String, Long>()
+        map.forEach { (k, v) ->
+            if (v.watched) {
+                active[k] = v
+            } else if (v.completedAt > 0L) {
+                tombs[k] = v.completedAt
+            }
+        }
+        return active to tombs
+    }
+
     private fun mergeMaxMap(a: Map<String, Long>, b: Map<String, Long>): Map<String, Long> {
         val out = a.toMutableMap()
         for ((k, v) in b) out[k] = maxOf(out[k] ?: 0L, v)
@@ -875,7 +960,19 @@ object SyncBackend {
     ): ProfileSyncBundle {
         if (remote == null) return local
         if (!local.hasAnyData() && remote.hasAnyData()) {
-            return remote.copy(schemaVersion = PROFILE_SYNC_SCHEMA_V2)
+            val canonicalRemote = canonicalWatchedEpisodesFromBundle(remote)
+            val (activeRemote, remoteTombs) = splitCanonicalWatched(canonicalRemote)
+            val hadWatched = canonicalRemote.isNotEmpty() || remote.watchedEpisodesJson != null
+            return remote.copy(
+                schemaVersion = PROFILE_SYNC_SCHEMA_V2,
+                watchedEpisodes = canonicalRemote,
+                watchedEpisodesJson = if (activeRemote.isEmpty() && !hadWatched) {
+                    null
+                } else {
+                    WatchedEpisodeEntry.mapToJsonString(activeRemote)
+                },
+                watchedEpisodeTombstones = remoteTombs
+            )
         }
 
         val now = nowSec.coerceAtLeast(1L)
@@ -1037,35 +1134,19 @@ object SyncBackend {
         }
         val mergedBookmarksJson = TimestampBookmark.listToJsonString(bookmarkMap.values.toList())
 
-        // 8. Episode watched flags + permanent unwatch tombstones (anti-resurrection)
-        val mergedWatchedTombs = mergeMaxMap(local.watchedEpisodeTombstones, remote.watchedEpisodeTombstones)
-            .filterKeys { normalizeWatchedEpisodeKey(it).isNotBlank() }
-            .mapKeys { normalizeWatchedEpisodeKey(it.key) }
-            .toMutableMap()
-        val watchedMap = sortedMapOf<String, WatchedEpisodeEntry>()
-        fun considerWatched(raw: String?, isRemote: Boolean) {
-            for ((k, entry) in WatchedEpisodeEntry.mapFromJsonString(raw)) {
-                val tomb = mergedWatchedTombs[k] ?: 0L
-                if (tomb > 0L && tomb >= entry.completedAt) continue
-                val cur = watchedMap[k]
-                val takeNew = cur == null ||
-                    entry.completedAt > cur.completedAt ||
-                    (entry.completedAt == cur.completedAt && (isRemote || (!entry.autoCascaded && cur.autoCascaded)))
-                if (takeNew) {
-                    watchedMap[k] = entry
-                }
-            }
-        }
-        considerWatched(local.watchedEpisodesJson, false)
-        considerWatched(remote.watchedEpisodesJson, true)
-        watchedMap.forEach { (k, entry) ->
-            val tomb = mergedWatchedTombs[k] ?: 0L
-            if (tomb in 1L until entry.completedAt) mergedWatchedTombs.remove(k)
-        }
-        val mergedWatchedJson = if (watchedMap.isEmpty() && local.watchedEpisodesJson == null && remote.watchedEpisodesJson == null) {
+        // 8. Episode watched flags + permanent unwatch tombstones via canonical per-episode LWW
+        val mergedCanonicalWatched = mergeCanonicalWatchedMaps(
+            canonicalWatchedEpisodesFromBundle(local),
+            canonicalWatchedEpisodesFromBundle(remote)
+        )
+        val (activeWatched, mergedWatchedTombs) = splitCanonicalWatched(mergedCanonicalWatched)
+        val hadAnyWatched = mergedCanonicalWatched.isNotEmpty() ||
+            local.watchedEpisodesJson != null ||
+            remote.watchedEpisodesJson != null
+        val mergedWatchedJson = if (activeWatched.isEmpty() && !hadAnyWatched) {
             null
         } else {
-            WatchedEpisodeEntry.mapToJsonString(watchedMap)
+            WatchedEpisodeEntry.mapToJsonString(activeWatched)
         }
 
         return ProfileSyncBundle(
@@ -1082,6 +1163,7 @@ object SyncBackend {
             historyTombstones = mergedHistTombs,
             bookmarksJson = mergedBookmarksJson,
             bookmarkTombstones = mergedBookmarkTombs,
+            watchedEpisodes = mergedCanonicalWatched,
             watchedEpisodesJson = mergedWatchedJson,
             watchedEpisodeTombstones = mergedWatchedTombs
         )
@@ -1144,8 +1226,7 @@ object SyncBackend {
             a.historyTombstones == b.historyTombstones &&
             normalizeBookmarksForCompare(a.bookmarksJson) == normalizeBookmarksForCompare(b.bookmarksJson) &&
             a.bookmarkTombstones == b.bookmarkTombstones &&
-            normalizeWatchedForCompare(a.watchedEpisodesJson) == normalizeWatchedForCompare(b.watchedEpisodesJson) &&
-            a.watchedEpisodeTombstones == b.watchedEpisodeTombstones
+            canonicalWatchedEpisodesFromBundle(a) == canonicalWatchedEpisodesFromBundle(b)
     }
 
     private fun hasNewerMapEntry(existing: Map<String, Long>, incoming: Map<String, Long>): Boolean =
@@ -1175,6 +1256,9 @@ object SyncBackend {
             .mapValues { it.value.effectiveHiddenAt() }
             .filterValues { it > 0L }
         val localLibTombs = extractLibraryTombstonesMap(local.libraryJson)
+        val localWatchedTombs = canonicalWatchedEpisodesFromBundle(local)
+            .filterValues { !it.watched && it.completedAt > 0L }
+            .mapValues { it.value.completedAt }
         if (remote == null) {
             return local.deletedContinueWatching.isNotEmpty() ||
                 local.historyTombstones.isNotEmpty() ||
@@ -1182,19 +1266,22 @@ object SyncBackend {
                 localHiddenTs.isNotEmpty() ||
                 localLibTombs.isNotEmpty() ||
                 local.bookmarkTombstones.isNotEmpty() ||
-                local.watchedEpisodeTombstones.isNotEmpty()
+                localWatchedTombs.isNotEmpty()
         }
         val remoteHiddenTs = parseCwHiddenMap(remote.cwHiddenJson)
             .mapValues { it.value.effectiveHiddenAt() }
             .filterValues { it > 0L }
         val remoteLibTombs = extractLibraryTombstonesMap(remote.libraryJson)
+        val remoteWatchedTombs = canonicalWatchedEpisodesFromBundle(remote)
+            .filterValues { !it.watched && it.completedAt > 0L }
+            .mapValues { it.value.completedAt }
         return hasNewerMapEntry(remote.deletedContinueWatching, local.deletedContinueWatching) ||
             hasNewerMapEntry(remote.historyTombstones, local.historyTombstones) ||
             hasNewerMapEntry(remote.resumeTombstones, local.resumeTombstones) ||
             hasNewerMapEntry(remoteHiddenTs, localHiddenTs) ||
             hasNewerMapEntry(remoteLibTombs, localLibTombs) ||
             hasNewerMapEntry(remote.bookmarkTombstones, local.bookmarkTombstones) ||
-            hasNewerMapEntry(remote.watchedEpisodeTombstones, local.watchedEpisodeTombstones)
+            hasNewerMapEntry(remoteWatchedTombs, localWatchedTombs)
     }
 
     fun syncProfileBidirectional(
@@ -1230,6 +1317,21 @@ object SyncBackend {
                 effectiveForce = true
             }
             val merged = mergeBundles(store, local, remoteState)
+            val pulledChanges = !bundlesEqual(local, merged)
+            if (pulledChanges) {
+                val mutatedBeforePush = synchronized(diskLock) {
+                    if (getMutationGen() != genBefore) {
+                        true
+                    } else {
+                        applyBundleToDisk(store, profileId, merged, remoteState?.rev ?: local.rev)
+                        false
+                    }
+                }
+                if (mutatedBeforePush) {
+                    effectiveForce = true
+                    return@repeat
+                }
+            }
             val needsPush = when {
                 remoteState == null -> merged.hasAnyData()
                 remoteState!!.schemaVersion < PROFILE_SYNC_SCHEMA_V2 -> true
@@ -1237,14 +1339,11 @@ object SyncBackend {
             }
             if (!needsPush) {
                 val rev = remoteState?.rev ?: local.rev
-                val pulledChanges = !bundlesEqual(local, merged)
                 val mutatedMidflight = synchronized(diskLock) {
                     if (getMutationGen() != genBefore) {
                         true
                     } else {
-                        if (pulledChanges) {
-                            applyBundleToDisk(store, profileId, merged, rev)
-                        } else {
+                        if (!pulledChanges) {
                             val snap = store.loadSyncSnapshot(profileId)
                             if (snap.rev != rev) {
                                 store.saveSyncSnapshot(profileId, snap.copy(rev = rev))
@@ -1275,7 +1374,9 @@ object SyncBackend {
                                 snap.copy(
                                     resumeTombstones = merged.resumeTombstones,
                                     deletedContinueWatching = merged.deletedContinueWatching,
-                                    historyTombstones = merged.historyTombstones
+                                    historyTombstones = merged.historyTombstones,
+                                    bookmarkTombstones = merged.bookmarkTombstones,
+                                    watchedEpisodeTombstones = merged.watchedEpisodeTombstones
                                 )
                             )
                             false

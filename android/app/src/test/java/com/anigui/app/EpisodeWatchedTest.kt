@@ -2,6 +2,7 @@ package com.anigui.app
 
 import androidx.compose.ui.graphics.Color
 import com.anigui.app.data.AppTheme
+import com.anigui.app.data.CinemaClient
 import com.anigui.app.data.LibraryState
 import com.anigui.app.data.MonthlyRecapCalculator
 import com.anigui.app.data.PROFILE_SYNC_SCHEMA_V2
@@ -15,12 +16,14 @@ import com.anigui.app.data.WatchedEpisodeEntry
 import com.anigui.app.data.computeNextUpEpisode
 import com.anigui.app.data.precedingEpisodesInSeason
 import com.anigui.app.data.watchedEpisodeKey
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneOffset
+import java.util.Locale
 
 class EpisodeWatchedTest {
 
@@ -118,5 +121,78 @@ class EpisodeWatchedTest {
         // Watched flags are stored independently of history/resume, so stats remain exact
         assertEquals(statsBefore, WatchStatsCalculator.compute(lib, history))
         assertEquals(recapBefore, MonthlyRecapCalculator.compute(lib, history, RecapMonthKey(2025, 12), ZoneOffset.UTC))
+    }
+
+    @Test
+    fun canonicalWatchedEpisodesTwoWayLwwAndJsonRoundTrip() {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar"))
+            assertEquals("S01E02", CinemaClient.formatSeasonEpisodeToken(1, 2))
+            assertEquals("tv_tt0944947::S01E02", watchedEpisodeKey("al:tv_tt0944947::", "s١e٢"))
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+
+        // Desktop marked Ep 1-3 watched in canonical JSON payload (no legacy watched_episodes_json)
+        val desktopJson = JSONObject(
+            """
+            {
+              "profile_id": "keera",
+              "schema_version": 2,
+              "rev": 5,
+              "updated_at": 1003,
+              "watchedEpisodes": {
+                "tv_tt0944947::S01E01": { "watched": true, "updatedAt": 1001 },
+                "tv_tt0944947::S01E02": { "watched": true, "updatedAt": 1002 },
+                "tv_tt0944947::S01E03": { "watched": true, "updatedAt": 1003 }
+              }
+            }
+            """.trimIndent()
+        )
+        val desktopBundle = ProfileSyncBundle.fromJson(desktopJson)
+        assertTrue(desktopBundle.hasAnyData())
+
+        // Android watched Ep 4 locally
+        val androidBundle = ProfileSyncBundle(
+            profileId = "keera",
+            schemaVersion = PROFILE_SYNC_SCHEMA_V2,
+            rev = 4L,
+            updatedAt = 1500L,
+            watchedEpisodes = mapOf(
+                "tv_tt0944947::s1e4" to WatchedEpisodeEntry(completedAt = 1500L, autoCascaded = false, watched = true)
+            )
+        )
+
+        val merged = SyncBackend.mergeBundles(androidBundle, desktopBundle)
+        val season = (1..6).map { CinemaClient.formatSeasonEpisodeToken(1, it) }
+        val watchedSet = merged.watchedEpisodes.entries
+            .filter { it.value.watched }
+            .map { it.key.removePrefix("tv_tt0944947::") }
+            .toSet()
+        assertEquals(setOf("S01E01", "S01E02", "S01E03", "S01E04"), watchedSet)
+        assertEquals("S01E05", computeNextUpEpisode(season, watchedSet, emptySet()))
+
+        // Unmark Ep 3 on Android with newer timestamp -> must override Ep 3 and trigger tombstone push
+        val unwatchAndroid = merged.copy(
+            updatedAt = 2000L,
+            watchedEpisodes = merged.watchedEpisodes + (
+                "tv_tt0944947::S01E03" to WatchedEpisodeEntry(completedAt = 2000L, watched = false)
+            ),
+            watchedEpisodeTombstones = mapOf("tv_tt0944947::S01E03" to 2000L)
+        )
+        assertTrue(SyncBackend.hasNewerTombstones(unwatchAndroid, desktopBundle))
+        val mergedAfterUnwatch = SyncBackend.mergeBundles(unwatchAndroid, desktopBundle)
+        assertFalse(mergedAfterUnwatch.watchedEpisodes["tv_tt0944947::S01E03"]?.watched ?: true)
+        assertEquals(2000L, mergedAfterUnwatch.watchedEpisodeTombstones["tv_tt0944947::S01E03"])
+        val legacyAfter = WatchedEpisodeEntry.mapFromJsonString(mergedAfterUnwatch.watchedEpisodesJson)
+        assertFalse(legacyAfter.containsKey("tv_tt0944947::S01E03"))
+        assertTrue(legacyAfter.containsKey("tv_tt0944947::S01E04"))
+
+        // JSON wire serialization preserves both canonical watchedEpisodes and legacy mirrored fields
+        val wire = ProfileSyncBundle.fromJson(mergedAfterUnwatch.toJson())
+        assertTrue(SyncBackend.bundlesEqual(mergedAfterUnwatch, wire))
+        assertEquals(false, mergedAfterUnwatch.toJson().getJSONObject("watchedEpisodes").getJSONObject("tv_tt0944947::S01E03").getBoolean("watched"))
+        assertEquals(2000L, mergedAfterUnwatch.toJson().getJSONObject("watchedEpisodes").getJSONObject("tv_tt0944947::S01E03").getLong("updatedAt"))
     }
 }

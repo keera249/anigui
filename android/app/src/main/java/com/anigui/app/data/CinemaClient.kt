@@ -36,7 +36,7 @@ object CinemaClient {
     )
 
     fun formatSeasonEpisodeToken(season: Int, episode: Int): String =
-        "S%02dE%02d".format(season, episode)
+        "S%02dE%02d".format(java.util.Locale.US, season, episode)
 
     fun parseSeasonEpisodeToken(ep: String): Pair<Int, Int>? {
         val m = SE_RE.find(ep.trim()) ?: return null

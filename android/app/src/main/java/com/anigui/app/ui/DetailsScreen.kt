@@ -132,9 +132,9 @@ fun DetailsScreen(
     val cleanMediaId = remember(anime.anilistId) { normalizeWatchedMediaId(anime.anilistId) }
     val watchedSet = remember(ui.watchedEpisodes, cleanMediaId) {
         val prefix = "$cleanMediaId::"
-        ui.watchedEpisodes.keys
-            .filter { it.startsWith(prefix) }
-            .map { it.removePrefix(prefix) }
+        ui.watchedEpisodes.entries
+            .filter { (k, v) -> v.watched && k.startsWith(prefix) }
+            .map { it.key.removePrefix(prefix) }
             .toSet()
     }
     val resumeMap = remember(ui.episodeResumes, cleanMediaId, historyEntry) {

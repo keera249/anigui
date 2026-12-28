@@ -4,7 +4,9 @@ use crate::history::{
 };
 use crate::library::{LibraryState, merge_libraries};
 use crate::miruro::extract_anilist_id;
-use crate::models::{HistoryEntry, TimestampBookmark, WatchedEpisodeEntry, normalize_watched_media_id};
+use crate::models::{
+    HistoryEntry, TimestampBookmark, WatchedEpisodeEntry, watched_episode_key,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
@@ -809,6 +811,30 @@ pub fn record_history_clear_tombstones_in(
 
 pub const PROFILE_SYNC_SCHEMA_V2: u32 = 2;
 
+fn default_canonical_watched_true() -> bool {
+    true
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalWatchedEpisodeEntry {
+    #[serde(default = "default_canonical_watched_true")]
+    pub watched: bool,
+    #[serde(
+        default,
+        rename = "updatedAt",
+        alias = "updated_at",
+        alias = "completed_at",
+        alias = "watched_at"
+    )]
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub auto_cascaded: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSyncBundle {
     pub profile_id: String,
@@ -836,6 +862,8 @@ pub struct ProfileSyncBundle {
     pub bookmarks_json: Option<String>,
     #[serde(default)]
     pub bookmark_tombstones: BTreeMap<String, u64>,
+    #[serde(default, rename = "watchedEpisodes", alias = "watched_episodes")]
+    pub watched_episodes: BTreeMap<String, CanonicalWatchedEpisodeEntry>,
     #[serde(default)]
     pub watched_episodes_json: Option<String>,
     #[serde(default)]
@@ -863,11 +891,12 @@ impl ProfileSyncBundle {
             .as_deref()
             .and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
             .is_some_and(|v| !v.is_empty());
-        let has_watched_eps = self
-            .watched_episodes_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
-            .is_some_and(|m| !m.is_empty());
+        let has_watched_eps = !self.watched_episodes.is_empty()
+            || self
+                .watched_episodes_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
+                .is_some_and(|m| !m.is_empty());
         has_hsts
             || has_hidden
             || has_lib
@@ -1038,12 +1067,136 @@ fn normalize_watched_episode_key(raw: &str) -> String {
     let Some((id, ep)) = raw.split_once("::") else {
         return String::new();
     };
-    let clean_id = normalize_watched_media_id(id);
-    let clean_ep = ep.trim();
-    if clean_id.is_empty() || clean_ep.is_empty() {
-        return String::new();
+    watched_episode_key(id, ep)
+}
+
+fn should_prefer_canonical_watched(
+    candidate: &CanonicalWatchedEpisodeEntry,
+    current: Option<&CanonicalWatchedEpisodeEntry>,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if candidate.updated_at > cur.updated_at {
+        return true;
     }
-    format!("{clean_id}::{clean_ep}")
+    if candidate.updated_at < cur.updated_at {
+        return false;
+    }
+    if !candidate.watched && cur.watched {
+        return true;
+    }
+    if candidate.watched && !cur.watched {
+        return false;
+    }
+    candidate.watched && cur.watched && !candidate.auto_cascaded && cur.auto_cascaded
+}
+
+fn insert_canonical_watched_lww(
+    target: &mut BTreeMap<String, CanonicalWatchedEpisodeEntry>,
+    raw_key: &str,
+    mut entry: CanonicalWatchedEpisodeEntry,
+) {
+    let nk = normalize_watched_episode_key(raw_key);
+    if nk.is_empty() {
+        return;
+    }
+    if !entry.watched {
+        entry.auto_cascaded = false;
+    }
+    if should_prefer_canonical_watched(&entry, target.get(&nk)) {
+        target.insert(nk, entry);
+    }
+}
+
+pub fn canonical_watched_episodes_from_bundle(
+    bundle: &ProfileSyncBundle,
+) -> BTreeMap<String, CanonicalWatchedEpisodeEntry> {
+    let mut out: BTreeMap<String, CanonicalWatchedEpisodeEntry> = BTreeMap::new();
+
+    if let Some(ref raw_json) = bundle.watched_episodes_json {
+        if let Ok(parsed) =
+            serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(raw_json)
+        {
+            for (k, entry) in parsed {
+                insert_canonical_watched_lww(
+                    &mut out,
+                    &k,
+                    CanonicalWatchedEpisodeEntry {
+                        watched: entry.watched,
+                        updated_at: entry.completed_at,
+                        auto_cascaded: entry.watched && entry.auto_cascaded,
+                    },
+                );
+            }
+        }
+    }
+
+    for (k, &ts) in &bundle.watched_episode_tombstones {
+        if ts > 0 {
+            insert_canonical_watched_lww(
+                &mut out,
+                k,
+                CanonicalWatchedEpisodeEntry {
+                    watched: false,
+                    updated_at: ts,
+                    auto_cascaded: false,
+                },
+            );
+        }
+    }
+
+    for (k, entry) in &bundle.watched_episodes {
+        insert_canonical_watched_lww(&mut out, k, entry.clone());
+    }
+
+    out
+}
+
+pub fn merge_canonical_watched_maps(
+    local: &BTreeMap<String, CanonicalWatchedEpisodeEntry>,
+    remote: &BTreeMap<String, CanonicalWatchedEpisodeEntry>,
+) -> BTreeMap<String, CanonicalWatchedEpisodeEntry> {
+    let mut merged: BTreeMap<String, CanonicalWatchedEpisodeEntry> = BTreeMap::new();
+    for (k, entry) in local {
+        insert_canonical_watched_lww(&mut merged, k, entry.clone());
+    }
+    for (k, entry) in remote {
+        insert_canonical_watched_lww(&mut merged, k, entry.clone());
+    }
+    merged
+}
+
+fn split_canonical_watched_for_legacy(
+    map: &BTreeMap<String, CanonicalWatchedEpisodeEntry>,
+    had_any_watched: bool,
+) -> (
+    BTreeMap<String, WatchedEpisodeEntry>,
+    Option<String>,
+    BTreeMap<String, u64>,
+) {
+    let mut active: BTreeMap<String, WatchedEpisodeEntry> = BTreeMap::new();
+    let mut tombs: BTreeMap<String, u64> = BTreeMap::new();
+    for (k, entry) in map {
+        if entry.watched {
+            active.insert(
+                k.clone(),
+                WatchedEpisodeEntry {
+                    watched: true,
+                    completed_at: entry.updated_at,
+                    auto_cascaded: entry.auto_cascaded,
+                },
+            );
+        } else if entry.updated_at > 0 {
+            tombs.insert(k.clone(), entry.updated_at);
+        }
+    }
+    let watched_episodes_json = if active.is_empty() && !had_any_watched {
+        None
+    } else {
+        serde_json::to_string(&active).ok()
+    };
+    (active, watched_episodes_json, tombs)
 }
 
 impl ProfileSyncSnapshot {
@@ -1202,32 +1355,44 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         serde_json::to_string(&local_bookmarks).ok()
     };
 
-    // Watched episodes + permanent unwatch tombstones (pruned only when superseded by completed_at > tomb)
-    let mut watched_episode_tombstones = load_watched_episode_tombstones_from(root);
-    for (k, &ts) in &snapshot.watched_episode_tombstones {
-        let nk = normalize_watched_episode_key(k);
-        if !nk.is_empty() && ts > 0 {
-            let entry = watched_episode_tombstones.entry(nk).or_insert(0);
-            *entry = (*entry).max(ts);
-        }
-    }
-    let mut local_watched_eps: BTreeMap<String, WatchedEpisodeEntry> = BTreeMap::new();
+    // Watched episodes + permanent unwatch tombstones (canonical LWW map + mirrored legacy fields)
+    let mut canonical_watched: BTreeMap<String, CanonicalWatchedEpisodeEntry> = BTreeMap::new();
     for (k, entry) in load_watched_episodes_from(root) {
-        let nk = normalize_watched_episode_key(&k);
-        if nk.is_empty() {
-            continue;
-        }
-        let tomb = watched_episode_tombstones.get(&nk).copied().unwrap_or(0);
-        if tomb == 0 || entry.completed_at > tomb {
-            local_watched_eps.insert(nk, entry);
+        insert_canonical_watched_lww(
+            &mut canonical_watched,
+            &k,
+            CanonicalWatchedEpisodeEntry {
+                watched: entry.watched,
+                updated_at: entry.completed_at,
+                auto_cascaded: entry.watched && entry.auto_cascaded,
+            },
+        );
+    }
+    for (k, ts) in load_watched_episode_tombstones_from(root)
+        .into_iter()
+        .chain(
+            snapshot
+                .watched_episode_tombstones
+                .iter()
+                .map(|(k, &ts)| (k.clone(), ts)),
+        )
+    {
+        if ts > 0 {
+            insert_canonical_watched_lww(
+                &mut canonical_watched,
+                &k,
+                CanonicalWatchedEpisodeEntry {
+                    watched: false,
+                    updated_at: ts,
+                    auto_cascaded: false,
+                },
+            );
         }
     }
-    let watched_episodes_json =
-        if local_watched_eps.is_empty() && !root.join("watched-episodes.json").exists() {
-            None
-        } else {
-            serde_json::to_string(&local_watched_eps).ok()
-        };
+    let had_watched_file =
+        !canonical_watched.is_empty() || root.join("watched-episodes.json").exists();
+    let (_, watched_episodes_json, watched_episode_tombstones) =
+        split_canonical_watched_for_legacy(&canonical_watched, had_watched_file);
 
     let mut bundle = ProfileSyncBundle {
         profile_id: profile_id.to_string(),
@@ -1243,6 +1408,7 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         history_tombstones,
         bookmarks_json,
         bookmark_tombstones,
+        watched_episodes: canonical_watched,
         watched_episodes_json,
         watched_episode_tombstones,
     };
@@ -1314,22 +1480,17 @@ pub fn apply_merged_bundle_to(
         save_bookmark_tombstones_to(root, &bundle.bookmark_tombstones)?;
     }
 
-    if bundle.watched_episodes_json.is_some() || !bundle.watched_episode_tombstones.is_empty() {
-        let mut active_watched: BTreeMap<String, WatchedEpisodeEntry> = bundle
-            .watched_episodes_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
-            .unwrap_or_default();
-        active_watched.retain(|k, entry| {
-            let tomb = bundle
-                .watched_episode_tombstones
-                .get(k)
-                .copied()
-                .unwrap_or(0);
-            tomb == 0 || entry.completed_at > tomb
-        });
+    let canonical_watched = canonical_watched_episodes_from_bundle(bundle);
+    let mut snapshot_watched_tombs = bundle.watched_episode_tombstones.clone();
+    if !canonical_watched.is_empty()
+        || !bundle.watched_episodes.is_empty()
+        || bundle.watched_episodes_json.is_some()
+        || !bundle.watched_episode_tombstones.is_empty()
+    {
+        let (active_watched, _, tombs) = split_canonical_watched_for_legacy(&canonical_watched, true);
         save_watched_episodes_to(root, &active_watched)?;
-        save_watched_episode_tombstones_to(root, &bundle.watched_episode_tombstones)?;
+        save_watched_episode_tombstones_to(root, &tombs)?;
+        snapshot_watched_tombs = tombs;
     }
 
     let snapshot = ProfileSyncSnapshot {
@@ -1339,7 +1500,7 @@ pub fn apply_merged_bundle_to(
         deleted_continue_watching: bundle.deleted_continue_watching.clone(),
         history_tombstones: bundle.history_tombstones.clone(),
         bookmark_tombstones: bundle.bookmark_tombstones.clone(),
-        watched_episode_tombstones: bundle.watched_episode_tombstones.clone(),
+        watched_episode_tombstones: snapshot_watched_tombs,
     };
     snapshot.save_to(&root.join("sync-snapshot.json"))?;
 
@@ -1660,68 +1821,16 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         serde_json::to_string(&merged_bookmarks).ok()
     };
 
-    // 8. Merge watched episodes + unwatch tombstones (permanent anti-resurrection; pruned only when completed_at > tomb)
-    let mut merged_watched_tombstones: BTreeMap<String, u64> = BTreeMap::new();
-    for (k, &ts) in local
-        .watched_episode_tombstones
-        .iter()
-        .chain(remote.watched_episode_tombstones.iter())
-    {
-        let nk = normalize_watched_episode_key(k);
-        if !nk.is_empty() && ts > 0 {
-            let slot = merged_watched_tombstones.entry(nk).or_insert(0);
-            *slot = (*slot).max(ts);
-        }
-    }
-    let parse_watched_map = |raw: Option<&str>| -> BTreeMap<String, WatchedEpisodeEntry> {
-        raw.and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
-            .unwrap_or_default()
-    };
-    let mut merged_watched_map: BTreeMap<String, WatchedEpisodeEntry> = BTreeMap::new();
-    for (is_remote, raw_key, entry) in parse_watched_map(local.watched_episodes_json.as_deref())
-        .into_iter()
-        .map(|(k, v)| (false, k, v))
-        .chain(
-            parse_watched_map(remote.watched_episodes_json.as_deref())
-                .into_iter()
-                .map(|(k, v)| (true, k, v)),
-        )
-    {
-        let nk = normalize_watched_episode_key(&raw_key);
-        if nk.is_empty() {
-            continue;
-        }
-        let tomb = merged_watched_tombstones.get(&nk).copied().unwrap_or(0);
-        if tomb > 0 && tomb >= entry.completed_at {
-            continue;
-        }
-        let take = match merged_watched_map.get(&nk) {
-            None => true,
-            Some(cur) => {
-                entry.completed_at > cur.completed_at
-                    || (entry.completed_at == cur.completed_at
-                        && (is_remote || (!entry.auto_cascaded && cur.auto_cascaded)))
-            }
-        };
-        if take {
-            merged_watched_map.insert(nk, entry);
-        }
-    }
-    for (k, entry) in &merged_watched_map {
-        if let Some(&tomb) = merged_watched_tombstones.get(k) {
-            if tomb > 0 && entry.completed_at > tomb {
-                merged_watched_tombstones.remove(k);
-            }
-        }
-    }
-    let watched_episodes_json = if merged_watched_map.is_empty()
-        && local.watched_episodes_json.is_none()
-        && remote.watched_episodes_json.is_none()
-    {
-        None
-    } else {
-        serde_json::to_string(&merged_watched_map).ok()
-    };
+    // 8. Merge watched episodes + unwatch tombstones via canonical per-episode LWW
+    let local_canonical_watched = canonical_watched_episodes_from_bundle(local);
+    let remote_canonical_watched = canonical_watched_episodes_from_bundle(remote);
+    let merged_canonical_watched =
+        merge_canonical_watched_maps(&local_canonical_watched, &remote_canonical_watched);
+    let had_any_watched = !merged_canonical_watched.is_empty()
+        || local.watched_episodes_json.is_some()
+        || remote.watched_episodes_json.is_some();
+    let (_, watched_episodes_json, merged_watched_tombstones) =
+        split_canonical_watched_for_legacy(&merged_canonical_watched, had_any_watched);
 
     ProfileSyncBundle {
         profile_id,
@@ -1737,6 +1846,7 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         history_tombstones: merged_hist_tombstones,
         bookmarks_json,
         bookmark_tombstones: merged_bookmark_tombstones,
+        watched_episodes: merged_canonical_watched,
         watched_episodes_json,
         watched_episode_tombstones: merged_watched_tombstones,
     }
@@ -1766,11 +1876,6 @@ fn normalize_bookmarks_sorted(raw: Option<&str>) -> BTreeMap<String, TimestampBo
         .collect()
 }
 
-fn normalize_watched_episodes_sorted(raw: Option<&str>) -> BTreeMap<String, WatchedEpisodeEntry> {
-    raw.and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
-        .unwrap_or_default()
-}
-
 pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) -> bool {
     normalize_library_for_compare(a.library_json.as_deref())
         == normalize_library_for_compare(b.library_json.as_deref())
@@ -1785,9 +1890,8 @@ pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) 
         && normalize_bookmarks_sorted(a.bookmarks_json.as_deref())
             == normalize_bookmarks_sorted(b.bookmarks_json.as_deref())
         && a.bookmark_tombstones == b.bookmark_tombstones
-        && normalize_watched_episodes_sorted(a.watched_episodes_json.as_deref())
-            == normalize_watched_episodes_sorted(b.watched_episodes_json.as_deref())
-        && a.watched_episode_tombstones == b.watched_episode_tombstones
+        && canonical_watched_episodes_from_bundle(a)
+            == canonical_watched_episodes_from_bundle(b)
 }
 
 fn has_newer_u64_entry(existing: &BTreeMap<String, u64>, incoming: &BTreeMap<String, u64>) -> bool {
@@ -1846,6 +1950,11 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
         .filter(|(_, ts)| *ts > 0)
         .collect();
     let local_lib_tombs = extract_library_tombstones_map(local.library_json.as_deref());
+    let local_watched_tombs: BTreeMap<String, u64> = canonical_watched_episodes_from_bundle(local)
+        .into_iter()
+        .filter(|(_, v)| !v.watched && v.updated_at > 0)
+        .map(|(k, v)| (k, v.updated_at))
+        .collect();
 
     let Some(rem) = remote else {
         return !local.deleted_continue_watching.is_empty()
@@ -1854,7 +1963,7 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
             || !local_hidden_ts.is_empty()
             || !local_lib_tombs.is_empty()
             || !local.bookmark_tombstones.is_empty()
-            || !local.watched_episode_tombstones.is_empty();
+            || !local_watched_tombs.is_empty();
     };
 
     let rem_hidden_ts: BTreeMap<String, u64> = parse_cw_hidden_sorted(rem.cw_hidden_json.as_deref())
@@ -1863,6 +1972,11 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
         .filter(|(_, ts)| *ts > 0)
         .collect();
     let rem_lib_tombs = extract_library_tombstones_map(rem.library_json.as_deref());
+    let rem_watched_tombs: BTreeMap<String, u64> = canonical_watched_episodes_from_bundle(rem)
+        .into_iter()
+        .filter(|(_, v)| !v.watched && v.updated_at > 0)
+        .map(|(k, v)| (k, v.updated_at))
+        .collect();
 
     has_newer_u64_entry(&rem.deleted_continue_watching, &local.deleted_continue_watching)
         || has_newer_u64_entry(&rem.history_tombstones, &local.history_tombstones)
@@ -1870,10 +1984,7 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
         || has_newer_u64_entry(&rem_hidden_ts, &local_hidden_ts)
         || has_newer_u64_entry(&rem_lib_tombs, &local_lib_tombs)
         || has_newer_u64_entry(&rem.bookmark_tombstones, &local.bookmark_tombstones)
-        || has_newer_u64_entry(
-            &rem.watched_episode_tombstones,
-            &local.watched_episode_tombstones,
-        )
+        || has_newer_u64_entry(&rem_watched_tombs, &local_watched_tombs)
 }
 
 fn write_optional_file(path: &Path, content: Option<&str>) -> Result<()> {
@@ -2812,6 +2923,9 @@ pub fn sync_profile_bidirectional_ex(
                                 snap.deleted_continue_watching =
                                     merged.deleted_continue_watching.clone();
                                 snap.history_tombstones = merged.history_tombstones.clone();
+                                snap.bookmark_tombstones = merged.bookmark_tombstones.clone();
+                                snap.watched_episode_tombstones =
+                                    merged.watched_episode_tombstones.clone();
                                 let _ = snap.save_to(&snap_path);
                             }
                         }
@@ -4435,6 +4549,7 @@ mod tests {
         local_map.insert(
             "21::1".to_string(),
             WatchedEpisodeEntry {
+                watched: true,
                 completed_at: 1000,
                 auto_cascaded: true,
             },
@@ -4456,6 +4571,7 @@ mod tests {
         remote_map.insert(
             "21::5".to_string(),
             WatchedEpisodeEntry {
+                watched: true,
                 completed_at: 1500,
                 auto_cascaded: false,
             },
@@ -4463,6 +4579,7 @@ mod tests {
         remote_map.insert(
             "21::2".to_string(),
             WatchedEpisodeEntry {
+                watched: true,
                 completed_at: 1200,
                 auto_cascaded: true,
             },
@@ -4484,12 +4601,21 @@ mod tests {
         assert!(merged_map.contains_key("21::2"));
         assert!(!merged_map.contains_key("21::5"));
         assert_eq!(merged.watched_episode_tombstones.get("21::5"), Some(&2000));
+        assert_eq!(
+            merged.watched_episodes.get("21::5"),
+            Some(&CanonicalWatchedEpisodeEntry {
+                watched: false,
+                updated_at: 2000,
+                auto_cascaded: false,
+            })
+        );
 
         // Newer rewatch overrides tombstone and prunes it
         let mut rewatch_map = BTreeMap::new();
         rewatch_map.insert(
             "21::5".to_string(),
             WatchedEpisodeEntry {
+                watched: true,
                 completed_at: 2500,
                 auto_cascaded: false,
             },
@@ -4507,6 +4633,123 @@ mod tests {
             serde_json::from_str(merged2.watched_episodes_json.as_deref().unwrap()).unwrap();
         assert_eq!(merged_map2.get("21::5").map(|e| e.completed_at), Some(2500));
         assert!(!merged2.watched_episode_tombstones.contains_key("21::5"));
+    }
+
+    #[test]
+    fn canonical_watched_episodes_two_way_lww_and_legacy_disk_migration() {
+        let mut desktop_eps = BTreeMap::new();
+        for ep in 1..=3 {
+            desktop_eps.insert(
+                format!("tv_tt0944947::S01E0{ep}"),
+                CanonicalWatchedEpisodeEntry {
+                    watched: true,
+                    updated_at: 1000 + ep as u64,
+                    auto_cascaded: false,
+                },
+            );
+        }
+        let desktop = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: 1003,
+            watched_episodes: desktop_eps,
+            ..Default::default()
+        };
+
+        // Android watched Ep 4 and unmarked Ep 3 at t=2000 with non-padded lowercase key & Arabic digits
+        let mut android_eps = BTreeMap::new();
+        android_eps.insert(
+            "al:tv_tt0944947::s1e4".to_string(),
+            CanonicalWatchedEpisodeEntry {
+                watched: true,
+                updated_at: 1500,
+                auto_cascaded: false,
+            },
+        );
+        android_eps.insert(
+            "tv_tt0944947::S٠١E٠٣".to_string(),
+            CanonicalWatchedEpisodeEntry {
+                watched: false,
+                updated_at: 2000,
+                auto_cascaded: false,
+            },
+        );
+        let android = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: 2000,
+            watched_episodes: android_eps,
+            ..Default::default()
+        };
+
+        assert!(has_newer_tombstones(&android, Some(&desktop)));
+        let merged = merge_bundles(&desktop, &android);
+        assert_eq!(
+            merged.watched_episodes.get("tv_tt0944947::S01E01").map(|e| e.watched),
+            Some(true)
+        );
+        assert_eq!(
+            merged.watched_episodes.get("tv_tt0944947::S01E02").map(|e| e.watched),
+            Some(true)
+        );
+        assert_eq!(
+            merged.watched_episodes.get("tv_tt0944947::S01E03"),
+            Some(&CanonicalWatchedEpisodeEntry {
+                watched: false,
+                updated_at: 2000,
+                auto_cascaded: false,
+            })
+        );
+        assert_eq!(
+            merged.watched_episodes.get("tv_tt0944947::S01E04").map(|e| e.watched),
+            Some(true)
+        );
+        assert_eq!(
+            merged.watched_episode_tombstones.get("tv_tt0944947::S01E03"),
+            Some(&2000)
+        );
+
+        // Existing legacy watched-episodes.json (no `watched` field) migrates automatically into canonical map
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ema_watched_migrate_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(
+            temp_dir.join("watched-episodes.json"),
+            r#"{"21::1":{"completed_at":500,"auto_cascaded":false},"21::2":{"completed_at":600,"auto_cascaded":true}}"#,
+        )
+        .unwrap();
+        let collected = collect_local_bundle_from(&temp_dir, "keera");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert_eq!(
+            collected.watched_episodes.get("21::1"),
+            Some(&CanonicalWatchedEpisodeEntry {
+                watched: true,
+                updated_at: 500,
+                auto_cascaded: false,
+            })
+        );
+        assert_eq!(
+            collected.watched_episodes.get("21::2"),
+            Some(&CanonicalWatchedEpisodeEntry {
+                watched: true,
+                updated_at: 600,
+                auto_cascaded: true,
+            })
+        );
+        let empty_remote = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            ..Default::default()
+        };
+        assert!(!bundles_semantically_equal(&collected, &empty_remote));
+        assert!(collected.has_any_data());
     }
 
     #[test]
@@ -4531,6 +4774,7 @@ mod tests {
             watched_map.insert(
                 format!("21::{n}"),
                 WatchedEpisodeEntry {
+                    watched: true,
                     completed_at: 1_765_000_100,
                     auto_cascaded: n < 5,
                 },

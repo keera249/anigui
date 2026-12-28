@@ -1705,4 +1705,497 @@ mod tests {
         assert_eq!(item.reached_90_at, None);
         assert!(!should_auto_clean(&item, true, false, base + 250_000));
     }
+
+    #[test]
+    fn smart_rolling_respects_exact_5_episode_cap_and_manual_clear() {
+        let base = 1_700_000_000_i64;
+        let show = AnimeSearchResult {
+            anime_id: "555::".into(),
+            anilist_id: "555".into(),
+            title: "Show 555".into(),
+            ..Default::default()
+        };
+        let known: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
+        let saved: Vec<SavedDownload> = (1..=5)
+            .map(|n| SavedDownload {
+                anime_id: "555::".into(),
+                anilist_id: "555".into(),
+                title: "Show 555".into(),
+                season_name: "Season 1".into(),
+                episode: n.to_string(),
+                video_path: PathBuf::from(format!("/dl/ep_{n}.mp4")),
+                progress_percent: if n <= 2 { 0.95 } else { 0.0 },
+                reached_90_at: if n <= 2 { Some(base) } else { None },
+                last_opened_at: base,
+                ..Default::default()
+            })
+            .collect();
+
+        let mut bufs = BTreeMap::new();
+        record_manual_download_for_rolling(
+            &mut bufs,
+            &show,
+            &(1..=5).map(|n| n.to_string()).collect::<Vec<_>>(),
+            "1080p",
+            &known,
+            &saved,
+            &[],
+            base,
+        );
+        assert_eq!(bufs.get("555").map(|b| b.target_buffer_size), Some(5));
+
+        let plan_early = plan_smart_rolling_cycle(
+            &mut bufs,
+            &saved,
+            &[],
+            &[],
+            true,
+            true,
+            2 * 1024 * 1024 * 1024,
+            None,
+            base + 86_399,
+        );
+        assert!(plan_early.to_delete.is_empty());
+        assert!(plan_early.to_enqueue.is_empty());
+
+        let plan_ready = plan_smart_rolling_cycle(
+            &mut bufs,
+            &saved,
+            &[],
+            &[],
+            true,
+            true,
+            2 * 1024 * 1024 * 1024,
+            None,
+            base + 86_400,
+        );
+        assert_eq!(plan_ready.to_delete.len(), 2);
+        assert_eq!(plan_ready.to_enqueue.len(), 1);
+        assert_eq!(plan_ready.to_enqueue[0].episodes_to_queue, vec!["6", "7"]);
+
+        // Manual delete all clears buffer
+        let mut affected = HashSet::new();
+        affected.insert("555".to_string());
+        reconcile_manual_deletion_for_rolling(&mut bufs, &affected, &[], &[], base + 90_000);
+        assert!(bufs.is_empty());
+    }
+}
+
+pub const MIN_FREE_STORAGE_BYTES: u64 = 500 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollingShowBuffer {
+    pub show_key: String,
+    pub anime: AnimeSearchResult,
+    pub target_buffer_size: usize,
+    pub quality_pref: String,
+    #[serde(default)]
+    pub known_episodes: Vec<String>,
+    #[serde(default)]
+    pub pending_replenish: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RollingReplenishRequest {
+    pub show_key: String,
+    pub anime: AnimeSearchResult,
+    pub episodes_to_queue: Vec<String>,
+    pub quality_pref: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RollingCyclePlan {
+    pub to_delete: Vec<PathBuf>,
+    pub to_enqueue: Vec<RollingReplenishRequest>,
+    pub skipped_low_storage: bool,
+}
+
+pub fn rolling_show_key(anilist_id: &str, title: &str) -> String {
+    let clean = crate::miruro::extract_anilist_id(anilist_id).trim();
+    if !clean.is_empty() {
+        clean.to_string()
+    } else {
+        format!("title:{}", title.trim().to_lowercase())
+    }
+}
+
+pub fn rolling_buffers_path() -> PathBuf {
+    state_home_dir().join("rolling-buffers.json")
+}
+
+pub fn load_rolling_buffers() -> BTreeMap<String, RollingShowBuffer> {
+    let path = rolling_buffers_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<Vec<RollingShowBuffer>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| !b.show_key.trim().is_empty() && b.target_buffer_size > 0)
+        .map(|b| (b.show_key.clone(), b))
+        .collect()
+}
+
+pub fn save_rolling_buffers(buffers: &BTreeMap<String, RollingShowBuffer>) {
+    let path = rolling_buffers_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<&RollingShowBuffer> = buffers.values().collect();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn rolling_ep_sort_key(ep: &str) -> f64 {
+    if let Some((s, e)) = crate::cinema::parse_season_episode_token(ep) {
+        return s as f64 * 100_000.0 + e as f64;
+    }
+    ep.trim().parse::<f64>().unwrap_or(f64::MAX)
+}
+
+pub fn record_manual_download_for_rolling(
+    buffers: &mut BTreeMap<String, RollingShowBuffer>,
+    anime: &AnimeSearchResult,
+    queued_episodes: &[String],
+    quality_pref: &str,
+    known_episodes: &[String],
+    existing_saved: &[SavedDownload],
+    active_jobs: &[(String, String, String)], // (anilist_id, title, ep)
+    now_sec: i64,
+) {
+    if anime.is_movie_display() || queued_episodes.is_empty() {
+        return;
+    }
+    let key = rolling_show_key(&anime.anilist_id, &anime.title);
+    let mut occupied: HashSet<String> = HashSet::new();
+    for s in existing_saved {
+        if rolling_show_key(&s.anilist_id, &s.title) == key {
+            occupied.insert(s.episode.trim().to_string());
+        }
+    }
+    for (al, t, ep) in active_jobs {
+        if rolling_show_key(al, t) == key {
+            occupied.insert(ep.trim().to_string());
+        }
+    }
+    for ep in queued_episodes {
+        let tr = ep.trim();
+        if !tr.is_empty() {
+            occupied.insert(tr.to_string());
+        }
+    }
+    let prev = buffers.get(&key).cloned();
+    let new_target = prev
+        .as_ref()
+        .map(|b| b.target_buffer_size)
+        .unwrap_or(0)
+        .max(occupied.len())
+        .max(1);
+    let merged_known = if !known_episodes.is_empty() {
+        known_episodes.to_vec()
+    } else {
+        prev.as_ref()
+            .map(|b| b.known_episodes.clone())
+            .unwrap_or_default()
+    };
+    buffers.insert(
+        key.clone(),
+        RollingShowBuffer {
+            show_key: key,
+            anime: anime.clone(),
+            target_buffer_size: new_target,
+            quality_pref: if quality_pref.trim().is_empty() {
+                prev.as_ref()
+                    .map(|b| b.quality_pref.clone())
+                    .unwrap_or_else(|| "best".to_string())
+            } else {
+                quality_pref.to_string()
+            },
+            known_episodes: merged_known,
+            pending_replenish: prev.as_ref().map(|b| b.pending_replenish).unwrap_or(false),
+            updated_at: now_sec,
+        },
+    );
+}
+
+pub fn seed_rolling_buffers_from_saved(
+    buffers: &mut BTreeMap<String, RollingShowBuffer>,
+    saved: &[SavedDownload],
+    catalog: &BTreeMap<String, AnimeSearchResult>,
+    default_quality: &str,
+    now_sec: i64,
+) {
+    let mut grouped: BTreeMap<String, Vec<&SavedDownload>> = BTreeMap::new();
+    for item in saved {
+        grouped
+            .entry(rolling_show_key(&item.anilist_id, &item.title))
+            .or_default()
+            .push(item);
+    }
+    for (key, items) in grouped {
+        if buffers.contains_key(&key) || items.is_empty() {
+            continue;
+        }
+        let first = items[0];
+        let cat = catalog
+            .get(&first.anilist_id)
+            .or_else(|| catalog.get(&format!("al:{}", first.anilist_id)));
+        let is_movie = first.anilist_id.starts_with("mv_")
+            || first.season_name.eq_ignore_ascii_case("Movies")
+            || cat.is_some_and(|c| c.is_movie_display());
+        if is_movie {
+            continue;
+        }
+        let eps: HashSet<&str> = items.iter().map(|i| i.episode.trim()).filter(|s| !s.is_empty()).collect();
+        if eps.is_empty() {
+            continue;
+        }
+        let anime = cat.cloned().unwrap_or_else(|| AnimeSearchResult {
+            anime_id: if first.anime_id.is_empty() {
+                first.anilist_id.clone()
+            } else {
+                first.anime_id.clone()
+            },
+            anilist_id: first.anilist_id.clone(),
+            title: first.title.clone(),
+            ..Default::default()
+        });
+        buffers.insert(
+            key.clone(),
+            RollingShowBuffer {
+                show_key: key,
+                anime,
+                target_buffer_size: eps.len(),
+                quality_pref: default_quality.to_string(),
+                known_episodes: Vec::new(),
+                pending_replenish: false,
+                updated_at: now_sec,
+            },
+        );
+    }
+}
+
+pub fn reconcile_manual_deletion_for_rolling(
+    buffers: &mut BTreeMap<String, RollingShowBuffer>,
+    affected_keys: &HashSet<String>,
+    remaining_saved: &[SavedDownload],
+    active_jobs: &[(String, String, String)],
+    now_sec: i64,
+) {
+    for key in affected_keys {
+        let Some(buf) = buffers.get_mut(key) else {
+            continue;
+        };
+        let mut occupied: HashSet<String> = HashSet::new();
+        for s in remaining_saved {
+            if &rolling_show_key(&s.anilist_id, &s.title) == key {
+                occupied.insert(s.episode.trim().to_string());
+            }
+        }
+        for (al, t, ep) in active_jobs {
+            if &rolling_show_key(al, t) == key {
+                occupied.insert(ep.trim().to_string());
+            }
+        }
+        if occupied.is_empty() {
+            buffers.remove(key);
+        } else {
+            buf.target_buffer_size = buf.target_buffer_size.min(occupied.len());
+            buf.pending_replenish = false;
+            buf.updated_at = now_sec;
+        }
+    }
+}
+
+pub fn plan_smart_rolling_cycle(
+    buffers: &mut BTreeMap<String, RollingShowBuffer>,
+    saved: &[SavedDownload],
+    active_jobs: &[(String, String, String)],
+    history: &[crate::models::HistoryEntry],
+    auto_clean_enabled: bool,
+    smart_rolling_enabled: bool,
+    free_disk_bytes: u64,
+    active_playing: Option<(&str, &str)>,
+    now_sec: i64,
+) -> RollingCyclePlan {
+    let mut plan = RollingCyclePlan::default();
+    if !auto_clean_enabled && !smart_rolling_enabled {
+        return plan;
+    }
+
+    let mut deleted_paths: HashSet<PathBuf> = HashSet::new();
+    let mut deleted_eps_by_show: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for item in saved {
+        let key = rolling_show_key(&item.anilist_id, &item.title);
+        let eligible = auto_clean_enabled || (smart_rolling_enabled && buffers.contains_key(&key));
+        if !eligible {
+            continue;
+        }
+        let playing = active_playing.is_some_and(|(aid, ep)| {
+            item.episode == ep
+                && (item.anilist_id == aid
+                    || crate::miruro::extract_anilist_id(&item.anime_id) == aid)
+        });
+        if should_auto_clean(item, true, playing, now_sec) {
+            plan.to_delete.push(item.video_path.clone());
+            deleted_paths.insert(item.video_path.clone());
+            deleted_eps_by_show
+                .entry(key)
+                .or_default()
+                .insert(item.episode.trim().to_string());
+        }
+    }
+
+    if !smart_rolling_enabled {
+        return plan;
+    }
+
+    let mut watched_by_show: HashMap<String, HashSet<String>> = HashMap::new();
+    for h in history {
+        let done = h
+            .resume
+            .as_ref()
+            .map(|r| r.progress_fraction() >= 0.90)
+            .unwrap_or(true);
+        if done {
+            watched_by_show
+                .entry(rolling_show_key(&h.anilist_id, &h.title))
+                .or_default()
+                .insert(h.ep_no.trim().to_string());
+        }
+    }
+    for s in saved {
+        if s.progress_percent >= 0.90 {
+            watched_by_show
+                .entry(rolling_show_key(&s.anilist_id, &s.title))
+                .or_default()
+                .insert(s.episode.trim().to_string());
+        }
+    }
+
+    for (key, buf) in buffers.iter_mut() {
+        let del_eps = deleted_eps_by_show.get(key);
+        if del_eps.is_none_or(|s| s.is_empty()) && !buf.pending_replenish {
+            continue;
+        }
+        if free_disk_bytes < MIN_FREE_STORAGE_BYTES {
+            plan.skipped_low_storage = true;
+            buf.pending_replenish = true;
+            buf.updated_at = now_sec;
+            continue;
+        }
+
+        let mut rem_eps: HashSet<String> = HashSet::new();
+        for s in saved {
+            if !deleted_paths.contains(&s.video_path) && &rolling_show_key(&s.anilist_id, &s.title) == key {
+                rem_eps.insert(s.episode.trim().to_string());
+            }
+        }
+        let mut active_eps: HashSet<String> = HashSet::new();
+        for (al, t, ep) in active_jobs {
+            if &rolling_show_key(al, t) == key {
+                active_eps.insert(ep.trim().to_string());
+            }
+        }
+        let mut occupied: HashSet<&str> = HashSet::new();
+        for e in &rem_eps {
+            occupied.insert(e.as_str());
+        }
+        for e in &active_eps {
+            occupied.insert(e.as_str());
+        }
+        let need = buf.target_buffer_size.saturating_sub(occupied.len());
+        if need == 0 {
+            buf.pending_replenish = false;
+            buf.updated_at = now_sec;
+            continue;
+        }
+        if buf.known_episodes.is_empty() {
+            buf.pending_replenish = true;
+            buf.updated_at = now_sec;
+            continue;
+        }
+
+        let mut ref_eps: HashSet<String> = HashSet::new();
+        ref_eps.extend(rem_eps.iter().cloned());
+        ref_eps.extend(active_eps.iter().cloned());
+        if let Some(d) = del_eps {
+            ref_eps.extend(d.iter().cloned());
+        }
+        let highest_idx = buf
+            .known_episodes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| ref_eps.contains(e.trim()))
+            .map(|(i, _)| i)
+            .max();
+        let highest_key = ref_eps
+            .iter()
+            .map(|e| rolling_ep_sort_key(e))
+            .filter(|v| *v < f64::MAX)
+            .fold(-1.0f64, f64::max);
+
+        let watched = watched_by_show.get(key);
+        let candidates: Vec<String> = if let Some(hi) = highest_idx {
+            buf.known_episodes.iter().skip(hi + 1).cloned().collect()
+        } else {
+            buf.known_episodes
+                .iter()
+                .filter(|e| rolling_ep_sort_key(e) > highest_key)
+                .cloned()
+                .collect()
+        };
+        let next_eps: Vec<String> = candidates
+            .into_iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| {
+                !e.is_empty()
+                    && !ref_eps.contains(e)
+                    && !watched.is_some_and(|w| w.contains(e))
+            })
+            .take(need)
+            .collect();
+        if !next_eps.is_empty() {
+            plan.to_enqueue.push(RollingReplenishRequest {
+                show_key: key.clone(),
+                anime: buf.anime.clone(),
+                episodes_to_queue: next_eps,
+                quality_pref: buf.quality_pref.clone(),
+            });
+        }
+        buf.pending_replenish = false;
+        buf.updated_at = now_sec;
+    }
+
+    plan
+}
+
+pub fn available_disk_bytes(dir: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(out) = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(dir)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().nth(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if let Some(avail_kb) = cols.get(3).and_then(|s| s.parse::<u64>().ok()) {
+                        return avail_kb.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+    }
+    u64::MAX
 }

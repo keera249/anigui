@@ -67,6 +67,13 @@ fn write_mpv_session_file(
     let accent_hi_bgr = crate::theme::ass_bgr(settings.theme.accent_hover());
     let on_accent_bgr = crate::theme::ass_bgr(settings.theme.on_accent());
     let liquid_glass_flag = if settings.liquid_glass { "1" } else { "0" };
+    let night_audio_flag = if settings.night_audio_mode { "1" } else { "0" };
+    let night_audio_state_file = cache_dir.join("night_audio_state.txt");
+    let screenshot_dir = dirs::picture_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("E-MA");
+    let _ = std::fs::create_dir_all(&screenshot_dir);
     let body = format!(
         "anime_id={}\n\
          al_id={al_id}\n\
@@ -82,6 +89,9 @@ fn write_mpv_session_file(
          skip_filler={skip_filler_flag}\n\
          bookmark_trigger_file={}\n\
          bookmark_thumb_dir={}\n\
+         night_audio={night_audio_flag}\n\
+         night_audio_state_file={}\n\
+         screenshot_dir={}\n\
          accent_bgr={accent_bgr}\n\
          accent_hi_bgr={accent_hi_bgr}\n\
          on_accent_bgr={on_accent_bgr}\n\
@@ -93,6 +103,8 @@ fn write_mpv_session_file(
         candidate.skip_times,
         bm_trigger_file.display(),
         bm_thumb_dir.display(),
+        night_audio_state_file.display(),
+        screenshot_dir.display(),
     );
     if std::fs::write(&tmp_path, body).is_ok() && std::fs::rename(&tmp_path, &session_path).is_ok() {
         Some(session_path)
@@ -214,6 +226,27 @@ pub fn is_mpv_ipc_alive(anilist_id: &str) -> bool {
     let al_id = extract_anilist_id(anilist_id);
     let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
     connect_mpv_ipc(&sock_path, 250).is_ok()
+}
+
+pub const NIGHT_AUDIO_AF_SPEC: &str = "@night_audio:lavfi=[highpass=f=80,equalizer=f=2400:t=q:w=1.15:g=5,acompressor=threshold=-20dB:ratio=4:attack=8:release=180:makeup=2.5]";
+
+pub fn night_audio_state_file_path() -> PathBuf {
+    hist_dir().join("night_audio_state.txt")
+}
+
+pub fn set_mpv_night_audio_live(anilist_id: &str, enabled: bool) -> Result<()> {
+    use std::io::Write;
+    let al_id = extract_anilist_id(anilist_id);
+    let sock_path = mpv_ipc_socket_path(if al_id.is_empty() { "local" } else { al_id });
+    let mut stream = connect_mpv_ipc(&sock_path, 500)?;
+    let remove_cmd = serde_json::json!({ "command": ["af", "remove", "@night_audio"] });
+    let _ = writeln!(stream, "{remove_cmd}");
+    if enabled {
+        let add_cmd = serde_json::json!({ "command": ["af", "add", NIGHT_AUDIO_AF_SPEC] });
+        let _ = writeln!(stream, "{add_cmd}");
+    }
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn send_mpv_sub_delay_command(

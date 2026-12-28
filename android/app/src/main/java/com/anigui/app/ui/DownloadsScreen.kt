@@ -85,7 +85,9 @@ import com.anigui.app.data.DownloadStatus
 import com.anigui.app.data.DownloadsViewMode
 import com.anigui.app.data.MiruroClient
 import com.anigui.app.data.RawSubtitleRef
+import com.anigui.app.data.RollingShowBuffer
 import com.anigui.app.data.SavedDownload
+import com.anigui.app.data.SmartRollingPlanner
 import com.anigui.app.data.formatBytes
 import com.anigui.app.state.DownloadQualityModalState
 import java.io.File
@@ -318,6 +320,11 @@ fun DownloadsScreen(
     onDeleteFolder: (folderPath: String?, items: List<SavedDownload>) -> Unit,
     autoCleanEnabled: Boolean = true,
     onToggleAutoClean: (Boolean) -> Unit = {},
+    smartRollingEnabled: Boolean = false,
+    smartRollingWifiOnly: Boolean = true,
+    rollingBuffers: Map<String, RollingShowBuffer> = emptyMap(),
+    onToggleSmartRolling: (Boolean) -> Unit = {},
+    onToggleSmartRollingWifiOnly: (Boolean) -> Unit = {},
     onCleanCompletedNow: () -> Unit = {},
     onTogglePinned: (SavedDownload) -> Unit = {}
 ) {
@@ -480,6 +487,16 @@ fun DownloadsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(activeGroup.seasonBadge, AniColors.Accent, AniColors.OnAccent, solid = true)
                         StatusPill(countLbl, AniColors.BadgeArabic)
+                    }
+                    if (smartRollingEnabled && !activeGroup.isMovie) {
+                        val bKey = SmartRollingPlanner.showKeyFor(activeGroup.anilistId, activeGroup.displayTitle)
+                        rollingBuffers[bKey]?.let { buf ->
+                            StatusPill(
+                                String.format(s.smartRollingBadgeFormat, buf.targetBufferSize),
+                                AniColors.AccentSubtle,
+                                AniColors.AccentHover
+                            )
+                        }
                     }
                     Text(formatBytes(activeGroup.totalBytes), color = AniColors.TextSecondary, fontSize = 12.sp)
                 }
@@ -741,6 +758,66 @@ fun DownloadsScreen(
                     )
                 )
             }
+            HorizontalDivider(color = AniColors.BorderSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = s.smartRollingTitle,
+                        color = AniColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = s.smartRollingDesc,
+                        color = AniColors.TextMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = smartRollingEnabled,
+                    onCheckedChange = onToggleSmartRolling,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AniColors.OnAccent,
+                        checkedTrackColor = AniColors.Accent
+                    )
+                )
+            }
+            if (smartRollingEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = s.smartRollingWifiOnlyTitle,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.5.sp
+                        )
+                        Text(
+                            text = s.smartRollingWifiOnlyDesc,
+                            color = AniColors.TextMuted,
+                            fontSize = 10.5.sp
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = smartRollingWifiOnly,
+                        onCheckedChange = onToggleSmartRollingWifiOnly,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AniColors.OnAccent,
+                            checkedTrackColor = AniColors.Accent
+                        )
+                    )
+                }
+            }
         }
         }
 
@@ -820,8 +897,12 @@ fun DownloadsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     for (group in pair) {
+                                        val rollCap = if (smartRollingEnabled && !group.isMovie) {
+                                            rollingBuffers[SmartRollingPlanner.showKeyFor(group.anilistId, group.displayTitle)]?.targetBufferSize
+                                        } else null
                                         DownloadFolderCardCell(
                                             group = group,
+                                            rollingTargetCap = rollCap,
                                             modifier = Modifier.weight(1f),
                                             onOpenFolder = { onOpenFolder(group.key) },
                                             onRequestDeleteFolder = { pendingDeleteFolder = group }
@@ -841,8 +922,12 @@ fun DownloadsScreen(
                             smallRowCardWidth = 160.dp,
                             onFocusedItemClick = { onOpenFolder(it.key) }
                         ) { group, width, deckModifier, overlayModifier, isFocused, onCardClick ->
+                            val rollCap = if (smartRollingEnabled && !group.isMovie) {
+                                rollingBuffers[SmartRollingPlanner.showKeyFor(group.anilistId, group.displayTitle)]?.targetBufferSize
+                            } else null
                             DownloadFolderDeckCard(
                                 group = group,
+                                rollingTargetCap = rollCap,
                                 cardWidth = width,
                                 modifier = deckModifier,
                                 overlayModifier = overlayModifier,
@@ -856,8 +941,12 @@ fun DownloadsScreen(
                     DownloadsViewMode.List -> {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             for (group in groups) {
+                                val rollCap = if (smartRollingEnabled && !group.isMovie) {
+                                    rollingBuffers[SmartRollingPlanner.showKeyFor(group.anilistId, group.displayTitle)]?.targetBufferSize
+                                } else null
                                 DownloadFolderListRow(
                                     group = group,
+                                    rollingTargetCap = rollCap,
                                     onOpenFolder = { onOpenFolder(group.key) },
                                     onRequestDeleteFolder = { pendingDeleteFolder = group }
                                 )
@@ -959,6 +1048,7 @@ private fun DownloadsViewModeSwitcher(
 @Composable
 private fun DownloadFolderDeckCard(
     group: DownloadFolderGroup,
+    rollingTargetCap: Int? = null,
     cardWidth: androidx.compose.ui.unit.Dp,
     modifier: Modifier = Modifier,
     overlayModifier: Modifier = Modifier,
@@ -1041,12 +1131,20 @@ private fun DownloadFolderDeckCard(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (rollingTargetCap != null && rollingTargetCap > 0) {
+            StatusPill(
+                String.format(s.smartRollingBadgeFormat, rollingTargetCap),
+                AniColors.AccentSubtle,
+                AniColors.AccentHover
+            )
+        }
     }
 }
 
 @Composable
 private fun DownloadFolderListRow(
     group: DownloadFolderGroup,
+    rollingTargetCap: Int? = null,
     onOpenFolder: () -> Unit,
     onRequestDeleteFolder: () -> Unit
 ) {
@@ -1105,6 +1203,13 @@ private fun DownloadFolderListRow(
                 fontSize = 11.sp,
                 maxLines = 1
             )
+            if (rollingTargetCap != null && rollingTargetCap > 0) {
+                StatusPill(
+                    String.format(s.smartRollingBadgeFormat, rollingTargetCap),
+                    AniColors.AccentSubtle,
+                    AniColors.AccentHover
+                )
+            }
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1123,6 +1228,7 @@ private fun DownloadFolderListRow(
 @Composable
 private fun DownloadFolderCardCell(
     group: DownloadFolderGroup,
+    rollingTargetCap: Int? = null,
     modifier: Modifier = Modifier,
     onOpenFolder: () -> Unit,
     onRequestDeleteFolder: () -> Unit
@@ -1188,6 +1294,13 @@ private fun DownloadFolderCardCell(
                 fontSize = 11.sp,
                 maxLines = 1
             )
+            if (rollingTargetCap != null && rollingTargetCap > 0) {
+                StatusPill(
+                    String.format(s.smartRollingBadgeFormat, rollingTargetCap),
+                    AniColors.AccentSubtle,
+                    AniColors.AccentHover
+                )
+            }
         }
 
         // Delete Folder Button strictly OUTSIDE the card

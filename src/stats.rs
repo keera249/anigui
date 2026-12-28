@@ -691,6 +691,344 @@ fn cosine_similarity(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecapMonthKey {
+    pub year: i32,
+    pub month: u32,
+}
+
+impl Ord for RecapMonthKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Descending (newest month first)
+        other
+            .year
+            .cmp(&self.year)
+            .then_with(|| other.month.cmp(&self.month))
+    }
+}
+
+impl PartialOrd for RecapMonthKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl RecapMonthKey {
+    pub fn format_label(&self, is_arabic: bool) -> String {
+        const AR_MONTHS: [&str; 12] = [
+            "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+            "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+        ];
+        const EN_MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ];
+        let idx = self.month.saturating_sub(1).min(11) as usize;
+        let name = if is_arabic { AR_MONTHS[idx] } else { EN_MONTHS[idx] };
+        format!("{name} {}", self.year)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecapTopTitle {
+    pub anilist_id: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub media_kind: MediaKind,
+    pub episodes_count: usize,
+    pub minutes_watched: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonthlyRecapStats {
+    pub month_key: RecapMonthKey,
+    pub total_minutes: u32,
+    pub completed_episodes: usize,
+    pub completed_movies: usize,
+    pub top_titles: Vec<RecapTopTitle>,
+    pub top_genre: Option<GenreStat>,
+    pub longest_streak_days: usize,
+    pub active_days: usize,
+}
+
+impl MonthlyRecapStats {
+    pub fn total_hours_part(&self) -> u32 {
+        self.total_minutes / 60
+    }
+    pub fn remaining_minutes_part(&self) -> u32 {
+        self.total_minutes % 60
+    }
+    pub fn is_empty(&self) -> bool {
+        self.total_minutes == 0
+            && self.completed_episodes == 0
+            && self.completed_movies == 0
+            && self.top_titles.is_empty()
+    }
+}
+
+/// Howard Hinnant's civil-from-days conversion (epoch seconds -> (year, month 1..12, day 1..31, day_index)).
+fn epoch_sec_to_ymd(epoch_sec: u64) -> (i32, u32, u32, i64) {
+    let days = (epoch_sec / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32, days)
+}
+
+fn entry_effective_epoch(entry: &HistoryEntry) -> u64 {
+    if let Some(ref res) = entry.resume {
+        if res.saved_at > 0 {
+            return res.saved_at;
+        }
+    }
+    entry.timestamp
+}
+
+pub fn available_recap_months(history: &[HistoryEntry], now_epoch_sec: u64) -> Vec<RecapMonthKey> {
+    let mut set: BTreeSet<RecapMonthKey> = BTreeSet::new();
+    let (ny, nm, _, _) = epoch_sec_to_ymd(now_epoch_sec);
+    set.insert(RecapMonthKey { year: ny, month: nm });
+    for entry in history {
+        let ts = entry_effective_epoch(entry);
+        if ts == 0 {
+            continue;
+        }
+        let (y, m, _, _) = epoch_sec_to_ymd(ts);
+        set.insert(RecapMonthKey { year: y, month: m });
+    }
+    set.into_iter().collect()
+}
+
+pub fn compute_monthly_recap(
+    library: &LibraryState,
+    history: &[HistoryEntry],
+    target: RecapMonthKey,
+) -> MonthlyRecapStats {
+    let catalog_map: HashMap<String, &AnimeSearchResult> = library
+        .catalog
+        .iter()
+        .map(|(k, v)| (clean_id(k), v))
+        .collect();
+
+    struct EpAccum {
+        cid: String,
+        title: String,
+        kind: MediaKind,
+        minutes: f64,
+        completed: bool,
+    }
+
+    let mut dedup: BTreeMap<(String, String), EpAccum> = BTreeMap::new();
+    let mut active_day_indices: BTreeSet<i64> = BTreeSet::new();
+
+    for entry in history {
+        let ts = entry_effective_epoch(entry);
+        if ts == 0 {
+            continue;
+        }
+        let (y, m, _, day_idx) = epoch_sec_to_ymd(ts);
+        if y != target.year || m != target.month {
+            continue;
+        }
+        let cid = clean_id(&entry.anilist_id);
+        if cid.is_empty() {
+            continue;
+        }
+        active_day_indices.insert(day_idx);
+        let ep_key = {
+            let trimmed = entry.ep_no.trim();
+            if trimmed.is_empty() {
+                "1".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let cat = catalog_map.get(&cid).copied();
+        let kind = infer_kind(&cid, cat);
+        let default_min = match kind {
+            MediaKind::Movie => 110.0,
+            MediaKind::Series => 45.0,
+            MediaKind::Anime => 24.0,
+        };
+        let (mins, completed) = if let Some(ref res) = entry.resume {
+            if res.pos_secs > 0.0 || res.duration_secs > 0.0 {
+                let frac = res.progress_fraction();
+                let dur_min = if res.duration_secs > 180.0 {
+                    res.duration_secs / 60.0
+                } else {
+                    default_min
+                };
+                let is_done = frac >= 0.85;
+                let w_min = if is_done {
+                    dur_min
+                } else {
+                    (res.pos_secs / 60.0).max(1.0)
+                };
+                (w_min, is_done)
+            } else {
+                (default_min, true)
+            }
+        } else {
+            (default_min, true)
+        };
+        let title = cat
+            .map(|a| a.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if entry.title.is_empty() {
+                    cid.clone()
+                } else {
+                    entry.title.clone()
+                }
+            });
+        let k = (cid.clone(), ep_key);
+        match dedup.get_mut(&k) {
+            Some(prev) => {
+                if mins > prev.minutes {
+                    prev.minutes = mins;
+                }
+                if completed {
+                    prev.completed = true;
+                }
+            }
+            None => {
+                dedup.insert(
+                    k,
+                    EpAccum {
+                        cid,
+                        title,
+                        kind,
+                        minutes: mins,
+                        completed,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut total_minutes = 0.0f64;
+    let mut completed_episodes = 0usize;
+    let mut completed_movies = 0usize;
+    struct TitleAgg {
+        title: String,
+        cover_url: Option<String>,
+        kind: MediaKind,
+        eps: usize,
+        mins: f64,
+    }
+    let mut by_title: HashMap<String, TitleAgg> = HashMap::new();
+    let mut genre_weights: HashMap<String, f64> = HashMap::new();
+    let mut total_genre_weight = 0.0f64;
+
+    for acc in dedup.values() {
+        total_minutes += acc.minutes;
+        if acc.completed {
+            if acc.kind == MediaKind::Movie {
+                completed_movies += 1;
+            } else {
+                completed_episodes += 1;
+            }
+        }
+        let cat = catalog_map.get(&acc.cid).copied();
+        let entry = by_title.entry(acc.cid.clone()).or_insert_with(|| TitleAgg {
+            title: acc.title.clone(),
+            cover_url: cat.and_then(|c| c.cover_url.clone()),
+            kind: acc.kind,
+            eps: 0,
+            mins: 0.0,
+        });
+        entry.eps += 1;
+        entry.mins += acc.minutes;
+
+        if let Some(c) = cat {
+            let mut seen = HashSet::new();
+            for g in &c.genres {
+                let gk = normalize_genre_key(g);
+                if !gk.is_empty() && seen.insert(gk.clone()) {
+                    *genre_weights.entry(gk).or_insert(0.0) += acc.minutes;
+                    total_genre_weight += acc.minutes;
+                }
+            }
+        }
+    }
+
+    let mut titles_vec: Vec<(String, TitleAgg)> = by_title.into_iter().collect();
+    titles_vec.sort_by(|a, b| {
+        b.1.mins
+            .partial_cmp(&a.1.mins)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.eps.cmp(&a.1.eps))
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+    });
+    let top_titles: Vec<RecapTopTitle> = titles_vec
+        .into_iter()
+        .take(3)
+        .map(|(cid, agg)| RecapTopTitle {
+            anilist_id: cid,
+            title: agg.title,
+            cover_url: agg.cover_url,
+            media_kind: agg.kind,
+            episodes_count: agg.eps,
+            minutes_watched: agg.mins.round().max(1.0) as u32,
+        })
+        .collect();
+
+    let mut genres_vec: Vec<(String, f64)> = genre_weights.into_iter().collect();
+    genres_vec.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let top_genre = genres_vec.into_iter().next().map(|(gk, w)| {
+        let def = find_genre_def(&gk);
+        let percent = if total_genre_weight > 0.0 {
+            ((w * 100.0) / total_genre_weight).round().clamp(1.0, 100.0) as u32
+        } else {
+            0
+        };
+        GenreStat {
+            label_ar: def.map(|d| d.label_ar).unwrap_or(&gk).to_string(),
+            label_en: def.map(|d| d.label_en).unwrap_or(&gk).to_string(),
+            key: gk,
+            count: w.round().max(1.0) as usize,
+            percent,
+        }
+    });
+
+    let mut longest_streak = 0usize;
+    let mut cur_streak = 0usize;
+    let mut prev_day: Option<i64> = None;
+    for d in &active_day_indices {
+        cur_streak = if prev_day == Some(d - 1) {
+            cur_streak + 1
+        } else {
+            1
+        };
+        if cur_streak > longest_streak {
+            longest_streak = cur_streak;
+        }
+        prev_day = Some(*d);
+    }
+
+    MonthlyRecapStats {
+        month_key: target,
+        total_minutes: total_minutes.round().max(0.0) as u32,
+        completed_episodes,
+        completed_movies,
+        top_titles,
+        top_genre,
+        longest_streak_days: longest_streak,
+        active_days: active_day_indices.len(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +1231,116 @@ mod tests {
         assert_eq!(friend_after.total_episodes_watched, base_friend.total_episodes_watched);
         assert_eq!(friend_after.anime_count, base_friend.anime_count);
         assert_eq!(friend_after.movies_count, base_friend.movies_count);
+    }
+
+    #[test]
+    fn monthly_recap_computes_time_top_titles_genre_and_streak() {
+        let mut lib = LibraryState::default();
+        lib.catalog.insert(
+            "100".into(),
+            AnimeSearchResult {
+                anime_id: "100::".into(),
+                anilist_id: "100".into(),
+                title: "Frieren".into(),
+                genres: vec!["Fantasy".into(), "Adventure".into()],
+                ..Default::default()
+            },
+        );
+        lib.catalog.insert(
+            "200".into(),
+            AnimeSearchResult {
+                anime_id: "200::".into(),
+                anilist_id: "200".into(),
+                title: "Dandadan".into(),
+                genres: vec!["Action".into(), "Fantasy".into()],
+                ..Default::default()
+            },
+        );
+        lib.catalog.insert(
+            "mv_tt1234".into(),
+            AnimeSearchResult {
+                anime_id: "mv_tt1234".into(),
+                anilist_id: "mv_tt1234".into(),
+                title: "Your Name".into(),
+                format: Some("MOVIE".into()),
+                media_kind: MediaKind::Movie,
+                genres: vec!["Drama".into(), "Fantasy".into()],
+                ..Default::default()
+            },
+        );
+
+        // Dec 2026 days: 1, 2, 3, 4 (streak = 4) and 10 (isolated).
+        // 2026-12-01 00:00:00 UTC = 1796083200
+        let dec1 = 1_796_083_200_u64 + 43_200;
+        let nov20 = dec1 - 11 * 86_400;
+        let history = vec![
+            HistoryEntry {
+                ep_no: "1".into(),
+                anilist_id: "100".into(),
+                title: "Frieren".into(),
+                timestamp: dec1,
+                resume: None,
+            },
+            HistoryEntry {
+                ep_no: "2".into(),
+                anilist_id: "100".into(),
+                title: "Frieren".into(),
+                timestamp: dec1 + 86_400,
+                resume: None,
+            },
+            HistoryEntry {
+                ep_no: "3".into(),
+                anilist_id: "100".into(),
+                title: "Frieren".into(),
+                timestamp: dec1 + 2 * 86_400,
+                resume: None,
+            },
+            HistoryEntry {
+                ep_no: "4".into(),
+                anilist_id: "200".into(),
+                title: "Dandadan".into(),
+                timestamp: dec1 + 3 * 86_400,
+                resume: None,
+            },
+            HistoryEntry {
+                ep_no: "1".into(),
+                anilist_id: "mv_tt1234".into(),
+                title: "Your Name".into(),
+                timestamp: dec1 + 9 * 86_400,
+                resume: None,
+            },
+            // Previous month entry must be excluded from Dec recap
+            HistoryEntry {
+                ep_no: "1".into(),
+                anilist_id: "200".into(),
+                title: "Dandadan".into(),
+                timestamp: nov20,
+                resume: None,
+            },
+        ];
+
+        let months = available_recap_months(&history, dec1 + 20 * 86_400);
+        assert_eq!(
+            months,
+            vec![
+                RecapMonthKey { year: 2026, month: 12 },
+                RecapMonthKey { year: 2026, month: 11 },
+            ]
+        );
+
+        let dec = compute_monthly_recap(&lib, &history, RecapMonthKey { year: 2026, month: 12 });
+        assert!(!dec.is_empty());
+        assert_eq!(dec.completed_episodes, 4);
+        assert_eq!(dec.completed_movies, 1);
+        assert_eq!(dec.longest_streak_days, 4);
+        assert_eq!(dec.active_days, 5);
+        assert_eq!(dec.top_titles.len(), 3);
+        assert_eq!(dec.top_titles[0].title, "Your Name");
+        assert_eq!(dec.top_titles[1].title, "Frieren");
+        assert_eq!(dec.top_titles[2].title, "Dandadan");
+        assert_eq!(dec.top_genre.as_ref().map(|g| g.key.as_str()), Some("fantasy"));
+
+        let oct = compute_monthly_recap(&lib, &history, RecapMonthKey { year: 2026, month: 10 });
+        assert!(oct.is_empty());
     }
 }

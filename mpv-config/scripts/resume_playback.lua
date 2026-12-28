@@ -20,6 +20,7 @@ local CACHE_HOME = os.getenv("XDG_CACHE_HOME")
     or utils.join_path(home, ".cache")
 local DL_PROGRESS_DIR = utils.join_path(CACHE_HOME, "ani-cli")
 local DL_PROGRESS_FILE = utils.join_path(DL_PROGRESS_DIR, "dl_watch_progress.tsv")
+local EP_WATCHED_EVENTS_FILE = utils.join_path(DL_PROGRESS_DIR, "ep_watched_events.tsv")
 
 local current_file = nil
 local current_key = nil
@@ -31,6 +32,7 @@ local seek_timer = nil
 local restore_timer = nil
 local file_gen = 0
 local completed_current = false
+local marked_watched_current = false
 
 local function ensure_dir(dir)
     local info = utils.file_info(dir)
@@ -211,12 +213,30 @@ local function record_local_dl_progress(key, ratio)
     end
 end
 
+local function record_episode_watched_event(key)
+    if not key or key == "" then
+        return
+    end
+    local clean_key = tostring(key):gsub("[\t\r\n]", " ")
+    ensure_dir(DL_PROGRESS_DIR)
+    local f_out = io.open(EP_WATCHED_EVENTS_FILE, "a")
+    if not f_out then
+        return
+    end
+    f_out:write(string.format("%s\t%d\n", clean_key, os.time()))
+    f_out:close()
+end
+
 local function write_or_clear(end_reason, trigger)
     if not current_file or not loaded_ok or not current_pos then
         return
     end
     if end_reason == "eof" then
         completed_current = true
+        if not marked_watched_current then
+            marked_watched_current = true
+            record_episode_watched_event(current_key)
+        end
         record_local_dl_progress(current_key, 1.0)
         os.remove(current_file)
         return
@@ -226,6 +246,10 @@ local function write_or_clear(end_reason, trigger)
         local remaining = current_duration - current_pos
         if ratio >= FINISH_RATIO or (current_duration > 180 and remaining <= 60) then
             completed_current = true
+            if ratio >= FINISH_RATIO and not marked_watched_current then
+                marked_watched_current = true
+                record_episode_watched_event(current_key)
+            end
             local effective_ratio = (ratio >= FINISH_RATIO) and ratio or 0.91
             record_local_dl_progress(current_key, effective_ratio)
             os.remove(current_file)
@@ -271,6 +295,18 @@ cleanup_expired()
 mp.observe_property("time-pos", "number", function(_, val)
     if is_finite_number(val) and val >= 0 then
         current_pos = val
+        if not marked_watched_current and loaded_ok and current_duration and current_duration > 0 then
+            local ratio = val / current_duration
+            if ratio >= FINISH_RATIO then
+                marked_watched_current = true
+                completed_current = true
+                record_episode_watched_event(current_key)
+                record_local_dl_progress(current_key, ratio)
+                if current_file then
+                    os.remove(current_file)
+                end
+            end
+        end
     end
 end)
 
@@ -297,6 +333,7 @@ mp.add_hook("on_load", 50, function()
     loaded_ok = false
     restored_pos = nil
     completed_current = false
+    marked_watched_current = false
 
     if not current_file then
         return
@@ -379,6 +416,7 @@ mp.register_event("end-file", function(ev)
     loaded_ok = false
     restored_pos = nil
     completed_current = false
+    marked_watched_current = false
     cleanup_expired()
 end)
 

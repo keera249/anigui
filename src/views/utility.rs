@@ -1374,6 +1374,97 @@ pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context
                 },
             );
         }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let mut smart_roll_toggle = app.settings.smart_rolling_downloads;
+        let draw_sr_text = |ui: &mut egui::Ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(t(lang, "dl.smart_rolling_title"))
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(t(lang, "dl.smart_rolling_desc"))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        };
+        let on_sr_changed = |app: &mut EmaApp, val: bool| {
+            app.settings.smart_rolling_downloads = val;
+            if val {
+                let now = crate::history::unix_now() as i64;
+                crate::downloads::seed_rolling_buffers_from_saved(
+                    &mut app.rolling_buffers,
+                    &app.saved_downloads,
+                    &app.library.catalog,
+                    &app.settings.quality,
+                    now,
+                );
+                crate::downloads::save_rolling_buffers(&app.rolling_buffers);
+            }
+            app.save_settings_action();
+        };
+        if rtl {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    if theme::glass_toggle_switch(ui, &mut smart_roll_toggle).changed() {
+                        on_sr_changed(app, smart_roll_toggle);
+                    }
+                },
+                draw_sr_text,
+            );
+        } else {
+            egui::Sides::new().show(
+                ui,
+                draw_sr_text,
+                |ui| {
+                    if theme::glass_toggle_switch(ui, &mut smart_roll_toggle).changed() {
+                        on_sr_changed(app, smart_roll_toggle);
+                    }
+                },
+            );
+        }
+        if app.settings.smart_rolling_downloads {
+            ui.add_space(4.0);
+            let mut wifi_only_toggle = app.settings.smart_rolling_wifi_only;
+            let draw_wo_text = |ui: &mut egui::Ui| {
+                ui.label(
+                    RichText::new(t(lang, "dl.smart_rolling_wifi_only"))
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            };
+            if rtl {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        if theme::glass_toggle_switch(ui, &mut wifi_only_toggle).changed() {
+                            app.settings.smart_rolling_wifi_only = wifi_only_toggle;
+                            app.save_settings_action();
+                        }
+                    },
+                    draw_wo_text,
+                );
+            } else {
+                egui::Sides::new().show(
+                    ui,
+                    draw_wo_text,
+                    |ui| {
+                        if theme::glass_toggle_switch(ui, &mut wifi_only_toggle).changed() {
+                            app.settings.smart_rolling_wifi_only = wifi_only_toggle;
+                            app.save_settings_action();
+                        }
+                    },
+                );
+            }
+        }
     });
     crate::liquid_glass::paint_liquid_glass_panel(
         ui.painter(),
@@ -1782,6 +1873,29 @@ pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context
                                             .size(12.5)
                                             .color(theme::TEXT_SECONDARY),
                                     );
+                                    if app.settings.smart_rolling_downloads && !group.is_movie {
+                                        let bk = crate::downloads::rolling_show_key(
+                                            &group.anilist_id,
+                                            &group.display_title,
+                                        );
+                                        if let Some(buf) = app.rolling_buffers.get(&bk) {
+                                            let blbl = ui_text(
+                                                lang,
+                                                &format!(
+                                                    "{}: {} {}",
+                                                    t_raw(lang, "dl.smart_rolling_badge"),
+                                                    ltr_iso(&buf.target_buffer_size.to_string()),
+                                                    t_raw(lang, "dl.eps_short")
+                                                ),
+                                            );
+                                            theme::pill_badge(
+                                                ui,
+                                                &blbl,
+                                                theme::accent_hover(),
+                                                theme::accent_subtle(),
+                                            );
+                                        }
+                                    }
                                 });
                             });
                         });
@@ -2280,6 +2394,29 @@ pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context
                                                                 .size(11.5)
                                                                 .color(theme::TEXT_MUTED),
                                                         );
+                                                        if app.settings.smart_rolling_downloads && !group.is_movie {
+                                                            let bk = crate::downloads::rolling_show_key(
+                                                                &group.anilist_id,
+                                                                &group.display_title,
+                                                            );
+                                                            if let Some(buf) = app.rolling_buffers.get(&bk) {
+                                                                let blbl = ui_text(
+                                                                    lang,
+                                                                    &format!(
+                                                                        "{}: {} {}",
+                                                                        t_raw(lang, "dl.smart_rolling_badge"),
+                                                                        ltr_iso(&buf.target_buffer_size.to_string()),
+                                                                        t_raw(lang, "dl.eps_short")
+                                                                    ),
+                                                                );
+                                                                theme::pill_badge(
+                                                                    ui,
+                                                                    &blbl,
+                                                                    theme::accent_hover(),
+                                                                    theme::accent_subtle(),
+                                                                );
+                                                            }
+                                                        }
                                                     });
                                                 })
                                                 .response
@@ -2490,6 +2627,29 @@ pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context
                                                             .size(12.0)
                                                             .color(theme::TEXT_MUTED),
                                                     );
+                                                    if app.settings.smart_rolling_downloads && !group.is_movie {
+                                                        let bk = crate::downloads::rolling_show_key(
+                                                            &group.anilist_id,
+                                                            &group.display_title,
+                                                        );
+                                                        if let Some(buf) = app.rolling_buffers.get(&bk) {
+                                                            let blbl = ui_text(
+                                                                lang,
+                                                                &format!(
+                                                                    "{}: {} {}",
+                                                                    t_raw(lang, "dl.smart_rolling_badge"),
+                                                                    ltr_iso(&buf.target_buffer_size.to_string()),
+                                                                    t_raw(lang, "dl.eps_short")
+                                                                ),
+                                                            );
+                                                            theme::pill_badge(
+                                                                ui,
+                                                                &blbl,
+                                                                theme::accent_hover(),
+                                                                theme::accent_subtle(),
+                                                            );
+                                                        }
+                                                    }
                                                 });
                                             });
                                             ui.with_layout(
@@ -3677,6 +3837,8 @@ pub fn render_profile(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                         &app.cw_hidden,
                     );
                     crate::views::stats::render_watch_stats_card(app, ui, &own_stats, ctx);
+                    ui.add_space(12.0);
+                    crate::views::stats::render_monthly_recap_section(app, ui, ctx);
                     ui.add_space(14.0);
 
                     // 3. Saved Moments
@@ -4038,6 +4200,21 @@ pub fn render_settings(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context)
                                 #[cfg(not(windows))]
                                 ui.checkbox(&mut app.settings.log_episode, t(lang, "settings.syslog"));
                                 ui.checkbox(&mut app.settings.no_detach, t(lang, "settings.no_detach"));
+                                let night_resp = ui
+                                    .checkbox(
+                                        &mut app.settings.night_audio_mode,
+                                        t(lang, "settings.night_audio"),
+                                    )
+                                    .on_hover_text(t(lang, "settings.night_audio_hint"));
+                                if night_resp.changed() {
+                                    app.save_settings_action();
+                                    if let Some(sess) = app.active_session.as_ref() {
+                                        let _ = crate::player::set_mpv_night_audio_live(
+                                            &sess.anime.anilist_id,
+                                            app.settings.night_audio_mode,
+                                        );
+                                    }
+                                }
                             });
                             ui.end_row();
                         });
@@ -4230,6 +4407,72 @@ pub fn render_settings(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context)
                             |ui| {
                                 if theme::glass_toggle_switch(ui, &mut auto_clean_set).changed() {
                                     app.settings.auto_clean_downloads = auto_clean_set;
+                                    app.save_settings_action();
+                                }
+                            },
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let mut smart_roll_set = app.settings.smart_rolling_downloads;
+                    let draw_sr_set_text = |ui: &mut egui::Ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(t(lang, "dl.smart_rolling_title"))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(t(lang, "dl.smart_rolling_desc"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                    };
+                    if rtl {
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| {
+                                if theme::glass_toggle_switch(ui, &mut smart_roll_set).changed() {
+                                    app.settings.smart_rolling_downloads = smart_roll_set;
+                                    if smart_roll_set {
+                                        let now = crate::history::unix_now() as i64;
+                                        crate::downloads::seed_rolling_buffers_from_saved(
+                                            &mut app.rolling_buffers,
+                                            &app.saved_downloads,
+                                            &app.library.catalog,
+                                            &app.settings.quality,
+                                            now,
+                                        );
+                                        crate::downloads::save_rolling_buffers(&app.rolling_buffers);
+                                    }
+                                    app.save_settings_action();
+                                }
+                            },
+                            draw_sr_set_text,
+                        );
+                    } else {
+                        egui::Sides::new().show(
+                            ui,
+                            draw_sr_set_text,
+                            |ui| {
+                                if theme::glass_toggle_switch(ui, &mut smart_roll_set).changed() {
+                                    app.settings.smart_rolling_downloads = smart_roll_set;
+                                    if smart_roll_set {
+                                        let now = crate::history::unix_now() as i64;
+                                        crate::downloads::seed_rolling_buffers_from_saved(
+                                            &mut app.rolling_buffers,
+                                            &app.saved_downloads,
+                                            &app.library.catalog,
+                                            &app.settings.quality,
+                                            now,
+                                        );
+                                        crate::downloads::save_rolling_buffers(&app.rolling_buffers);
+                                    }
                                     app.save_settings_action();
                                 }
                             },

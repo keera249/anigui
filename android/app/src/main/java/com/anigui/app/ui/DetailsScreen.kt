@@ -1,8 +1,10 @@
 package com.anigui.app.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,6 +47,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,7 +58,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -76,11 +82,15 @@ import com.anigui.app.data.SavedDownload
 import com.anigui.app.data.WatchOrderBuilder
 import com.anigui.app.data.WatchOrderMode
 import com.anigui.app.data.WatchOrderNode
+import com.anigui.app.data.computeNextUpEpisode
+import com.anigui.app.data.normalizeWatchedMediaId
 import com.anigui.app.data.nowUnix
+import com.anigui.app.data.precedingEpisodesInSeason
+import com.anigui.app.data.watchedEpisodeKey
 import com.anigui.app.state.UiState
 import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DetailsScreen(
     ui: UiState,
@@ -97,7 +107,9 @@ fun DetailsScreen(
     onShareMedia: (AnimeSearchResult) -> Unit = {},
     onStartWatchParty: (AnimeSearchResult, String) -> Unit = { _, _ -> },
     onClickGenre: (MediaKind, String) -> Unit = { _, _ -> },
-    onToggleHideFiller: (String) -> Unit = {}
+    onToggleHideFiller: (String) -> Unit = {},
+    onSetEpisodesWatched: (AnimeSearchResult, List<String>, Boolean) -> Unit = { _, _, _ -> },
+    onMarkAllPreviousWatched: (AnimeSearchResult, String, List<String>) -> Unit = { _, _, _ -> }
 ) {
     val s = LocalStrings.current
     val anime = ui.detailsAnime
@@ -117,10 +129,34 @@ fun DetailsScreen(
     val episodes = ui.detailsEpisodes
     val activeStatus = ui.library.statusListFor(anime.anilistId)
     val activeColIds = ui.library.collectionsFor(anime.anilistId).map { it.id }.toSet()
+    val cleanMediaId = remember(anime.anilistId) { normalizeWatchedMediaId(anime.anilistId) }
+    val watchedSet = remember(ui.watchedEpisodes, cleanMediaId) {
+        val prefix = "$cleanMediaId::"
+        ui.watchedEpisodes.keys
+            .filter { it.startsWith(prefix) }
+            .map { it.removePrefix(prefix) }
+            .toSet()
+    }
+    val resumeMap = remember(ui.episodeResumes, cleanMediaId, historyEntry) {
+        val out = ui.episodeResumes[cleanMediaId].orEmpty().toMutableMap()
+        val hr = historyEntry?.resume
+        if (historyEntry != null && hr != null && !out.containsKey(historyEntry.epNo)) {
+            out[historyEntry.epNo] = hr
+        }
+        out
+    }
+    val inProgressSet = remember(resumeMap, watchedSet) {
+        resumeMap.filter { (ep, r) ->
+            ep !in watchedSet && r.posSecs > 0.0 && r.fraction() < 0.90f
+        }.keys
+    }
+    val heroNextUp = remember(episodes, watchedSet, inProgressSet) {
+        computeNextUpEpisode(episodes, watchedSet, inProgressSet)
+    }
 
     val isMovieView = anime.isMovieDisplay(episodes.size.takeIf { it > 0 })
-    // Determine primary CTA episode (Resume / Play Next / Play Ep 1 / Play Movie)
-    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, anime.anilistId, isMovieView, s) {
+    // Determine primary CTA episode (Resume / Next Up / Play Next / Play Ep 1 / Play Movie)
+    val (primaryEp, primaryLabel) = remember(historyEntry, episodes, anime.anilistId, isMovieView, heroNextUp, s) {
         val cleanPos = historyEntry?.resume?.cleanPosStr()
         if (isMovieView) {
             val lbl = if (historyEntry?.resume != null) {
@@ -135,6 +171,10 @@ fun DetailsScreen(
                     val tag = if (anime.isSeries()) historyEntry.epNo else "${s.resumeEp} ${historyEntry.epNo}"
                     val lbl = if (anime.isSeries()) "${s.play} $tag$suffix" else "$tag$suffix"
                     historyEntry.epNo to lbl
+                }
+                heroNextUp != null -> {
+                    val tag = if (anime.isSeries()) heroNextUp else "${s.episodeShort} $heroNextUp"
+                    heroNextUp to "${s.playNext} ($tag)"
                 }
                 historyEntry != null && episodes.isNotEmpty() -> {
                     val idx = episodes.indexOf(historyEntry.epNo)
@@ -731,6 +771,103 @@ fun DetailsScreen(
                     activeSeasonEps
                 }
             }
+            val seasonWatchedCount = remember(displaySeasonEps, watchedSet) {
+                displaySeasonEps.count { it in watchedSet }
+            }
+            val seasonNextUp = remember(displaySeasonEps, watchedSet, inProgressSet) {
+                computeNextUpEpisode(displaySeasonEps, watchedSet, inProgressSet)
+            }
+            val haptics = LocalHapticFeedback.current
+            var longPressedEp by remember(anime.anilistId) { mutableStateOf<String?>(null) }
+
+            longPressedEp?.let { targetEp ->
+                val isTargetWatched = targetEp in watchedSet
+                val prevEpsForTarget = remember(displaySeasonEps, targetEp) {
+                    precedingEpisodesInSeason(displaySeasonEps, targetEp)
+                }
+                val epLabel = if (anime.isSeries()) targetEp else "${s.episodeShort} $targetEp"
+                AlertDialog(
+                    onDismissRequest = { longPressedEp = null },
+                    containerColor = AniColors.BgElevated,
+                    title = {
+                        Text(
+                            text = epLabel,
+                            color = AniColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(AniRadii.Tile))
+                                    .background(if (isTargetWatched) AniColors.BgSurface else AniColors.EpWatchedBg)
+                                    .border(
+                                        1.dp,
+                                        if (isTargetWatched) AniColors.BorderStrong else AniColors.EpWatchedBorder,
+                                        RoundedCornerShape(AniRadii.Tile)
+                                    )
+                                    .clickable {
+                                        onSetEpisodesWatched(anime, listOf(targetEp), !isTargetWatched)
+                                        longPressedEp = null
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isTargetWatched) Icons.Default.Close else Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (isTargetWatched) AniColors.TextSecondary else AniColors.EpWatchedAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (isTargetWatched) s.markAsUnwatched else s.markAsWatched,
+                                    color = if (isTargetWatched) AniColors.TextPrimary else AniColors.EpWatchedAccent,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp
+                                )
+                            }
+                            if (prevEpsForTarget.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(AniRadii.Tile))
+                                        .background(AniColors.BgSurface)
+                                        .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(AniRadii.Tile))
+                                        .clickable {
+                                            onMarkAllPreviousWatched(anime, targetEp, displaySeasonEps)
+                                            longPressedEp = null
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = AniColors.EpWatchedAccent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = s.markAllPreviousAsWatched,
+                                        color = AniColors.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { longPressedEp = null }) {
+                            Text(s.cancel, color = AniColors.TextSecondary)
+                        }
+                    }
+                )
+            }
 
             // Episodes Section
             Column(
@@ -753,6 +890,51 @@ fun DetailsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(s.episodes, color = AniColors.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
                     StatusPill("${displaySeasonEps.size}", AniColors.Accent)
+                    if (displaySeasonEps.isNotEmpty()) {
+                        val progressFrac = (seasonWatchedCount.toFloat() / displaySeasonEps.size.toFloat()).coerceIn(0f, 1f)
+                        val counterText = if (s.isArabic) "\u2066$seasonWatchedCount / ${displaySeasonEps.size}\u2069" else "$seasonWatchedCount / ${displaySeasonEps.size}"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AniRadii.Badge))
+                                .background(AniColors.EpWatchedBg)
+                                .border(1.dp, AniColors.EpWatchedBorder, RoundedCornerShape(AniRadii.Badge))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = AniColors.EpWatchedAccent,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = counterText,
+                                    color = AniColors.EpWatchedAccent,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            if (progressFrac > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .matchParentSize()
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .fillMaxWidth(progressFrac)
+                                            .height(2.dp)
+                                            .background(AniColors.EpWatchedAccent)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 if (ui.detailsLoadingEpisodes) {
                     CircularProgressIndicator(color = AniColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
@@ -884,54 +1066,128 @@ fun DetailsScreen(
                 }
             }
 
-            // Multi-select Download Bar
+            // Multi-select Download & Watched Bar
             if (selectMode) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(AniColors.AccentSubtle, RoundedCornerShape(8.dp))
                         .padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            s.selectAll,
-                            color = AniColors.TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            modifier = Modifier.clickable {
-                                val scopeEps = activeSeasonEps.ifEmpty { episodes }
-                                selectedEps = scopeEps.toSet()
-                            }
-                        )
-                        Text(
-                            s.clear,
-                            color = AniColors.TextSecondary,
-                            fontSize = 12.sp,
-                            modifier = Modifier.clickable { selectedEps = emptySet() }
-                        )
-                    }
-                    Button(
-                        shape = AniButtonShape,
-                        onClick = {
-                            val scopeEps = activeSeasonEps.ifEmpty { episodes }
-                            val list = scopeEps.filter { it in selectedEps }
-                            if (list.isNotEmpty()) {
-                                onDownloadEpisodes(anime, list)
-                                selectMode = false
-                                selectedEps = emptySet()
-                            }
-                        },
-                        enabled = selectedEps.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AniColors.Accent,
-                            contentColor = AniColors.OnAccent
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("${s.downloadSelected} (${selectedEps.size})", fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                s.selectAll,
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.clickable {
+                                    val scopeEps = activeSeasonEps.ifEmpty { episodes }
+                                    selectedEps = scopeEps.toSet()
+                                }
+                            )
+                            Text(
+                                s.clear,
+                                color = AniColors.TextSecondary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.clickable { selectedEps = emptySet() }
+                            )
+                        }
+                        Button(
+                            shape = AniButtonShape,
+                            onClick = {
+                                val scopeEps = activeSeasonEps.ifEmpty { episodes }
+                                val list = scopeEps.filter { it in selectedEps }
+                                if (list.isNotEmpty()) {
+                                    onDownloadEpisodes(anime, list)
+                                    selectMode = false
+                                    selectedEps = emptySet()
+                                }
+                            },
+                            enabled = selectedEps.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AniColors.Accent,
+                                contentColor = AniColors.OnAccent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("${s.downloadSelected} (${selectedEps.size})", fontSize = 12.sp)
+                        }
+                    }
+                    if (selectedEps.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val scopeEps = displaySeasonEps.ifEmpty { episodes }
+                            val orderedSel = scopeEps.filter { it in selectedEps }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Tile))
+                                    .background(AniColors.EpWatchedBg)
+                                    .border(1.dp, AniColors.EpWatchedBorder, RoundedCornerShape(AniRadii.Tile))
+                                    .clickable {
+                                        onSetEpisodesWatched(anime, orderedSel, true)
+                                        selectMode = false
+                                        selectedEps = emptySet()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = s.markAsWatched,
+                                    color = AniColors.EpWatchedAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AniRadii.Tile))
+                                    .background(AniColors.BgSurface)
+                                    .border(1.dp, AniColors.BorderStrong, RoundedCornerShape(AniRadii.Tile))
+                                    .clickable {
+                                        onSetEpisodesWatched(anime, orderedSel, false)
+                                        selectMode = false
+                                        selectedEps = emptySet()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = s.markAsUnwatched,
+                                    color = AniColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            if (orderedSel.size == 1 && precedingEpisodesInSeason(scopeEps, orderedSel.first()).isNotEmpty()) {
+                                val target = orderedSel.first()
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(AniRadii.Tile))
+                                        .background(AniColors.BgSurface)
+                                        .border(1.dp, AniColors.EpWatchedBorder, RoundedCornerShape(AniRadii.Tile))
+                                        .clickable {
+                                            onMarkAllPreviousWatched(anime, target, scopeEps)
+                                            selectMode = false
+                                            selectedEps = emptySet()
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = s.markAllPreviousAsWatched,
+                                        color = AniColors.EpWatchedAccent,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -992,35 +1248,68 @@ fun DetailsScreen(
                                         it.status == DownloadStatus.Queued ||
                                         it.status == DownloadStatus.Muxing)
                             }
-                            val isResumed = historyEntry?.epNo == ep && historyEntry.resume != null
+                            val isWatched = ep in watchedSet
+                            val epResume = if (isWatched) null else resumeMap[ep]?.takeIf { it.posSecs > 0.0 && it.fraction() < 0.90f }
+                            val isResumed = epResume != null
+                            val isNextUp = seasonNextUp == ep && !isWatched && !isResumed
                             val isSelected = ep in selectedEps
+                            val tileShape = RoundedCornerShape(AniRadii.Tile)
 
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(64.dp)
+                                    .graphicsLayer { alpha = if (isWatched && !isSelected) 0.80f else 1f }
                                     .liquidGlassSurface(
                                         tier = GlassTier.Elevated,
-                                        shape = RoundedCornerShape(AniRadii.Tile),
+                                        shape = tileShape,
                                         accentBorder = when {
                                             isSelected -> AniColors.Accent
+                                            isNextUp -> AniColors.EpNextBorder
+                                            isWatched -> AniColors.EpWatchedBorder
                                             isSaved -> AniColors.BadgeArabic.copy(alpha = 0.65f)
                                             else -> null
                                         },
-                                        solidFill = if (isSelected) AniColors.AccentSubtle else AniColors.TileBg,
+                                        solidFill = when {
+                                            isSelected -> AniColors.AccentSubtle
+                                            isWatched -> AniColors.TileBg
+                                            else -> AniColors.TileBg
+                                        },
                                         solidBorder = when {
                                             isSelected -> AniColors.Accent
+                                            isNextUp -> AniColors.EpNextBorder
+                                            isWatched -> AniColors.EpWatchedBorder
                                             isSaved -> AniColors.BadgeArabic.copy(alpha = 0.55f)
                                             else -> AniColors.BorderSubtle
                                         }
                                     )
-                                    .clickable {
-                                        if (selectMode) {
-                                            selectedEps = if (isSelected) selectedEps - ep else selectedEps + ep
+                                    .then(
+                                        if (isWatched && !isSelected) {
+                                            Modifier.background(AniColors.EpWatchedBg, tileShape)
                                         } else {
-                                            onPlayEpisode(anime, ep)
+                                            Modifier
                                         }
-                                    }
+                                    )
+                                    .then(
+                                        if (isNextUp && !isSelected) {
+                                            Modifier.border(1.4.dp, AniColors.EpNextBorder, tileShape)
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (selectMode) {
+                                                selectedEps = if (isSelected) selectedEps - ep else selectedEps + ep
+                                            } else {
+                                                onPlayEpisode(anime, ep)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            longPressedEp = ep
+                                        }
+                                    )
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1083,8 +1372,10 @@ fun DetailsScreen(
                                     } else {
                                         val sub = when {
                                             isDownloading -> s.downloading
+                                            isResumed -> s.epResumeLabel
+                                            isWatched -> s.epWatchedBadge
                                             isSaved -> s.offlineReady
-                                            isResumed -> historyEntry!!.resume!!.cleanPosStr() ?: s.resumeEp
+                                            isNextUp -> s.nextUp
                                             else -> epTitleMap[ep]?.takeIf { it.isNotBlank() } ?: s.play
                                         }
                                         Row(
@@ -1095,11 +1386,14 @@ fun DetailsScreen(
                                             Text(
                                                 sub,
                                                 color = when {
-                                                    isSaved -> AniColors.BadgeArabic
                                                     isDownloading -> AniColors.AccentHover
-                                                    isResumed -> AniColors.BadgeWarn
+                                                    isResumed -> AniColors.EpProgressBar
+                                                    isWatched -> AniColors.EpWatchedAccent
+                                                    isSaved -> AniColors.BadgeArabic
+                                                    isNextUp -> Color.White
                                                     else -> AniColors.TextSecondary
                                                 },
+                                                fontWeight = if (isWatched || isResumed || isNextUp) FontWeight.SemiBold else FontWeight.Normal,
                                                 fontSize = 10.5.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -1145,19 +1439,19 @@ fun DetailsScreen(
                                         }
                                     }
                                 }
-                                if (isResumed) {
+                                if (isResumed && epResume != null) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.BottomCenter)
                                             .fillMaxWidth()
                                             .height(3.dp)
-                                            .background(AniColors.TrackBg)
+                                            .background(Color.White.copy(alpha = 0.14f))
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth(historyEntry!!.resume!!.fraction().coerceIn(0.05f, 1f))
+                                                .fillMaxWidth(epResume.fraction().coerceIn(0.03f, 1f))
                                                 .height(3.dp)
-                                                .background(AniColors.NetflixRed)
+                                                .background(AniColors.EpProgressBar)
                                         )
                                     }
                                 }

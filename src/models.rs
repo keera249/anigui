@@ -133,7 +133,7 @@ pub struct SeriesEpisodeMeta {
     pub thumbnail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AnimeSearchResult {
     /// Canonical identifier: `<anilist_id>:<miruro_id>:<mal_id>` for anime, or `mv_<imdb>` / `tv_<imdb>` for movies/series
     pub anime_id: String,
@@ -624,6 +624,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub auto_clean_downloads: bool,
     #[serde(default)]
+    pub smart_rolling_downloads: bool,
+    #[serde(default = "default_true")]
+    pub smart_rolling_wifi_only: bool,
+    #[serde(default)]
+    pub night_audio_mode: bool,
+    #[serde(default)]
     pub developer_debug_mode: bool,
 }
 
@@ -703,6 +709,9 @@ impl Default for AppSettings {
             downloads_view_mode: DownloadsViewMode::Grid,
             notify_social: true,
             auto_clean_downloads: true,
+            smart_rolling_downloads: false,
+            smart_rolling_wifi_only: true,
+            night_audio_mode: false,
             developer_debug_mode: false,
         }
     }
@@ -735,6 +744,122 @@ pub struct TimestampBookmark {
 
 fn default_bookmark_media_type() -> String {
     "anime".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WatchedEpisodeEntry {
+    #[serde(default, alias = "watched_at")]
+    pub completed_at: u64,
+    #[serde(default)]
+    pub auto_cascaded: bool,
+}
+
+pub fn normalize_watched_media_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_prefix = trimmed.strip_prefix("al:").unwrap_or(trimmed);
+    no_prefix
+        .split("::")
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+pub fn watched_episode_key(media_id: &str, ep_no: &str) -> String {
+    let clean_id = normalize_watched_media_id(media_id);
+    let clean_ep = ep_no.trim();
+    if clean_id.is_empty() || clean_ep.is_empty() {
+        return String::new();
+    }
+    format!("{clean_id}::{clean_ep}")
+}
+
+/// Returns all episodes in the same season strictly preceding `target_ep`.
+/// Never includes `target_ep` itself or any episode after it.
+pub fn preceding_episodes_in_season(season_eps: &[String], target_ep: &str) -> Vec<String> {
+    let target = target_ep.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    if let Some((target_season, target_num)) = crate::cinema::parse_season_episode_token(target) {
+        if !season_eps.is_empty() {
+            let mut out = Vec::new();
+            for ep in season_eps {
+                let tok = ep.trim();
+                if tok == target {
+                    continue;
+                }
+                if let Some((s, e)) = crate::cinema::parse_season_episode_token(tok) {
+                    if s == target_season && e < target_num {
+                        out.push(tok.to_string());
+                    }
+                }
+            }
+            return out;
+        }
+        if target_num > 1 {
+            return (1..target_num)
+                .map(|n| format!("S{target_season:02}E{n:02}"))
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    if !season_eps.is_empty() {
+        if let Ok(target_num) = target.parse::<f64>() {
+            return season_eps
+                .iter()
+                .filter_map(|ep| {
+                    let tok = ep.trim();
+                    if tok == target {
+                        return None;
+                    }
+                    let n = tok.parse::<f64>().ok()?;
+                    (n < target_num).then(|| tok.to_string())
+                })
+                .collect();
+        }
+        if let Some(idx) = season_eps.iter().position(|e| e.trim() == target) {
+            return season_eps[..idx]
+                .iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    if let Ok(n) = target.parse::<u32>() {
+        if n > 1 {
+            return (1..n).map(|i| i.to_string()).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Computes the "Next Up" episode: the first unwatched, non-in-progress episode
+/// strictly after the latest watched or in-progress episode in `season_eps`.
+pub fn compute_next_up_episode(
+    season_eps: &[String],
+    watched_eps: &std::collections::HashSet<String>,
+    in_progress_eps: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let last_active_idx = season_eps
+        .iter()
+        .rposition(|ep| {
+            let tok = ep.trim();
+            watched_eps.contains(tok) || in_progress_eps.contains(tok)
+        })?;
+    season_eps[last_active_idx + 1..]
+        .iter()
+        .find(|ep| {
+            let tok = ep.trim();
+            !watched_eps.contains(tok) && !in_progress_eps.contains(tok)
+        })
+        .map(|ep| ep.trim().to_string())
 }
 
 #[cfg(test)]
@@ -780,5 +905,56 @@ mod tests {
 
         let imdb_series = test_item("999", Some("SERIES"), MediaKind::Anime, Some("tt999"));
         assert_eq!(resolve_media_kind_for_filter("999", Some(&imdb_series)), MediaKind::Series);
+    }
+
+    #[test]
+    fn preceding_episodes_and_next_up_handle_anime_and_series_seasons() {
+        let anime_eps: Vec<String> = (1..=13).map(|n| n.to_string()).collect();
+        assert_eq!(
+            preceding_episodes_in_season(&anime_eps, "5"),
+            vec!["1", "2", "3", "4"]
+        );
+        assert!(preceding_episodes_in_season(&anime_eps, "1").is_empty());
+
+        let watched: std::collections::HashSet<String> =
+            ["1", "2", "3", "4", "5"].into_iter().map(str::to_string).collect();
+        let in_prog = std::collections::HashSet::new();
+        assert_eq!(
+            compute_next_up_episode(&anime_eps, &watched, &in_prog).as_deref(),
+            Some("6")
+        );
+
+        let empty_watched = std::collections::HashSet::new();
+        assert_eq!(compute_next_up_episode(&anime_eps, &empty_watched, &in_prog), None);
+
+        // Series scoped strictly to the same season
+        let series_eps: Vec<String> = vec![
+            "S01E01", "S01E02", "S02E01", "S02E02", "S02E03", "S02E04",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            preceding_episodes_in_season(&series_eps, "S02E03"),
+            vec!["S02E01", "S02E02"]
+        );
+        assert_eq!(
+            watched_episode_key("al:tv_tt0944947::", "S02E03"),
+            "tv_tt0944947::S02E03"
+        );
+    }
+
+    #[test]
+    fn all_themes_define_unique_episode_watched_tokens_and_obsidian_is_emerald() {
+        use crate::theme::AppTheme;
+        assert_eq!(
+            AppTheme::Obsidian.ep_watched_accent(),
+            egui::Color32::from_rgb(16, 185, 129)
+        );
+        let accents: std::collections::HashSet<egui::Color32> = AppTheme::ALL
+            .iter()
+            .map(|t| t.ep_watched_accent())
+            .collect();
+        assert_eq!(accents.len(), AppTheme::ALL.len());
     }
 }

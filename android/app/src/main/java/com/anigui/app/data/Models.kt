@@ -454,6 +454,9 @@ data class AppSettings(
     val notifyAppUpdates: Boolean = true,
     val notifySocial: Boolean = true,
     val autoCleanDownloads: Boolean = true,
+    val smartRollingDownloads: Boolean = false,
+    val smartRollingWifiOnly: Boolean = true,
+    val nightAudioMode: Boolean = false,
     val developerDebugMode: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -478,6 +481,9 @@ data class AppSettings(
         put("notify_app_updates", notifyAppUpdates)
         put("notify_social", notifySocial)
         put("auto_clean_downloads", autoCleanDownloads)
+        put("smart_rolling_downloads", smartRollingDownloads)
+        put("smart_rolling_wifi_only", smartRollingWifiOnly)
+        put("night_audio_mode", nightAudioMode)
         put("developer_debug_mode", developerDebugMode)
     }
 
@@ -504,6 +510,9 @@ data class AppSettings(
             notifyAppUpdates = o.optBoolean("notify_app_updates", true),
             notifySocial = o.optBoolean("notify_social", true),
             autoCleanDownloads = o.optBoolean("auto_clean_downloads", true),
+            smartRollingDownloads = o.optBoolean("smart_rolling_downloads", false),
+            smartRollingWifiOnly = o.optBoolean("smart_rolling_wifi_only", true),
+            nightAudioMode = o.optBoolean("night_audio_mode", false),
             developerDebugMode = o.optBoolean("developer_debug_mode", false)
         )
     }
@@ -583,12 +592,15 @@ data class ProfileSyncBundle(
     val deletedContinueWatching: Map<String, Long> = emptyMap(),
     val historyTombstones: Map<String, Long> = emptyMap(),
     val bookmarksJson: String? = null,
-    val bookmarkTombstones: Map<String, Long> = emptyMap()
+    val bookmarkTombstones: Map<String, Long> = emptyMap(),
+    val watchedEpisodesJson: String? = null,
+    val watchedEpisodeTombstones: Map<String, Long> = emptyMap()
 ) {
     fun hasAnyData(): Boolean {
         if (!aniHsts.isNullOrBlank()) return true
         if (resumeFiles.isNotEmpty() || resumeTombstones.isNotEmpty() || deletedContinueWatching.isNotEmpty() || historyTombstones.isNotEmpty()) return true
         if (bookmarkTombstones.isNotEmpty() || TimestampBookmark.listFromJsonString(bookmarksJson).isNotEmpty()) return true
+        if (watchedEpisodeTombstones.isNotEmpty() || WatchedEpisodeEntry.mapFromJsonString(watchedEpisodesJson).isNotEmpty()) return true
         if (!cwHiddenJson.isNullOrBlank() && cwHiddenJson.trim() != "{}") return true
         if (!libraryJson.isNullOrBlank()) {
             val lib = LibraryState.fromJsonString(libraryJson)
@@ -630,6 +642,10 @@ data class ProfileSyncBundle(
         val bt = JSONObject()
         bookmarkTombstones.forEach { (k, v) -> bt.put(k, v) }
         put("bookmark_tombstones", bt)
+        put("watched_episodes_json", watchedEpisodesJson ?: JSONObject.NULL)
+        val wt = JSONObject()
+        watchedEpisodeTombstones.forEach { (k, v) -> wt.put(k, v) }
+        put("watched_episode_tombstones", wt)
     }
 
     companion object {
@@ -654,6 +670,10 @@ data class ProfileSyncBundle(
             o.optJSONObject("bookmark_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> bt[k] = obj.optLong(k, 0L) }
             }
+            val wt = mutableMapOf<String, Long>()
+            o.optJSONObject("watched_episode_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> wt[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncBundle(
                 profileId = o.optString("profile_id", ""),
                 schemaVersion = o.optInt("schema_version", 1),
@@ -667,7 +687,9 @@ data class ProfileSyncBundle(
                 deletedContinueWatching = dcw,
                 historyTombstones = ht,
                 bookmarksJson = if (o.isNull("bookmarks_json")) null else o.optString("bookmarks_json"),
-                bookmarkTombstones = bt
+                bookmarkTombstones = bt,
+                watchedEpisodesJson = if (o.isNull("watched_episodes_json")) null else o.optString("watched_episodes_json"),
+                watchedEpisodeTombstones = wt
             )
         }
     }
@@ -679,7 +701,8 @@ data class ProfileSyncSnapshot(
     val resumeTombstones: Map<String, Long> = emptyMap(),
     val deletedContinueWatching: Map<String, Long> = emptyMap(),
     val historyTombstones: Map<String, Long> = emptyMap(),
-    val bookmarkTombstones: Map<String, Long> = emptyMap()
+    val bookmarkTombstones: Map<String, Long> = emptyMap(),
+    val watchedEpisodeTombstones: Map<String, Long> = emptyMap()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("rev", rev)
@@ -688,6 +711,7 @@ data class ProfileSyncSnapshot(
         put("deleted_continue_watching", JSONObject().apply { deletedContinueWatching.forEach { (k, v) -> put(k, v) } })
         put("history_tombstones", JSONObject().apply { historyTombstones.forEach { (k, v) -> put(k, v) } })
         put("bookmark_tombstones", JSONObject().apply { bookmarkTombstones.forEach { (k, v) -> put(k, v) } })
+        put("watched_episode_tombstones", JSONObject().apply { watchedEpisodeTombstones.forEach { (k, v) -> put(k, v) } })
     }
 
     companion object {
@@ -712,16 +736,151 @@ data class ProfileSyncSnapshot(
             o.optJSONObject("bookmark_tombstones")?.let { obj ->
                 obj.keys().forEach { k -> bt[k] = obj.optLong(k, 0L) }
             }
+            val wt = mutableMapOf<String, Long>()
+            o.optJSONObject("watched_episode_tombstones")?.let { obj ->
+                obj.keys().forEach { k -> wt[k] = obj.optLong(k, 0L) }
+            }
             return ProfileSyncSnapshot(
                 rev = o.optLong("rev", 0L),
                 knownResumeFiles = kr,
                 resumeTombstones = rt,
                 deletedContinueWatching = dcw,
                 historyTombstones = ht,
-                bookmarkTombstones = bt
+                bookmarkTombstones = bt,
+                watchedEpisodeTombstones = wt
             )
         }
     }
+}
+
+data class WatchedEpisodeEntry(
+    val completedAt: Long = 0L,
+    val autoCascaded: Boolean = false
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("completed_at", completedAt)
+        put("auto_cascaded", autoCascaded)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): WatchedEpisodeEntry {
+            val completed = if (o.has("completed_at") && !o.isNull("completed_at")) {
+                o.optLong("completed_at", 0L)
+            } else {
+                o.optLong("watched_at", 0L)
+            }
+            return WatchedEpisodeEntry(
+                completedAt = completed.coerceAtLeast(0L),
+                autoCascaded = o.optBoolean("auto_cascaded", false)
+            )
+        }
+
+        fun mapToJsonString(map: Map<String, WatchedEpisodeEntry>): String = JSONObject().apply {
+            map.toSortedMap().forEach { (k, v) ->
+                if (k.isNotBlank()) put(k, v.toJson())
+            }
+        }.toString()
+
+        fun mapFromJsonString(raw: String?): Map<String, WatchedEpisodeEntry> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return runCatching {
+                val obj = JSONObject(raw.trim())
+                val out = sortedMapOf<String, WatchedEpisodeEntry>()
+                obj.keys().forEach { k ->
+                    val nk = normalizeWatchedEpisodeKey(k)
+                    if (nk.isNotBlank()) {
+                        obj.optJSONObject(k)?.let { eObj ->
+                            out[nk] = fromJson(eObj)
+                        }
+                    }
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+    }
+}
+
+fun normalizeWatchedMediaId(raw: String): String =
+    raw.trim().removePrefix("al:").substringBefore("::").substringBefore(':').trim()
+
+fun watchedEpisodeKey(mediaId: String, epNo: String): String {
+    val cleanId = normalizeWatchedMediaId(mediaId)
+    val cleanEp = epNo.trim()
+    if (cleanId.isBlank() || cleanEp.isBlank()) return ""
+    return "$cleanId::$cleanEp"
+}
+
+fun normalizeWatchedEpisodeKey(rawKey: String): String {
+    val idx = rawKey.indexOf("::")
+    if (idx <= 0) return ""
+    val id = normalizeWatchedMediaId(rawKey.substring(0, idx))
+    val ep = rawKey.substring(idx + 2).trim()
+    if (id.isBlank() || ep.isBlank()) return ""
+    return "$id::$ep"
+}
+
+/**
+ * Returns all episodes in the same season strictly preceding [targetEp].
+ * Never includes [targetEp] itself or any episode after it.
+ */
+fun precedingEpisodesInSeason(seasonEps: List<String>, targetEp: String): List<String> {
+    val target = targetEp.trim()
+    if (target.isBlank()) return emptyList()
+    val parsedTarget = CinemaClient.parseSeasonEpisodeToken(target)
+    if (parsedTarget != null) {
+        val (targetSeason, targetNum) = parsedTarget
+        if (seasonEps.isNotEmpty()) {
+            return seasonEps.mapNotNull { raw ->
+                val tok = raw.trim()
+                if (tok == target) return@mapNotNull null
+                val parsed = CinemaClient.parseSeasonEpisodeToken(tok) ?: return@mapNotNull null
+                if (parsed.first == targetSeason && parsed.second < targetNum) tok else null
+            }
+        }
+        return if (targetNum > 1) {
+            (1 until targetNum).map { n -> "S%02dE%02d".format(java.util.Locale.US, targetSeason, n) }
+        } else emptyList()
+    }
+
+    if (seasonEps.isNotEmpty()) {
+        val targetNum = target.toDoubleOrNull()
+        if (targetNum != null) {
+            return seasonEps.mapNotNull { raw ->
+                val tok = raw.trim()
+                if (tok == target) return@mapNotNull null
+                val num = tok.toDoubleOrNull() ?: return@mapNotNull null
+                if (num < targetNum) tok else null
+            }
+        }
+        val idx = seasonEps.indexOfFirst { it.trim() == target }
+        return if (idx > 0) seasonEps.subList(0, idx).map { it.trim() }.filter { it.isNotBlank() } else emptyList()
+    }
+
+    val intTarget = target.toIntOrNull()
+    return if (intTarget != null && intTarget > 1) {
+        (1 until intTarget).map { it.toString() }
+    } else emptyList()
+}
+
+/**
+ * Computes the "Next Up" episode: first unwatched, non-in-progress episode strictly after
+ * the latest watched or in-progress episode in [seasonEps].
+ */
+fun computeNextUpEpisode(
+    seasonEps: List<String>,
+    watchedEps: Set<String>,
+    inProgressEps: Set<String>
+): String? {
+    val lastActiveIdx = seasonEps.indexOfLast { ep ->
+        val tok = ep.trim()
+        tok in watchedEps || tok in inProgressEps
+    }
+    if (lastActiveIdx < 0) return null
+    for (i in (lastActiveIdx + 1) until seasonEps.size) {
+        val tok = seasonEps[i].trim()
+        if (tok !in watchedEps && tok !in inProgressEps) return tok
+    }
+    return null
 }
 
 data class TimestampBookmark(

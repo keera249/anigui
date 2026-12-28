@@ -683,3 +683,354 @@ pub fn render_bookmarks_showcase(
         app.delete_bookmark(&id);
     }
 }
+
+pub fn render_monthly_recap_section(
+    app: &mut EmaApp,
+    ui: &mut egui::Ui,
+    _ctx: &egui::Context,
+) {
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let months = crate::stats::available_recap_months(&app.history, crate::history::unix_now());
+    let current = months[0];
+    let stats = crate::stats::compute_monthly_recap(&app.library, &app.history, current);
+    let summary_txt = if stats.is_empty() {
+        t(lang, "recap.badge")
+    } else {
+        let time_part = format!("{}h {}m", stats.total_hours_part(), stats.remaining_minutes_part());
+        ui_text(
+            lang,
+            &format!(
+                "{} · {} {}",
+                ltr_iso(&time_part),
+                ltr_iso(&stats.completed_episodes.to_string()),
+                t_raw(lang, "dl.eps_short")
+            ),
+        )
+    };
+
+    theme::surface_card().show(ui, |ui| {
+        let title_str = ui_text(
+            lang,
+            &format!(
+                "{} · {}",
+                t_raw(lang, "recap.title"),
+                current.format_label(rtl)
+            ),
+        );
+        let draw_left = |ui: &mut egui::Ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(title_str.clone())
+                        .size(14.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(summary_txt.clone())
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+        };
+        let draw_btn = |ui: &mut egui::Ui| {
+            if crate::liquid_glass::liquid_glass_button(
+                ui,
+                &format!("{} {}", icons::SPARKLE, t(lang, "recap.open")),
+                true,
+                Vec2::new(0.0, 30.0),
+            )
+            .clicked()
+            {
+                app.recap_selected_month = Some(current);
+                app.recap_modal_open = true;
+            }
+        };
+        if rtl {
+            egui::Sides::new().show(ui, draw_btn, draw_left);
+        } else {
+            egui::Sides::new().show(ui, draw_left, draw_btn);
+        }
+    });
+}
+
+pub fn render_monthly_recap_modal(app: &mut EmaApp, ctx: &egui::Context) {
+    if !app.recap_modal_open {
+        return;
+    }
+    let lang = app.lang();
+    let rtl = app.is_rtl();
+    let months = crate::stats::available_recap_months(&app.history, crate::history::unix_now());
+    let selected = app
+        .recap_selected_month
+        .filter(|k| months.contains(k))
+        .unwrap_or(months[0]);
+    let idx = months.iter().position(|k| *k == selected).unwrap_or(0);
+    let stats = crate::stats::compute_monthly_recap(&app.library, &app.history, selected);
+    let profile_name = app
+        .logged_in_user
+        .as_ref()
+        .map(|u| u.name.clone())
+        .unwrap_or_else(|| "E-MA".to_string());
+
+    let mut open = app.recap_modal_open;
+    let mut capture_rect: Option<egui::Rect> = None;
+
+    egui::Window::new(t(lang, "recap.title"))
+        .id(egui::Id::new("monthly_recap_wrapped_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(400.0, 560.0))
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(theme::canvas_bg())
+                .stroke(egui::Stroke::new(1.0, theme::accent()))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            // Month Picker
+            ui.horizontal(|ui| {
+                let can_prev = idx + 1 < months.len();
+                if ui
+                    .add_enabled(can_prev, theme::secondary_button("◀"))
+                    .clicked()
+                {
+                    app.recap_selected_month = Some(months[idx + 1]);
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(t(lang, "recap.badge"))
+                            .size(11.0)
+                            .strong()
+                            .color(theme::accent_hover()),
+                    );
+                    ui.label(
+                        RichText::new(ui_text(lang, &selected.format_label(rtl)))
+                            .size(16.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+                let can_next = idx > 0;
+                if ui
+                    .add_enabled(can_next, theme::secondary_button("▶"))
+                    .clicked()
+                {
+                    app.recap_selected_month = Some(months[idx - 1]);
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // Shareable vertical theme-matched card (captured via ViewportCommand::Screenshot)
+            let card_resp = egui::Frame::NONE
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.2, theme::accent()))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("E-MA WRAPPED")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::accent_hover()),
+                        );
+                        ui.label(
+                            RichText::new(shape_for_egui(&profile_name))
+                                .size(20.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(ui_text(
+                                lang,
+                                &format!(
+                                    "{} · {}",
+                                    t_raw(lang, "recap.title"),
+                                    selected.format_label(rtl)
+                                ),
+                            ))
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(10.0);
+
+                    if stats.is_empty() {
+                        ui.add_space(36.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(t(lang, "recap.empty"))
+                                    .size(13.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                        ui.add_space(36.0);
+                        return;
+                    }
+
+                    // Watch Time Hero Box
+                    egui::Frame::NONE
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}h {}m",
+                                        stats.total_hours_part(),
+                                        stats.remaining_minutes_part()
+                                    ))
+                                    .size(30.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(t(lang, "recap.watch_time"))
+                                        .size(11.5)
+                                        .color(theme::accent_hover()),
+                                );
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    ui.columns(3, |cols| {
+                        render_kpi_tile(
+                            &mut cols[0],
+                            icons::PLAY_CIRCLE,
+                            &ui_text(lang, &ltr_iso(&stats.completed_episodes.to_string())),
+                            &t(lang, "recap.completed_eps"),
+                            theme::accent_hover(),
+                        );
+                        render_kpi_tile(
+                            &mut cols[1],
+                            icons::FILM_STRIP,
+                            &ui_text(lang, &ltr_iso(&stats.completed_movies.to_string())),
+                            &t(lang, "recap.completed_movies"),
+                            theme::BADGE_ARABIC,
+                        );
+                        render_kpi_tile(
+                            &mut cols[2],
+                            icons::FIRE,
+                            &ui_text(
+                                lang,
+                                &format!(
+                                    "{} {}",
+                                    ltr_iso(&stats.longest_streak_days.to_string()),
+                                    t_raw(lang, "recap.days")
+                                ),
+                            ),
+                            &t(lang, "recap.streak"),
+                            Color32::from_rgb(251, 146, 60),
+                        );
+                    });
+
+                    if let Some(ref g) = stats.top_genre {
+                        ui.add_space(8.0);
+                        let g_lbl = if rtl { &g.label_ar } else { &g.label_en };
+                        egui::Frame::NONE
+                            .fill(theme::accent_subtle())
+                            .stroke(egui::Stroke::new(1.0, theme::accent()))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                theme::header_row_dir(
+                                    ui,
+                                    rtl,
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(t(lang, "recap.top_genre"))
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(ui_text(lang, g_lbl))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::accent_hover()),
+                                        );
+                                    },
+                                );
+                            });
+                    }
+
+                    if !stats.top_titles.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(t(lang, "recap.top_titles"))
+                                .size(12.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(3, |cols| {
+                            for (i, item) in stats.top_titles.iter().take(3).enumerate() {
+                                let col = &mut cols[i];
+                                col.vertical_centered(|ui| {
+                                    let rank_lbl = format!("#{}", i + 1);
+                                    let _ = draw_poster_2_3(
+                                        ui,
+                                        &app.posters.textures,
+                                        &item.anilist_id,
+                                        &item.title,
+                                        86.0,
+                                        Some(rank_lbl.as_str()),
+                                        Sense::hover(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shape_for_egui(&item.title))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{}m", item.minutes_watched))
+                                            .size(10.5)
+                                            .color(theme::accent_hover()),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !stats.is_empty(),
+                        theme::primary_button(format!(
+                            "{} {}",
+                            icons::SHARE_NETWORK,
+                            t(lang, "recap.save_share")
+                        )),
+                    )
+                    .clicked()
+                {
+                    capture_rect = Some(card_resp.response.rect);
+                }
+            });
+        });
+
+    if let Some(rect) = capture_rect {
+        app.recap_selected_month = Some(selected);
+        app.recap_pending_capture_rect = Some(rect);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+    }
+    app.recap_modal_open = open;
+}

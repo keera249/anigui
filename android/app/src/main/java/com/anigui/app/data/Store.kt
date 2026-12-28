@@ -128,6 +128,8 @@ class Store(private val context: Context) {
     fun notifiedSocialFile(profileId: String): File = File(profileDir(profileId), "notified-social.json")
     fun bookmarksFile(profileId: String): File = File(profileDir(profileId), "bookmarks.json")
     fun bookmarkTombstonesFile(profileId: String): File = File(profileDir(profileId), "bookmark-tombstones.json")
+    fun watchedEpisodesFile(profileId: String): File = File(profileDir(profileId), "watched-episodes.json")
+    fun watchedEpisodeTombstonesFile(profileId: String): File = File(profileDir(profileId), "watched-episode-tombstones.json")
 
     private fun sanitizeId(id: String): String =
         id.lowercase().replace(Regex("[^a-z0-9_-]"), "_").ifBlank { "user" }
@@ -354,6 +356,182 @@ class Store(private val context: Context) {
         val obj = JSONObject()
         map.toSortedMap().forEach { (k, v) -> if (k.isNotBlank() && v > 0L) obj.put(k, v) }
         writeAtomic(bookmarkTombstonesFile(profileId), obj.toString())
+    }
+
+    // --- Episode Watched Status & Anti-Resurrection Unwatch Tombstones ---
+    fun loadWatchedEpisodes(profileId: String): Map<String, WatchedEpisodeEntry> {
+        val f = watchedEpisodesFile(profileId)
+        if (!f.exists()) return emptyMap()
+        return runCatching { WatchedEpisodeEntry.mapFromJsonString(f.readText(Charsets.UTF_8)) }
+            .getOrDefault(emptyMap())
+    }
+
+    fun saveWatchedEpisodes(profileId: String, map: Map<String, WatchedEpisodeEntry>) {
+        writeAtomic(watchedEpisodesFile(profileId), WatchedEpisodeEntry.mapToJsonString(map))
+    }
+
+    fun loadWatchedEpisodeTombstones(profileId: String): Map<String, Long> {
+        val f = watchedEpisodeTombstonesFile(profileId)
+        if (!f.exists()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val out = sortedMapOf<String, Long>()
+            obj.keys().forEach { k ->
+                val nk = normalizeWatchedEpisodeKey(k)
+                val ts = obj.optLong(k, 0L)
+                if (nk.isNotBlank() && ts > 0L) out[nk] = ts
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveWatchedEpisodeTombstones(profileId: String, map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.toSortedMap().forEach { (k, v) ->
+            val nk = normalizeWatchedEpisodeKey(k)
+            if (nk.isNotBlank() && v > 0L) obj.put(nk, v)
+        }
+        writeAtomic(watchedEpisodeTombstonesFile(profileId), obj.toString())
+    }
+
+    fun loadAllResumesByAnime(profileId: String): Map<String, Map<String, ResumeInfo>> {
+        val out = mutableMapOf<String, MutableMap<String, ResumeInfo>>()
+        val files = resumeDir(profileId).listFiles() ?: return emptyMap()
+        for (f in files) {
+            if (!f.isFile || !f.name.endsWith(".conf")) continue
+            val (mediaId, epNo) = parseResumeFilenameKey(f.name) ?: continue
+            val cleanAl = normalizeWatchedMediaId(mediaId)
+            if (cleanAl.isBlank() || epNo.isBlank()) continue
+            val info = runCatching { parseResumeConf(f.readText(Charsets.UTF_8)) }.getOrNull() ?: continue
+            out.getOrPut(cleanAl) { mutableMapOf() }[epNo] = info
+        }
+        return out
+    }
+
+    private fun deleteAndTombstoneResumeLocked(profileId: String, cleanAl: String, epNo: String, ts: Long): Boolean {
+        val key = resumeKey(cleanAl, epNo)
+        val f = File(resumeDir(profileId), key)
+        if (!f.exists()) return false
+        f.delete()
+        val snap = loadSyncSnapshot(profileId)
+        val nextKnown = snap.knownResumeFiles.toMutableMap().also { it.remove(key) }
+        val nextTombs = snap.resumeTombstones.toMutableMap().also {
+            it[key] = maxOf(it[key] ?: 0L, ts.coerceAtLeast(1L))
+        }
+        saveSyncSnapshot(profileId, snap.copy(knownResumeFiles = nextKnown, resumeTombstones = nextTombs))
+        return true
+    }
+
+    fun markEpisodeWatchedWithCascade(
+        profileId: String,
+        mediaId: String,
+        epNo: String,
+        seasonEpisodes: List<String>,
+        nowSec: Long = nowUnix()
+    ): Boolean {
+        val cleanAl = normalizeWatchedMediaId(mediaId)
+        val cleanEp = epNo.trim()
+        if (cleanAl.isBlank() || cleanEp.isBlank()) return false
+        val targetKey = watchedEpisodeKey(cleanAl, cleanEp)
+        val prevEps = precedingEpisodesInSeason(seasonEpisodes, cleanEp)
+        val now = nowSec.coerceAtLeast(1L)
+        synchronized(SyncBackend.diskLock) {
+            val map = loadWatchedEpisodes(profileId).toMutableMap()
+            val tombs = loadWatchedEpisodeTombstones(profileId).toMutableMap()
+            var changed = false
+
+            val prevTomb = tombs.remove(targetKey) ?: 0L
+            val existingTarget = map[targetKey]
+            if (existingTarget == null || existingTarget.autoCascaded || prevTomb > 0L) {
+                val ts = maxOf(now, prevTomb + 1L, existingTarget?.completedAt ?: 0L)
+                map[targetKey] = WatchedEpisodeEntry(completedAt = ts, autoCascaded = false)
+                changed = true
+            }
+            if (deleteAndTombstoneResumeLocked(profileId, cleanAl, cleanEp, now)) {
+                changed = true
+            }
+
+            // Cascade preceding episodes WITHOUT touching ani-hsts or Watch Stats / Monthly Recap
+            for (prevEp in prevEps) {
+                val pk = watchedEpisodeKey(cleanAl, prevEp)
+                if (pk.isBlank() || map.containsKey(pk)) continue
+                val ptomb = tombs.remove(pk) ?: 0L
+                val ts = maxOf(now, ptomb + 1L)
+                map[pk] = WatchedEpisodeEntry(completedAt = ts, autoCascaded = true)
+                deleteAndTombstoneResumeLocked(profileId, cleanAl, prevEp, ts)
+                changed = true
+            }
+
+            if (changed) {
+                saveWatchedEpisodes(profileId, map)
+                saveWatchedEpisodeTombstones(profileId, tombs)
+                val snap = loadSyncSnapshot(profileId)
+                saveSyncSnapshot(profileId, snap.copy(watchedEpisodeTombstones = tombs))
+            }
+            return changed
+        }
+    }
+
+    fun setEpisodesWatchedManual(
+        profileId: String,
+        mediaId: String,
+        episodes: List<String>,
+        watched: Boolean,
+        nowSec: Long = nowUnix()
+    ): Boolean {
+        val cleanAl = normalizeWatchedMediaId(mediaId)
+        if (cleanAl.isBlank() || episodes.isEmpty()) return false
+        val now = nowSec.coerceAtLeast(1L)
+        synchronized(SyncBackend.diskLock) {
+            val map = loadWatchedEpisodes(profileId).toMutableMap()
+            val tombs = loadWatchedEpisodeTombstones(profileId).toMutableMap()
+            var changed = false
+            for (ep in episodes) {
+                val cleanEp = ep.trim()
+                val key = watchedEpisodeKey(cleanAl, cleanEp)
+                if (key.isBlank()) continue
+                if (watched) {
+                    val prevTomb = tombs.remove(key) ?: 0L
+                    val prevTs = map[key]?.completedAt ?: 0L
+                    val ts = maxOf(now, prevTomb + 1L, prevTs)
+                    map[key] = WatchedEpisodeEntry(completedAt = ts, autoCascaded = false)
+                    deleteAndTombstoneResumeLocked(profileId, cleanAl, cleanEp, ts)
+                    changed = true
+                } else {
+                    val prevTs = map.remove(key)?.completedAt ?: 0L
+                    val prevTomb = tombs[key] ?: 0L
+                    val delTs = maxOf(now, prevTs + 1L, prevTomb + 1L)
+                    tombs[key] = delTs
+                    changed = true
+                }
+            }
+            if (changed) {
+                saveWatchedEpisodes(profileId, map)
+                saveWatchedEpisodeTombstones(profileId, tombs)
+                val snap = loadSyncSnapshot(profileId)
+                saveSyncSnapshot(profileId, snap.copy(watchedEpisodeTombstones = tombs))
+            }
+            return changed
+        }
+    }
+
+    fun markAllPreviousWatched(
+        profileId: String,
+        mediaId: String,
+        targetEp: String,
+        seasonEpisodes: List<String>,
+        nowSec: Long = nowUnix()
+    ): Boolean {
+        val prevEps = precedingEpisodesInSeason(seasonEpisodes, targetEp)
+        if (prevEps.isEmpty()) return false
+        val current = loadWatchedEpisodes(profileId)
+        val cleanAl = normalizeWatchedMediaId(mediaId)
+        val unwatchedPrev = prevEps.filter { ep ->
+            val k = watchedEpisodeKey(cleanAl, ep)
+            k.isNotBlank() && !current.containsKey(k)
+        }
+        if (unwatchedPrev.isEmpty()) return false
+        return setEpisodesWatchedManual(profileId, cleanAl, unwatchedPrev, watched = true, nowSec = nowSec)
     }
 
     // --- Watch History (ani-hsts) & Resume & Continue Watching Hidden ---
@@ -727,6 +905,32 @@ class Store(private val context: Context) {
         }
     }
 
+    private val rollingBuffersFile: File
+        get() = File(rootDir, "rolling-buffers.json")
+
+    fun loadRollingBuffers(): Map<String, RollingShowBuffer> {
+        if (!rollingBuffersFile.exists()) return emptyMap()
+        return runCatching {
+            val arr = JSONArray(rollingBuffersFile.readText(Charsets.UTF_8))
+            buildMap {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val parsed = RollingShowBuffer.fromJson(obj) ?: continue
+                    put(parsed.showKey, parsed)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveRollingBuffers(buffers: Map<String, RollingShowBuffer>) {
+        runCatching {
+            val arr = JSONArray().apply {
+                buffers.values.sortedBy { it.showKey }.forEach { put(it.toJson()) }
+            }
+            writeAtomic(rollingBuffersFile, arr.toString(2))
+        }
+    }
+
     companion object {
         fun parseResumeConf(text: String): ResumeInfo? {
             var pos = 0.0
@@ -751,14 +955,19 @@ class Store(private val context: Context) {
             return ResumeInfo(safePos, dur.coerceAtLeast(0.0), savedAt, cleanStr)
         }
 
-        fun parseResumeFilenameAnimeId(filename: String): String? {
+        fun parseResumeFilenameAnimeId(filename: String): String? =
+            parseResumeFilenameKey(filename)?.first
+
+        fun parseResumeFilenameKey(filename: String): Pair<String, String>? {
             if (!filename.endsWith(".conf")) return null
             val stem = filename.removeSuffix(".conf")
             if (!stem.startsWith("al_")) return null
             val rest = stem.removePrefix("al_")
             val idx = rest.indexOf("_ep_")
             if (idx <= 0) return null
-            return rest.substring(0, idx).takeIf { it.isNotBlank() }
+            val mediaId = rest.substring(0, idx).takeIf { it.isNotBlank() } ?: return null
+            val epNo = rest.substring(idx + 4).takeIf { it.isNotBlank() } ?: return null
+            return mediaId to epNo
         }
 
         fun parseHistoryLines(raw: String?): List<WatchHistoryEntry> {

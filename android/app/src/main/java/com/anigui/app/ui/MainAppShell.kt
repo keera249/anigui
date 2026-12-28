@@ -137,6 +137,7 @@ fun EmaRoot(
     val ui by vm.ui.collectAsState()
     val activeJobs by vm.downloadManager.activeJobs.collectAsState()
     val savedDownloads by vm.downloadManager.savedDownloads.collectAsState()
+    val rollingBuffers by vm.downloadManager.rollingBuffers.collectAsState()
 
     val strings = remember(ui.settings.language) { stringsFor(ui.settings.language) }
     val layoutDir = if (ui.settings.language == AppLanguage.Arabic) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -652,7 +653,9 @@ fun EmaRoot(
                             onShareMedia = { vm.openShareSheet(it) },
                             onStartWatchParty = { a, ep -> vm.openWatchPartyLaunchSheet(a, ep, ui.detailsEpisodes) },
                             onClickGenre = { kind, genre -> vm.openGenreDiscover(kind, genre) },
-                            onToggleHideFiller = { vm.toggleHideFiller(it) }
+                            onToggleHideFiller = { vm.toggleHideFiller(it) },
+                            onSetEpisodesWatched = { a, eps, watched -> vm.setEpisodesWatched(a, eps, watched) },
+                            onMarkAllPreviousWatched = { a, ep, list -> vm.markAllPreviousWatched(a, ep, list) }
                         )
                         NavTab.Friends -> FriendsScreen(
                             ui = ui,
@@ -750,6 +753,15 @@ fun EmaRoot(
                             autoCleanEnabled = ui.settings.autoCleanDownloads,
                             onToggleAutoClean = { enabled ->
                                 vm.saveSettings(ui.settings.copy(autoCleanDownloads = enabled))
+                            },
+                            smartRollingEnabled = ui.settings.smartRollingDownloads,
+                            smartRollingWifiOnly = ui.settings.smartRollingWifiOnly,
+                            rollingBuffers = rollingBuffers,
+                            onToggleSmartRolling = { enabled ->
+                                vm.saveSettings(ui.settings.copy(smartRollingDownloads = enabled))
+                            },
+                            onToggleSmartRollingWifiOnly = { wifiOnly ->
+                                vm.saveSettings(ui.settings.copy(smartRollingWifiOnly = wifiOnly))
                             },
                             onCleanCompletedNow = { vm.cleanCompletedDownloadsNow() },
                             onTogglePinned = { vm.toggleDownloadPinned(it) }

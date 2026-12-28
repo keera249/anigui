@@ -404,6 +404,51 @@ pub fn latest_resume_saved_at_for_anime(rdir: &Path, al_clean: &str) -> u64 {
     max_ts
 }
 
+pub fn remove_resume_file_for_episode(anilist_id: &str, ep_no: &str) -> Option<String> {
+    remove_resume_file_for_episode_in(&resume_dir(), anilist_id, ep_no)
+}
+
+pub fn remove_resume_file_for_episode_in(rdir: &Path, anilist_id: &str, ep_no: &str) -> Option<String> {
+    let al = extract_anilist_id(anilist_id);
+    if al.is_empty() || ep_no.trim().is_empty() {
+        return None;
+    }
+    let fname = format!("al_{al}_ep_{}.conf", ep_no.trim());
+    let path = rdir.join(&fname);
+    if path.is_file() {
+        let _ = std::fs::remove_file(&path);
+        return Some(fname);
+    }
+    None
+}
+
+pub fn load_all_resumes_by_anime() -> HashMap<String, HashMap<String, ResumeInfo>> {
+    load_all_resumes_by_anime_in(&resume_dir())
+}
+
+pub fn load_all_resumes_by_anime_in(rdir: &Path) -> HashMap<String, HashMap<String, ResumeInfo>> {
+    let mut out: HashMap<String, HashMap<String, ResumeInfo>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(rdir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some((media_id, ep_no)) = parse_resume_filename_key(&name) else {
+            continue;
+        };
+        let clean_al = extract_anilist_id(&media_id).to_string();
+        if clean_al.is_empty() || ep_no.trim().is_empty() {
+            continue;
+        }
+        if let Some(info) = read_resume_info_in(rdir, &clean_al, &ep_no) {
+            out.entry(clean_al).or_default().insert(ep_no, info);
+        }
+    }
+    out
+}
+
 fn remove_resume_files_for_anime(rdir: &Path, al_clean: &str) {
     let prefix = format!("al_{al_clean}_ep_");
     if let Ok(entries) = std::fs::read_dir(rdir) {

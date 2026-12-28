@@ -27,15 +27,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -105,6 +105,8 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NightsStay
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
@@ -130,6 +132,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -142,25 +145,37 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -220,6 +235,7 @@ import com.anigui.app.ui.liquidClickable
 import com.anigui.app.ui.liquidGlassSurface
 import com.anigui.app.ui.screenCanvasBackground
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -235,16 +251,29 @@ private enum class PlayerSheet {
     DisplayAudio
 }
 
-private enum class DragGestureMode {
-    None,
-    Brightness,
-    Volume,
-    Seek
-}
+private data class ActiveSkipPrompt(
+    val label: String,
+    val isNextAction: Boolean,
+    val onTrigger: () -> Unit
+)
 
 private sealed interface PlayerFeedbackBadge {
     data class Seek(val deltaSecs: Int) : PlayerFeedbackBadge
     data class AspectRatio(val label: String) : PlayerFeedbackBadge
+}
+
+private class PlayerGestureRuntime {
+    val stateMachine = PlayerGestureStateMachine()
+    var holdTimerJob: Job? = null
+    var pendingSingleTapJob: Job? = null
+    var isPotentialDoubleTap: Boolean = false
+    var holdSkipTriggered: Boolean = false
+    var dragOrigin: Offset = Offset.Zero
+    var initialBrightness: Float = 0.5f
+    var initialVolumeFrac: Float = 0.5f
+    var initialSeekMs: Long = 0L
+    var lastTapTimeMs: Long = 0L
+    var lastTapZone: PlayerTouchZone? = null
 }
 
 @OptIn(UnstableApi::class)
@@ -335,7 +364,15 @@ fun NowPlayingScreen(
     var showRemainingTime by remember { mutableStateOf(false) }
     var resizeModeIdx by remember { mutableIntStateOf(0) } // 0=FIT, 1=ZOOM, 2=FILL
     var isHolding2x by remember { mutableStateOf(false) }
+    var holdSkipUiState by remember { mutableStateOf<HoldSkipUiState?>(null) }
+    var playPauseFeedback by remember { mutableStateOf<Boolean?>(null) }
+    var playPauseFeedbackSeq by remember { mutableIntStateOf(0) }
     var isDraggingGesture by remember { mutableStateOf(false) }
+    var isSeekbarScrubbing by remember { mutableStateOf(false) }
+    var audioSessionId by remember(exoPlayer) { mutableIntStateOf(exoPlayer.audioSessionId) }
+    var captureToast by remember { mutableStateOf<CleanCaptureResult?>(null) }
+    var captureErrorToast by remember { mutableStateOf<String?>(null) }
+    var isCapturingFrame by remember { mutableStateOf(false) }
     var feedbackBadge by remember { mutableStateOf<PlayerFeedbackBadge?>(null) }
     var feedbackBadgeSeq by remember { mutableIntStateOf(0) }
     var feedbackLastSeekAtMs by remember { mutableLongStateOf(0L) }
@@ -479,9 +516,48 @@ fun NowPlayingScreen(
     var seekDragDeltaMs by remember { mutableLongStateOf(0L) }
 
     val currentPlayer by rememberUpdatedState(exoPlayer)
+    val currentPlaybackSpeed by rememberUpdatedState(session.playbackSpeed)
+    val currentInWatchParty by rememberUpdatedState(inWatchParty)
     val currentIsLocked by rememberUpdatedState(isLocked)
     val currentActiveSheet by rememberUpdatedState(activeSheet)
     val currentDurationMs by rememberUpdatedState(durationMs)
+
+    val gestureRuntime = remember(exoPlayer, session.anime.anilistId, session.episode) {
+        PlayerGestureRuntime()
+    }
+
+    fun expectedNormalPlaybackSpeed(): Float =
+        if (currentInWatchParty && !currentPlaybackControlsAllowed) 1.0f else currentPlaybackSpeed
+
+    fun restoreNormalPlaybackSpeedImmediate() {
+        val target = expectedNormalPlaybackSpeed()
+        val player = currentPlayer
+        if (abs(player.playbackParameters.speed - target) > 0.001f) {
+            player.playbackParameters = PlaybackParameters(target)
+        }
+    }
+
+    fun forceResetAllPlayerGestures(restoreSpeed: Boolean = true, clearPendingTap: Boolean = false) {
+        gestureRuntime.holdTimerJob?.cancel()
+        gestureRuntime.holdTimerJob = null
+        if (clearPendingTap) {
+            gestureRuntime.pendingSingleTapJob?.cancel()
+            gestureRuntime.pendingSingleTapJob = null
+        }
+        gestureRuntime.holdSkipTriggered = false
+        gestureRuntime.isPotentialDoubleTap = false
+        gestureRuntime.stateMachine.forceReset()
+        isHolding2x = false
+        holdSkipUiState = null
+        isDraggingGesture = false
+        brightnessHud = null
+        volumeHud = null
+        seekDragTargetMs = null
+        seekDragDeltaMs = 0L
+        if (restoreSpeed) {
+            restoreNormalPlaybackSpeedImmediate()
+        }
+    }
 
     fun seekByDelta(deltaMs: Long) {
         val player = currentPlayer
@@ -512,15 +588,17 @@ fun NowPlayingScreen(
         durationMs = 0L
         isBuffering = true
         isPlaying = exoPlayer.isPlaying
-        isHolding2x = false
-        isDraggingGesture = false
-        brightnessHud = null
-        volumeHud = null
-        seekDragTargetMs = null
-        seekDragDeltaMs = 0L
+        forceResetAllPlayerGestures(restoreSpeed = true, clearPendingTap = true)
+        playPauseFeedback = null
         feedbackBadge = null
         feedbackLastSeekAtMs = 0L
         playerError = null
+    }
+
+    DisposableEffect(exoPlayer, session.anime.anilistId, session.episode) {
+        onDispose {
+            forceResetAllPlayerGestures(restoreSpeed = false, clearPendingTap = true)
+        }
     }
 
     val resizeModes = listOf(
@@ -687,6 +765,34 @@ fun NowPlayingScreen(
         }
     }
 
+    val nightAudioController = remember(exoPlayer) { NightAudioEffectController() }
+    LaunchedEffect(exoPlayer, audioSessionId, settings.nightAudioMode) {
+        nightAudioController.apply(audioSessionId, settings.nightAudioMode)
+    }
+    DisposableEffect(exoPlayer) {
+        onDispose {
+            nightAudioController.release()
+        }
+    }
+
+    val seekbarPreviewExtractor = remember(candidate?.videoUrl, candidate?.referer, candidate?.origin, candidate?.userAgent, session.isOffline) {
+        val hdrs = buildMap {
+            if (!candidate?.referer.isNullOrBlank()) put("Referer", candidate!!.referer)
+            if (!candidate?.origin.isNullOrBlank()) put("Origin", candidate!!.origin)
+            if (!candidate?.userAgent.isNullOrBlank()) put("User-Agent", HttpClient.sanitizeUserAgent(candidate!!.userAgent))
+        }
+        SeekbarPreviewExtractor(
+            mediaUrlOrPath = candidate?.videoUrl,
+            isOffline = session.isOffline,
+            headers = hdrs
+        )
+    }
+    DisposableEffect(seekbarPreviewExtractor) {
+        onDispose {
+            seekbarPreviewExtractor.close()
+        }
+    }
+
     // Apply speed (normal or hold-2x; locked to 1.0x for non-controlling Watch Party guests)
     LaunchedEffect(exoPlayer, session.playbackSpeed, isHolding2x, inWatchParty, playbackControlsAllowed) {
         val targetSpeed = when {
@@ -827,6 +933,10 @@ fun NowPlayingScreen(
                 }
             }
 
+            override fun onAudioSessionIdChanged(newSessionId: Int) {
+                audioSessionId = newSessionId
+            }
+
             override fun onRenderedFirstFrame() {
                 reachedReadyForCandidate = true
                 fallbackNotice = null
@@ -875,6 +985,7 @@ fun NowPlayingScreen(
         val lifecycle = lifecycleOwner?.lifecycle
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                forceResetAllPlayerGestures(restoreSpeed = true, clearPendingTap = true)
                 val posMsNow = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val durMsNow = exoPlayer.duration.coerceAtLeast(0L)
                 onUpdatePositionMs(posMsNow)
@@ -950,10 +1061,24 @@ fun NowPlayingScreen(
     }
 
     // Auto-hide MX player controls after 3.5s while playing (only when no sheet is open)
-    LaunchedEffect(showControls, isPlaying, activeSheet, isDraggingGesture) {
-        if (showControls && isPlaying && activeSheet == null && !isDraggingGesture) {
+    LaunchedEffect(showControls, isPlaying, activeSheet, isDraggingGesture, isSeekbarScrubbing, isHolding2x, holdSkipUiState) {
+        if (showControls && isPlaying && activeSheet == null && !isDraggingGesture && !isSeekbarScrubbing && !isHolding2x && holdSkipUiState == null) {
             delay(3500L)
             showControls = false
+        }
+    }
+
+    LaunchedEffect(captureToast) {
+        if (captureToast != null) {
+            delay(4200L)
+            captureToast = null
+        }
+    }
+
+    LaunchedEffect(captureErrorToast) {
+        if (captureErrorToast != null) {
+            delay(2600L)
+            captureErrorToast = null
         }
     }
 
@@ -969,6 +1094,19 @@ fun NowPlayingScreen(
         if (feedbackBadge != null) {
             delay(900L)
             feedbackBadge = null
+        }
+    }
+
+    LaunchedEffect(playPauseFeedback, playPauseFeedbackSeq) {
+        if (playPauseFeedback != null) {
+            delay(600L)
+            playPauseFeedback = null
+        }
+    }
+
+    LaunchedEffect(isLocked, activeSheet, isInPipMode) {
+        if (isLocked || activeSheet != null || isInPipMode) {
+            forceResetAllPlayerGestures(restoreSpeed = true, clearPendingTap = true)
         }
     }
 
@@ -1045,6 +1183,23 @@ fun NowPlayingScreen(
     val durSecs = durationMs / 1000.0
     val activeSkip = session.skipSegments.firstOrNull { posSecs >= it.startSecs && posSecs < it.endSecs - 0.5 }
     val nearEnd = hasNext && durSecs > 120.0 && (durSecs - posSecs) in 0.1..20.0
+    val activeSkipPrompt: ActiveSkipPrompt? = if (!isInPipMode && !isLocked && playbackControlsAllowed && (activeSkip != null || nearEnd)) {
+        when {
+            activeSkip?.kind == "op" -> ActiveSkipPrompt(s.skipIntro, false) {
+                exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong())
+            }
+            activeSkip?.kind == "recap" -> ActiveSkipPrompt(s.skipRecap, false) {
+                exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong())
+            }
+            activeSkip?.kind == "ed" && hasNext -> ActiveSkipPrompt("${s.nextEp} $nextEpLabel", true, triggerNextWithAnim)
+            activeSkip?.kind == "ed" -> ActiveSkipPrompt(s.skipOutro, false) {
+                exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong())
+            }
+            else -> ActiveSkipPrompt("${s.nextEp} $nextEpLabel", true, triggerNextWithAnim)
+        }
+    } else null
+    val currentSkipPrompt by rememberUpdatedState(activeSkipPrompt)
+    val appLayoutDirection = LocalLayoutDirection.current
 
     // Active Arabic subtitle cue with live delay applied instantly
     val effectiveSubTimeMs = positionMs - session.subDelayMs
@@ -1062,20 +1217,149 @@ fun NowPlayingScreen(
         }
     }
 
+    fun triggerCleanSnapshot() {
+        if (isCapturingFrame) return
+        isCapturingFrame = true
+        val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val localPath = if (session.isOffline) candidate?.videoUrl else null
+        val subText = if (session.captionsVisible) activeCueText else ""
+        uiScope.launch {
+            val saved = captureAndSaveCleanFrame(
+                context = context,
+                playerView = playerViewRef,
+                localFilePath = localPath,
+                currentPosMs = posNow,
+                activeSubtitleText = subText,
+                settings = settings,
+                title = session.anime.title,
+                episode = session.episode
+            )
+            isCapturingFrame = false
+            if (saved != null) {
+                captureErrorToast = null
+                captureToast = saved
+            } else {
+                captureErrorToast = s.snapshotFailedToast
+            }
+        }
+    }
+
     val cfg = LocalConfiguration.current
     val glassOn = LocalLiquidGlassEnabled.current
     val isTabletLandscape = cfg.screenWidthDp >= 600 && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
     val controlBtnSize = if (isFullscreen || isTabletLandscape) 44.dp else 38.dp
 
-    // MX Player-Inspired Video Viewport
+    // MX Player-Inspired Video Viewport (strict physical LTR for timeline, controls, HUD, and gesture zones)
     @Composable
     fun MxVideoViewport(modifier: Modifier) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Box(
             modifier = modifier
                 .background(Color.Black)
-                .pointerInput(exoPlayer, session.anime.anilistId, session.episode, isLocked, activeSheet) {
-                    detectTapGestures(
-                        onTap = {
+                .pointerInput(exoPlayer, session.anime.anilistId, session.episode) {
+                    val stateMachine = gestureRuntime.stateMachine
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val changes = event.changes
+                            val pressedCount = changes.count { it.pressed }
+
+                            // A. Self-healing failsafe on fresh single-pointer ACTION_DOWN
+                            if (pressedCount == 1 && changes.size == 1 && changes[0].pressed && !changes[0].previousPressed) {
+                                val isStuck = stateMachine.mode != ActiveGestureMode.IDLE ||
+                                    stateMachine.isPrimaryReleased ||
+                                    stateMachine.activePointerId != null ||
+                                    isHolding2x ||
+                                    holdSkipUiState != null ||
+                                    isDraggingGesture
+                                if (isStuck) {
+                                    forceResetAllPlayerGestures(restoreSpeed = true)
+                                } else if (abs(currentPlayer.playbackParameters.speed - expectedNormalPlaybackSpeed()) > 0.001f) {
+                                    restoreNormalPlaybackSpeedImmediate()
+                                }
+                                continue
+                            }
+
+                            val activeId = stateMachine.activePointerId
+                            val activeChange = activeId?.let { id -> changes.firstOrNull { it.id.value == id } }
+                            val activePointerLifted = activeId != null && (activeChange == null || !activeChange.pressed)
+                            val allPointersUp = pressedCount == 0
+
+                            // B. Unconditional release / cancel handling (runs BEFORE all children)
+                            if (activePointerLifted || allPointersUp) {
+                                val endedMode = stateMachine.mode
+                                val wasActiveGesture = endedMode != ActiveGestureMode.IDLE ||
+                                    isHolding2x ||
+                                    holdSkipUiState != null ||
+                                    isDraggingGesture
+
+                                if (endedMode == ActiveGestureMode.SEEK_DRAG && seekDragTargetMs != null) {
+                                    val target = seekDragTargetMs!!
+                                    currentPlayer.seekTo(target)
+                                    positionMs = target
+                                }
+
+                                if (wasActiveGesture) {
+                                    activeChange?.consume()
+                                    if (allPointersUp) {
+                                        changes.forEach { if (!it.pressed) it.consume() }
+                                    }
+                                }
+
+                                gestureRuntime.holdTimerJob?.cancel()
+                                gestureRuntime.holdTimerJob = null
+                                isHolding2x = false
+                                holdSkipUiState = null
+                                isDraggingGesture = false
+                                brightnessHud = null
+                                volumeHud = null
+                                seekDragTargetMs = null
+                                seekDragDeltaMs = 0L
+                                restoreNormalPlaybackSpeedImmediate()
+
+                                if (allPointersUp) {
+                                    if (wasActiveGesture || stateMachine.isPrimaryReleased) {
+                                        if (stateMachine.isPrimaryReleased) {
+                                            changes.forEach { if (!it.pressed) it.consume() }
+                                        }
+                                        gestureRuntime.holdSkipTriggered = false
+                                        gestureRuntime.isPotentialDoubleTap = false
+                                        stateMachine.forceReset()
+                                    }
+                                    // If !wasActiveGesture && !stateMachine.isPrimaryReleased, leave stateMachine intact
+                                    // for Main pass (runs right after in the same event) so clean taps/child clicks work.
+                                } else if (activePointerLifted) {
+                                    stateMachine.onPrimaryUp()
+                                    changes.forEach { ch ->
+                                        if (ch.pressed) ch.consume()
+                                    }
+                                }
+                                continue
+                            }
+
+                            // C. Strict lockout while active (prevents vertical drags & secondary fingers during 2x/Skip)
+                            val modeNow = stateMachine.mode
+                            if (modeNow == ActiveGestureMode.SPEED_2X ||
+                                modeNow == ActiveGestureMode.HOLD_SKIP ||
+                                stateMachine.isPrimaryReleased
+                            ) {
+                                changes.forEach { it.consume() }
+                            } else if (modeNow != ActiveGestureMode.IDLE && activeId != null) {
+                                changes.forEach { ch ->
+                                    if (ch.id.value != activeId) ch.consume()
+                                }
+                            }
+                        }
+                    }
+                }
+                .pointerInput(exoPlayer, session.anime.anilistId, session.episode) {
+                    coroutineScope {
+                        val gestureScope = this
+                        val stateMachine = gestureRuntime.stateMachine
+                        val doubleTapWindowMs = viewConfiguration.doubleTapTimeoutMillis.coerceIn(220L, 300L)
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        fun handleSingleTap() {
                             if (currentActiveSheet != null) {
                                 activeSheet = null
                             } else if (currentIsLocked) {
@@ -1083,101 +1367,37 @@ fun NowPlayingScreen(
                             } else {
                                 showControls = !showControls
                             }
-                        },
-                        onDoubleTap = { offset ->
-                            if (currentIsLocked || currentActiveSheet != null || !currentPlaybackControlsAllowed) return@detectTapGestures
-                            val isRight = offset.x > size.width / 2f
-                            seekByDelta(if (isRight) 10_000L else -10_000L)
-                        },
-                        onPress = {
-                            if (currentIsLocked || currentActiveSheet != null || !currentPlaybackControlsAllowed) return@detectTapGestures
-                            var activated = false
-                            val holdWatcher = uiScope.launch {
-                                delay(320L)
-                                if (!isDraggingGesture) {
-                                    activated = true
-                                    isHolding2x = true
-                                    if (!currentPlayer.isPlaying) currentPlayer.play()
+                        }
+
+                        fun handleDoubleTap(zone: PlayerTouchZone) {
+                            if (currentIsLocked || currentActiveSheet != null || !currentPlaybackControlsAllowed) return
+                            when (zone) {
+                                PlayerTouchZone.LEFT -> seekByDelta(-10_000L)
+                                PlayerTouchZone.RIGHT -> seekByDelta(10_000L)
+                                PlayerTouchZone.CENTER -> {
+                                    val willPlay = !currentPlayer.isPlaying
+                                    if (willPlay) currentPlayer.play() else currentPlayer.pause()
+                                    playPauseFeedback = willPlay
+                                    playPauseFeedbackSeq++
                                 }
-                            }
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                holdWatcher.cancel()
-                                if (activated) isHolding2x = false
                             }
                         }
-                    )
-                }
-                .pointerInput(exoPlayer, session.anime.anilistId, session.episode, isLocked, activeSheet) {
-                    var mode = DragGestureMode.None
-                    var startX = 0f
-                    var accumX = 0f
-                    var accumY = 0f
-                    var initialBrightness = 0.5f
-                    var initialVolumeFrac = 0.5f
-                    var initialSeekMs = 0L
 
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            if (currentIsLocked || currentActiveSheet != null) return@detectDragGestures
-                            isDraggingGesture = true
-                            isHolding2x = false
-                            mode = DragGestureMode.None
-                            startX = offset.x
-                            accumX = 0f
-                            accumY = 0f
-                            initialBrightness = activity?.window?.attributes?.screenBrightness?.let {
-                                if (it < 0f) 0.5f else it.coerceIn(0.05f, 1f)
-                            } ?: 0.5f
-                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
-                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
-                            initialVolumeFrac = curVol.toFloat() / maxVol.toFloat()
-                            initialSeekMs = currentPlayer.currentPosition.coerceAtLeast(0L)
-                        },
-                        onDragEnd = {
-                            if (mode == DragGestureMode.Seek && seekDragTargetMs != null) {
-                                currentPlayer.seekTo(seekDragTargetMs!!)
-                                positionMs = seekDragTargetMs!!
-                            }
-                            mode = DragGestureMode.None
-                            isDraggingGesture = false
-                            brightnessHud = null
-                            volumeHud = null
-                            seekDragTargetMs = null
-                            seekDragDeltaMs = 0L
-                        },
-                        onDragCancel = {
-                            mode = DragGestureMode.None
-                            isDraggingGesture = false
-                            brightnessHud = null
-                            volumeHud = null
-                            seekDragTargetMs = null
-                            seekDragDeltaMs = 0L
-                        },
-                        onDrag = { change, dragAmount ->
-                            if (currentIsLocked || currentActiveSheet != null) return@detectDragGestures
-                            accumX += dragAmount.x
-                            accumY += dragAmount.y
-
-                            if (mode == DragGestureMode.None) {
-                                if (abs(accumX) < 16f && abs(accumY) < 16f) return@detectDragGestures
-                                mode = if (abs(accumX) > abs(accumY) * 1.15f) {
-                                    if (currentPlaybackControlsAllowed) DragGestureMode.Seek else return@detectDragGestures
-                                } else if (startX < size.width / 2f) {
-                                    DragGestureMode.Brightness
-                                } else {
-                                    DragGestureMode.Volume
-                                }
-                            }
-
-                            change.consume()
-                            val h = size.height.coerceAtLeast(240).toFloat()
-                            val w = size.width.coerceAtLeast(320).toFloat()
-
+                        fun applyDrag(
+                            mode: ActiveGestureMode,
+                            dxFromOrigin: Float,
+                            dyFromOrigin: Float,
+                            viewportW: Float,
+                            viewportH: Float,
+                            initBrightness: Float,
+                            initVolumeFrac: Float,
+                            initSeekMs: Long
+                        ) {
+                            val h = viewportH.coerceAtLeast(240f)
+                            val w = viewportW.coerceAtLeast(320f)
                             when (mode) {
-                                DragGestureMode.Brightness -> {
-                                    val next = (initialBrightness - (accumY / (h * 0.72f))).coerceIn(0.02f, 1f)
+                                ActiveGestureMode.BRIGHTNESS_DRAG -> {
+                                    val next = (initBrightness - (dyFromOrigin / (h * 0.72f))).coerceIn(0.02f, 1f)
                                     brightnessHud = next
                                     activity?.window?.let { win ->
                                         val lp = win.attributes
@@ -1185,8 +1405,8 @@ fun NowPlayingScreen(
                                         win.attributes = lp
                                     }
                                 }
-                                DragGestureMode.Volume -> {
-                                    val next = (initialVolumeFrac - (accumY / (h * 0.72f))).coerceIn(0f, 1f)
+                                ActiveGestureMode.VOLUME_DRAG -> {
+                                    val next = (initVolumeFrac - (dyFromOrigin / (h * 0.72f))).coerceIn(0f, 1f)
                                     volumeHud = next
                                     audioManager?.let { am ->
                                         val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -1194,20 +1414,215 @@ fun NowPlayingScreen(
                                         am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
                                     }
                                 }
-                                DragGestureMode.Seek -> {
+                                ActiveGestureMode.SEEK_DRAG -> {
                                     val dur = currentPlayer.duration.takeIf { it > 0L } ?: currentDurationMs.coerceAtLeast(0L)
                                     if (dur > 0L) {
-                                        // Full width drag ~= 90s fine scrub (MX Player feel)
-                                        val deltaMs = ((accumX / w) * 90_000f).toLong()
-                                        val target = (initialSeekMs + deltaMs).coerceIn(0L, dur)
-                                        seekDragDeltaMs = target - initialSeekMs
+                                        val deltaMs = ((dxFromOrigin / w) * 90_000f).toLong()
+                                        val target = (initSeekMs + deltaMs).coerceIn(0L, dur)
+                                        seekDragDeltaMs = target - initSeekMs
                                         seekDragTargetMs = target
                                     }
                                 }
-                                DragGestureMode.None -> Unit
+                                else -> Unit
                             }
                         }
-                    )
+
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val changes = event.changes
+                                val pressedCount = changes.count { it.pressed }
+                                val activeId = stateMachine.activePointerId
+
+                                // A. Fresh single-pointer DOWN
+                                if (activeId == null) {
+                                    if (pressedCount == 1 &&
+                                        changes.size == 1 &&
+                                        changes[0].pressed &&
+                                        !changes[0].previousPressed &&
+                                        !changes[0].isConsumed
+                                    ) {
+                                        val down = changes[0]
+                                        gestureRuntime.pendingSingleTapJob?.cancel()
+                                        gestureRuntime.pendingSingleTapJob = null
+                                        gestureRuntime.holdTimerJob?.cancel()
+                                        gestureRuntime.holdTimerJob = null
+                                        gestureRuntime.holdSkipTriggered = false
+
+                                        val nowDown = System.currentTimeMillis()
+                                        val downZone = classifyHorizontalZone(down.position.x, size.width.toFloat())
+                                        gestureRuntime.isPotentialDoubleTap =
+                                            (nowDown - gestureRuntime.lastTapTimeMs) <= doubleTapWindowMs &&
+                                                gestureRuntime.lastTapZone == downZone
+
+                                        val gen = stateMachine.onPrimaryDown(
+                                            pointerId = down.id.value,
+                                            x = down.position.x,
+                                            y = down.position.y,
+                                            viewportWidth = size.width.toFloat(),
+                                            canControlPlayback = currentPlaybackControlsAllowed,
+                                            isLockedOrSheetOpen = currentIsLocked || currentActiveSheet != null,
+                                            hasActiveSkipPrompt = currentSkipPrompt != null
+                                        )
+
+                                        gestureRuntime.initialBrightness = activity?.window?.attributes?.screenBrightness?.let {
+                                            if (it < 0f) 0.5f else it.coerceIn(0.05f, 1f)
+                                        } ?: 0.5f
+                                        val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                                        val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
+                                        gestureRuntime.initialVolumeFrac = curVol.toFloat() / maxVol.toFloat()
+                                        gestureRuntime.initialSeekMs = currentPlayer.currentPosition.coerceAtLeast(0L)
+                                        gestureRuntime.dragOrigin = Offset.Zero
+
+                                        gestureRuntime.holdTimerJob = when (stateMachine.scheduledHoldKind()) {
+                                            ScheduledHoldKind.SPEED_2X -> gestureScope.launch {
+                                                delay(HOLD_2X_DELAY_MS)
+                                                if (stateMachine.tryActivateHold2x(gen)) {
+                                                    isHolding2x = true
+                                                    currentPlayer.playbackParameters = PlaybackParameters(2.0f)
+                                                    if (!currentPlayer.isPlaying) currentPlayer.play()
+                                                }
+                                            }
+                                            ScheduledHoldKind.HOLD_SKIP -> gestureScope.launch {
+                                                delay(HOLD_SKIP_ENGAGE_DELAY_MS)
+                                                val startPrompt = currentSkipPrompt ?: return@launch
+                                                if (!stateMachine.tryActivateHoldSkip(gen)) return@launch
+                                                val fillStartMs = System.currentTimeMillis()
+                                                holdSkipUiState = HoldSkipUiState(
+                                                    progress = 0f,
+                                                    side = downZone,
+                                                    label = startPrompt.label,
+                                                    isNextAction = startPrompt.isNextAction
+                                                )
+                                                while (stateMachine.isCurrentGeneration(gen) &&
+                                                    stateMachine.mode == ActiveGestureMode.HOLD_SKIP
+                                                ) {
+                                                    delay(16L)
+                                                    if (!stateMachine.isCurrentGeneration(gen) ||
+                                                        stateMachine.mode != ActiveGestureMode.HOLD_SKIP
+                                                    ) {
+                                                        break
+                                                    }
+                                                    val activePrompt = currentSkipPrompt
+                                                    if (activePrompt == null || currentIsLocked || currentActiveSheet != null) {
+                                                        holdSkipUiState = null
+                                                        break
+                                                    }
+                                                    val elapsed = (System.currentTimeMillis() - fillStartMs).coerceAtLeast(0L)
+                                                    val progress = (elapsed.toFloat() / HOLD_SKIP_FILL_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                                                    if (progress >= 1f) {
+                                                        gestureRuntime.holdSkipTriggered = true
+                                                        holdSkipUiState = null
+                                                        activePrompt.onTrigger()
+                                                        break
+                                                    }
+                                                    holdSkipUiState = HoldSkipUiState(
+                                                        progress = progress,
+                                                        side = downZone,
+                                                        label = activePrompt.label,
+                                                        isNextAction = activePrompt.isNextAction
+                                                    )
+                                                }
+                                                if (stateMachine.isCurrentGeneration(gen)) {
+                                                    holdSkipUiState = null
+                                                }
+                                            }
+                                            ScheduledHoldKind.NONE -> null
+                                        }
+                                    }
+                                    continue
+                                }
+
+                                // B. Ongoing events when activeId != null
+                                if (pressedCount == 0) {
+                                    val primaryChange = changes.firstOrNull { it.id.value == activeId }
+                                    val primaryReleasedNormally = primaryChange != null && !primaryChange.isConsumed
+                                    val pureTap = stateMachine.wasPureTapCandidate()
+                                    val downZone = stateMachine.downZone
+                                    val wasDoubleTap = gestureRuntime.isPotentialDoubleTap
+                                    val skipTriggered = gestureRuntime.holdSkipTriggered
+
+                                    forceResetAllPlayerGestures(restoreSpeed = true)
+
+                                    if (pureTap && primaryReleasedNormally && !skipTriggered) {
+                                        if (wasDoubleTap) {
+                                            gestureRuntime.lastTapTimeMs = 0L
+                                            gestureRuntime.lastTapZone = null
+                                            handleDoubleTap(downZone)
+                                        } else if (currentActiveSheet != null || currentIsLocked || !currentPlaybackControlsAllowed) {
+                                            gestureRuntime.lastTapTimeMs = 0L
+                                            gestureRuntime.lastTapZone = null
+                                            handleSingleTap()
+                                        } else {
+                                            gestureRuntime.lastTapTimeMs = System.currentTimeMillis()
+                                            gestureRuntime.lastTapZone = downZone
+                                            gestureRuntime.pendingSingleTapJob = gestureScope.launch {
+                                                delay(doubleTapWindowMs)
+                                                gestureRuntime.lastTapTimeMs = 0L
+                                                gestureRuntime.lastTapZone = null
+                                                handleSingleTap()
+                                            }
+                                        }
+                                    }
+                                } else if (stateMachine.shouldProcessPointerMove(activeId)) {
+                                    val primaryChange = changes.firstOrNull { it.id.value == activeId }
+                                    if (primaryChange == null || !primaryChange.pressed) continue
+                                    val pos = primaryChange.position
+                                    val dx = pos.x - stateMachine.downX
+                                    val dy = pos.y - stateMachine.downY
+                                    when (stateMachine.mode) {
+                                        ActiveGestureMode.SPEED_2X,
+                                        ActiveGestureMode.HOLD_SKIP -> {
+                                            // Strict lockout: swallow vertical/horizontal moves while holding 2x or Skip
+                                            primaryChange.consume()
+                                        }
+                                        ActiveGestureMode.IDLE -> {
+                                            if (!primaryChange.isConsumed && (dx * dx + dy * dy) >= (touchSlop * touchSlop)) {
+                                                gestureRuntime.holdTimerJob?.cancel()
+                                                gestureRuntime.holdTimerJob = null
+                                                val entered = stateMachine.tryStartDrag(
+                                                    pointerId = activeId,
+                                                    dx = dx,
+                                                    dy = dy,
+                                                    touchSlop = touchSlop
+                                                )
+                                                if (entered != ActiveGestureMode.IDLE) {
+                                                    isDraggingGesture = true
+                                                    gestureRuntime.dragOrigin = pos
+                                                    primaryChange.consume()
+                                                    applyDrag(
+                                                        mode = entered,
+                                                        dxFromOrigin = 0f,
+                                                        dyFromOrigin = 0f,
+                                                        viewportW = size.width.toFloat(),
+                                                        viewportH = size.height.toFloat(),
+                                                        initBrightness = gestureRuntime.initialBrightness,
+                                                        initVolumeFrac = gestureRuntime.initialVolumeFrac,
+                                                        initSeekMs = gestureRuntime.initialSeekMs
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        ActiveGestureMode.BRIGHTNESS_DRAG,
+                                        ActiveGestureMode.VOLUME_DRAG,
+                                        ActiveGestureMode.SEEK_DRAG -> {
+                                            primaryChange.consume()
+                                            applyDrag(
+                                                mode = stateMachine.mode,
+                                                dxFromOrigin = pos.x - gestureRuntime.dragOrigin.x,
+                                                dyFromOrigin = pos.y - gestureRuntime.dragOrigin.y,
+                                                viewportW = size.width.toFloat(),
+                                                viewportH = size.height.toFloat(),
+                                                initBrightness = gestureRuntime.initialBrightness,
+                                                initVolumeFrac = gestureRuntime.initialVolumeFrac,
+                                                initSeekMs = gestureRuntime.initialSeekMs
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
         ) {
             AndroidView(
@@ -1254,7 +1669,7 @@ fun NowPlayingScreen(
                 }
             }
 
-            // MX Player Brightness Vertical HUD (appears on right side during left-side vertical drag)
+            // MX Player Brightness Vertical HUD (appears on physical right side during physical left-side vertical drag)
             if (!isInPipMode) {
             brightnessHud?.let { level ->
                 MxVerticalMeterHud(
@@ -1263,12 +1678,12 @@ fun NowPlayingScreen(
                     label = "${(level * 100).toInt()}%",
                     accent = Color(0xFFFBBF24),
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
+                        .align(AbsoluteAlignment.CenterRight)
                         .padding(end = 24.dp)
                 )
             }
 
-            // MX Player Volume Vertical HUD (appears on left side during right-side vertical drag)
+            // MX Player Volume Vertical HUD (appears on physical left side during physical right-side vertical drag)
             volumeHud?.let { level ->
                 MxVerticalMeterHud(
                     icon = Icons.AutoMirrored.Filled.VolumeUp,
@@ -1276,9 +1691,43 @@ fun NowPlayingScreen(
                     label = "${(level * 100).toInt()}%",
                     accent = AniColors.AccentHover,
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
+                        .align(AbsoluteAlignment.CenterLeft)
                         .padding(start = 24.dp)
                 )
+            }
+
+            // Center Double-Tap Play / Pause Feedback Icon Animation
+            var lastPlayPauseState by remember { mutableStateOf(true) }
+            if (playPauseFeedback != null) {
+                lastPlayPauseState = playPauseFeedback == true
+            }
+            AnimatedVisibility(
+                visible = playPauseFeedback != null,
+                enter = fadeIn(tween(110)) + scaleIn(
+                    initialScale = 0.72f,
+                    animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow)
+                ),
+                exit = fadeOut(tween(220)) + scaleOut(
+                    targetScale = 1.18f,
+                    animationSpec = tween(220)
+                ),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xAA090D16))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (lastPlayPauseState) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
             }
 
             // MX Player Horizontal Scrubbing Seek HUD
@@ -1322,6 +1771,61 @@ fun NowPlayingScreen(
             }
 
             // Watch Party Floating Toast Alert (e.g. Guest "انتظروني" ping shown to host)
+            AnimatedVisibility(
+                visible = captureToast != null || !captureErrorToast.isNullOrBlank(),
+                enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
+                exit = fadeOut(tween(220)) + slideOutVertically(tween(200)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp, start = 16.dp, end = 16.dp)
+            ) {
+                val saved = captureToast
+                val errMsg = captureErrorToast
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AniRadii.Card))
+                        .background(Color(0xF00B111E))
+                        .border(
+                            1.2.dp,
+                            if (saved != null) AniColors.AccentHover else AniColors.ErrorText,
+                            RoundedCornerShape(AniRadii.Card)
+                        )
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.PhotoCamera,
+                        contentDescription = null,
+                        tint = if (saved != null) AniColors.AccentHover else AniColors.ErrorText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (saved != null) s.snapshotSavedToast else errMsg.orEmpty(),
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (saved != null) {
+                        Text(
+                            text = s.shareAction,
+                            color = AniColors.OnAccent,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AniRadii.Pill))
+                                .background(AniColors.Accent)
+                                .clickable {
+                                    shareImageUri(context, saved.uri, session.anime.title)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
             AnimatedVisibility(
                 visible = !watchPartyToast.isNullOrBlank(),
                 enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
@@ -1411,6 +1915,40 @@ fun NowPlayingScreen(
                 }
             }
 
+            if (!isInPipMode) {
+                holdSkipUiState?.let { holdState ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 14.dp)
+                            .clearAndSetSemantics {}
+                            .clip(RoundedCornerShape(AniRadii.Card))
+                            .background(Color(0xE0090D16))
+                            .border(1.dp, AniColors.AccentHover.copy(alpha = 0.6f), RoundedCornerShape(AniRadii.Card))
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            progress = { holdState.progress },
+                            color = AniColors.AccentHover,
+                            trackColor = Color.White.copy(alpha = 0.22f),
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(holdState.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        if (holdState.isNextAction) {
+                            Icon(
+                                Icons.Rounded.SkipNext,
+                                contentDescription = null,
+                                tint = AniColors.AccentHover,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             if (isHolding2x) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1418,6 +1956,7 @@ fun NowPlayingScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 14.dp)
+                        .clearAndSetSemantics {}
                         .background(AniColors.Accent.copy(alpha = 0.92f), RoundedCornerShape(AniRadii.Card))
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
@@ -1599,36 +2138,45 @@ fun NowPlayingScreen(
                 }
             }
 
-            // Floating Skip Intro / Recap / Outro / Next Episode Pill
-            if (!isInPipMode && !isLocked && playbackControlsAllowed && (activeSkip != null || nearEnd)) {
-                val isNextAction = (activeSkip?.kind == "ed" && hasNext) || (activeSkip == null)
-                val (pillLabel, pillAction) = when {
-                    activeSkip?.kind == "op" -> s.skipIntro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    activeSkip?.kind == "recap" -> s.skipRecap to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    activeSkip?.kind == "ed" && hasNext -> "${s.nextEp} $nextEpLabel" to triggerNextWithAnim
-                    activeSkip?.kind == "ed" -> s.skipOutro to { exoPlayer.seekTo((activeSkip.endSecs * 1000).toLong()) }
-                    else -> "${s.nextEp} $nextEpLabel" to triggerNextWithAnim
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+            // Floating Skip Intro / Recap / Outro / Next Episode Pill (with real-time hold-to-skip fill)
+            activeSkipPrompt?.let { prompt ->
+                val holdFillProgress = holdSkipUiState?.progress?.coerceIn(0f, 1f) ?: 0f
+                Box(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
+                        .align(AbsoluteAlignment.BottomRight)
                         .padding(end = 16.dp, bottom = if (showControls) 84.dp else 22.dp)
                         .clip(RoundedCornerShape(AniRadii.Card))
                         .background(AniColors.Accent.copy(alpha = 0.90f))
                         .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(AniRadii.Card))
-                        .clickable { pillAction() }
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .clickable { prompt.onTrigger() }
                 ) {
-                    Text(pillLabel, color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    if (isNextAction) {
-                        Icon(
-                            Icons.Rounded.SkipNext,
-                            contentDescription = null,
-                            tint = AniColors.OnAccent,
-                            modifier = Modifier.size(17.dp)
-                        )
+                    if (holdFillProgress > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(holdFillProgress)
+                                    .fillMaxHeight()
+                                    .background(Color.White.copy(alpha = 0.26f))
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Text(prompt.label, color = AniColors.OnAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        if (prompt.isNextAction) {
+                            Icon(
+                                Icons.Rounded.SkipNext,
+                                contentDescription = null,
+                                tint = AniColors.OnAccent,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1766,6 +2314,18 @@ fun NowPlayingScreen(
                                     }
                                 }
                                 IconButton(
+                                    onClick = { triggerCleanSnapshot() },
+                                    enabled = !isCapturingFrame,
+                                    modifier = Modifier.size(controlBtnSize)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PhotoCamera,
+                                        contentDescription = s.cleanSnapshot,
+                                        tint = if (isCapturingFrame) Color.White.copy(alpha = 0.45f) else Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
                                     onClick = { openBookmarkQuickSave() },
                                     modifier = Modifier.size(controlBtnSize)
                                 ) {
@@ -1792,6 +2352,18 @@ fun NowPlayingScreen(
                             }
                         } else {
                             IconButton(
+                                onClick = { triggerCleanSnapshot() },
+                                enabled = !isCapturingFrame,
+                                modifier = Modifier.size(controlBtnSize)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.PhotoCamera,
+                                    contentDescription = s.cleanSnapshot,
+                                    tint = if (isCapturingFrame) Color.White.copy(alpha = 0.45f) else Color.White,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            IconButton(
                                 onClick = { activeSheet = PlayerSheet.Subtitles },
                                 modifier = Modifier.size(controlBtnSize)
                             ) {
@@ -1814,6 +2386,7 @@ fun NowPlayingScreen(
                                     onDismissRequest = { showPortraitMoreMenu = false },
                                     containerColor = AniColors.BgElevated
                                 ) {
+                                    CompositionLocalProvider(LocalLayoutDirection provides appLayoutDirection) {
                                     if (playbackControlsAllowed) {
                                         DropdownMenuItem(
                                             text = { Text("${s.playbackSpeed} (${session.playbackSpeed}×)", color = AniColors.TextPrimary, fontSize = 13.sp) },
@@ -1844,6 +2417,7 @@ fun NowPlayingScreen(
                                             leadingIcon = { Icon(Icons.Default.Download, null, tint = AniColors.TextPrimary, modifier = Modifier.size(18.dp)) },
                                             onClick = { showPortraitMoreMenu = false; onDownloadCurrent() }
                                         )
+                                    }
                                     }
                                 }
                             }
@@ -1957,10 +2531,101 @@ fun NowPlayingScreen(
                     ) {
                         var dragging by remember(exoPlayer, session.episode) { mutableStateOf(false) }
                         var dragFrac by remember(exoPlayer, session.episode) { mutableFloatStateOf(0f) }
+                        var seekbarRowWidthPx by remember { mutableIntStateOf(0) }
+                        var previewBitmap by remember(exoPlayer, session.episode, candidate?.videoUrl) { mutableStateOf<Bitmap?>(null) }
                         val frac = if (dragging) dragFrac else if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
+                        LaunchedEffect(dragging) {
+                            isSeekbarScrubbing = dragging
+                            if (!dragging) previewBitmap = null
+                        }
+                        LaunchedEffect(dragging, dragFrac, durationMs, seekbarPreviewExtractor) {
+                            if (dragging && durationMs > 0L) {
+                                val targetMs = (dragFrac * durationMs).toLong().coerceIn(0L, durationMs)
+                                previewBitmap = seekbarPreviewExtractor.getPreviewFrame(targetMs)
+                            }
+                        }
+
+                        // Floating Seekbar Thumbnail Preview Card (or sleek timestamp-only pill when remote HLS blocks extraction)
+                        if (dragging && durationMs > 0L) {
+                            val density = LocalDensity.current
+                            val targetSecs = (dragFrac * durSecs).coerceIn(0.0, durSecs)
+                            val hoverSkipTag = session.skipSegments.firstOrNull {
+                                targetSecs >= it.startSecs && targetSecs <= it.endSecs
+                            }?.let { seg ->
+                                when (seg.kind) {
+                                    "op" -> s.skipIntro
+                                    "recap" -> s.skipRecap
+                                    "ed" -> s.skipOutro
+                                    else -> null
+                                }
+                            }
+                            val cardW = if (previewBitmap != null) 144.dp else 96.dp
+                            val cardWPx = with(density) { cardW.roundToPx() }
+                            val padPx = with(density) { 46.dp.roundToPx() }
+                            val usableW = (seekbarRowWidthPx - padPx * 2).coerceAtLeast(1)
+                            val desiredCenter = padPx + (usableW * dragFrac).toInt()
+                            val clampedLeft = (desiredCenter - cardWPx / 2)
+                                .coerceIn(0, (seekbarRowWidthPx - cardWPx).coerceAtLeast(0))
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .offset { IntOffset(clampedLeft, 0) }
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xE8090D16))
+                                        .border(1.dp, AniColors.AccentHover.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                        .padding(if (previewBitmap != null) 4.dp else 0.dp)
+                                ) {
+                                    previewBitmap?.takeIf { !it.isRecycled }?.let { bmp ->
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .width(136.dp)
+                                                .height(76.dp)
+                                                .clip(RoundedCornerShape(7.dp))
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(
+                                            horizontal = if (previewBitmap != null) 6.dp else 12.dp,
+                                            vertical = if (previewBitmap != null) 3.dp else 6.dp
+                                        )
+                                    ) {
+                                        Text(
+                                            text = formatTimeMmSs(targetSecs),
+                                            color = Color.White,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 12.sp,
+                                            style = TextStyle(fontFeatureSettings = "tnum")
+                                        )
+                                        if (!hoverSkipTag.isNullOrBlank()) {
+                                            Text(
+                                                text = hoverSkipTag,
+                                                color = AniColors.AccentHover,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.sp,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { seekbarRowWidthPx = it.width },
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -2162,6 +2827,7 @@ fun NowPlayingScreen(
                     }
                 }
             }
+        }
         }
     }
 
@@ -3241,6 +3907,60 @@ fun NowPlayingScreen(
                                 )
                             }
                         }
+                    }
+
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                    // Night Audio Mode / Voice Boost toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (settings.nightAudioMode) AniColors.Accent.copy(alpha = 0.18f) else AniColors.BgElevated)
+                            .border(
+                                1.dp,
+                                if (settings.nightAudioMode) AniColors.AccentHover else AniColors.BorderSubtle,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onUpdateSettings(settings.copy(nightAudioMode = !settings.nightAudioMode)) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.NightsStay,
+                                contentDescription = null,
+                                tint = if (settings.nightAudioMode) AniColors.AccentHover else Color(0xFFCBD5E1),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = s.nightAudioMode,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = s.nightAudioModeDesc,
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = settings.nightAudioMode,
+                            onCheckedChange = { onUpdateSettings(settings.copy(nightAudioMode = it)) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = AniColors.OnAccent,
+                                checkedTrackColor = AniColors.Accent
+                            )
+                        )
                     }
 
                     HorizontalDivider(color = Color.White.copy(alpha = 0.10f))

@@ -124,6 +124,61 @@ impl AppTheme {
         }
     }
 
+    pub fn ep_watched_border(self) -> Color32 {
+        match self {
+            AppTheme::Obsidian => Color32::from_rgba_unmultiplied(16, 185, 129, 97),
+            AppTheme::Crimson => Color32::from_rgba_unmultiplied(244, 63, 94, 102),
+            AppTheme::Cyan => Color32::from_rgba_unmultiplied(0, 229, 255, 97),
+            AppTheme::Purple => Color32::from_rgba_unmultiplied(168, 85, 247, 107),
+            AppTheme::Gold => Color32::from_rgba_unmultiplied(245, 158, 11, 102),
+            AppTheme::Emerald => Color32::from_rgba_unmultiplied(52, 211, 153, 107),
+        }
+    }
+
+    pub fn ep_watched_bg(self) -> Color32 {
+        match self {
+            AppTheme::Obsidian => Color32::from_rgba_unmultiplied(16, 185, 129, 20),
+            AppTheme::Crimson => Color32::from_rgba_unmultiplied(229, 9, 20, 23),
+            AppTheme::Cyan => Color32::from_rgba_unmultiplied(0, 229, 255, 23),
+            AppTheme::Purple => Color32::from_rgba_unmultiplied(168, 85, 247, 26),
+            AppTheme::Gold => Color32::from_rgba_unmultiplied(245, 158, 11, 23),
+            AppTheme::Emerald => Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+        }
+    }
+
+    pub fn ep_watched_accent(self) -> Color32 {
+        match self {
+            AppTheme::Obsidian => Color32::from_rgb(16, 185, 129),  // #10B981
+            AppTheme::Crimson => Color32::from_rgb(251, 113, 133),  // #FB7185
+            AppTheme::Cyan => Color32::from_rgb(34, 211, 238),      // #22D3EE
+            AppTheme::Purple => Color32::from_rgb(192, 132, 252),   // #C084FC
+            AppTheme::Gold => Color32::from_rgb(251, 191, 36),      // #FBBF24
+            AppTheme::Emerald => Color32::from_rgb(52, 211, 153),   // #34D399
+        }
+    }
+
+    pub fn ep_progress_bar(self) -> Color32 {
+        match self {
+            AppTheme::Obsidian => Color32::from_rgb(228, 228, 231), // #E4E4E7
+            AppTheme::Crimson => Color32::from_rgb(255, 59, 69),    // #FF3B45
+            AppTheme::Cyan => Color32::from_rgb(92, 242, 255),      // #5CF2FF
+            AppTheme::Purple => Color32::from_rgb(216, 180, 254),   // #D8B4FE
+            AppTheme::Gold => Color32::from_rgb(252, 211, 77),      // #FCD34D
+            AppTheme::Emerald => Color32::from_rgb(110, 231, 183),  // #6EE7B7
+        }
+    }
+
+    pub fn ep_next_border(self) -> Color32 {
+        match self {
+            AppTheme::Obsidian => Color32::from_rgba_unmultiplied(255, 255, 255, 184),
+            AppTheme::Crimson => Color32::from_rgba_unmultiplied(255, 107, 114, 199),
+            AppTheme::Cyan => Color32::from_rgba_unmultiplied(92, 242, 255, 199),
+            AppTheme::Purple => Color32::from_rgba_unmultiplied(192, 132, 252, 204),
+            AppTheme::Gold => Color32::from_rgba_unmultiplied(251, 191, 36, 199),
+            AppTheme::Emerald => Color32::from_rgba_unmultiplied(110, 231, 183, 204),
+        }
+    }
+
     pub fn logo_png_bytes(self) -> &'static [u8] {
         match self {
             AppTheme::Obsidian => include_bytes!("../assets/ema_logo_obsidian.png"),
@@ -237,6 +292,26 @@ pub fn accent_soft_tint() -> Color32 {
 
 pub fn on_accent() -> Color32 {
     active_theme().on_accent()
+}
+
+pub fn ep_watched_border() -> Color32 {
+    active_theme().ep_watched_border()
+}
+
+pub fn ep_watched_bg() -> Color32 {
+    active_theme().ep_watched_bg()
+}
+
+pub fn ep_watched_accent() -> Color32 {
+    active_theme().ep_watched_accent()
+}
+
+pub fn ep_progress_bar() -> Color32 {
+    active_theme().ep_progress_bar()
+}
+
+pub fn ep_next_border() -> Color32 {
+    active_theme().ep_next_border()
 }
 
 fn get_or_load_ema_brand_logo_texture(

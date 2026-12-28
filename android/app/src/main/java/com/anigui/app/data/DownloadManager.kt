@@ -1,6 +1,9 @@
 package com.anigui.app.data
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.StatFs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +50,9 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     private val _savedDownloads = MutableStateFlow<List<SavedDownload>>(emptyList())
     val savedDownloads: StateFlow<List<SavedDownload>> = _savedDownloads.asStateFlow()
 
+    private val _rollingBuffers = MutableStateFlow<Map<String, RollingShowBuffer>>(emptyMap())
+    val rollingBuffers: StateFlow<Map<String, RollingShowBuffer>> = _rollingBuffers.asStateFlow()
+
     private class JobControl(
         val pauseRequested: AtomicBoolean = AtomicBoolean(false),
         val cancelRequested: AtomicBoolean = AtomicBoolean(false),
@@ -76,6 +82,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
 
     init {
         _savedDownloads.value = store.loadSavedDownloadsManifest()
+        _rollingBuffers.value = store.loadRollingBuffers()
         scope.launch {
             runCatching { cleanupOrphanedStagingDirs() }
             runCatching { refreshSavedDownloads() }
@@ -316,7 +323,9 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         qualityPref: String,
         settings: AppSettings,
         explicitCandidate: StreamCandidate? = null,
-        estimatedTotalBytes: Long = 0L
+        estimatedTotalBytes: Long = 0L,
+        knownEpisodes: List<String> = emptyList(),
+        isAutoRolling: Boolean = false
     ): Long? {
         val keyAl = anime.anilistId.ifBlank { sanitizePathComponent(anime.title) }
         val existingActive = _activeJobs.value.firstOrNull {
@@ -367,9 +376,120 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             candidate = explicitCandidate
         )
         _activeJobs.update { it + job }
+        if (!isAutoRolling) {
+            updateRollingBuffers { current ->
+                SmartRollingPlanner.recordManualDownload(
+                    currentBuffers = current,
+                    anime = anime,
+                    queuedEpisodes = listOf(episode),
+                    qualityPref = qualityPref,
+                    knownEpisodes = knownEpisodes,
+                    existingSaved = _savedDownloads.value,
+                    activeJobs = _activeJobs.value
+                )
+            }
+        }
         DownloadForegroundService.ensureRunning(appContext)
         startJobWorker(id, anime, qualityPref, settings, explicitCandidate)
         return id
+    }
+
+    fun updateRollingBuffers(transform: (Map<String, RollingShowBuffer>) -> Map<String, RollingShowBuffer>) {
+        val next = transform(_rollingBuffers.value)
+        if (next != _rollingBuffers.value) {
+            _rollingBuffers.value = next
+            store.saveRollingBuffers(next)
+        }
+    }
+
+    fun seedRollingBuffersIfNeeded(catalog: Map<String, AnimeSearchResult>, defaultQualityPref: String) {
+        updateRollingBuffers { cur ->
+            SmartRollingPlanner.seedBuffersFromSavedDownloads(cur, _savedDownloads.value, catalog, defaultQualityPref)
+        }
+    }
+
+    fun recordManualBatchForRolling(
+        anime: AnimeSearchResult,
+        episodes: List<String>,
+        qualityPref: String,
+        knownEpisodes: List<String>
+    ) {
+        updateRollingBuffers { cur ->
+            SmartRollingPlanner.recordManualDownload(
+                currentBuffers = cur,
+                anime = anime,
+                queuedEpisodes = episodes,
+                qualityPref = qualityPref,
+                knownEpisodes = knownEpisodes,
+                existingSaved = _savedDownloads.value,
+                activeJobs = _activeJobs.value
+            )
+        }
+    }
+
+    private fun isNetworkAllowedForRolling(wifiOnly: Boolean): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return !wifiOnly
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        return if (wifiOnly) {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } else {
+            true
+        }
+    }
+
+    private fun freeDiskBytesForDownloads(): Long = runCatching {
+        val dir = store.downloadsDir.apply { mkdirs() }
+        StatFs(dir.absolutePath).availableBytes
+    }.getOrDefault(Long.MAX_VALUE)
+
+    fun runUnifiedAutoCleanAndRolling(
+        settings: AppSettings,
+        watchedHistory: List<WatchHistoryEntry>,
+        catalog: Map<String, AnimeSearchResult>,
+        activePlayingKey: Pair<String, String>? = null,
+        nowSec: Long = nowUnix()
+    ): RollingCyclePlan {
+        if (settings.smartRollingDownloads) {
+            seedRollingBuffersIfNeeded(catalog, settings.quality)
+        }
+        val plan = SmartRollingPlanner.planCycle(
+            buffers = _rollingBuffers.value,
+            savedDownloads = _savedDownloads.value,
+            activeJobs = _activeJobs.value,
+            watchedHistory = watchedHistory,
+            autoCleanEnabled = settings.autoCleanDownloads,
+            smartRollingEnabled = settings.smartRollingDownloads,
+            networkAllowed = isNetworkAllowedForRolling(settings.smartRollingWifiOnly),
+            freeDiskBytes = freeDiskBytesForDownloads(),
+            activePlayingKey = activePlayingKey,
+            nowSec = nowSec
+        )
+        if (plan.toDelete.isNotEmpty()) {
+            deleteSavedDownloadsInternal(plan.toDelete, reconcileRolling = false)
+        }
+        if (plan.updatedBuffers != _rollingBuffers.value) {
+            _rollingBuffers.value = plan.updatedBuffers
+            store.saveRollingBuffers(plan.updatedBuffers)
+        }
+        if (settings.smartRollingDownloads) {
+            for (req in plan.toEnqueue) {
+                for (ep in req.episodesToQueue) {
+                    enqueue(
+                        anime = req.anime,
+                        episode = ep,
+                        qualityPref = req.qualityPref,
+                        settings = settings,
+                        explicitCandidate = null,
+                        estimatedTotalBytes = 0L,
+                        isAutoRolling = true
+                    )
+                }
+            }
+        }
+        return plan
     }
 
     private fun startJobWorker(
@@ -1864,19 +1984,32 @@ class DownloadManager(private val appContext: Context, private val store: Store)
     }
 
     fun deleteSavedDownloads(items: List<SavedDownload>) {
+        deleteSavedDownloadsInternal(items, reconcileRolling = true)
+    }
+
+    private fun deleteSavedDownloadsInternal(items: List<SavedDownload>, reconcileRolling: Boolean) {
         if (items.isEmpty()) return
+        val affectedKeys = items.mapTo(HashSet()) { SmartRollingPlanner.showKeyFor(it) }
         val targetPaths = items.mapTo(HashSet()) { it.videoPath }
         val parents = items.mapNotNull { File(it.videoPath).parentFile }.distinct()
         items.forEach { removeSavedItemFiles(it) }
         parents.forEach { cleanupEmptyParentDirs(it) }
+        var remaining: List<SavedDownload> = emptyList()
         _savedDownloads.update { cur ->
             val next = cur.filterNot { it.videoPath in targetPaths }
             store.saveSavedDownloadsManifest(next)
+            remaining = next
             next
+        }
+        if (reconcileRolling) {
+            updateRollingBuffers { cur ->
+                SmartRollingPlanner.reconcileManualDeletion(cur, affectedKeys, remaining, _activeJobs.value)
+            }
         }
     }
 
     fun deleteDownloadFolder(folderPath: String?, items: List<SavedDownload>) {
+        val affectedKeys = items.mapTo(HashSet()) { SmartRollingPlanner.showKeyFor(it) }
         val targetPaths = items.mapTo(HashSet()) { it.videoPath }.toMutableSet()
         items.forEach { removeSavedItemFiles(it) }
         var deletedPrefix: String? = null
@@ -1889,6 +2022,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 cleanupEmptyParentDirs(parent)
             }
         }
+        var remaining: List<SavedDownload> = emptyList()
         _savedDownloads.update { cur ->
             val next = cur.filterNot { saved ->
                 saved.videoPath in targetPaths || (deletedPrefix != null && runCatching {
@@ -1896,7 +2030,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 }.getOrDefault(false))
             }
             store.saveSavedDownloadsManifest(next)
+            remaining = next
             next
+        }
+        updateRollingBuffers { cur ->
+            SmartRollingPlanner.reconcileManualDeletion(cur, affectedKeys, remaining, _activeJobs.value)
         }
     }
 

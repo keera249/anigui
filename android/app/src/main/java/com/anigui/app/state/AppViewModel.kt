@@ -166,6 +166,8 @@ data class UiState(
     val history: List<WatchHistoryEntry> = emptyList(),
     val cwHidden: Map<String, HiddenCwEntry> = emptyMap(),
     val bookmarks: List<TimestampBookmark> = emptyList(),
+    val watchedEpisodes: Map<String, WatchedEpisodeEntry> = emptyMap(),
+    val episodeResumes: Map<String, Map<String, ResumeInfo>> = emptyMap(),
     val bookmarkThumbVersion: Long = 0L,
     val latestEpisodes: List<LatestEpisodeAlert> = emptyList(),
     val checkingLatest: Boolean = false,
@@ -417,6 +419,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val hist = store.loadHistory(savedSession.profileId)
             val hidden = store.loadCwHidden(savedSession.profileId)
             val bms = store.loadBookmarks(savedSession.profileId)
+            val watchedEps = store.loadWatchedEpisodes(savedSession.profileId)
+            val epResumes = store.loadAllResumesByAnime(savedSession.profileId)
             _ui.update {
                 it.copy(
                     settings = settings,
@@ -436,6 +440,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     history = hist,
                     cwHidden = hidden,
                     bookmarks = bms,
+                    watchedEpisodes = watchedEps,
+                    episodeResumes = epResumes,
                     hideFillerAnimeIds = hideFillerIds,
                     dismissedBroadcastId = dismissedBroadcastId,
                     notificationPermissionPromptNonce = if (settings.notifyNewEpisodes || settings.notifyAppUpdates || settings.notifySocial) {
@@ -450,7 +456,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 store.pruneOldState(savedSession.profileId)
                 runCatching {
                     downloadManager.refreshSavedDownloads(lib.catalog)
-                    downloadManager.runAutoClean(_ui.value.settings.autoCleanDownloads, activePlayingKey = null)
+                    downloadManager.runUnifiedAutoCleanAndRolling(
+                        settings = _ui.value.settings,
+                        watchedHistory = _ui.value.history,
+                        catalog = lib.catalog,
+                        activePlayingKey = null
+                    )
                 }
                 if (syncUrl.isNotBlank()) {
                     syncNow(silent = true)
@@ -689,7 +700,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             syncContinueWatchingWidget()
         }
         BackgroundCheckScheduler.syncSchedule(getApplication(), newSettings)
-        DownloadAutoCleanScheduler.sync(getApplication(), newSettings.autoCleanDownloads)
+        DownloadAutoCleanScheduler.sync(getApplication(), newSettings.autoCleanDownloads || newSettings.smartRollingDownloads)
+        if (!oldSettings.smartRollingDownloads && newSettings.smartRollingDownloads) {
+            downloadManager.seedRollingBuffersIfNeeded(_ui.value.library.catalog, newSettings.quality)
+        }
         if (oldDir != newSettings.customDownloadDir.trim()) {
             refreshStorageState()
             downloadManager.refreshSavedDownloads(_ui.value.library.catalog)
@@ -979,8 +993,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val hist = store.loadHistory(profile.id)
             val hidden = store.loadCwHidden(profile.id)
             val bms = store.loadBookmarks(profile.id)
+            val watchedEps = store.loadWatchedEpisodes(profile.id)
+            val epResumes = store.loadAllResumesByAnime(profile.id)
             downloadManager.refreshSavedDownloads(lib.catalog)
-            downloadManager.runAutoClean(_ui.value.settings.autoCleanDownloads, activePlayingKey = null)
+            downloadManager.runUnifiedAutoCleanAndRolling(
+                settings = _ui.value.settings,
+                watchedHistory = _ui.value.history,
+                catalog = lib.catalog,
+                activePlayingKey = null
+            )
             toastSequence.incrementAndGet()
             toastDismissJob.getAndSet(null)?.cancel()
             _ui.update {
@@ -998,6 +1019,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     history = hist,
                     cwHidden = hidden,
                     bookmarks = bms,
+                    watchedEpisodes = watchedEps,
+                    episodeResumes = epResumes,
                     localAccounts = store.loadAccounts(),
                     notificationPermissionPromptNonce = if (it.settings.notifyNewEpisodes || it.settings.notifyAppUpdates || it.settings.notifySocial) {
                         it.notificationPermissionPromptNonce + 1
@@ -1105,6 +1128,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 nextEpisodeMap = emptyMap(),
                 detailsNextEpisode = null,
                 bookmarks = emptyList(),
+                watchedEpisodes = emptyMap(),
+                episodeResumes = emptyMap(),
                 unreadRecommendationsCount = 0,
                 pendingFriendRequestsCount = 0,
                 pendingWatchInvitesCount = 0,
@@ -1213,6 +1238,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val hist = store.loadHistory(curProf.id)
                         val hidden = store.loadCwHidden(curProf.id)
                         val bms = store.loadBookmarks(curProf.id)
+                        val watchedEps = store.loadWatchedEpisodes(curProf.id)
+                        val epResumes = store.loadAllResumesByAnime(curProf.id)
                         val prevInviteCount = _ui.value.pendingWatchInvitesCount
                         val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
                         val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
@@ -1228,6 +1255,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 history = hist,
                                 cwHidden = hidden,
                                 bookmarks = bms,
+                                watchedEpisodes = watchedEps,
+                                episodeResumes = epResumes,
                                 unreadRecommendationsCount = nextUnreadRecCount,
                                 pendingFriendRequestsCount = nextFriendReqCount,
                                 pendingWatchInvitesCount = nextInviteCount,
@@ -1321,6 +1350,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val hist = store.loadHistory(prof.id)
                         val hidden = store.loadCwHidden(prof.id)
                         val bms = store.loadBookmarks(prof.id)
+                        val watchedEps = store.loadWatchedEpisodes(prof.id)
+                        val epResumes = store.loadAllResumesByAnime(prof.id)
                         val prevInviteCount = _ui.value.pendingWatchInvitesCount
                         val prevFriendReqCount = _ui.value.pendingFriendRequestsCount
                         val prevUnreadRecCount = _ui.value.unreadRecommendationsCount
@@ -1336,6 +1367,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 history = hist,
                                 cwHidden = hidden,
                                 bookmarks = bms,
+                                watchedEpisodes = watchedEps,
+                                episodeResumes = epResumes,
                                 unreadRecommendationsCount = nextUnreadRecCount,
                                 pendingFriendRequestsCount = nextFriendReqCount,
                                 pendingWatchInvitesCount = nextInviteCount,
@@ -4455,6 +4488,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 localMutationGen.incrementAndGet()
                 if (isCompleted) {
                     store.deleteResumeFor(prof.id, s.anime.anilistId, s.episode)
+                    val scopeEps = if (s.allEpisodes.isNotEmpty()) s.allEpisodes else _ui.value.detailsEpisodes
+                    store.markEpisodeWatchedWithCascade(
+                        profileId = prof.id,
+                        mediaId = s.anime.anilistId,
+                        epNo = s.episode,
+                        seasonEpisodes = scopeEps
+                    )
                     // Auto-hide if it was the final episode
                     val isFinal = s.allEpisodes.lastOrNull() == s.episode
                     if (isFinal) {
@@ -4473,10 +4513,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         progressFraction = frac
                     )
                 }
-                _ui.update { it.copy(history = store.loadHistory(prof.id), cwHidden = store.loadCwHidden(prof.id)) }
+                _ui.update {
+                    it.copy(
+                        history = store.loadHistory(prof.id),
+                        cwHidden = store.loadCwHidden(prof.id),
+                        watchedEpisodes = store.loadWatchedEpisodes(prof.id),
+                        episodeResumes = store.loadAllResumesByAnime(prof.id)
+                    )
+                }
                 syncContinueWatchingWidget()
                 when (reason) {
-                    PlaybackSyncReason.LOCAL_ONLY -> Unit
+                    PlaybackSyncReason.LOCAL_ONLY -> if (isCompleted) scheduleDebouncedSync()
                     PlaybackSyncReason.PERIODIC -> syncPlaybackProgress(
                         mediaId = s.anime.anilistId,
                         episode = s.episode,
@@ -4502,6 +4549,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleDownloadPinned(item: SavedDownload) {
         viewModelScope.launch(Dispatchers.IO) {
             downloadManager.toggleDownloadPinned(item)
+        }
+    }
+
+    fun setEpisodesWatched(anime: AnimeSearchResult, episodes: List<String>, watched: Boolean) {
+        val prof = _ui.value.activeProfile ?: return
+        if (episodes.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val changed = store.setEpisodesWatchedManual(
+                profileId = prof.id,
+                mediaId = anime.anilistId,
+                episodes = episodes,
+                watched = watched
+            )
+            if (changed) {
+                localMutationGen.incrementAndGet()
+                _ui.update {
+                    it.copy(
+                        watchedEpisodes = store.loadWatchedEpisodes(prof.id),
+                        episodeResumes = store.loadAllResumesByAnime(prof.id),
+                        history = store.loadHistory(prof.id)
+                    )
+                }
+                if (!watched) {
+                    syncNow(silent = true, force = true)
+                } else {
+                    scheduleDebouncedSync()
+                }
+            }
+        }
+    }
+
+    fun markAllPreviousWatched(anime: AnimeSearchResult, targetEp: String, seasonEpisodes: List<String>) {
+        val prof = _ui.value.activeProfile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val changed = store.markAllPreviousWatched(
+                profileId = prof.id,
+                mediaId = anime.anilistId,
+                targetEp = targetEp,
+                seasonEpisodes = seasonEpisodes
+            )
+            if (changed) {
+                localMutationGen.incrementAndGet()
+                _ui.update {
+                    it.copy(
+                        watchedEpisodes = store.loadWatchedEpisodes(prof.id),
+                        episodeResumes = store.loadAllResumesByAnime(prof.id),
+                        history = store.loadHistory(prof.id)
+                    )
+                }
+                scheduleDebouncedSync()
+            }
         }
     }
 
@@ -4620,13 +4718,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 notificationPermissionPromptNonce = it.notificationPermissionPromptNonce + 1
             )
         }
+        val knownEps = _ui.value.detailsEpisodes.takeIf {
+            _ui.value.detailsAnime?.anilistId == m.anime.anilistId && it.isNotEmpty()
+        } ?: _ui.value.activeSession?.takeIf {
+            it.anime.anilistId == m.anime.anilistId
+        }?.allEpisodes.orEmpty()
         if (m.episodes.size == 1) {
             val cand = m.candidates.getOrNull(m.selectedCandidateIndex)
             val est = m.estimatedSizes[m.selectedCandidateIndex] ?: 0L
-            downloadManager.enqueue(m.anime, m.episodes.first(), cand?.quality ?: m.selectedQualityPref, settings, cand, est)
+            downloadManager.enqueue(
+                m.anime,
+                m.episodes.first(),
+                cand?.quality ?: m.selectedQualityPref,
+                settings,
+                cand,
+                est,
+                knownEpisodes = knownEps
+            )
         } else {
             val matchedIdx = MiruroClient.selectQualityIndex(m.candidates, m.selectedQualityPref)
             val firstEpEst = m.estimatedSizes[matchedIdx] ?: 0L
+            downloadManager.recordManualBatchForRolling(
+                anime = m.anime,
+                episodes = m.episodes,
+                qualityPref = m.selectedQualityPref,
+                knownEpisodes = knownEps
+            )
             m.episodes.forEachIndexed { idx, ep ->
                 downloadManager.enqueue(
                     m.anime,
@@ -4634,7 +4751,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     m.selectedQualityPref,
                     settings,
                     null,
-                    if (idx == 0) firstEpEst else 0L
+                    if (idx == 0) firstEpEst else 0L,
+                    knownEpisodes = knownEps
                 )
             }
         }

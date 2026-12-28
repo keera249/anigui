@@ -71,6 +71,26 @@ local esc_bound = false
 local media_title = ""
 local show_remaining = false
 
+-- Night Audio Mode, Clean Frame Capture & Seekbar Thumbnail Preview state
+local NIGHT_AUDIO_AF = "@night_audio:lavfi=[highpass=f=80,equalizer=f=2400:t=q:w=1.15:g=5,acompressor=threshold=-20dB:ratio=4:attack=8:release=180:makeup=2.5]"
+local night_audio_enabled = false
+local night_audio_state_file = ""
+local screenshot_dir = ""
+local THUMB_W = 192
+local THUMB_H = 108
+local THUMB_OVERLAY_ID = 42
+local thumb_dir = ""
+local thumb_cache = {}
+local thumb_order = {}
+local thumb_disabled = false
+local thumb_overlay_shown = false
+local thumb_active_bucket = nil
+local thumb_pending_bucket = nil
+local thumb_pending_sec = 0
+local thumb_req_gen = 0
+local thumb_last_x = 0
+local thumb_last_y = 0
+
 local mouse_x = -1
 local mouse_y = -1
 local bar_visible = false
@@ -98,6 +118,9 @@ local render
 local show_bar_temporarily
 local switch_episode
 local sync_click_binding
+local clear_thumb_overlay
+local apply_night_audio
+local capture_clean_frame
 
 -- ---------------------------------------------------------------------------
 -- Helpers
@@ -535,15 +558,243 @@ local function show_wp_guest_locked_toast()
     show_wp_toast("المضيف يتحكم بالمشاهدة · اضغط «انتظروني» للتنبيه", 2.4)
 end
 
+local function hide_bar_if_idle()
+    bar_visible = false
+    clear_thumb_overlay()
+    render(true)
+end
+
 local bar_timer = mp.add_timeout(BAR_HIDE_DELAY, function()
     safe_call("bar_timer", function()
         if dragging ~= nil or is_loading or is_bar_hovered() or cc_menu_open or wp_menu_open or ep_menu_open or bm_menu_open then
             return
         end
-        bar_visible = false
-        render(true)
+        hide_bar_if_idle()
     end)
 end, true)
+
+local function sanitize_fname(raw)
+    local s = tostring(raw or "EMA"):gsub("[<>:\"/\\|%?%*\r\n\t]", "_"):gsub("%s+", "_")
+    s = s:gsub("^_+", ""):gsub("_+$", "")
+    if #s > 48 then s = s:sub(1, 48) end
+    if s == "" then s = "EMA" end
+    return s
+end
+
+local function is_arabic_lang()
+    return session and session.lang == "ar"
+end
+
+clear_thumb_overlay = function()
+    if thumb_overlay_shown then
+        pcall(mp.command_native, { name = "overlay-remove", id = THUMB_OVERLAY_ID })
+        thumb_overlay_shown = false
+        thumb_active_bucket = nil
+    end
+end
+
+local function reset_thumb_cache()
+    clear_thumb_overlay()
+    thumb_req_gen = thumb_req_gen + 1
+    thumb_pending_bucket = nil
+    thumb_disabled = false
+    if thumb_dir ~= "" then
+        for _, p in pairs(thumb_cache) do
+            pcall(os.remove, p)
+        end
+    end
+    thumb_cache = {}
+    thumb_order = {}
+end
+
+local function ensure_thumb_dir()
+    if thumb_dir ~= "" then return thumb_dir end
+    local tmp = os.getenv("TMPDIR") or os.getenv("TEMP") or "/tmp"
+    local dir = tmp .. "/e_ma_thumbs_" .. tostring(mp.get_property_number("pid", 0) or 0)
+    pcall(utils.subprocess, { args = { "mkdir", "-p", dir }, cancellable = false })
+    thumb_dir = dir
+    return dir
+end
+
+local function is_remote_hls_path(path)
+    if not path or path == "" then return true end
+    local lower = path:lower()
+    local is_remote = lower:match("^https?://") ~= nil
+    if not is_remote then return false end
+    return lower:find("%.m3u8") ~= nil or lower:find("vixsrc", 1, true) ~= nil or lower:find("vidsrc", 1, true) ~= nil
+end
+
+local function show_thumb_overlay_at(bgra_path, ox, oy)
+    if not bgra_path or bgra_path == "" then return end
+    local ok = pcall(mp.command_native, {
+        name = "overlay-add",
+        id = THUMB_OVERLAY_ID,
+        x = math.floor(ox),
+        y = math.floor(oy),
+        file = bgra_path,
+        offset = 0,
+        fmt = "bgra",
+        w = THUMB_W,
+        h = THUMB_H,
+        stride = THUMB_W * 4,
+    })
+    if ok then
+        thumb_overlay_shown = true
+    end
+end
+
+local thumb_debounce_timer = mp.add_timeout(0.22, function()
+    safe_call("thumb_debounce_timer", function()
+        local bucket = thumb_pending_bucket
+        if bucket == nil or thumb_disabled then return end
+        if thumb_cache[bucket] then return end
+        if hovered_id ~= "seekbar" and dragging ~= "seekbar" then return end
+        local media_path = mp.get_property("path", "") or ""
+        if media_path == "" or is_remote_hls_path(media_path) then return end
+
+        local dir = ensure_thumb_dir()
+        local out_path = string.format("%s/t_%d.bgra", dir, bucket)
+        local my_gen = thumb_req_gen
+        local is_remote = media_path:lower():match("^https?://") ~= nil
+        local args = {
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", tostring(thumb_pending_sec),
+            "-i", media_path,
+            "-frames:v", "1",
+            "-vf", string.format("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", THUMB_W, THUMB_H, THUMB_W, THUMB_H),
+            "-pix_fmt", "bgra",
+            "-f", "rawvideo",
+            out_path,
+        }
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = false,
+            capture_stderr = false,
+            args = args,
+        }, function(success, result)
+            if my_gen ~= thumb_req_gen then
+                pcall(os.remove, out_path)
+                return
+            end
+            if not success or not result or result.status ~= 0 then
+                pcall(os.remove, out_path)
+                if is_remote then
+                    thumb_disabled = true
+                end
+                return
+            end
+            local f = io.open(out_path, "rb")
+            if not f then
+                if is_remote then thumb_disabled = true end
+                return
+            end
+            local sz = f:seek("end")
+            f:close()
+            if not sz or sz < (THUMB_W * THUMB_H * 4) then
+                pcall(os.remove, out_path)
+                if is_remote then thumb_disabled = true end
+                return
+            end
+            thumb_cache[bucket] = out_path
+            thumb_order[#thumb_order + 1] = bucket
+            if #thumb_order > 30 then
+                local oldest = table.remove(thumb_order, 1)
+                if oldest ~= nil and thumb_cache[oldest] then
+                    pcall(os.remove, thumb_cache[oldest])
+                    thumb_cache[oldest] = nil
+                end
+            end
+            if hovered_id == "seekbar" or dragging == "seekbar" then
+                render(true)
+            end
+        end)
+    end)
+end, true)
+
+local function request_seek_thumb(target_sec, ox, oy)
+    if thumb_disabled then return false end
+    local media_path = mp.get_property("path", "") or ""
+    if media_path == "" or is_remote_hls_path(media_path) then return false end
+    local is_remote = media_path:lower():match("^https?://") ~= nil
+    local bucket_sz = is_remote and 10 or 5
+    local bucket = math.floor(math.max(0, target_sec) / bucket_sz) * bucket_sz
+    local cached = thumb_cache[bucket]
+    if cached then
+        if not thumb_overlay_shown or thumb_active_bucket ~= bucket or thumb_last_x ~= math.floor(ox) or thumb_last_y ~= math.floor(oy) then
+            thumb_active_bucket = bucket
+            thumb_last_x = math.floor(ox)
+            thumb_last_y = math.floor(oy)
+            show_thumb_overlay_at(cached, ox, oy)
+        end
+        return true
+    end
+    thumb_pending_bucket = bucket
+    thumb_pending_sec = bucket
+    thumb_debounce_timer.timeout = is_remote and 0.35 or 0.21
+    thumb_debounce_timer:kill()
+    thumb_debounce_timer:resume()
+    return false
+end
+
+apply_night_audio = function(enabled, show_toast)
+    night_audio_enabled = (enabled == true)
+    pcall(mp.commandv, "af", "remove", "@night_audio")
+    if night_audio_enabled then
+        pcall(mp.commandv, "af", "add", NIGHT_AUDIO_AF)
+    end
+    if night_audio_state_file ~= "" then
+        local f = io.open(night_audio_state_file, "w")
+        if f then
+            f:write(night_audio_enabled and "1\n" or "0\n")
+            f:close()
+        end
+    end
+    if show_toast then
+        if is_arabic_lang() then
+            show_wp_toast(night_audio_enabled and "وضع الصوت الليلي: مفعل" or "وضع الصوت الليلي: متوقف", 2.0)
+        else
+            show_wp_toast(night_audio_enabled and "Night Audio Mode: ON" or "Night Audio Mode: OFF", 2.0)
+        end
+    end
+    render(true)
+end
+
+capture_clean_frame = function()
+    local dir = screenshot_dir
+    if dir == "" then
+        dir = (os.getenv("HOME") or ".") .. "/Pictures/E-MA"
+    end
+    local title_tok = sanitize_fname(session and session.anime_title or media_title or "EMA")
+    local ep_tok = sanitize_fname(session and session.ep_no or "1")
+    local t_sec = math.floor(math.max(0, safe_number(mp.get_property_number("time-pos", cur_pos), cur_pos)))
+    local ts_tag = string.format("%02dm%02ds_%d", math.floor(t_sec / 60), t_sec % 60, os.time())
+    local sep = package.config:sub(1, 1)
+    local out_path = dir .. sep .. "EMA_" .. title_tok .. "_Ep" .. ep_tok .. "_" .. ts_tag .. ".png"
+    local ok = pcall(mp.commandv, "screenshot-to-file", out_path, "subtitles")
+    if not ok then
+        show_wp_toast(is_arabic_lang() and "تعذر التقاط اللقطة" or "Could not capture frame", 2.2)
+        return
+    end
+    if sep == "/" then
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = false,
+            capture_stderr = false,
+            args = {
+                "sh", "-c",
+                'if command -v wl-copy >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then wl-copy --type image/png < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i "$1"; fi',
+                "_", out_path,
+            },
+        }, function() end)
+    end
+    if is_arabic_lang() then
+        show_wp_toast("تم حفظ اللقطة النظيفة ونسخها · Pictures/E-MA", 2.8)
+    else
+        show_wp_toast("Clean snapshot saved & copied · Pictures/E-MA", 2.8)
+    end
+end
 
 show_bar_temporarily = function(duration_sec)
     local was_hidden = not bar_visible
@@ -1416,6 +1667,7 @@ local function render_impl(force)
         tostring(is_loading), loading_label,
         tostring(is_fullscreen),
         tostring(sub_visible), tostring(has_sub_tracks), sub_track_label,
+        tostring(night_audio_enabled),
         tostring(cc_menu_open), tostring(wp_menu_open), tostring(ep_menu_open), tostring(ep_menu_off),
         tostring(wp_state.active), wp_state.room_id, tostring(wp_state.is_host),
         tostring(wp_state.allow_guests_control), tostring(wp_state.member_count),
@@ -1651,18 +1903,36 @@ local function render_impl(force)
             x2 = sb_x2 + 4 * s, y2 = bar_y1 + 34 * s,
         }
 
-        -- Hover timestamp tooltip above seekbar
+        -- Hover thumbnail preview card + timestamp tooltip above seekbar
         if (hovered_id == "seekbar" or dragging == "seekbar") and cur_dur > 0 then
             local hfrac = clamp((mouse_x - sb_x1) / sb_w, 0, 1)
             local ht = hfrac * cur_dur
             local hseg = segment_at_time(ht)
             local tip = format_time(ht) .. (hseg and (" · " .. hseg.label:gsub("^Skip ", "")) or "")
-            local tw = math.max(58 * s, (#tip * 7.8 + 18) * s)
-            local tx = clamp(mouse_x, sb_x1 + tw / 2, sb_x2 - tw / 2)
-            local ty2 = bar_y1 - 8 * s
-            local ty1 = ty2 - 26 * s
-            draw_rect(lines, tx - tw / 2, ty1, tx + tw / 2, ty2, 7 * s, C_BAR_BG, "10", glass_enabled and C_ORANGE_HI or C_BAR_TOP, "35", 1.0)
-            draw_label(lines, tx, (ty1 + ty2) / 2, tip, 13.5 * s, C_WHITE, true, 5)
+            local tw = math.max(66 * s, (#tip * 7.8 + 18) * s)
+            local card_w = math.max(THUMB_W + 8, tw)
+            local tx = clamp(mouse_x, sb_x1 + card_w / 2, sb_x2 - card_w / 2)
+            local tip_y2 = bar_y1 - 8 * s
+            local tip_y1 = tip_y2 - 26 * s
+            local thumb_ox = math.floor(tx - THUMB_W / 2)
+            local thumb_oy = math.floor(tip_y1 - THUMB_H - 6 * s)
+            local has_thumb = request_seek_thumb(ht, thumb_ox, thumb_oy)
+            if has_thumb then
+                draw_rect(
+                    lines,
+                    thumb_ox - 4, thumb_oy - 4,
+                    thumb_ox + THUMB_W + 4, tip_y2,
+                    8 * s, C_BAR_BG, "10", C_ORANGE_HI, "35", 1.1 * s
+                )
+            else
+                clear_thumb_overlay()
+                local ttx = clamp(mouse_x, sb_x1 + tw / 2, sb_x2 - tw / 2)
+                draw_rect(lines, ttx - tw / 2, tip_y1, ttx + tw / 2, tip_y2, 7 * s, C_BAR_BG, "10", glass_enabled and C_ORANGE_HI or C_BAR_TOP, "35", 1.0)
+                tx = ttx
+            end
+            draw_label(lines, tx, (tip_y1 + tip_y2) / 2, tip, 13.5 * s, C_WHITE, true, 5)
+        else
+            clear_thumb_overlay()
         end
 
         -- -------------------------------------------------------------------
@@ -1875,6 +2145,27 @@ local function render_impl(force)
             rx = bm_x1 - 8 * s
         end
 
+        -- Clean Frame Capture (Snapshot + active subtitle, zero UI overlays)
+        local snap_w = 50 * s
+        local snap_x1 = rx - snap_w
+        if snap_x1 > x + 12 * s then
+            local snap_hov = (hovered_id == "snap_btn")
+            draw_rect(
+                lines, snap_x1, row2_y1, rx, row2_y2, 6 * s,
+                snap_hov and C_BTN_HOV or C_BTN_ACT,
+                snap_hov and "08" or "40",
+                snap_hov and C_ORANGE or C_BAR_TOP,
+                snap_hov and "10" or "75",
+                1.0 * s
+            )
+            draw_label(lines, (snap_x1 + rx) / 2, row2_cy, is_arabic_lang() and "لقطة" or "Snap", 12 * s, snap_hov and C_ORANGE_HI or C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "snap_btn", x1 = snap_x1, y1 = row2_y1, x2 = rx, y2 = row2_y2,
+                action = capture_clean_frame,
+            }
+            rx = snap_x1 - 8 * s
+        end
+
         -- Watch Party ("مشاهدة مشتركة") active session pill + quick guest "انتظروني" button
         local wp_x2 = rx
         if wp_state.active then
@@ -2058,12 +2349,12 @@ local function render_impl(force)
             }
         end
 
-        -- Caption & Subtitle Settings Popover Menu (above CC button)
+        -- Caption / Subtitle & Night Audio Settings Popover Menu (above CC button)
         if cc_menu_open then
             local menu_w = math.min(w - 28 * s, 356 * s)
             local avail_h = math.max(190 * s, bar_y1 - 56 * s)
-            local menu_h = math.min(286 * s, avail_h)
-            local vs = menu_h / 286
+            local menu_h = math.min(324 * s, avail_h)
+            local vs = menu_h / 324
             local menu_x2 = clamp(sub_x2 + 64 * s, 14 * s + menu_w, w - 14 * s)
             local menu_x1 = menu_x2 - menu_w
             local menu_y2 = bar_y1 - 10 * s
@@ -2254,8 +2545,27 @@ local function render_impl(force)
                 }
             end
 
-            -- Row 8: Footer reset / tip
-            cy = cy + 32 * vs
+            -- Row 8: Night Audio Mode / Voice Boost toggle
+            cy = cy + 34 * vs
+            local na_hov = (hovered_id == "cc_night_audio")
+            local na_lbl = is_arabic_lang()
+                and (night_audio_enabled and "وضع الصوت الليلي: مفعل (Shift+A)" or "وضع الصوت الليلي: متوقف (Shift+A)")
+                or (night_audio_enabled and "Night Audio / Voice Boost: ON (Shift+A)" or "Night Audio / Voice Boost: OFF (Shift+A)")
+            draw_rect(
+                lines, mx1, cy - 13 * s, mx2, cy + 13 * s, 6 * s,
+                night_audio_enabled and C_ORANGE or (na_hov and C_BTN_HOV or C_BTN_ACT),
+                night_audio_enabled and "20" or "25",
+                night_audio_enabled and C_ORANGE_HI or (na_hov and C_ORANGE or C_BAR_TOP),
+                "25", 1.0 * s
+            )
+            draw_label(lines, (mx1 + mx2) / 2, cy, na_lbl, 11.5 * s, night_audio_enabled and C_ON_ACCENT or C_WHITE, true, 5)
+            active_buttons[#active_buttons + 1] = {
+                id = "cc_night_audio", x1 = mx1, y1 = cy - 13 * s, x2 = mx2, y2 = cy + 13 * s,
+                action = function() apply_night_audio(not night_audio_enabled, true) end,
+            }
+
+            -- Row 9: Footer reset / tip
+            cy = cy + 30 * vs
             if not is_auto_active then
                 local rst_hov = (hovered_id == "cc_reset")
                 draw_rect(lines, mx1, cy - 12 * s, mx2, cy + 12 * s, 5 * s, rst_hov and C_BTN_HOV or C_BTN_ACT, "20", rst_hov and C_ORANGE or C_BAR_TOP, "45", 1.0 * s)
@@ -2511,6 +2821,12 @@ local function rebind_controls()
     mp.add_key_binding("Ctrl+b", "ani-bookmark-moment", function()
         safe_call("Ctrl+b", open_bookmark_quick_save)
     end)
+    mp.add_key_binding("Shift+S", "ani-clean-snapshot", function()
+        safe_call("Shift+S", capture_clean_frame)
+    end)
+    mp.add_key_binding("Shift+A", "ani-night-audio-toggle", function()
+        safe_call("Shift+A", apply_night_audio, not night_audio_enabled, true)
+    end)
 
     if #episodes > 1 then
         mp.add_key_binding("Shift+N", "ani-next-episode", function() safe_call("Shift+N", switch_episode, 1) end)
@@ -2559,6 +2875,9 @@ local function load_session()
     end
     bm_trigger_file = trim(kv.bookmark_trigger_file)
     bm_thumb_dir = trim(kv.bookmark_thumb_dir)
+    night_audio_enabled = (kv.night_audio == "1")
+    night_audio_state_file = trim(kv.night_audio_state_file)
+    screenshot_dir = trim(kv.screenshot_dir)
     for ep in (kv.dl_list or ""):gmatch("[^,]+") do
         dl_set[trim(ep)] = true
     end
@@ -2782,6 +3101,7 @@ mp.register_event("playback-restart", function()
 end)
 
 mp.register_event("start-file", function()
+    reset_thumb_cache()
     avsync_drift_started = nil
     segments = {}
     active_seg = nil
@@ -2852,11 +3172,15 @@ mp.register_event("file-loaded", function()
     end)
     rebind_controls()
     sync_click_binding()
+    if night_audio_enabled then
+        apply_night_audio(true, false)
+    end
     show_bar_temporarily(3.2)
     render(true)
 end)
 
 mp.register_event("end-file", function()
+    reset_thumb_cache()
     hovered_id = nil
     dragging = nil
     cc_menu_open = false
@@ -2902,6 +3226,16 @@ mp.register_script_message("wp-toast", function(msg_txt)
     safe_call("wp-toast", function()
         show_wp_toast(msg_txt, 3.4)
     end)
+end)
+
+mp.register_event("shutdown", function()
+    clear_thumb_overlay()
+    if thumb_dir ~= "" then
+        for _, p in pairs(thumb_cache) do
+            pcall(os.remove, p)
+        end
+        pcall(os.remove, thumb_dir)
+    end
 end)
 
 load_session()

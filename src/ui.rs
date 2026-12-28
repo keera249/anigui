@@ -7,11 +7,13 @@ use crate::accounts::{
     delete_recommendation, dismiss_watch_party_invite, encode_custom_avatar_from_bytes,
     encode_custom_avatar_from_path, fetch_admin_profiles, fetch_friend_library, fetch_social_inbox,
     hash_pin, is_valid_pin, load_bookmark_tombstones, load_bookmarks, load_dismissed_broadcast_id,
+    load_watched_episode_tombstones, load_watched_episodes,
     mark_recommendations_read, merge_bundles, migrate_legacy_keera_state_if_needed, normalize_pin_digits,
     normalize_username, pick_avatar_image_file, pick_download_directory, profile_disk_lock, profile_root_dir,
     publish_broadcast, push_admin_accounts_as, push_user_avatar, push_user_pin,
+    record_resume_file_tombstone_in_locked,
     remote_login_with_credentials, remove_friend, respond_friend_request, save_bookmark_tombstones,
-    save_bookmarks, save_dismissed_broadcast_id, send_friend_request, send_recommendations,
+    save_bookmarks, save_dismissed_broadcast_id, save_watched_episode_tombstones, save_watched_episodes, send_friend_request, send_recommendations,
     send_watch_party_invites, set_active_profile_id, should_skip_playback_sync,
     sync_profile_bidirectional, sync_profile_bidirectional_ex, test_sync_server,
     touch_profile_local_update, touch_profile_local_update_locked,
@@ -35,10 +37,11 @@ use crate::downloads::{
 };
 use crate::history::{
     HiddenCwEntry, hide_all_cw_entries, hide_cw_entry, hist_file_path, is_entry_hidden_from_cw,
-    load_cw_hidden, load_history, next_episode_after, parse_resume_filename_key,
-    parse_resume_pos, parse_resume_saved_at, parse_resume_trigger, prev_episode_before,
-    read_resume_info_in, resolve_episode_selection, resume_dir, should_auto_hide_finished_entry,
-    state_home_dir, unix_now,
+    load_all_resumes_by_anime, load_cw_hidden, load_history, next_episode_after,
+    parse_resume_filename_key, parse_resume_pos, parse_resume_saved_at, parse_resume_trigger,
+    prev_episode_before, read_resume_info_in, remove_resume_file_for_episode,
+    resolve_episode_selection, resume_dir, should_auto_hide_finished_entry, state_home_dir,
+    unix_now,
 };
 use crate::i18n::{AppLanguage, icon_label, ltr_iso, t, t_raw, ui_text};
 use crate::library::{LIST_WATCHING, LibraryState};
@@ -51,8 +54,10 @@ use crate::notifications::{self, SocialNotificationEvent};
 use crate::models::{
     AnimeSearchResult, AppSettings, DiscoveryCategory, DiscoveryFeed, DownloadsViewMode,
     FranchiseEntry, FranchiseGraph, HistoryEntry, LatestEpisodeAlert, MediaFilter, MediaKind,
-    NextEpisodeCountdown, PlaybackSession, PlayerKind, ResolvedSubtitle, SeriesEpisodeMeta,
-    StreamCandidate, TimestampBookmark, WatchMode, default_download_dir, legacy_plain_download_dir,
+    NextEpisodeCountdown, PlaybackSession, PlayerKind, ResolvedSubtitle, ResumeInfo,
+    SeriesEpisodeMeta, StreamCandidate, TimestampBookmark, WatchMode, WatchedEpisodeEntry,
+    default_download_dir, legacy_plain_download_dir, normalize_watched_media_id,
+    preceding_episodes_in_season, watched_episode_key,
 };
 use crate::player::{
     DownloadArtifact, DownloadControl, DownloadFailure, DownloadStopReason, attach_mpv_subtitle,
@@ -540,6 +545,11 @@ pub struct EmaApp {
     pub pending_delete_download_folder: Option<(String, Option<PathBuf>, Vec<PathBuf>, u64)>,
     pub download_prompt: Option<DownloadQualityPrompt>,
     pub last_auto_clean_check: Instant,
+    pub rolling_buffers: std::collections::BTreeMap<String, crate::downloads::RollingShowBuffer>,
+    pub recap_modal_open: bool,
+    pub recap_selected_month: Option<crate::stats::RecapMonthKey>,
+    pub recap_pending_capture_rect: Option<egui::Rect>,
+    pub recap_last_saved_path: Option<PathBuf>,
     pub countdown_query: String,
     pub countdowns: Vec<NextEpisodeCountdown>,
     pub bookmarks: Vec<TimestampBookmark>,
@@ -548,6 +558,9 @@ pub struct EmaApp {
     pub bookmark_modal: Option<BookmarkModalState>,
     pub bookmark_thumb_textures: HashMap<String, egui::TextureHandle>,
     pub last_bookmark_poll: Instant,
+    pub watched_episodes: std::collections::BTreeMap<String, WatchedEpisodeEntry>,
+    pub episode_resumes: HashMap<String, HashMap<String, ResumeInfo>>,
+    pub last_watched_event_poll: Instant,
     pub manual_sub_in: String,
     pub manual_sub_out: String,
 
@@ -817,6 +830,11 @@ impl EmaApp {
             pending_delete_download_folder: None,
             download_prompt: None,
             last_auto_clean_check: Instant::now(),
+            rolling_buffers: crate::downloads::load_rolling_buffers(),
+            recap_modal_open: false,
+            recap_selected_month: None,
+            recap_pending_capture_rect: None,
+            recap_last_saved_path: None,
             countdown_query: String::new(),
             countdowns: Vec::new(),
             next_episode_map: HashMap::new(),
@@ -829,6 +847,9 @@ impl EmaApp {
             bookmark_modal: None,
             bookmark_thumb_textures: HashMap::new(),
             last_bookmark_poll: Instant::now(),
+            watched_episodes: std::collections::BTreeMap::new(),
+            episode_resumes: HashMap::new(),
+            last_watched_event_poll: Instant::now(),
             manual_sub_in: String::new(),
             manual_sub_out: String::new(),
             accounts,
@@ -1390,6 +1411,12 @@ impl EmaApp {
             .as_ref()
             .map(|u| load_bookmarks(&u.id))
             .unwrap_or_default();
+        self.watched_episodes = self
+            .logged_in_user
+            .as_ref()
+            .map(|u| load_watched_episodes(&u.id))
+            .unwrap_or_default();
+        self.episode_resumes = load_all_resumes_by_anime();
         self.bookmark_filter_media = None;
         self.bookmarks_show_all = false;
         self.bookmark_modal = None;
@@ -1474,6 +1501,8 @@ impl EmaApp {
         self.history.clear();
         self.cw_hidden.clear();
         self.bookmarks.clear();
+        self.watched_episodes.clear();
+        self.episode_resumes.clear();
         self.bookmark_filter_media = None;
         self.bookmarks_show_all = false;
         self.bookmark_modal = None;
@@ -2871,6 +2900,7 @@ impl EmaApp {
         self.cw_hidden = load_cw_hidden();
         self.purge_stale_deleted_cw_resume_files();
         self.history = load_history();
+        self.episode_resumes = load_all_resumes_by_anime();
         self.last_history_sig = history_fs_signature();
         self.last_resume_files_snapshot = snapshot_resume_files();
         self.last_hist_file_mtime = hist_file_mtime();
@@ -2922,9 +2952,11 @@ impl EmaApp {
         }
 
         if gained_focus || self.last_auto_clean_check.elapsed() >= Duration::from_secs(1800) {
-            self.run_downloads_auto_clean_pass();
+            self.run_downloads_auto_clean_pass_with_ctx(Some(ctx.clone()));
         }
+        self.poll_night_audio_state();
         self.poll_bookmark_triggers(ctx);
+        self.poll_watched_episode_events(ctx);
 
         if !gained_focus && self.last_history_poll.elapsed() < Duration::from_secs(2) {
             return;
@@ -4848,8 +4880,31 @@ impl EmaApp {
         self.selected_saved_downloads.remove(video_path);
         let parent = video_path.parent().map(Path::to_path_buf);
         let dl_dir = PathBuf::from(&self.settings.download_dir);
+        let affected_key = self
+            .saved_downloads
+            .iter()
+            .find(|s| s.video_path == video_path)
+            .map(|s| crate::downloads::rolling_show_key(&s.anilist_id, &s.title));
         match remove_saved_download(&mut self.saved_downloads, video_path) {
             Ok(()) => {
+                if let Some(key) = affected_key {
+                    let mut set = HashSet::new();
+                    set.insert(key);
+                    let active_jobs: Vec<(String, String, String)> = self
+                        .downloads
+                        .iter()
+                        .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+                        .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+                        .collect();
+                    crate::downloads::reconcile_manual_deletion_for_rolling(
+                        &mut self.rolling_buffers,
+                        &set,
+                        &self.saved_downloads,
+                        &active_jobs,
+                        crate::history::unix_now() as i64,
+                    );
+                    crate::downloads::save_rolling_buffers(&self.rolling_buffers);
+                }
                 cleanup_empty_download_parents(&dl_dir, parent.as_deref());
                 self.set_status(
                     format!("Deleted saved file: {}", video_path.display()),
@@ -4870,21 +4925,95 @@ impl EmaApp {
         }
     }
 
+    pub fn poll_night_audio_state(&mut self) {
+        let p = crate::player::night_audio_state_file_path();
+        if !p.is_file() {
+            return;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            let _ = std::fs::remove_file(&p);
+            let next = raw.trim() == "1";
+            if self.settings.night_audio_mode != next {
+                self.settings.night_audio_mode = next;
+                self.save_settings_action();
+            }
+        }
+    }
+
     pub fn run_downloads_auto_clean_pass(&mut self) {
+        self.run_downloads_auto_clean_pass_with_ctx(None);
+    }
+
+    pub fn run_downloads_auto_clean_pass_with_ctx(&mut self, ctx_opt: Option<egui::Context>) {
         self.last_auto_clean_check = Instant::now();
         let now = crate::history::unix_now() as i64;
         crate::downloads::sync_watch_progress_from_local_state(&mut self.saved_downloads, now);
-        if self.settings.auto_clean_downloads {
-            let dl_dir = PathBuf::from(&self.settings.download_dir);
-            let active = self.active_playing_id_and_ep();
-            let active_ref = active.as_ref().map(|(a, e)| (a.as_str(), e.as_str()));
-            let _ = crate::downloads::run_auto_clean(
-                &mut self.saved_downloads,
-                &dl_dir,
-                true,
-                active_ref,
+        if !self.settings.auto_clean_downloads && !self.settings.smart_rolling_downloads {
+            return;
+        }
+        let dl_dir = PathBuf::from(&self.settings.download_dir);
+        if self.settings.smart_rolling_downloads {
+            crate::downloads::seed_rolling_buffers_from_saved(
+                &mut self.rolling_buffers,
+                &self.saved_downloads,
+                &self.library.catalog,
+                &self.settings.quality,
                 now,
             );
+            for (k, buf) in self.rolling_buffers.iter_mut() {
+                if buf.known_episodes.is_empty() {
+                    if let Some(cached) = self.episode_lists_cache.get(k) {
+                        if !cached.is_empty() {
+                            buf.known_episodes = cached.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let active = self.active_playing_id_and_ep();
+        let active_ref = active.as_ref().map(|(a, e)| (a.as_str(), e.as_str()));
+        let active_jobs: Vec<(String, String, String)> = self
+            .downloads
+            .iter()
+            .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+            .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+            .collect();
+        let free_bytes = crate::downloads::available_disk_bytes(&dl_dir);
+        let plan = crate::downloads::plan_smart_rolling_cycle(
+            &mut self.rolling_buffers,
+            &self.saved_downloads,
+            &active_jobs,
+            &self.history,
+            self.settings.auto_clean_downloads,
+            self.settings.smart_rolling_downloads,
+            free_bytes,
+            active_ref,
+            now,
+        );
+        if !plan.to_delete.is_empty() {
+            for vp in &plan.to_delete {
+                let parent = vp.parent().map(Path::to_path_buf);
+                if remove_saved_download(&mut self.saved_downloads, vp).is_ok() {
+                    cleanup_empty_download_parents(&dl_dir, parent.as_deref());
+                }
+            }
+        }
+        crate::downloads::save_rolling_buffers(&self.rolling_buffers);
+        if self.settings.smart_rolling_downloads {
+            if let Some(ctx) = ctx_opt {
+                for req in plan.to_enqueue {
+                    for ep in req.episodes_to_queue {
+                        self.enqueue_download_item_with_size(
+                            req.anime.clone(),
+                            ep,
+                            req.quality_pref.clone(),
+                            None,
+                            None,
+                            ctx.clone(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -4925,7 +5054,11 @@ impl EmaApp {
         let dl_dir = PathBuf::from(&self.settings.download_dir);
         let mut deleted = 0usize;
         let mut first_err: Option<String> = None;
+        let mut affected_keys: HashSet<String> = HashSet::new();
         for path in video_paths {
+            if let Some(s) = self.saved_downloads.iter().find(|i| &i.video_path == path) {
+                affected_keys.insert(crate::downloads::rolling_show_key(&s.anilist_id, &s.title));
+            }
             self.selected_saved_downloads.remove(path);
             let parent = path.parent().map(Path::to_path_buf);
             match remove_saved_download(&mut self.saved_downloads, path) {
@@ -4936,6 +5069,22 @@ impl EmaApp {
                 Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
                 Err(_) => {}
             }
+        }
+        if !affected_keys.is_empty() {
+            let active_jobs: Vec<(String, String, String)> = self
+                .downloads
+                .iter()
+                .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+                .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+                .collect();
+            crate::downloads::reconcile_manual_deletion_for_rolling(
+                &mut self.rolling_buffers,
+                &affected_keys,
+                &self.saved_downloads,
+                &active_jobs,
+                crate::history::unix_now() as i64,
+            );
+            crate::downloads::save_rolling_buffers(&self.rolling_buffers);
         }
         self.downloads_select_mode = false;
         self.selected_saved_downloads.clear();
@@ -4951,11 +5100,31 @@ impl EmaApp {
 
     pub fn delete_download_folder(&mut self, folder_dir: Option<&Path>, video_paths: &[PathBuf]) {
         let dl_dir = PathBuf::from(&self.settings.download_dir);
+        let mut affected_keys: HashSet<String> = HashSet::new();
         for p in video_paths {
+            if let Some(s) = self.saved_downloads.iter().find(|i| &i.video_path == p) {
+                affected_keys.insert(crate::downloads::rolling_show_key(&s.anilist_id, &s.title));
+            }
             self.selected_saved_downloads.remove(p);
         }
         match remove_download_folder(&mut self.saved_downloads, &dl_dir, folder_dir, video_paths) {
             Ok(()) => {
+                if !affected_keys.is_empty() {
+                    let active_jobs: Vec<(String, String, String)> = self
+                        .downloads
+                        .iter()
+                        .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+                        .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+                        .collect();
+                    crate::downloads::reconcile_manual_deletion_for_rolling(
+                        &mut self.rolling_buffers,
+                        &affected_keys,
+                        &self.saved_downloads,
+                        &active_jobs,
+                        crate::history::unix_now() as i64,
+                    );
+                    crate::downloads::save_rolling_buffers(&self.rolling_buffers);
+                }
                 self.downloads_select_mode = false;
                 self.selected_saved_downloads.clear();
                 self.selected_download_folder = None;
@@ -5136,6 +5305,35 @@ impl EmaApp {
             return;
         }
         let count = episodes.len();
+        let known_eps = self
+            .episode_lists_cache
+            .get(&anime.anilist_id)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.selected_anime
+                    .as_ref()
+                    .filter(|a| a.anilist_id == anime.anilist_id && !self.episodes.is_empty())
+                    .map(|_| self.episodes.clone())
+            })
+            .unwrap_or_default();
+        let active_jobs: Vec<(String, String, String)> = self
+            .downloads
+            .iter()
+            .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+            .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+            .collect();
+        crate::downloads::record_manual_download_for_rolling(
+            &mut self.rolling_buffers,
+            &anime,
+            &episodes,
+            &quality_pref,
+            &known_eps,
+            &self.saved_downloads,
+            &active_jobs,
+            crate::history::unix_now() as i64,
+        );
+        crate::downloads::save_rolling_buffers(&self.rolling_buffers);
         for (idx, ep) in episodes.into_iter().enumerate() {
             let (chosen_cand, pre_size) = if idx == 0 {
                 if let Some((ref cands, ref sizes, cand_idx)) = pre_probed_single {
@@ -5187,6 +5385,35 @@ impl EmaApp {
         chosen_candidate: Option<StreamCandidate>,
         ctx: egui::Context,
     ) {
+        let known_eps = self
+            .episode_lists_cache
+            .get(&anime.anilist_id)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.selected_anime
+                    .as_ref()
+                    .filter(|a| a.anilist_id == anime.anilist_id && !self.episodes.is_empty())
+                    .map(|_| self.episodes.clone())
+            })
+            .unwrap_or_default();
+        let active_jobs: Vec<(String, String, String)> = self
+            .downloads
+            .iter()
+            .filter(|d| !matches!(d.status, DownloadStatus::Failed(_)))
+            .map(|d| (d.anime.anilist_id.clone(), d.title.clone(), d.episode.clone()))
+            .collect();
+        crate::downloads::record_manual_download_for_rolling(
+            &mut self.rolling_buffers,
+            &anime,
+            std::slice::from_ref(&ep_no),
+            &quality_pref,
+            &known_eps,
+            &self.saved_downloads,
+            &active_jobs,
+            crate::history::unix_now() as i64,
+        );
+        crate::downloads::save_rolling_buffers(&self.rolling_buffers);
         self.enqueue_download_item_with_size(anime, ep_no, quality_pref, chosen_candidate, None, ctx);
     }
 
@@ -7161,6 +7388,7 @@ impl EmaApp {
                             if is_active && outcome.pulled_changes {
                                 self.library = LibraryState::load();
                                 self.bookmarks = load_bookmarks(&profile_id);
+                                self.watched_episodes = load_watched_episodes(&profile_id);
                                 self.bookmark_thumb_textures.clear();
                                 self.refresh_history();
                                 self.check_missing_history_episodes(ctx.clone());
@@ -8579,6 +8807,69 @@ impl EmaApp {
 
         // Render Watch Party & Invite Friend-Picker at the absolute topmost layer above every view/drawer.
         views::friends::render_watch_party_modal(self, &ctx);
+
+        // Monthly Watch Recap (E-MA Wrapped) Modal
+        views::stats::render_monthly_recap_modal(self, &ctx);
+
+        // Intercept egui Screenshot event to export the cropped Monthly Recap PNG card
+        if let Some(target_rect) = self.recap_pending_capture_rect {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(img) = captured {
+                self.recap_pending_capture_rect = None;
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let iw = img.width() as i32;
+                let ih = img.height() as i32;
+                let x1 = ((target_rect.min.x * ppp).floor() as i32).clamp(0, iw);
+                let y1 = ((target_rect.min.y * ppp).floor() as i32).clamp(0, ih);
+                let x2 = ((target_rect.max.x * ppp).ceil() as i32).clamp(x1, iw);
+                let y2 = ((target_rect.max.y * ppp).ceil() as i32).clamp(y1, ih);
+                let cw = (x2 - x1).max(1) as u32;
+                let ch = (y2 - y1).max(1) as u32;
+                let mut rgba = image::RgbaImage::new(cw, ch);
+                for yy in 0..ch {
+                    for xx in 0..cw {
+                        let px = img.pixels[(y1 as usize + yy as usize) * img.width() + (x1 as usize + xx as usize)];
+                        rgba.put_pixel(xx, yy, image::Rgba([px.r(), px.g(), px.b(), px.a()]));
+                    }
+                }
+                let out_dir = dirs::picture_dir()
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("E-MA");
+                let _ = std::fs::create_dir_all(&out_dir);
+                let key = self.recap_selected_month.unwrap_or(crate::stats::RecapMonthKey {
+                    year: 2026,
+                    month: 1,
+                });
+                let out_path = out_dir.join(format!("EMA_Wrapped_{}_{:02}.png", key.year, key.month));
+                if rgba.save(&out_path).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        let p_str = out_path.to_string_lossy().to_string();
+                        std::thread::spawn(move || {
+                            let _ = std::process::Command::new("sh")
+                                .args([
+                                    "-c",
+                                    "if command -v wl-copy >/dev/null 2>&1 && [ -n \"$WAYLAND_DISPLAY\" ]; then wl-copy --type image/png < \"$1\"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i \"$1\"; fi",
+                                    "_",
+                                    &p_str,
+                                ])
+                                .status();
+                        });
+                    }
+                    self.recap_last_saved_path = Some(out_path);
+                    self.set_status(t(self.lang(), "recap.saved_toast"), false);
+                }
+            }
+        }
         crate::scroll_physics::end_frame_wheel_momentum(&ctx);
     }
 
@@ -10390,6 +10681,287 @@ impl EmaApp {
         bump_local_mutation_gen();
         self.mark_profile_dirty_and_sync();
         self.set_status(t_raw(self.lang(), "bm.deleted_toast").to_string(), false);
+    }
+
+    pub fn is_episode_watched(&self, anilist_id: &str, ep: &str) -> bool {
+        let key = watched_episode_key(anilist_id, ep);
+        !key.is_empty() && self.watched_episodes.contains_key(&key)
+    }
+
+    pub fn watched_episodes_set_for(&self, anilist_id: &str) -> HashSet<String> {
+        let clean = normalize_watched_media_id(anilist_id);
+        if clean.is_empty() {
+            return HashSet::new();
+        }
+        let prefix = format!("{clean}::");
+        self.watched_episodes
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    pub fn resume_map_for(&self, anilist_id: &str) -> HashMap<String, ResumeInfo> {
+        let clean = normalize_watched_media_id(anilist_id);
+        let mut out = self
+            .episode_resumes
+            .get(&clean)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(h) = self
+            .history
+            .iter()
+            .find(|h| normalize_watched_media_id(&h.anilist_id) == clean)
+        {
+            if let Some(ref r) = h.resume {
+                out.entry(h.ep_no.clone()).or_insert_with(|| r.clone());
+            }
+        }
+        out
+    }
+
+    fn known_episodes_for_media(&self, clean_al: &str) -> Vec<String> {
+        if let Some(ref sel) = self.selected_anime {
+            if normalize_watched_media_id(&sel.anilist_id) == clean_al && !self.episodes.is_empty() {
+                return self.episodes.clone();
+            }
+        }
+        if let Some(ref sess) = self.active_session {
+            if normalize_watched_media_id(&sess.anime.anilist_id) == clean_al
+                && !sess.episodes.is_empty()
+            {
+                return sess.episodes.clone();
+            }
+        }
+        self.episode_lists_cache
+            .iter()
+            .find(|(k, _)| normalize_watched_media_id(k) == clean_al)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn mark_episode_watched_with_cascade(
+        &mut self,
+        anilist_id: &str,
+        ep: &str,
+        season_eps: &[String],
+        _ctx: &egui::Context,
+    ) {
+        let Some(user_id) = self.logged_in_user.as_ref().map(|u| u.id.clone()) else {
+            return;
+        };
+        let clean_al = normalize_watched_media_id(anilist_id);
+        let clean_ep = ep.trim();
+        if clean_al.is_empty() || clean_ep.is_empty() {
+            return;
+        }
+        let target_key = watched_episode_key(&clean_al, clean_ep);
+        let prev_eps = preceding_episodes_in_season(season_eps, clean_ep);
+        let now = unix_now().max(1);
+        let mut changed = false;
+
+        if let Ok(_guard) = profile_disk_lock().lock() {
+            let root = profile_root_dir(&user_id);
+            let mut map = load_watched_episodes(&user_id);
+            let mut tombs = load_watched_episode_tombstones(&user_id);
+
+            let prev_tomb = tombs.remove(&target_key).unwrap_or(0);
+            let prev_ts = map.get(&target_key).map(|e| e.completed_at).unwrap_or(0);
+            let was_cascaded = map.get(&target_key).is_some_and(|e| e.auto_cascaded);
+            if prev_ts == 0 || was_cascaded || prev_tomb > 0 {
+                let ts = now.max(prev_tomb.saturating_add(1)).max(prev_ts);
+                map.insert(
+                    target_key.clone(),
+                    WatchedEpisodeEntry {
+                        completed_at: ts,
+                        auto_cascaded: false,
+                    },
+                );
+                changed = true;
+            }
+            if let Some(fname) = remove_resume_file_for_episode(&clean_al, clean_ep) {
+                record_resume_file_tombstone_in_locked(&root, &fname, now);
+                changed = true;
+            }
+
+            // Cascade earlier episodes WITHOUT touching ani-hsts or Watch Stats!
+            for prev_ep in prev_eps {
+                let pk = watched_episode_key(&clean_al, &prev_ep);
+                if pk.is_empty() || map.contains_key(&pk) {
+                    continue;
+                }
+                let ptomb = tombs.remove(&pk).unwrap_or(0);
+                let ts = now.max(ptomb.saturating_add(1));
+                map.insert(
+                    pk,
+                    WatchedEpisodeEntry {
+                        completed_at: ts,
+                        auto_cascaded: true,
+                    },
+                );
+                if let Some(fname) = remove_resume_file_for_episode(&clean_al, &prev_ep) {
+                    record_resume_file_tombstone_in_locked(&root, &fname, now);
+                }
+                changed = true;
+            }
+
+            if changed {
+                let _ = save_watched_episodes(&user_id, &map);
+                let _ = save_watched_episode_tombstones(&user_id, &tombs);
+                let snap_path = root.join("sync-snapshot.json");
+                let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+                snap.watched_episode_tombstones = tombs;
+                let _ = snap.save_to(&snap_path);
+                self.watched_episodes = map;
+                self.episode_resumes = load_all_resumes_by_anime();
+                touch_profile_local_update_locked(&user_id);
+            }
+        }
+
+        if changed {
+            bump_local_mutation_gen();
+            self.mark_profile_dirty_and_sync();
+        }
+    }
+
+    pub fn set_episodes_watched_manual(
+        &mut self,
+        anilist_id: &str,
+        eps: &[String],
+        watched: bool,
+        _ctx: &egui::Context,
+    ) {
+        let Some(user_id) = self.logged_in_user.as_ref().map(|u| u.id.clone()) else {
+            return;
+        };
+        let clean_al = normalize_watched_media_id(anilist_id);
+        if clean_al.is_empty() || eps.is_empty() {
+            return;
+        }
+        let now = unix_now().max(1);
+        let mut changed = false;
+
+        if let Ok(_guard) = profile_disk_lock().lock() {
+            let root = profile_root_dir(&user_id);
+            let mut map = load_watched_episodes(&user_id);
+            let mut tombs = load_watched_episode_tombstones(&user_id);
+
+            for ep in eps {
+                let clean_ep = ep.trim();
+                let key = watched_episode_key(&clean_al, clean_ep);
+                if key.is_empty() {
+                    continue;
+                }
+                if watched {
+                    let prev_tomb = tombs.remove(&key).unwrap_or(0);
+                    let prev_ts = map.get(&key).map(|e| e.completed_at).unwrap_or(0);
+                    let ts = now.max(prev_tomb.saturating_add(1)).max(prev_ts);
+                    map.insert(
+                        key,
+                        WatchedEpisodeEntry {
+                            completed_at: ts,
+                            auto_cascaded: false,
+                        },
+                    );
+                    if let Some(fname) = remove_resume_file_for_episode(&clean_al, clean_ep) {
+                        record_resume_file_tombstone_in_locked(&root, &fname, ts);
+                    }
+                    changed = true;
+                } else {
+                    let prev_ts = map.remove(&key).map(|e| e.completed_at).unwrap_or(0);
+                    let prev_tomb = tombs.get(&key).copied().unwrap_or(0);
+                    let del_ts = now
+                        .max(prev_ts.saturating_add(1))
+                        .max(prev_tomb.saturating_add(1));
+                    tombs.insert(key, del_ts);
+                    changed = true;
+                }
+            }
+
+            if changed {
+                let _ = save_watched_episodes(&user_id, &map);
+                let _ = save_watched_episode_tombstones(&user_id, &tombs);
+                let snap_path = root.join("sync-snapshot.json");
+                let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+                snap.watched_episode_tombstones = tombs;
+                let _ = snap.save_to(&snap_path);
+                self.watched_episodes = map;
+                self.episode_resumes = load_all_resumes_by_anime();
+                touch_profile_local_update_locked(&user_id);
+            }
+        }
+
+        if changed {
+            bump_local_mutation_gen();
+            if !watched {
+                self.sync_active_profile_with_force(self.egui_ctx_cache.clone(), true, None);
+            } else {
+                self.mark_profile_dirty_and_sync();
+            }
+        }
+    }
+
+    pub fn mark_all_previous_watched(
+        &mut self,
+        anilist_id: &str,
+        target_ep: &str,
+        season_eps: &[String],
+        ctx: &egui::Context,
+    ) {
+        let prev_eps = preceding_episodes_in_season(season_eps, target_ep);
+        if prev_eps.is_empty() {
+            return;
+        }
+        let unwatched_prev: Vec<String> = prev_eps
+            .into_iter()
+            .filter(|ep| !self.is_episode_watched(anilist_id, ep))
+            .collect();
+        if unwatched_prev.is_empty() {
+            return;
+        }
+        self.set_episodes_watched_manual(anilist_id, &unwatched_prev, true, ctx);
+    }
+
+    fn poll_watched_episode_events(&mut self, ctx: &egui::Context) {
+        if self.last_watched_event_poll.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_watched_event_poll = Instant::now();
+        if self.logged_in_user.is_none() {
+            return;
+        }
+        let base_dir = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::cache_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ani-cli");
+        let events_path = base_dir.join("ep_watched_events.tsv");
+        if !events_path.is_file() {
+            return;
+        }
+        let processing_path = base_dir.join("ep_watched_events.processing");
+        if std::fs::rename(&events_path, &processing_path).is_err() {
+            return;
+        }
+        let raw = std::fs::read_to_string(&processing_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&processing_path);
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key_part = trimmed.split('\t').next().unwrap_or("").trim();
+            if key_part.is_empty() {
+                continue;
+            }
+            if let Some((media_id, ep_no)) = parse_resume_filename_key(&format!("{key_part}.conf")) {
+                let clean_al = normalize_watched_media_id(&media_id);
+                if clean_al.is_empty() || ep_no.trim().is_empty() {
+                    continue;
+                }
+                let season_eps = self.known_episodes_for_media(&clean_al);
+                self.mark_episode_watched_with_cascade(&clean_al, &ep_no, &season_eps, ctx);
+            }
+        }
     }
 
     pub fn play_bookmark(&mut self, bm: TimestampBookmark, ctx: egui::Context) {
@@ -13039,6 +13611,11 @@ mod tests {
             pending_delete_download_folder: None,
             download_prompt: None,
             last_auto_clean_check: Instant::now(),
+            rolling_buffers: std::collections::BTreeMap::new(),
+            recap_modal_open: false,
+            recap_selected_month: None,
+            recap_pending_capture_rect: None,
+            recap_last_saved_path: None,
             countdown_query: String::new(),
             countdowns: Vec::new(),
             next_episode_map: HashMap::new(),
@@ -13051,6 +13628,9 @@ mod tests {
             bookmark_modal: None,
             bookmark_thumb_textures: HashMap::new(),
             last_bookmark_poll: Instant::now(),
+            watched_episodes: std::collections::BTreeMap::new(),
+            episode_resumes: HashMap::new(),
+            last_watched_event_poll: Instant::now(),
             manual_sub_in: String::new(),
             manual_sub_out: String::new(),
             accounts: AccountsStore::default(),

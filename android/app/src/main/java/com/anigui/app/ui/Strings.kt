@@ -58,6 +58,12 @@ interface AppStrings {
     val cancel: String
     val caughtUp: String
     val watched: String
+    val epWatchedBadge: String
+    val epResumeLabel: String
+    val nextUp: String
+    val markAsWatched: String
+    val markAsUnwatched: String
+    val markAllPreviousAsWatched: String
     val latest: String
     val leftMin: String
     // Search & Discover
@@ -555,6 +561,33 @@ interface AppStrings {
     val accountAndPrivacy: String
     val storageUsedLabel: String
     val nextEpisodeShort: String
+    // Night Audio, Clean Frame Capture, Monthly Recap, Smart Rolling Downloads
+    val nightAudioMode: String
+    val nightAudioModeDesc: String
+    val cleanSnapshot: String
+    val snapshotSavedToast: String
+    val snapshotFailedToast: String
+    val shareAction: String
+    val monthlyRecapTitle: String
+    val monthlyRecapBadge: String
+    val monthlyRecapEmpty: String
+    val monthlyRecapOpen: String
+    val monthlyRecapSaveShare: String
+    val monthlyRecapSavedToast: String
+    val monthlyRecapFailedToast: String
+    val monthlyRecapTopTitles: String
+    val monthlyRecapTopGenre: String
+    val monthlyRecapStreak: String
+    val monthlyRecapDaysUnit: String
+    val monthlyRecapCompletedEps: String
+    val monthlyRecapCompletedMovies: String
+    val monthlyRecapMinutesUnit: String
+    val smartRollingTitle: String
+    val smartRollingDesc: String
+    val smartRollingWifiOnlyTitle: String
+    val smartRollingWifiOnlyDesc: String
+    val smartRollingBadgeFormat: String
+    val smartRollingLowStorage: String
 
     fun localizeFormatTag(format: String): String = when (format.trim().uppercase()) {
         "TV", "TV_SHORT", "SERIES" -> fmtSeries
@@ -639,6 +672,12 @@ object EnglishStrings : AppStrings {
     override val cancel = "Cancel"
     override val caughtUp = "Caught up"
     override val watched = "Watched"
+    override val epWatchedBadge = "✓ Watched"
+    override val epResumeLabel = "Resume"
+    override val nextUp = "Next Up"
+    override val markAsWatched = "Mark as Watched"
+    override val markAsUnwatched = "Mark as Unwatched"
+    override val markAllPreviousAsWatched = "Mark All Previous as Watched"
     override val latest = "Latest"
     override val leftMin = "m left"
     override val latestReleases = "Latest Releases"
@@ -1111,6 +1150,32 @@ object EnglishStrings : AppStrings {
     override val accountAndPrivacy = "Account & Privacy"
     override val storageUsedLabel = "Storage Used"
     override val nextEpisodeShort = "Next"
+    override val nightAudioMode = "Night Audio Mode"
+    override val nightAudioModeDesc = "Boost dialogue clarity & soften loud peaks"
+    override val cleanSnapshot = "Clean Snapshot"
+    override val snapshotSavedToast = "Snapshot saved to Pictures/E-MA"
+    override val snapshotFailedToast = "Could not capture frame"
+    override val shareAction = "Share"
+    override val monthlyRecapTitle = "Monthly Recap"
+    override val monthlyRecapBadge = "E-MA Wrapped"
+    override val monthlyRecapEmpty = "No watch activity recorded for this month yet."
+    override val monthlyRecapOpen = "View Recap"
+    override val monthlyRecapSaveShare = "Save / Share Card"
+    override val monthlyRecapSavedToast = "Recap card saved to Pictures/E-MA"
+    override val monthlyRecapFailedToast = "Failed to export recap card"
+    override val monthlyRecapTopTitles = "Top 3 Most-Watched"
+    override val monthlyRecapTopGenre = "Favorite Genre"
+    override val monthlyRecapStreak = "Longest Streak"
+    override val monthlyRecapDaysUnit = "days"
+    override val monthlyRecapCompletedEps = "Completed Eps"
+    override val monthlyRecapCompletedMovies = "Movies"
+    override val monthlyRecapMinutesUnit = "m"
+    override val smartRollingTitle = "Smart Rolling Downloads"
+    override val smartRollingDesc = "Replace watched episodes (90% + 24h) with the next unwatched ones without exceeding your per-show count"
+    override val smartRollingWifiOnlyTitle = "Wi-Fi Only"
+    override val smartRollingWifiOnlyDesc = "Only auto-download next episodes while connected to Wi-Fi"
+    override val smartRollingBadgeFormat = "Smart Rolling: %d eps"
+    override val smartRollingLowStorage = "Skipped auto-download: free storage below 500 MB"
 }
 
 object ArabicStrings : AppStrings {
@@ -1164,6 +1229,12 @@ object ArabicStrings : AppStrings {
     override val cancel = "إلغاء"
     override val caughtUp = "مكتمل حتى الآن"
     override val watched = "شاهدت"
+    override val epWatchedBadge = "✓ تمت المشاهدة"
+    override val epResumeLabel = "استكمال"
+    override val nextUp = "التالي"
+    override val markAsWatched = "تحديد كتمت المشاهدة"
+    override val markAsUnwatched = "تحديد كغير مشاهدة"
+    override val markAllPreviousAsWatched = "تحديد جميع السابق كتمت المشاهدة"
     override val latest = "الأحدث"
     override val leftMin = "د متبقية"
     override val latestReleases = "أحدث الإصدارات"
@@ -1636,6 +1707,32 @@ object ArabicStrings : AppStrings {
     override val accountAndPrivacy = "الحساب والخصوصية"
     override val storageUsedLabel = "المساحة المستخدمة"
     override val nextEpisodeShort = "التالي"
+    override val nightAudioMode = "وضع الصوت الليلي"
+    override val nightAudioModeDesc = "تعزيز وضوح الحوار وخفض الأصوات العالية المفاجئة"
+    override val cleanSnapshot = "لقطة شاشة نظيفة"
+    override val snapshotSavedToast = "تم حفظ اللقطة في Pictures/E-MA"
+    override val snapshotFailedToast = "تعذر التقاط اللقطة"
+    override val shareAction = "مشاركة"
+    override val monthlyRecapTitle = "ملخص الشهر"
+    override val monthlyRecapBadge = "E-MA Wrapped"
+    override val monthlyRecapEmpty = "لا يوجد نشاط مشاهدة مسجل لهذا الشهر بعد."
+    override val monthlyRecapOpen = "عرض الملخص"
+    override val monthlyRecapSaveShare = "حفظ / مشاركة البطاقة"
+    override val monthlyRecapSavedToast = "تم حفظ بطاقة الملخص في Pictures/E-MA"
+    override val monthlyRecapFailedToast = "تعذر حفظ بطاقة الملخص"
+    override val monthlyRecapTopTitles = "أكثر 3 أعمال مشاهدة"
+    override val monthlyRecapTopGenre = "التصنيف المفضل"
+    override val monthlyRecapStreak = "أطول سلسلة أيام"
+    override val monthlyRecapDaysUnit = "يوم"
+    override val monthlyRecapCompletedEps = "حلقات مكتملة"
+    override val monthlyRecapCompletedMovies = "أفلام"
+    override val monthlyRecapMinutesUnit = "د"
+    override val smartRollingTitle = "التنزيل الذكي للحلقة الجاية"
+    override val smartRollingDesc = "استبدال الحلقات المشاهدة (90%+ وبعد 24 ساعة) بالحلقات التالية دون تجاوز عدد حلقات كل عمل"
+    override val smartRollingWifiOnlyTitle = "عبر Wi-Fi فقط"
+    override val smartRollingWifiOnlyDesc = "تنزيل الحلقات التالية تلقائياً عند الاتصال بشبكة Wi-Fi فقط"
+    override val smartRollingBadgeFormat = "تحديث ذكي: %d حلقات"
+    override val smartRollingLowStorage = "تم تأجيل التنزيل الذكي: المساحة الحرة أقل من 500 MB"
 }
 
 fun stringsFor(lang: AppLanguage): AppStrings =

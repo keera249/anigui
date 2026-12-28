@@ -1,5 +1,9 @@
 package com.anigui.app.data
 
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.Locale
 import kotlin.math.roundToInt
 
 data class GenreStat(
@@ -411,5 +415,243 @@ object WatchStatsCalculator {
         for (vb in b.values) normB += vb * vb
         val denom = kotlin.math.sqrt(normA) * kotlin.math.sqrt(normB)
         return if (denom > 0.0) (dot / denom).coerceIn(0.0, 1.0) else 0.0
+    }
+}
+
+data class RecapMonthKey(
+    val year: Int,
+    val month: Int
+) : Comparable<RecapMonthKey> {
+    override fun compareTo(other: RecapMonthKey): Int {
+        val yc = other.year.compareTo(this.year)
+        return if (yc != 0) yc else other.month.compareTo(this.month)
+    }
+
+    fun formatLabel(isArabic: Boolean): String {
+        val arNames = arrayOf(
+            "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+            "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"
+        )
+        val enNames = arrayOf(
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        )
+        val idx = (month - 1).coerceIn(0, 11)
+        val name = if (isArabic) arNames[idx] else enNames[idx]
+        return "$name $year"
+    }
+}
+
+data class RecapTopTitle(
+    val anilistId: String,
+    val title: String,
+    val coverUrl: String?,
+    val mediaKind: MediaKind,
+    val episodesCount: Int,
+    val minutesWatched: Int
+)
+
+data class MonthlyRecapStats(
+    val monthKey: RecapMonthKey,
+    val totalMinutes: Int,
+    val completedEpisodes: Int,
+    val completedMovies: Int,
+    val topTitles: List<RecapTopTitle>,
+    val topGenre: GenreStat?,
+    val longestStreakDays: Int,
+    val activeDays: Int
+) {
+    val totalHoursPart: Int get() = totalMinutes / 60
+    val remainingMinutesPart: Int get() = totalMinutes % 60
+    val isEmpty: Boolean
+        get() = totalMinutes <= 0 && completedEpisodes == 0 && completedMovies == 0 && topTitles.isEmpty()
+}
+
+object MonthlyRecapCalculator {
+    private fun cleanId(raw: String): String =
+        raw.trim().removePrefix("al:").substringBefore("::").trim()
+
+    private fun inferKind(id: String, cat: AnimeSearchResult?): MediaKind = when {
+        id.startsWith("mv_") -> MediaKind.Movie
+        id.startsWith("tv_") -> MediaKind.Series
+        else -> cat?.inferredMediaKind() ?: MediaKind.Anime
+    }
+
+    private fun effectiveEpochSec(entry: WatchHistoryEntry): Long =
+        entry.resume?.savedAt?.takeIf { it > 0L } ?: entry.timestamp
+
+    fun availableMonths(
+        history: List<WatchHistoryEntry>,
+        nowEpochSec: Long = nowUnix(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): List<RecapMonthKey> {
+        val out = sortedSetOf<RecapMonthKey>()
+        val nowDate = Instant.ofEpochSecond(nowEpochSec.coerceAtLeast(0L)).atZone(zoneId).toLocalDate()
+        out.add(RecapMonthKey(nowDate.year, nowDate.monthValue))
+        for (entry in history) {
+            val ts = effectiveEpochSec(entry)
+            if (ts <= 0L) continue
+            val d = Instant.ofEpochSecond(ts).atZone(zoneId).toLocalDate()
+            out.add(RecapMonthKey(d.year, d.monthValue))
+        }
+        return out.toList()
+    }
+
+    fun compute(
+        library: LibraryState,
+        history: List<WatchHistoryEntry>,
+        targetMonth: RecapMonthKey,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): MonthlyRecapStats {
+        val catalogMap = buildMap<String, AnimeSearchResult> {
+            for ((k, v) in library.catalog) {
+                put(cleanId(k), v)
+            }
+        }
+
+        // Deduplicate (titleId, episode) within the target month keeping best watch minutes
+        data class EpAccum(
+            val cid: String,
+            val title: String,
+            val kind: MediaKind,
+            val minutes: Double,
+            val completed: Boolean
+        )
+
+        val dedup = linkedMapOf<Pair<String, String>, EpAccum>()
+        val activeDates = sortedSetOf<LocalDate>()
+
+        for (entry in history) {
+            val ts = effectiveEpochSec(entry)
+            if (ts <= 0L) continue
+            val date = Instant.ofEpochSecond(ts).atZone(zoneId).toLocalDate()
+            if (date.year != targetMonth.year || date.monthValue != targetMonth.month) continue
+            val cid = cleanId(entry.anilistId)
+            if (cid.isBlank()) continue
+            val epKey = entry.epNo.trim().ifBlank { "1" }
+            val cat = catalogMap[cid]
+            val kind = inferKind(cid, cat)
+            activeDates.add(date)
+
+            val defaultMin = when (kind) {
+                MediaKind.Movie -> 110.0
+                MediaKind.Series -> 45.0
+                MediaKind.Anime -> 24.0
+            }
+            val resume = entry.resume
+            val (mins, completed) = if (resume != null && (resume.posSecs > 0.0 || resume.durationSecs > 0.0)) {
+                val frac = resume.fraction()
+                val durMin = resume.durationSecs.takeIf { it > 180.0 }?.div(60.0) ?: defaultMin
+                val isDone = frac >= (if (kind == MediaKind.Movie) 0.85f else 0.85f)
+                val watchedMin = if (isDone) durMin else (resume.posSecs / 60.0).coerceAtLeast(1.0)
+                watchedMin to isDone
+            } else {
+                defaultMin to true
+            }
+
+            val k = cid to epKey
+            val prev = dedup[k]
+            if (prev == null || mins > prev.minutes || (completed && !prev.completed)) {
+                dedup[k] = EpAccum(
+                    cid = cid,
+                    title = cat?.title?.takeIf { it.isNotBlank() } ?: entry.title.ifBlank { cid },
+                    kind = kind,
+                    minutes = maxOf(prev?.minutes ?: 0.0, mins),
+                    completed = completed || (prev?.completed == true)
+                )
+            }
+        }
+
+        var totalMinutesDouble = 0.0
+        var completedEpisodes = 0
+        var completedMovies = 0
+
+        data class TitleAgg(
+            var title: String,
+            val coverUrl: String?,
+            val kind: MediaKind,
+            var eps: Int,
+            var mins: Double
+        )
+
+        val byTitle = linkedMapOf<String, TitleAgg>()
+        val genreWeights = linkedMapOf<String, Double>()
+        var totalGenreWeight = 0.0
+
+        for (acc in dedup.values) {
+            totalMinutesDouble += acc.minutes
+            if (acc.completed) {
+                if (acc.kind == MediaKind.Movie) completedMovies++ else completedEpisodes++
+            }
+            val cat = catalogMap[acc.cid]
+            val agg = byTitle.getOrPut(acc.cid) {
+                TitleAgg(acc.title, cat?.coverUrl, acc.kind, 0, 0.0)
+            }
+            agg.eps += 1
+            agg.mins += acc.minutes
+
+            if (cat != null && cat.genres.isNotEmpty()) {
+                val seen = hashSetOf<String>()
+                for (g in cat.genres) {
+                    val gk = GenreCatalog.normalizeKey(g)
+                    if (gk.isNotBlank() && seen.add(gk)) {
+                        genreWeights[gk] = (genreWeights[gk] ?: 0.0) + acc.minutes
+                        totalGenreWeight += acc.minutes
+                    }
+                }
+            }
+        }
+
+        val topTitles = byTitle.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, TitleAgg>> { it.value.mins }
+                    .thenByDescending { it.value.eps }
+                    .thenBy { it.value.title.lowercase(Locale.US) }
+            )
+            .take(3)
+            .map { (cid, agg) ->
+                RecapTopTitle(
+                    anilistId = cid,
+                    title = agg.title,
+                    coverUrl = agg.coverUrl,
+                    mediaKind = agg.kind,
+                    episodesCount = agg.eps,
+                    minutesWatched = agg.mins.roundToInt().coerceAtLeast(1)
+                )
+            }
+
+        val topGenre = genreWeights.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key })
+            .firstOrNull()
+            ?.let { (gk, weight) ->
+                val def = GenreCatalog.findDef(gk)
+                GenreStat(
+                    key = gk,
+                    labelAr = def?.labelAr ?: gk,
+                    labelEn = def?.labelEn ?: gk,
+                    count = weight.roundToInt().coerceAtLeast(1),
+                    percent = if (totalGenreWeight > 0.0) ((weight * 100.0) / totalGenreWeight).roundToInt().coerceIn(1, 100) else 0
+                )
+            }
+
+        var longestStreak = 0
+        var currentStreak = 0
+        var prevDate: LocalDate? = null
+        for (d in activeDates) {
+            currentStreak = if (prevDate != null && prevDate.plusDays(1) == d) currentStreak + 1 else 1
+            if (currentStreak > longestStreak) longestStreak = currentStreak
+            prevDate = d
+        }
+
+        return MonthlyRecapStats(
+            monthKey = targetMonth,
+            totalMinutes = totalMinutesDouble.roundToInt().coerceAtLeast(0),
+            completedEpisodes = completedEpisodes,
+            completedMovies = completedMovies,
+            topTitles = topTitles,
+            topGenre = topGenre,
+            longestStreakDays = longestStreak,
+            activeDays = activeDates.size
+        )
     }
 }

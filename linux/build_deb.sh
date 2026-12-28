@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-VERSION="2.2.1"
+VERSION="2.3.0"
 ARCH="amd64"
 PKG_DIR="$SCRIPT_DIR/pkg"
 OUT_DEB="$SCRIPT_DIR/e-ma_${VERSION}_${ARCH}.deb"

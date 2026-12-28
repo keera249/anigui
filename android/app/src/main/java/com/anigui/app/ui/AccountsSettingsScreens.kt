@@ -87,6 +87,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -129,6 +130,7 @@ fun MyProfileCard(
     onLogout: () -> Unit
 ) {
     val s = LocalStrings.current
+    val context = LocalContext.current
     val prof = ui.activeProfile ?: return
     var currentPin by remember(prof.id) { mutableStateOf("") }
     var newPin by remember(prof.id) { mutableStateOf("") }
@@ -344,6 +346,7 @@ fun UsersAdminScreen(
     onDeleteBookmark: (String) -> Unit = {}
 ) {
     val s = LocalStrings.current
+    val context = LocalContext.current
     val isAdmin = ui.activeProfile?.isAdmin == true
     var newName by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
@@ -376,6 +379,12 @@ fun UsersAdminScreen(
             WatchStatsCalculator.compute(ui.library, ui.history, ui.cwHidden)
         }
         WatchStatsCard(stats = ownStats, onOpenDetails = onOpenDetails)
+        MonthlyRecapSection(
+            library = ui.library,
+            history = ui.history,
+            profileName = ui.activeProfile?.name.orEmpty(),
+            onShowToast = { msg -> android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show() }
+        )
         BookmarksShowcaseSection(
             bookmarks = ui.bookmarks,
             thumbVersion = ui.bookmarkThumbVersion,
@@ -623,6 +632,7 @@ fun ProfileScreen(
     onLogout: () -> Unit
 ) {
     val s = LocalStrings.current
+    val context = LocalContext.current
     val prof = ui.activeProfile
     var privacyExpanded by remember { mutableStateOf(false) }
     var avatarExpanded by remember { mutableStateOf(false) }
@@ -751,6 +761,13 @@ fun ProfileScreen(
                 WatchStatsCalculator.compute(ui.library, ui.history, ui.cwHidden)
             }
             WatchStatsCard(stats = ownStats, onOpenDetails = onOpenDetails)
+
+            MonthlyRecapSection(
+                library = ui.library,
+                history = ui.history,
+                profileName = prof.name,
+                onShowToast = { msg -> android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show() }
+            )
 
             // 3. Saved Moments
             BookmarksShowcaseSection(
@@ -982,6 +999,7 @@ fun SettingsScreen(
     onClearBroadcast: () -> Unit = {}
 ) {
     val s = LocalStrings.current
+    val context = LocalContext.current
     val prof = ui.activeProfile
     val isAdmin = prof?.isAdmin == true
     var draft by remember(ui.settings) { mutableStateOf(ui.settings) }
@@ -1221,6 +1239,31 @@ fun SettingsScreen(
                     onSaveSettings(updated)
                 }
             )
+
+            HorizontalDivider(color = AniColors.BorderSubtle)
+
+            SettingsSwitchRow(
+                title = s.smartRollingTitle,
+                hint = s.smartRollingDesc,
+                checked = ui.settings.smartRollingDownloads,
+                onCheckedChange = {
+                    val updated = ui.settings.copy(smartRollingDownloads = it)
+                    draft = updated
+                    onSaveSettings(updated)
+                }
+            )
+            if (ui.settings.smartRollingDownloads) {
+                SettingsSwitchRow(
+                    title = s.smartRollingWifiOnlyTitle,
+                    hint = s.smartRollingWifiOnlyDesc,
+                    checked = ui.settings.smartRollingWifiOnly,
+                    onCheckedChange = {
+                        val updated = ui.settings.copy(smartRollingWifiOnly = it)
+                        draft = updated
+                        onSaveSettings(updated)
+                    }
+                )
+            }
 
             HorizontalDivider(color = AniColors.BorderSubtle)
 

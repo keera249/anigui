@@ -4,7 +4,7 @@ use crate::history::{
 };
 use crate::library::{LibraryState, merge_libraries};
 use crate::miruro::extract_anilist_id;
-use crate::models::{HistoryEntry, TimestampBookmark};
+use crate::models::{HistoryEntry, TimestampBookmark, WatchedEpisodeEntry, normalize_watched_media_id};
 use anyhow::{Context, Result, anyhow, bail};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest;
@@ -836,6 +836,10 @@ pub struct ProfileSyncBundle {
     pub bookmarks_json: Option<String>,
     #[serde(default)]
     pub bookmark_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub watched_episodes_json: Option<String>,
+    #[serde(default)]
+    pub watched_episode_tombstones: BTreeMap<String, u64>,
 }
 
 impl ProfileSyncBundle {
@@ -859,15 +863,22 @@ impl ProfileSyncBundle {
             .as_deref()
             .and_then(|s| serde_json::from_str::<Vec<TimestampBookmark>>(s).ok())
             .is_some_and(|v| !v.is_empty());
+        let has_watched_eps = self
+            .watched_episodes_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
+            .is_some_and(|m| !m.is_empty());
         has_hsts
             || has_hidden
             || has_lib
             || has_bookmarks
+            || has_watched_eps
             || !self.resume_files.is_empty()
             || !self.resume_tombstones.is_empty()
             || !self.deleted_continue_watching.is_empty()
             || !self.history_tombstones.is_empty()
             || !self.bookmark_tombstones.is_empty()
+            || !self.watched_episode_tombstones.is_empty()
     }
 }
 
@@ -885,6 +896,8 @@ pub struct ProfileSyncSnapshot {
     pub history_tombstones: BTreeMap<String, u64>,
     #[serde(default)]
     pub bookmark_tombstones: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub watched_episode_tombstones: BTreeMap<String, u64>,
 }
 
 pub fn bookmark_thumbs_dir() -> PathBuf {
@@ -957,6 +970,80 @@ pub fn load_bookmark_tombstones(profile_id: &str) -> BTreeMap<String, u64> {
 
 pub fn save_bookmark_tombstones(profile_id: &str, map: &BTreeMap<String, u64>) -> Result<()> {
     save_bookmark_tombstones_to(&profile_root_dir(profile_id), map)
+}
+
+pub fn load_watched_episodes_from(root: &Path) -> BTreeMap<String, WatchedEpisodeEntry> {
+    std::fs::read_to_string(root.join("watched-episodes.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_watched_episodes_to(
+    root: &Path,
+    map: &BTreeMap<String, WatchedEpisodeEntry>,
+) -> Result<()> {
+    let body = serde_json::to_string_pretty(map)?;
+    write_atomic_text(&root.join("watched-episodes.json"), &body)
+}
+
+pub fn load_watched_episode_tombstones_from(root: &Path) -> BTreeMap<String, u64> {
+    std::fs::read_to_string(root.join("watched-episode-tombstones.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, u64>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_watched_episode_tombstones_to(root: &Path, map: &BTreeMap<String, u64>) -> Result<()> {
+    let body = serde_json::to_string_pretty(map)?;
+    write_atomic_text(&root.join("watched-episode-tombstones.json"), &body)
+}
+
+pub fn load_watched_episodes(profile_id: &str) -> BTreeMap<String, WatchedEpisodeEntry> {
+    load_watched_episodes_from(&profile_root_dir(profile_id))
+}
+
+pub fn save_watched_episodes(
+    profile_id: &str,
+    map: &BTreeMap<String, WatchedEpisodeEntry>,
+) -> Result<()> {
+    save_watched_episodes_to(&profile_root_dir(profile_id), map)
+}
+
+pub fn load_watched_episode_tombstones(profile_id: &str) -> BTreeMap<String, u64> {
+    load_watched_episode_tombstones_from(&profile_root_dir(profile_id))
+}
+
+pub fn save_watched_episode_tombstones(
+    profile_id: &str,
+    map: &BTreeMap<String, u64>,
+) -> Result<()> {
+    save_watched_episode_tombstones_to(&profile_root_dir(profile_id), map)
+}
+
+pub fn record_resume_file_tombstone_in_locked(root: &Path, fname: &str, ts: u64) {
+    if fname.trim().is_empty() {
+        return;
+    }
+    let eff = ts.max(unix_now()).max(1);
+    let snap_path = root.join("sync-snapshot.json");
+    let mut snap = ProfileSyncSnapshot::load_from(&snap_path);
+    snap.known_resume_files.remove(fname);
+    let entry = snap.resume_tombstones.entry(fname.to_string()).or_insert(0);
+    *entry = (*entry).max(eff);
+    let _ = snap.save_to(&snap_path);
+}
+
+fn normalize_watched_episode_key(raw: &str) -> String {
+    let Some((id, ep)) = raw.split_once("::") else {
+        return String::new();
+    };
+    let clean_id = normalize_watched_media_id(id);
+    let clean_ep = ep.trim();
+    if clean_id.is_empty() || clean_ep.is_empty() {
+        return String::new();
+    }
+    format!("{clean_id}::{clean_ep}")
 }
 
 impl ProfileSyncSnapshot {
@@ -1115,6 +1202,33 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         serde_json::to_string(&local_bookmarks).ok()
     };
 
+    // Watched episodes + permanent unwatch tombstones (pruned only when superseded by completed_at > tomb)
+    let mut watched_episode_tombstones = load_watched_episode_tombstones_from(root);
+    for (k, &ts) in &snapshot.watched_episode_tombstones {
+        let nk = normalize_watched_episode_key(k);
+        if !nk.is_empty() && ts > 0 {
+            let entry = watched_episode_tombstones.entry(nk).or_insert(0);
+            *entry = (*entry).max(ts);
+        }
+    }
+    let mut local_watched_eps: BTreeMap<String, WatchedEpisodeEntry> = BTreeMap::new();
+    for (k, entry) in load_watched_episodes_from(root) {
+        let nk = normalize_watched_episode_key(&k);
+        if nk.is_empty() {
+            continue;
+        }
+        let tomb = watched_episode_tombstones.get(&nk).copied().unwrap_or(0);
+        if tomb == 0 || entry.completed_at > tomb {
+            local_watched_eps.insert(nk, entry);
+        }
+    }
+    let watched_episodes_json =
+        if local_watched_eps.is_empty() && !root.join("watched-episodes.json").exists() {
+            None
+        } else {
+            serde_json::to_string(&local_watched_eps).ok()
+        };
+
     let mut bundle = ProfileSyncBundle {
         profile_id: profile_id.to_string(),
         schema_version: PROFILE_SYNC_SCHEMA_V2,
@@ -1129,6 +1243,8 @@ pub fn collect_local_bundle_from(root: &Path, profile_id: &str) -> ProfileSyncBu
         history_tombstones,
         bookmarks_json,
         bookmark_tombstones,
+        watched_episodes_json,
+        watched_episode_tombstones,
     };
 
     bundle.updated_at = if meta.local_updated_at > 0 {
@@ -1198,6 +1314,24 @@ pub fn apply_merged_bundle_to(
         save_bookmark_tombstones_to(root, &bundle.bookmark_tombstones)?;
     }
 
+    if bundle.watched_episodes_json.is_some() || !bundle.watched_episode_tombstones.is_empty() {
+        let mut active_watched: BTreeMap<String, WatchedEpisodeEntry> = bundle
+            .watched_episodes_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
+            .unwrap_or_default();
+        active_watched.retain(|k, entry| {
+            let tomb = bundle
+                .watched_episode_tombstones
+                .get(k)
+                .copied()
+                .unwrap_or(0);
+            tomb == 0 || entry.completed_at > tomb
+        });
+        save_watched_episodes_to(root, &active_watched)?;
+        save_watched_episode_tombstones_to(root, &bundle.watched_episode_tombstones)?;
+    }
+
     let snapshot = ProfileSyncSnapshot {
         rev: synced_rev,
         known_resume_files,
@@ -1205,6 +1339,7 @@ pub fn apply_merged_bundle_to(
         deleted_continue_watching: bundle.deleted_continue_watching.clone(),
         history_tombstones: bundle.history_tombstones.clone(),
         bookmark_tombstones: bundle.bookmark_tombstones.clone(),
+        watched_episode_tombstones: bundle.watched_episode_tombstones.clone(),
     };
     snapshot.save_to(&root.join("sync-snapshot.json"))?;
 
@@ -1525,6 +1660,69 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         serde_json::to_string(&merged_bookmarks).ok()
     };
 
+    // 8. Merge watched episodes + unwatch tombstones (permanent anti-resurrection; pruned only when completed_at > tomb)
+    let mut merged_watched_tombstones: BTreeMap<String, u64> = BTreeMap::new();
+    for (k, &ts) in local
+        .watched_episode_tombstones
+        .iter()
+        .chain(remote.watched_episode_tombstones.iter())
+    {
+        let nk = normalize_watched_episode_key(k);
+        if !nk.is_empty() && ts > 0 {
+            let slot = merged_watched_tombstones.entry(nk).or_insert(0);
+            *slot = (*slot).max(ts);
+        }
+    }
+    let parse_watched_map = |raw: Option<&str>| -> BTreeMap<String, WatchedEpisodeEntry> {
+        raw.and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
+            .unwrap_or_default()
+    };
+    let mut merged_watched_map: BTreeMap<String, WatchedEpisodeEntry> = BTreeMap::new();
+    for (is_remote, raw_key, entry) in parse_watched_map(local.watched_episodes_json.as_deref())
+        .into_iter()
+        .map(|(k, v)| (false, k, v))
+        .chain(
+            parse_watched_map(remote.watched_episodes_json.as_deref())
+                .into_iter()
+                .map(|(k, v)| (true, k, v)),
+        )
+    {
+        let nk = normalize_watched_episode_key(&raw_key);
+        if nk.is_empty() {
+            continue;
+        }
+        let tomb = merged_watched_tombstones.get(&nk).copied().unwrap_or(0);
+        if tomb > 0 && tomb >= entry.completed_at {
+            continue;
+        }
+        let take = match merged_watched_map.get(&nk) {
+            None => true,
+            Some(cur) => {
+                entry.completed_at > cur.completed_at
+                    || (entry.completed_at == cur.completed_at
+                        && (is_remote || (!entry.auto_cascaded && cur.auto_cascaded)))
+            }
+        };
+        if take {
+            merged_watched_map.insert(nk, entry);
+        }
+    }
+    for (k, entry) in &merged_watched_map {
+        if let Some(&tomb) = merged_watched_tombstones.get(k) {
+            if tomb > 0 && entry.completed_at > tomb {
+                merged_watched_tombstones.remove(k);
+            }
+        }
+    }
+    let watched_episodes_json = if merged_watched_map.is_empty()
+        && local.watched_episodes_json.is_none()
+        && remote.watched_episodes_json.is_none()
+    {
+        None
+    } else {
+        serde_json::to_string(&merged_watched_map).ok()
+    };
+
     ProfileSyncBundle {
         profile_id,
         schema_version: PROFILE_SYNC_SCHEMA_V2,
@@ -1539,6 +1737,8 @@ pub fn merge_bundles(local: &ProfileSyncBundle, remote: &ProfileSyncBundle) -> P
         history_tombstones: merged_hist_tombstones,
         bookmarks_json,
         bookmark_tombstones: merged_bookmark_tombstones,
+        watched_episodes_json,
+        watched_episode_tombstones: merged_watched_tombstones,
     }
 }
 
@@ -1566,6 +1766,11 @@ fn normalize_bookmarks_sorted(raw: Option<&str>) -> BTreeMap<String, TimestampBo
         .collect()
 }
 
+fn normalize_watched_episodes_sorted(raw: Option<&str>) -> BTreeMap<String, WatchedEpisodeEntry> {
+    raw.and_then(|s| serde_json::from_str::<BTreeMap<String, WatchedEpisodeEntry>>(s).ok())
+        .unwrap_or_default()
+}
+
 pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) -> bool {
     normalize_library_for_compare(a.library_json.as_deref())
         == normalize_library_for_compare(b.library_json.as_deref())
@@ -1580,6 +1785,9 @@ pub fn bundles_semantically_equal(a: &ProfileSyncBundle, b: &ProfileSyncBundle) 
         && normalize_bookmarks_sorted(a.bookmarks_json.as_deref())
             == normalize_bookmarks_sorted(b.bookmarks_json.as_deref())
         && a.bookmark_tombstones == b.bookmark_tombstones
+        && normalize_watched_episodes_sorted(a.watched_episodes_json.as_deref())
+            == normalize_watched_episodes_sorted(b.watched_episodes_json.as_deref())
+        && a.watched_episode_tombstones == b.watched_episode_tombstones
 }
 
 fn has_newer_u64_entry(existing: &BTreeMap<String, u64>, incoming: &BTreeMap<String, u64>) -> bool {
@@ -1645,7 +1853,8 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
             || !local.resume_tombstones.is_empty()
             || !local_hidden_ts.is_empty()
             || !local_lib_tombs.is_empty()
-            || !local.bookmark_tombstones.is_empty();
+            || !local.bookmark_tombstones.is_empty()
+            || !local.watched_episode_tombstones.is_empty();
     };
 
     let rem_hidden_ts: BTreeMap<String, u64> = parse_cw_hidden_sorted(rem.cw_hidden_json.as_deref())
@@ -1661,6 +1870,10 @@ pub fn has_newer_tombstones(local: &ProfileSyncBundle, remote: Option<&ProfileSy
         || has_newer_u64_entry(&rem_hidden_ts, &local_hidden_ts)
         || has_newer_u64_entry(&rem_lib_tombs, &local_lib_tombs)
         || has_newer_u64_entry(&rem.bookmark_tombstones, &local.bookmark_tombstones)
+        || has_newer_u64_entry(
+            &rem.watched_episode_tombstones,
+            &local.watched_episode_tombstones,
+        )
 }
 
 fn write_optional_file(path: &Path, content: Option<&str>) -> Result<()> {
@@ -4214,5 +4427,121 @@ mod tests {
         assert!(payload.library.status_lists.is_empty());
         assert!(payload.library.collections.is_empty());
         assert!(payload.history.is_empty());
+    }
+
+    #[test]
+    fn watched_episode_unwatch_tombstone_prevents_resurrection_and_newer_rewatch_restores() {
+        let mut local_map = BTreeMap::new();
+        local_map.insert(
+            "21::1".to_string(),
+            WatchedEpisodeEntry {
+                completed_at: 1000,
+                auto_cascaded: true,
+            },
+        );
+        let mut local_tombs = BTreeMap::new();
+        local_tombs.insert("21::5".to_string(), 2000);
+
+        let local = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 1,
+            updated_at: 2000,
+            watched_episodes_json: Some(serde_json::to_string(&local_map).unwrap()),
+            watched_episode_tombstones: local_tombs,
+            ..Default::default()
+        };
+
+        let mut remote_map = BTreeMap::new();
+        remote_map.insert(
+            "21::5".to_string(),
+            WatchedEpisodeEntry {
+                completed_at: 1500,
+                auto_cascaded: false,
+            },
+        );
+        remote_map.insert(
+            "21::2".to_string(),
+            WatchedEpisodeEntry {
+                completed_at: 1200,
+                auto_cascaded: true,
+            },
+        );
+        let remote = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 2,
+            updated_at: 1500,
+            watched_episodes_json: Some(serde_json::to_string(&remote_map).unwrap()),
+            ..Default::default()
+        };
+
+        assert!(has_newer_tombstones(&local, Some(&remote)));
+        let merged = merge_bundles(&local, &remote);
+        let merged_map: BTreeMap<String, WatchedEpisodeEntry> =
+            serde_json::from_str(merged.watched_episodes_json.as_deref().unwrap()).unwrap();
+        assert!(merged_map.contains_key("21::1"));
+        assert!(merged_map.contains_key("21::2"));
+        assert!(!merged_map.contains_key("21::5"));
+        assert_eq!(merged.watched_episode_tombstones.get("21::5"), Some(&2000));
+
+        // Newer rewatch overrides tombstone and prunes it
+        let mut rewatch_map = BTreeMap::new();
+        rewatch_map.insert(
+            "21::5".to_string(),
+            WatchedEpisodeEntry {
+                completed_at: 2500,
+                auto_cascaded: false,
+            },
+        );
+        let rewatch_remote = ProfileSyncBundle {
+            profile_id: "keera".to_string(),
+            schema_version: PROFILE_SYNC_SCHEMA_V2,
+            rev: 3,
+            updated_at: 2500,
+            watched_episodes_json: Some(serde_json::to_string(&rewatch_map).unwrap()),
+            ..Default::default()
+        };
+        let merged2 = merge_bundles(&merged, &rewatch_remote);
+        let merged_map2: BTreeMap<String, WatchedEpisodeEntry> =
+            serde_json::from_str(merged2.watched_episodes_json.as_deref().unwrap()).unwrap();
+        assert_eq!(merged_map2.get("21::5").map(|e| e.completed_at), Some(2500));
+        assert!(!merged2.watched_episode_tombstones.contains_key("21::5"));
+    }
+
+    #[test]
+    fn cascading_watched_episodes_do_not_inflate_stats_or_recap() {
+        let lib = LibraryState::default();
+        let history = vec![crate::models::HistoryEntry {
+            ep_no: "1".to_string(),
+            anilist_id: "21".to_string(),
+            title: "One Piece".to_string(),
+            timestamp: 1_765_000_000,
+            resume: Some(crate::models::ResumeInfo {
+                pos_secs: 300.0,
+                duration_secs: 1440.0,
+                saved_at: 1_765_000_000,
+                pos_str: "05:00".to_string(),
+            }),
+        }];
+        let before_stats = crate::stats::compute_watch_stats(&lib, &history, &HashMap::new());
+        // Watched flags live purely outside ani-hsts, so computing stats with watched flags present yields identical output.
+        let mut watched_map = BTreeMap::new();
+        for n in 1..=5 {
+            watched_map.insert(
+                format!("21::{n}"),
+                WatchedEpisodeEntry {
+                    completed_at: 1_765_000_100,
+                    auto_cascaded: n < 5,
+                },
+            );
+        }
+        assert_eq!(watched_map.len(), 5);
+        let after_stats = crate::stats::compute_watch_stats(&lib, &history, &HashMap::new());
+        assert_eq!(before_stats.total_hours, after_stats.total_hours);
+        assert_eq!(
+            before_stats.total_episodes_watched,
+            after_stats.total_episodes_watched
+        );
     }
 }

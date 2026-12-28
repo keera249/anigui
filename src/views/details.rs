@@ -4,7 +4,10 @@ use crate::i18n::{
     AppLanguage, icon_label, localize_collection_name, localize_list_name, ltr_iso, t, t_raw,
     ui_text,
 };
-use crate::models::{FranchiseEntry, HistoryEntry, MediaKind, PlayerKind, WatchOrderMode};
+use crate::models::{
+    FranchiseEntry, HistoryEntry, MediaKind, PlayerKind, ResumeInfo, WatchOrderMode,
+    compute_next_up_episode, preceding_episodes_in_season,
+};
 use crate::posters::{cover_crop_uv, draw_poster_2_3};
 use crate::theme;
 use crate::ui::{EmaApp, NavTab};
@@ -738,12 +741,16 @@ pub fn render_episode_tile(
         ctx,
         anime,
         episodes,
+        episodes,
         ep,
         ep_idx,
         None,
         None,
         last_hist,
         watched_idx,
+        false,
+        None,
+        false,
         tile_w,
         select_mode,
         selected_eps,
@@ -757,12 +764,16 @@ fn render_episode_tile_with_title(
     ctx: &egui::Context,
     anime: &crate::models::AnimeSearchResult,
     episodes: &[String],
+    season_eps: &[String],
     ep: &str,
-    ep_idx: usize,
+    _ep_idx: usize,
     ep_title: Option<&str>,
     filler_kind: Option<crate::filler::EpisodeFillerKind>,
     last_hist: Option<&HistoryEntry>,
-    watched_idx: Option<usize>,
+    _watched_idx: Option<usize>,
+    is_watched: bool,
+    ep_resume: Option<&ResumeInfo>,
+    is_next_up: bool,
     tile_w: f32,
     select_mode: bool,
     selected_eps: &mut HashSet<String>,
@@ -785,8 +796,17 @@ fn render_episode_tile_with_title(
             .saved_episode_for(&anime.anilist_id, &anime.title, ep)
             .is_some();
     let is_current = last_hist.is_some_and(|h| h.ep_no == ep);
-    let resume_info = last_hist.filter(|h| h.ep_no == ep).and_then(|h| h.resume.as_ref());
-    let is_watched = !is_current && watched_idx.is_some_and(|wi| ep_idx <= wi);
+    let resume_info = if is_watched {
+        None
+    } else {
+        ep_resume.filter(|r| r.pos_secs > 0.0 && r.progress_fraction() < 0.90)
+    };
+    let is_in_progress = resume_info.is_some();
+    let watched_dim = if is_watched && !was_hovered && !is_selected {
+        0.80_f32
+    } else {
+        1.0_f32
+    };
 
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter_at(rect);
@@ -799,7 +819,16 @@ fn render_episode_tile_with_title(
         } else {
             TILE_HOVER_BG
         }
-    } else if is_current {
+    } else if is_watched {
+        // Base card fill plus theme-adaptive watched translucent tint
+        let base = if glass {
+            theme::glass_card_fill()
+        } else {
+            TILE_BG
+        };
+        let _ = base;
+        base
+    } else if is_in_progress || is_current {
         theme::accent_soft_tint()
     } else if glass {
         theme::glass_card_fill()
@@ -808,20 +837,29 @@ fn render_episode_tile_with_title(
     };
     let border = if is_selected {
         Stroke::new(1.6, Color32::WHITE)
-    } else if was_hovered || is_current {
+    } else if was_hovered {
         Stroke::new(1.2, theme::accent())
+    } else if is_next_up {
+        Stroke::new(1.5, theme::ep_next_border())
+    } else if is_watched {
+        Stroke::new(1.0, theme::ep_watched_border())
+    } else if is_in_progress {
+        Stroke::new(1.1, theme::accent())
     } else {
         Stroke::new(1.0, theme::glass_border_subtle())
     };
 
     let tile_corner = theme::RADIUS_MD;
     painter.rect_filled(rect, CornerRadius::same(tile_corner), bg);
-    if glass && (was_hovered || is_current) {
-        theme::paint_glass_sheen(&painter, rect, tile_corner as f32, true);
+    if is_watched && !is_selected && !was_hovered {
+        painter.rect_filled(rect, CornerRadius::same(tile_corner), theme::ep_watched_bg());
+    }
+    if glass && (was_hovered || is_in_progress || is_next_up) {
+        theme::paint_glass_sheen(&painter, rect, tile_corner as f32, was_hovered || is_in_progress);
     }
 
-    // Subtle leading-edge accent indicator bar for active, hovered, or offline-ready episodes
-    if is_current || was_hovered || is_saved {
+    // Subtle leading-edge accent indicator bar for Next Up, in-progress, hovered, or offline-ready episodes
+    if is_next_up || is_in_progress || was_hovered || is_saved {
         let bar_x = if rtl {
             rect.right() - 7.0
         } else {
@@ -831,8 +869,10 @@ fn render_episode_tile_with_title(
             Pos2::new(bar_x, rect.top() + 12.0),
             Pos2::new(bar_x + 3.0, rect.bottom() - 12.0),
         );
-        let bar_col = if is_current || was_hovered {
+        let bar_col = if was_hovered || is_in_progress {
             theme::accent()
+        } else if is_next_up {
+            theme::ep_next_border()
         } else {
             Color32::from_rgba_unmultiplied(
                 theme::BADGE_ARABIC.r(),
@@ -860,17 +900,23 @@ fn render_episode_tile_with_title(
         (theme::accent(), Stroke::new(1.0, Color32::WHITE), theme::on_accent())
     } else if was_hovered && !select_mode {
         (theme::accent(), Stroke::new(1.0, theme::accent_hover()), theme::on_accent())
-    } else if is_current {
+    } else if is_next_up {
         (
             theme::accent_subtle(),
-            Stroke::new(1.2, theme::accent()),
-            theme::accent_hover(),
+            Stroke::new(1.2, theme::ep_next_border()),
+            Color32::WHITE,
+        )
+    } else if is_in_progress {
+        (
+            theme::accent_subtle(),
+            Stroke::new(1.2, theme::ep_progress_bar()),
+            theme::ep_progress_bar(),
         )
     } else if is_watched {
         (
-            Color32::from_rgb(24, 27, 36),
-            Stroke::new(1.0, theme::glass_border_subtle()),
-            Color32::from_rgb(132, 138, 156),
+            theme::ep_watched_bg(),
+            Stroke::new(1.0, theme::ep_watched_border()),
+            theme::ep_watched_accent().gamma_multiply(watched_dim),
         )
     } else {
         (
@@ -1107,10 +1153,10 @@ fn render_episode_tile_with_title(
         egui::Layout::left_to_right(egui::Align::Center)
     };
 
-    let ep_color = if is_current || was_hovered || is_selected {
+    let ep_color = if is_next_up || is_in_progress || was_hovered || is_selected {
         Color32::WHITE
     } else if is_watched {
-        Color32::from_rgb(185, 188, 198)
+        theme::TEXT_PRIMARY.gamma_multiply(watched_dim)
     } else {
         theme::TEXT_PRIMARY
     };
@@ -1172,12 +1218,20 @@ fn render_episode_tile_with_title(
                     lang,
                     &format!(
                         "{} {} · {}",
-                        icons::CHECK_CIRCLE,
-                        t_raw(lang, "dl.offline_ready"),
+                        icons::PLAY,
+                        t_raw(lang, "details.ep_resume"),
                         ltr_iso(&r.pos_str)
                     ),
                 ),
-                theme::BADGE_ARABIC,
+                theme::ep_progress_bar(),
+            )
+        } else if is_watched {
+            (
+                ui_text(
+                    lang,
+                    &format!("{} {}", icons::CHECK, t_raw(lang, "details.watched")),
+                ),
+                theme::ep_watched_accent().gamma_multiply(watched_dim),
             )
         } else {
             (
@@ -1185,20 +1239,39 @@ fn render_episode_tile_with_title(
                 theme::BADGE_ARABIC,
             )
         }
-    } else if let Some(r) = resume_info.filter(|r| !r.pos_str.trim().is_empty()) {
-        (
-            format!("{} {}", icons::PLAY, r.pos_str),
-            theme::accent_hover(),
-        )
-    } else if is_current {
-        (
-            format!("{} {}", icons::PLAY, t(lang, "home.cw_title")),
-            theme::accent_hover(),
-        )
+    } else if let Some(r) = resume_info {
+        let label = if !r.pos_str.trim().is_empty() {
+            ui_text(
+                lang,
+                &format!(
+                    "{} {} · {}",
+                    icons::PLAY,
+                    t_raw(lang, "details.ep_resume"),
+                    ltr_iso(&r.pos_str)
+                ),
+            )
+        } else {
+            ui_text(
+                lang,
+                &format!("{} {}", icons::PLAY, t_raw(lang, "details.ep_resume")),
+            )
+        };
+        (label, theme::ep_progress_bar())
     } else if is_watched {
         (
-            format!("{} {}", icons::CHECK, t(lang, "details.watched")),
-            Color32::from_rgb(132, 138, 156),
+            ui_text(
+                lang,
+                &format!("{} {}", icons::CHECK, t_raw(lang, "details.watched")),
+            ),
+            theme::ep_watched_accent().gamma_multiply(watched_dim),
+        )
+    } else if is_next_up {
+        (
+            ui_text(
+                lang,
+                &format!("{} {}", icons::PLAY, t_raw(lang, "details.next_up")),
+            ),
+            Color32::WHITE,
         )
     } else if let Some(title) = ep_title {
         (shape_for_egui(title), theme::TEXT_SECONDARY)
@@ -1226,41 +1299,25 @@ fn render_episode_tile_with_title(
         .truncate(),
     );
 
-    // Inset bottom progress bar strip on resumed/watched tiles
-    let bar_inset = 10.0_f32;
-    let bar_left = rect.left() + bar_inset;
-    let bar_w = (rect.width() - bar_inset * 2.0).max(16.0);
+    // Thin bottom-edge progress bar strictly for in-progress episodes (< 90%)
     if let Some(r) = resume_info {
+        let bar_inset = 6.0_f32;
+        let bar_left = rect.left() + bar_inset;
+        let bar_w = (rect.width() - bar_inset * 2.0).max(16.0);
         let bar_rect = Rect::from_min_size(
-            Pos2::new(bar_left, rect.bottom() - 5.0),
+            Pos2::new(bar_left, rect.bottom() - 4.0),
             Vec2::new(bar_w, 3.0),
         );
         painter.rect_filled(
             bar_rect,
             CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24),
         );
-        let fill_w = (bar_w * r.progress_fraction().clamp(0.05, 1.0)).max(6.0);
+        let fill_w = (bar_w * r.progress_fraction().clamp(0.03, 1.0)).max(6.0);
         painter.rect_filled(
             Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 3.0)),
             CornerRadius::same(2),
-            theme::accent(),
-        );
-    } else if is_current || is_watched {
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(bar_left, rect.bottom() - 5.0),
-            Vec2::new(bar_w, 3.0),
-        );
-        let ac = theme::accent();
-        painter.rect_filled(
-            bar_rect,
-            CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(
-                ac.r(),
-                ac.g(),
-                ac.b(),
-                if is_current { 185 } else { 75 },
-            ),
+            theme::ep_progress_bar(),
         );
     }
 
@@ -1346,6 +1403,42 @@ fn render_episode_tile_with_title(
             app.open_download_quality_prompt(anime.clone(), vec![ep.to_string()], ctx.clone());
             ui.close();
         }
+        ui.separator();
+        let toggle_key = if is_watched {
+            "details.mark_unwatched"
+        } else {
+            "details.mark_watched"
+        };
+        let toggle_icon = if is_watched {
+            icons::CIRCLE
+        } else {
+            icons::CHECK_CIRCLE
+        };
+        if ui
+            .button(icon_label(lang, toggle_icon, t_raw(lang, toggle_key)))
+            .clicked()
+        {
+            app.set_episodes_watched_manual(
+                &anime.anilist_id,
+                &[ep.to_string()],
+                !is_watched,
+                ctx,
+            );
+            ui.close();
+        }
+        if !preceding_episodes_in_season(season_eps, ep).is_empty() {
+            if ui
+                .button(icon_label(
+                    lang,
+                    icons::CHECKS,
+                    t_raw(lang, "details.mark_prev_watched"),
+                ))
+                .clicked()
+            {
+                app.mark_all_previous_watched(&anime.anilist_id, ep, season_eps, ctx);
+                ui.close();
+            }
+        }
     });
 
     rect
@@ -1372,16 +1465,30 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let watched_idx = last_hist
         .as_ref()
         .and_then(|h| app.episodes.iter().position(|e| e == &h.ep_no));
+    let watched_set = app.watched_episodes_set_for(&anime.anilist_id);
+    let resume_map = app.resume_map_for(&anime.anilist_id);
+    let in_progress_set: HashSet<String> = resume_map
+        .iter()
+        .filter(|(ep, r)| {
+            !watched_set.contains(*ep) && r.pos_secs > 0.0 && r.progress_fraction() < 0.90
+        })
+        .map(|(ep, _)| ep.clone())
+        .collect();
+    let hero_next_up = compute_next_up_episode(&app.episodes, &watched_set, &in_progress_set);
 
-    // Determine primary CTA episode (Resume current, else Next after watched, else Ep 1)
+    // Determine primary CTA episode (Resume current, else Next Up, else Next after watched, else Ep 1)
     let primary_ep: Option<(String, bool)> = if let Some(ref h) = last_hist {
         if h.resume.is_some() {
             Some((h.ep_no.clone(), true))
+        } else if let Some(next_up) = hero_next_up.clone() {
+            Some((next_up, false))
         } else if let Some(next) = next_ep_after(&app.episodes, &h.ep_no) {
             Some((next, false))
         } else {
             app.episodes.first().cloned().map(|e| (e, false))
         }
+    } else if let Some(next_up) = hero_next_up.clone() {
+        Some((next_up, false))
     } else {
         app.episodes.first().cloned().map(|e| (e, false))
     };
@@ -2187,23 +2294,38 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     // Clean Episodes Header
                     let ep_avail_w = ui.available_width().max(200.0);
-                    let visible_ep_len = if hide_filler {
-                        if let Some(ref fm) = filler_map {
-                            app.episodes
-                                .iter()
-                                .filter(|ep| {
-                                    crate::filler::parse_episode_int(ep)
-                                        .map(|n| !fm.is_filler_or_recap(n))
-                                        .unwrap_or(true)
-                                })
-                                .count()
+                    let active_visible_eps: Vec<String> = {
+                        let base = if anime.is_series() && !active_season_eps.is_empty() {
+                            active_season_eps.clone()
                         } else {
-                            app.episodes.len()
+                            app.episodes.clone()
+                        };
+                        if hide_filler {
+                            if let Some(ref fm) = filler_map {
+                                base.into_iter()
+                                    .filter(|ep| {
+                                        crate::filler::parse_episode_int(ep)
+                                            .map(|n| !fm.is_filler_or_recap(n))
+                                            .unwrap_or(true)
+                                    })
+                                    .collect()
+                            } else {
+                                base
+                            }
+                        } else {
+                            base
                         }
-                    } else {
-                        app.episodes.len()
                     };
-                    let ep_len = visible_ep_len;
+                    let ep_len = active_visible_eps.len();
+                    let season_watched_count = active_visible_eps
+                        .iter()
+                        .filter(|e| watched_set.contains(*e))
+                        .count();
+                    let season_next_up = compute_next_up_episode(
+                        &active_visible_eps,
+                        &watched_set,
+                        &in_progress_set,
+                    );
                     let draw_ep_title = |ui: &mut egui::Ui, ep_len: usize| {
                         ui.label(
                             RichText::new(t(lang, "details.episodes"))
@@ -2217,6 +2339,43 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             Color32::WHITE,
                             Color32::from_rgb(38, 40, 50),
                         );
+                        if ep_len > 0 {
+                            let counter_raw = format!("{season_watched_count} / {ep_len}");
+                            let counter_txt = if rtl {
+                                ui_text(
+                                    lang,
+                                    &format!("{} {}", icons::CHECK, ltr_iso(&counter_raw)),
+                                )
+                            } else {
+                                format!("{} {counter_raw}", icons::CHECK)
+                            };
+                            let frac = (season_watched_count as f32 / ep_len as f32).clamp(0.0, 1.0);
+                            let resp = egui::Frame::NONE
+                                .fill(theme::ep_watched_bg())
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .stroke(Stroke::new(1.0, theme::ep_watched_border()))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(counter_txt)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::ep_watched_accent()),
+                                    );
+                                })
+                                .response;
+                            if frac > 0.0 {
+                                let bar_r = Rect::from_min_size(
+                                    Pos2::new(resp.rect.left() + 4.0, resp.rect.bottom() - 2.5),
+                                    Vec2::new(((resp.rect.width() - 8.0) * frac).max(4.0), 2.0),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_r,
+                                    CornerRadius::same(1),
+                                    theme::ep_watched_accent(),
+                                );
+                            }
+                        }
                     };
                     let draw_ep_controls =
                         |ui: &mut egui::Ui, app: &mut EmaApp, select_mode: &mut bool| {
@@ -2409,6 +2568,93 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         }
                                     });
                                 });
+                                if !selected_eps.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        let sel_ordered: Vec<String> = active_visible_eps
+                                            .iter()
+                                            .filter(|e| selected_eps.contains(*e))
+                                            .cloned()
+                                            .collect();
+                                        let mw_btn = egui::Button::new(
+                                            RichText::new(icon_label(
+                                                lang,
+                                                icons::CHECK_CIRCLE,
+                                                t_raw(lang, "details.mark_watched"),
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::ep_watched_accent()),
+                                        )
+                                        .fill(theme::ep_watched_bg())
+                                        .stroke(Stroke::new(1.0, theme::ep_watched_border()))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+                                        if ui.add(mw_btn).clicked() {
+                                            app.set_episodes_watched_manual(
+                                                &anime.anilist_id,
+                                                &sel_ordered,
+                                                true,
+                                                ctx,
+                                            );
+                                            selected_eps.clear();
+                                            select_mode = false;
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(select_mode_id, false);
+                                            });
+                                        }
+                                        if ui
+                                            .add(theme::secondary_button(icon_label(
+                                                lang,
+                                                icons::CIRCLE,
+                                                t_raw(lang, "details.mark_unwatched"),
+                                            )))
+                                            .clicked()
+                                        {
+                                            app.set_episodes_watched_manual(
+                                                &anime.anilist_id,
+                                                &sel_ordered,
+                                                false,
+                                                ctx,
+                                            );
+                                            selected_eps.clear();
+                                            select_mode = false;
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(select_mode_id, false);
+                                            });
+                                        }
+                                        if sel_ordered.len() == 1 {
+                                            let target = sel_ordered[0].clone();
+                                            if !preceding_episodes_in_season(
+                                                &active_visible_eps,
+                                                &target,
+                                            )
+                                            .is_empty()
+                                            {
+                                                if ui
+                                                    .add(theme::secondary_button(icon_label(
+                                                        lang,
+                                                        icons::CHECKS,
+                                                        t_raw(lang, "details.mark_prev_watched"),
+                                                    )))
+                                                    .clicked()
+                                                {
+                                                    app.mark_all_previous_watched(
+                                                        &anime.anilist_id,
+                                                        &target,
+                                                        &active_visible_eps,
+                                                        ctx,
+                                                    );
+                                                    selected_eps.clear();
+                                                    select_mode = false;
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(select_mode_id, false);
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
                             });
                     }
 
@@ -2645,18 +2891,26 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         } else {
                                             None
                                         };
+                                        let ep_is_watched = watched_set.contains(ep);
+                                        let ep_res = resume_map.get(ep);
+                                        let ep_is_next =
+                                            season_next_up.as_deref() == Some(ep.as_str());
                                         render_episode_tile_with_title(
                                             app,
                                             ui,
                                             ctx,
                                             &anime,
                                             &full_eps,
+                                            &active_visible_eps,
                                             ep,
                                             orig_idx,
                                             ep_title,
                                             fk,
                                             last_hist.as_ref(),
                                             watched_idx,
+                                            ep_is_watched,
+                                            ep_res,
+                                            ep_is_next,
                                             tile_w,
                                             select_mode,
                                             &mut selected_eps,

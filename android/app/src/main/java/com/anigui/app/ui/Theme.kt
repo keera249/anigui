@@ -133,6 +133,16 @@ object AniColors {
         private set
     var OnAccent by mutableStateOf(AppTheme.Obsidian.onAccent)
         private set
+    var EpWatchedBorder by mutableStateOf(AppTheme.Obsidian.epWatchedBorder)
+        private set
+    var EpWatchedBg by mutableStateOf(AppTheme.Obsidian.epWatchedBg)
+        private set
+    var EpWatchedAccent by mutableStateOf(AppTheme.Obsidian.epWatchedAccent)
+        private set
+    var EpProgressBar by mutableStateOf(AppTheme.Obsidian.epProgressBar)
+        private set
+    var EpNextBorder by mutableStateOf(AppTheme.Obsidian.epNextBorder)
+        private set
     var NetflixRed by mutableStateOf(AppTheme.Obsidian.primaryAccent)
         private set
     var NetflixRedHover by mutableStateOf(AppTheme.Obsidian.accentHover)
@@ -155,6 +165,11 @@ object AniColors {
         if (AccentSubtle != theme.accentSubtle) AccentSubtle = theme.accentSubtle
         if (AccentSoftTint != theme.softTint) AccentSoftTint = theme.softTint
         if (OnAccent != theme.onAccent) OnAccent = theme.onAccent
+        if (EpWatchedBorder != theme.epWatchedBorder) EpWatchedBorder = theme.epWatchedBorder
+        if (EpWatchedBg != theme.epWatchedBg) EpWatchedBg = theme.epWatchedBg
+        if (EpWatchedAccent != theme.epWatchedAccent) EpWatchedAccent = theme.epWatchedAccent
+        if (EpProgressBar != theme.epProgressBar) EpProgressBar = theme.epProgressBar
+        if (EpNextBorder != theme.epNextBorder) EpNextBorder = theme.epNextBorder
         if (NetflixRed != theme.primaryAccent) NetflixRed = theme.primaryAccent
         if (NetflixRedHover != theme.accentHover) NetflixRedHover = theme.accentHover
 

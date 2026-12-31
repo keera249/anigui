@@ -1689,45 +1689,6 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 }
                             }
 
-                            // Next Episode Countdown Banner (hidden for Movies & ended shows)
-                            if !anime.is_movie_display() {
-                                if let Some(ref next_info) = app.details_next_episode {
-                                    let clean_sel = crate::miruro::extract_anilist_id(&anime.anilist_id).trim();
-                                    if next_info.anilist_id == clean_sel {
-                                        let now_unix = crate::next_episode::now_unix_secs();
-                                        if let Some(banner_text) = crate::next_episode::format_banner(next_info, now_unix, lang) {
-                                            ui.add_space(8.0);
-                                            theme::active_card()
-                                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        if !rtl {
-                                                            ui.label(
-                                                                RichText::new(icons::CLOCK)
-                                                                    .size(15.0)
-                                                                    .color(theme::accent_hover()),
-                                                            );
-                                                        }
-                                                        ui.label(
-                                                            RichText::new(banner_text)
-                                                                .size(13.0)
-                                                                .strong()
-                                                                .color(theme::TEXT_PRIMARY),
-                                                        );
-                                                        if rtl {
-                                                            ui.label(
-                                                                RichText::new(icons::CLOCK)
-                                                                    .size(15.0)
-                                                                    .color(theme::accent_hover()),
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                        }
-                                    }
-                                }
-                            }
-
                             // Primary Netflix Play / Resume CTA Bar
                             if anime.is_movie_display() {
                                 ui.add_space(12.0);
@@ -2285,6 +2246,77 @@ pub fn render(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .unwrap_or(0);
             let has_filler = filler_count > 0;
             let hide_filler = has_filler && app.hide_filler_ids.contains(clean_al);
+
+            // Live Next Episode Countdown Banner (ongoing Anime & TV Series only)
+            if !anime.is_movie_display() {
+                if let Some(ref next_info) = app.details_next_episode {
+                    if next_info.anilist_id == clean_al {
+                        let now_unix = crate::next_episode::now_unix_secs();
+                        if let Some(display) = crate::next_episode::format_details_countdown(next_info, now_unix, lang) {
+                            let icon_glyph = if display.just_aired {
+                                icons::CHECK_CIRCLE
+                            } else if display.is_series {
+                                icons::CALENDAR
+                            } else {
+                                icons::CLOCK
+                            };
+                            let icon_color = if display.just_aired {
+                                Color32::from_rgb(16, 185, 129)
+                            } else {
+                                theme::accent_hover()
+                            };
+                            let card_fill = if theme::is_liquid_glass() {
+                                theme::glass_card_fill()
+                            } else {
+                                theme::BG_SURFACE
+                            };
+                            egui::Frame::NONE
+                                .fill(card_fill)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let render_body = |ui: &mut egui::Ui| {
+                                        if !rtl {
+                                            ui.label(RichText::new(icon_glyph).size(18.0).color(icon_color));
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                RichText::new(&display.primary)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(theme::TEXT_PRIMARY),
+                                            );
+                                            if let Some(ref sub) = display.subtext {
+                                                ui.label(
+                                                    RichText::new(sub)
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                            }
+                                        });
+                                        if rtl {
+                                            ui.label(RichText::new(icon_glyph).size(18.0).color(icon_color));
+                                        }
+                                    };
+                                    if rtl {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), render_body);
+                                    } else {
+                                        ui.horizontal(render_body);
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            ctx.request_repaint_after(std::time::Duration::from_secs(if display.tick_seconds {
+                                1
+                            } else {
+                                30
+                            }));
+                        }
+                    }
+                }
+            }
 
             egui::Frame::NONE
                 .fill(if theme::is_liquid_glass() { theme::glass_card_fill() } else { SECTION_BG })

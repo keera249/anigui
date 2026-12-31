@@ -98,4 +98,67 @@ class NextEpisodeRepositoryTest {
         assertEquals("الموسم 2 الحلقة 5 غداً", tomorrowBanner)
         assertEquals("غداً", NextEpisodeCountdownFormatter.formatCompactBadge(tomorrowSeries, now, isArabic = true))
     }
+
+    @Test
+    fun `details countdown formats anime ticking, just aired, series, and hides invalid`() {
+        val now = 1_767_225_600L
+        val anime = NextEpisodeInfo(
+            anilistId = "100",
+            mediaKind = MediaKind.Anime,
+            title = "Anime X",
+            episodeNumber = 14,
+            airingAtUnix = now + (2L * 86_400L) + (5L * 3600L) + (18L * 60L),
+            mediaStatus = "RELEASING"
+        )
+        val en = NextEpisodeCountdownFormatter.formatDetailsCountdown(anime, now, isArabic = false)!!
+        assertEquals("Ep 14 airs in: 2d 5h 18m", en.primary)
+        assertEquals(false, en.tickSeconds)
+        assertTrue(!en.subtext.isNullOrBlank())
+
+        val ar = NextEpisodeCountdownFormatter.formatDetailsCountdown(anime, now, isArabic = true)!!
+        assertTrue(ar.primary.contains("الحلقة 14 بتنزل بعد:"))
+
+        val finalHour = anime.copy(airingAtUnix = now + 185L)
+        val fh = NextEpisodeCountdownFormatter.formatDetailsCountdown(finalHour, now, isArabic = false)!!
+        assertEquals("Ep 14 airs in: 3m 5s", fh.primary)
+        assertTrue(fh.tickSeconds)
+
+        val aired = anime.copy(airingAtUnix = now - 5L)
+        val jaEn = NextEpisodeCountdownFormatter.formatDetailsCountdown(aired, now, isArabic = false)!!
+        assertTrue(jaEn.justAired)
+        assertTrue(jaEn.primary.contains("Just Aired"))
+        val jaAr = NextEpisodeCountdownFormatter.formatDetailsCountdown(aired, now, isArabic = true)!!
+        assertTrue(jaAr.primary.contains("صدرت للتو"))
+
+        val cal = Calendar.getInstance(TimeZone.getDefault()).apply {
+            timeInMillis = now * 1000L
+            add(Calendar.DAY_OF_MONTH, 3)
+        }
+        val ymd = "%04d-%02d-%02d".format(
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
+        val series = NextEpisodeInfo(
+            anilistId = "tv_tt999",
+            mediaKind = MediaKind.Series,
+            title = "Series Y",
+            seasonNumber = 2,
+            episodeNumber = 6,
+            episodeName = "Storm",
+            airingAtUnix = now + 3L * 86_400L,
+            airDateYmd = ymd,
+            dateOnly = true,
+            mediaStatus = "Returning Series"
+        )
+        val sEn = NextEpisodeCountdownFormatter.formatDetailsCountdown(series, now, isArabic = false)!!
+        assertTrue(sEn.primary.startsWith("S2 Ep 6 • Airs in 3 days"))
+        assertEquals("Storm", sEn.subtext)
+        assertTrue(sEn.isSeries)
+
+        val movie = anime.copy(mediaKind = MediaKind.Movie)
+        val finished = anime.copy(mediaStatus = "FINISHED")
+        assertNull(NextEpisodeCountdownFormatter.formatDetailsCountdown(movie, now, isArabic = false))
+        assertNull(NextEpisodeCountdownFormatter.formatDetailsCountdown(finished, now, isArabic = true))
+    }
 }

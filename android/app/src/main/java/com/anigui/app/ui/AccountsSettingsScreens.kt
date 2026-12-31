@@ -375,10 +375,6 @@ fun UsersAdminScreen(
             onLogout = onLogout
         )
 
-        val ownStats = remember(ui.library, ui.history, ui.cwHidden) {
-            WatchStatsCalculator.compute(ui.library, ui.history, ui.cwHidden)
-        }
-        WatchStatsCard(stats = ownStats, onOpenDetails = onOpenDetails)
         MonthlyRecapSection(
             library = ui.library,
             history = ui.history,

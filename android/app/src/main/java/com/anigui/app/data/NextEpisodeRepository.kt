@@ -18,6 +18,7 @@ data class NextEpisodeInfo(
     val coverUrl: String? = null,
     val episodeNumber: Int? = null,
     val seasonNumber: Int? = null,
+    val episodeName: String? = null,
     val airingAtUnix: Long,
     val airDateYmd: String? = null,
     val dateOnly: Boolean = false,
@@ -31,6 +32,7 @@ data class NextEpisodeInfo(
         put("cover_url", coverUrl ?: JSONObject.NULL)
         put("episode_number", episodeNumber ?: JSONObject.NULL)
         put("season_number", seasonNumber ?: JSONObject.NULL)
+        put("episode_name", episodeName ?: JSONObject.NULL)
         put("airing_at_unix", airingAtUnix)
         put("air_date_ymd", airDateYmd ?: JSONObject.NULL)
         put("date_only", dateOnly)
@@ -50,6 +52,7 @@ data class NextEpisodeInfo(
                 coverUrl = if (o.isNull("cover_url")) null else o.optString("cover_url").trim().ifBlank { null },
                 episodeNumber = if (o.isNull("episode_number")) null else o.optInt("episode_number", 0).takeIf { it > 0 },
                 seasonNumber = if (o.isNull("season_number")) null else o.optInt("season_number", 0).takeIf { it > 0 },
+                episodeName = if (o.isNull("episode_name")) null else o.optString("episode_name").trim().ifBlank { null },
                 airingAtUnix = at,
                 airDateYmd = if (o.isNull("air_date_ymd")) null else o.optString("air_date_ymd").trim().ifBlank { null },
                 dateOnly = o.optBoolean("date_only", false),
@@ -59,6 +62,14 @@ data class NextEpisodeInfo(
         }
     }
 }
+
+data class DetailsCountdownDisplay(
+    val primary: String,
+    val subtext: String?,
+    val justAired: Boolean,
+    val tickSeconds: Boolean,
+    val isSeries: Boolean
+)
 
 object NextEpisodeCountdownFormatter {
 
@@ -133,6 +144,151 @@ object NextEpisodeCountdownFormatter {
         } else {
             if (isArabic) "الحلقة القادمة" else "Next Ep"
         }
+    }
+
+    private fun formatLocalDate(day: Int, month1Based: Int, calDayOfWeek: Int, isArabic: Boolean): String {
+        val arWeekdays = arrayOf("الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت")
+        val arMonths = arrayOf(
+            "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+            "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"
+        )
+        val enWeekdays = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+        val enMonths = arrayOf(
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        )
+        val wi = (calDayOfWeek - 1).coerceIn(0, 6)
+        val mi = (month1Based - 1).coerceIn(0, 11)
+        return if (isArabic) "${arWeekdays[wi]} $day ${arMonths[mi]}" else "${enWeekdays[wi]}, ${enMonths[mi]} $day"
+    }
+
+    private fun formatLocalDateTime(unixSecs: Long, isArabic: Boolean): String {
+        val cal = Calendar.getInstance(TimeZone.getDefault()).apply { timeInMillis = unixSecs * 1000L }
+        val datePart = formatLocalDate(
+            cal.get(Calendar.DAY_OF_MONTH),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_WEEK),
+            isArabic
+        )
+        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+        val min = cal.get(Calendar.MINUTE)
+        val h12 = when {
+            hour24 == 0 -> 12
+            hour24 <= 12 -> hour24
+            else -> hour24 - 12
+        }
+        val isPm = hour24 >= 12
+        val minStr = "%02d".format(min)
+        return if (isArabic) {
+            "$datePart • $h12:$minStr ${if (isPm) "م" else "ص"}"
+        } else {
+            "$datePart • $h12:$minStr ${if (isPm) "PM" else "AM"}"
+        }
+    }
+
+    fun formatDetailsCountdown(
+        info: NextEpisodeInfo,
+        nowUnix: Long,
+        isArabic: Boolean
+    ): DetailsCountdownDisplay? {
+        if (info.mediaKind == MediaKind.Movie || isFinishedStatus(info.mediaStatus)) return null
+
+        if (info.dateOnly) {
+            val ymd = info.airDateYmd?.trim() ?: return null
+            val parts = ymd.split('-')
+            if (parts.size != 3) return null
+            val y = parts[0].toIntOrNull() ?: return null
+            val m = parts[1].toIntOrNull() ?: return null
+            val d = parts[2].toIntOrNull() ?: return null
+            if (y !in 1970..2100 || m !in 1..12 || d !in 1..31) return null
+            val targetDay = ymdToUtcEpochDay(y, m, d)
+            val diffDays = targetDay - todayLocalEpochDay(nowUnix)
+            if (diffDays < 0L) return null
+
+            val ep = info.episodeNumber
+            val prefix = if (info.seasonNumber != null && ep != null) {
+                if (isArabic) "الموسم ${info.seasonNumber} الحلقة $ep" else "S${info.seasonNumber} Ep $ep"
+            } else if (ep != null) {
+                if (isArabic) "الحلقة $ep" else "Ep $ep"
+            } else {
+                if (isArabic) "الحلقة القادمة" else "Next Ep"
+            }
+            val dateCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                clear()
+                set(y, m - 1, d, 12, 0, 0)
+            }
+            val dateStr = formatLocalDate(d, m, dateCal.get(Calendar.DAY_OF_WEEK), isArabic)
+            val primary = if (isArabic) {
+                when (diffDays) {
+                    0L -> "$prefix • تُعرض اليوم ($dateStr)"
+                    1L -> "$prefix • غداً ($dateStr)"
+                    else -> "$prefix • باقي ${arDays(diffDays)} ($dateStr)"
+                }
+            } else {
+                when (diffDays) {
+                    0L -> "$prefix • Airs Today ($dateStr)"
+                    1L -> "$prefix • Tomorrow ($dateStr)"
+                    else -> "$prefix • Airs in $diffDays days ($dateStr)"
+                }
+            }
+            return DetailsCountdownDisplay(
+                primary = primary,
+                subtext = info.episodeName?.trim()?.takeIf { it.isNotEmpty() },
+                justAired = false,
+                tickSeconds = false,
+                isSeries = true
+            )
+        }
+
+        if (info.airingAtUnix <= 0L) return null
+        val ep = info.episodeNumber
+        val prefix = if (ep != null) {
+            if (isArabic) "الحلقة $ep" else "Ep $ep"
+        } else {
+            if (isArabic) "الحلقة القادمة" else "Next Ep"
+        }
+        val subtext = formatLocalDateTime(info.airingAtUnix, isArabic)
+        val diff = info.airingAtUnix - nowUnix
+        if (diff <= 0L) {
+            return if (diff > -6L * 3600L) {
+                DetailsCountdownDisplay(
+                    primary = if (isArabic) "$prefix • صدرت للتو" else "$prefix • Just Aired",
+                    subtext = subtext,
+                    justAired = true,
+                    tickSeconds = false,
+                    isSeries = false
+                )
+            } else {
+                null
+            }
+        }
+        val days = diff / 86_400L
+        val hours = (diff % 86_400L) / 3600L
+        val mins = (diff % 3600L) / 60L
+        val secs = diff % 60L
+        val tickSeconds = diff <= 3600L
+        val primary = if (isArabic) {
+            when {
+                days > 0L -> "$prefix بتنزل بعد: $days يوم • $hours س • $mins د"
+                hours > 0L -> "$prefix بتنزل بعد: $hours س • $mins د"
+                mins > 0L -> "$prefix بتنزل بعد: $mins د • $secs ث"
+                else -> "$prefix بتنزل بعد: $secs ث"
+            }
+        } else {
+            when {
+                days > 0L -> "$prefix airs in: ${days}d ${hours}h ${mins}m"
+                hours > 0L -> "$prefix airs in: ${hours}h ${mins}m"
+                mins > 0L -> "$prefix airs in: ${mins}m ${secs}s"
+                else -> "$prefix airs in: ${secs}s"
+            }
+        }
+        return DetailsCountdownDisplay(
+            primary = primary,
+            subtext = subtext,
+            justAired = false,
+            tickSeconds = tickSeconds,
+            isSeries = false
+        )
     }
 
     fun formatBanner(info: NextEpisodeInfo, nowUnix: Long, isArabic: Boolean): String? {
@@ -245,7 +401,7 @@ object NextEpisodeCountdownFormatter {
 object NextEpisodeRepository {
     private const val ANILIST_URL = "https://graphql.anilist.co"
     private const val TMDB_PROXY_BASE = "https://themoviedb.vidsrc.su/api/tmdb"
-    private const val CACHE_TTL_SECS = 45L * 60L
+    private const val CACHE_TTL_SECS = 25L * 60L
     private const val CACHE_FILENAME = "next_episode_cache.json"
 
     private data class CacheRecord(
@@ -402,8 +558,140 @@ object NextEpisodeRepository {
         if (item.isMovieDisplay() || NextEpisodeCountdownFormatter.isFinishedStatus(item.mediaStatus)) {
             return null
         }
+        ensureDiskLoaded(context)
+        val cleanId = item.anilistId.removePrefix("al:").trim()
         val map = fetchForItems(context, listOf(item), forceRefresh = forceRefresh)
-        return map[item.anilistId.removePrefix("al:").trim()]
+        map[cleanId]?.let { return it }
+        if (item.isSeries() || cleanId.startsWith("tv_") || cleanId.toIntOrNull() != null) {
+            return null
+        }
+        val now = nowUnix()
+        if (!forceRefresh && isFresh(memoryCache[cleanId], now)) {
+            return memoryCache[cleanId]?.info
+        }
+        val fallback = runCatching { fetchAnilistFallbackSingle(item, cleanId, now) }.getOrNull()
+        memoryCache[cleanId] = CacheRecord(fallback, now)
+        persistDiskCache(context)
+        return fallback
+    }
+
+    private fun parseAnilistMediaNode(m: JSONObject, cacheKey: String?, now: Long): Pair<String, NextEpisodeInfo?>? {
+        val id = m.optInt("id", 0)
+        if (id <= 0) return null
+        val idStr = cacheKey ?: id.toString()
+        val status = m.optString("status", "").takeIf { it != "null" }.orEmpty()
+        val format = m.optString("format", "").takeIf { it != "null" }.orEmpty()
+        if (format.equals("MOVIE", ignoreCase = true) || NextEpisodeCountdownFormatter.isFinishedStatus(status)) {
+            return idStr to null
+        }
+        val nextObj = if (m.isNull("nextAiringEpisode")) null else m.optJSONObject("nextAiringEpisode")
+        val airingAt = nextObj?.optLong("airingAt", 0L) ?: 0L
+        val ep = nextObj?.optInt("episode", 0)?.takeIf { it > 0 }
+        if (airingAt <= now - 1800L) {
+            return idStr to null
+        }
+        val tObj = m.optJSONObject("title")
+        val title = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: tObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: "Anime #$id"
+        val covObj = m.optJSONObject("coverImage")
+        val cover = ExternalApis.safeAnilistImageUrl(
+            covObj?.optString("extraLarge")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: covObj?.optString("large")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: covObj?.optString("medium")?.takeIf { it.isNotBlank() && it != "null" }
+        )
+        return idStr to NextEpisodeInfo(
+            anilistId = idStr,
+            mediaKind = MediaKind.Anime,
+            title = title,
+            coverUrl = cover,
+            episodeNumber = ep,
+            seasonNumber = null,
+            episodeName = null,
+            airingAtUnix = airingAt,
+            airDateYmd = null,
+            dateOnly = false,
+            mediaStatus = status,
+            fetchedAtUnix = now
+        )
+    }
+
+    private fun fetchAnilistFallbackSingle(item: AnimeSearchResult, cacheKey: String, now: Long): NextEpisodeInfo? {
+        val malId = item.malId.trim().toIntOrNull()?.takeIf { it > 0 }
+        if (malId != null) {
+            val query = """
+                query (${'$'}mal: Int) {
+                  Media(idMal: ${'$'}mal, type: ANIME) {
+                    id
+                    status
+                    format
+                    title { english romaji }
+                    coverImage { extraLarge large medium }
+                    nextAiringEpisode { airingAt episode }
+                  }
+                }
+            """.trimIndent()
+            val payload = JSONObject()
+                .put("query", query)
+                .put("variables", JSONObject().put("mal", malId))
+                .toString()
+            val res = runCatching { HttpClient.postJson(ANILIST_URL, payload, timeoutSec = 10) }.getOrNull()
+            if (res != null && res.first == 200) {
+                val m = runCatching { JSONObject(res.second).optJSONObject("data")?.optJSONObject("Media") }.getOrNull()
+                if (m != null) {
+                    return parseAnilistMediaNode(m, cacheKey, now)?.second
+                }
+            }
+        }
+        val searchTitle = item.title.trim()
+        if (searchTitle.isBlank()) return null
+        val query = """
+            query (${'$'}search: String) {
+              Page(page: 1, perPage: 5) {
+                media(search: ${'$'}search, type: ANIME) {
+                  id
+                  status
+                  format
+                  seasonYear
+                  title { english romaji }
+                  coverImage { extraLarge large medium }
+                  nextAiringEpisode { airingAt episode }
+                }
+              }
+            }
+        """.trimIndent()
+        val payload = JSONObject()
+            .put("query", query)
+            .put("variables", JSONObject().put("search", searchTitle))
+            .toString()
+        val (code, body) = runCatching { HttpClient.postJson(ANILIST_URL, payload, timeoutSec = 10) }.getOrNull() ?: return null
+        if (code != 200) return null
+        val arr = runCatching {
+            JSONObject(body).optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
+        }.getOrNull() ?: return null
+        if (arr.length() == 0) return null
+        val year = item.seasonYear
+        var chosen: JSONObject? = null
+        if (year != null) {
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                if (m.optInt("seasonYear", 0) == year) {
+                    chosen = m
+                    break
+                }
+            }
+        }
+        val target = chosen ?: arr.optJSONObject(0) ?: return null
+        return parseAnilistMediaNode(target, cacheKey, now)?.second
+    }
+
+    private fun cleanEpisodeName(raw: String?, epNum: Int?): String? {
+        val trimmed = raw?.takeIf { it != "null" }?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        if (epNum != null && (trimmed.equals("Episode $epNum", ignoreCase = true) || trimmed.equals("TBA", ignoreCase = true))) {
+            return null
+        }
+        return trimmed
     }
 
     private fun fetchAnilistBatch(ids: List<String>, now: Long): Map<String, NextEpisodeInfo?> {
@@ -438,45 +726,8 @@ object NextEpisodeRepository {
             }.getOrNull() ?: continue
             for (i in 0 until mediaArr.length()) {
                 val m = mediaArr.optJSONObject(i) ?: continue
-                val id = m.optInt("id", 0)
-                if (id <= 0) continue
-                val idStr = id.toString()
-                val status = m.optString("status", "").takeIf { it != "null" }.orEmpty()
-                val format = m.optString("format", "").takeIf { it != "null" }.orEmpty()
-                if (format.equals("MOVIE", ignoreCase = true) || NextEpisodeCountdownFormatter.isFinishedStatus(status)) {
-                    out[idStr] = null
-                    continue
-                }
-                val nextObj = if (m.isNull("nextAiringEpisode")) null else m.optJSONObject("nextAiringEpisode")
-                val airingAt = nextObj?.optLong("airingAt", 0L) ?: 0L
-                val ep = nextObj?.optInt("episode", 0)?.takeIf { it > 0 }
-                if (airingAt <= now - 1800L) {
-                    out[idStr] = null
-                    continue
-                }
-                val tObj = m.optJSONObject("title")
-                val title = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
-                    ?: tObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
-                    ?: "Anime #$idStr"
-                val covObj = m.optJSONObject("coverImage")
-                val cover = ExternalApis.safeAnilistImageUrl(
-                    covObj?.optString("extraLarge")?.takeIf { it.isNotBlank() && it != "null" }
-                        ?: covObj?.optString("large")?.takeIf { it.isNotBlank() && it != "null" }
-                        ?: covObj?.optString("medium")?.takeIf { it.isNotBlank() && it != "null" }
-                )
-                out[idStr] = NextEpisodeInfo(
-                    anilistId = idStr,
-                    mediaKind = MediaKind.Anime,
-                    title = title,
-                    coverUrl = cover,
-                    episodeNumber = ep,
-                    seasonNumber = null,
-                    airingAtUnix = airingAt,
-                    airDateYmd = null,
-                    dateOnly = false,
-                    mediaStatus = status,
-                    fetchedAtUnix = now
-                )
+                val parsed = parseAnilistMediaNode(m, null, now) ?: continue
+                out[parsed.first] = parsed.second
             }
         }
         return out
@@ -509,6 +760,7 @@ object NextEpisodeRepository {
                         val ymd = airDate.substring(0, 10)
                         val epNum = nextObj.optInt("episode_number", 0).takeIf { it > 0 }
                         val seasonNum = nextObj.optInt("season_number", 0).takeIf { it > 0 }
+                        val epName = cleanEpisodeName(nextObj.optString("name", ""), epNum)
                         val parts = ymd.split('-')
                         if (parts.size == 3) {
                             val y = parts[0].toIntOrNull()
@@ -531,6 +783,7 @@ object NextEpisodeRepository {
                                         coverUrl = cover,
                                         episodeNumber = epNum,
                                         seasonNumber = seasonNum,
+                                        episodeName = epName,
                                         airingAtUnix = airingAt,
                                         airDateYmd = ymd,
                                         dateOnly = true,

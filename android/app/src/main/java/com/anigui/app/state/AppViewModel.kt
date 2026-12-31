@@ -3000,8 +3000,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (!enriched.isMovieDisplay()) {
                     val nextEp = runCatching { NextEpisodeRepository.fetchForSingle(getApplication(), enriched) }.getOrNull()
                     _ui.update { cur ->
-                        if (cur.detailsAnime?.anilistId == initial.anilistId) {
-                            val cleanId = initial.anilistId.removePrefix("al:").trim()
+                        if (cur.detailsAnime?.anilistId == initial.anilistId || cur.detailsAnime?.anilistId == enriched.anilistId) {
+                            val cleanId = enriched.anilistId.removePrefix("al:").trim()
                             val nextMap = if (nextEp != null) cur.nextEpisodeMap + (cleanId to nextEp) else cur.nextEpisodeMap
                             cur.copy(detailsNextEpisode = nextEp, nextEpisodeMap = nextMap)
                         } else cur

@@ -22,8 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DownloadForegroundService : Service() {
     companion object {
@@ -34,6 +34,8 @@ class DownloadForegroundService : Service() {
         const val ACTION_PAUSE_ALL = "com.anigui.app.action.DOWNLOAD_PAUSE_ALL"
         const val ACTION_RESUME_ALL = "com.anigui.app.action.DOWNLOAD_RESUME_ALL"
         const val ACTION_CANCEL_ALL = "com.anigui.app.action.DOWNLOAD_CANCEL_ALL"
+
+        val isRunning = AtomicBoolean(false)
 
         fun ensureRunning(context: Context) {
             runCatching {
@@ -59,11 +61,12 @@ class DownloadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning.set(true)
         downloadManager = (application as EmaApp).downloadManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ensureChannel()
         collectorJob = serviceScope.launch {
-            downloadManager.activeJobs.collectLatest { jobs ->
+            downloadManager.activeJobs.collect { jobs ->
                 handleJobsUpdate(jobs)
             }
         }
@@ -72,6 +75,10 @@ class DownloadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val currentJobs = downloadManager.activeJobs.value
         startForegroundCompat(buildNotification(currentJobs))
+
+        if (hasRunningJobs(currentJobs)) {
+            acquireLocks()
+        }
 
         when (intent?.action) {
             ACTION_PAUSE_ALL -> downloadManager.pauseAll()
@@ -90,7 +97,20 @@ class DownloadForegroundService : Service() {
         }
 
         val postActionJobs = downloadManager.activeJobs.value
+        if (hasRunningJobs(postActionJobs)) {
+            acquireLocks()
+        }
         return if (hasTrackedJobs(postActionJobs)) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val currentJobs = downloadManager.activeJobs.value
+        if (hasTrackedJobs(currentJobs)) {
+            // Keep foreground service running so downloads continue after swiping the app away.
+            if (hasRunningJobs(currentJobs)) acquireLocks()
+            return
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -99,11 +119,19 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning.set(false)
         releaseLocks()
         collectorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
+
+    private fun hasRunningJobs(jobs: List<DownloadJob>): Boolean =
+        jobs.any {
+            it.status == DownloadStatus.Queued ||
+                it.status == DownloadStatus.Downloading ||
+                it.status == DownloadStatus.Muxing
+        }
 
     private fun hasTrackedJobs(jobs: List<DownloadJob>): Boolean =
         jobs.any {

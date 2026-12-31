@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -34,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -346,13 +348,16 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             return existingPaused.id
         }
 
-        // Remove prior Failed entry for same ep
-        _activeJobs.update { list ->
-            list.filterNot {
-                (it.anilistId.ifBlank { sanitizePathComponent(it.title) }) == keyAl &&
-                    it.episode == episode &&
-                    it.status == DownloadStatus.Failed
-            }
+        // Reuse any prior Failed job so partial progress on disk is preserved and resumed!
+        val existingFailed = _activeJobs.value.firstOrNull {
+            (it.anilistId.ifBlank { sanitizePathComponent(it.title) }) == keyAl &&
+                it.episode == episode &&
+                it.status == DownloadStatus.Failed
+        }
+        if (existingFailed != null) {
+            jobAnimeMeta[existingFailed.id] = anime
+            resume(existingFailed.id, anime, settings)
+            return existingFailed.id
         }
 
         val id = nextJobId.getAndIncrement()
@@ -492,6 +497,63 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         return plan
     }
 
+    fun hasRunningJobs(): Boolean =
+        _activeJobs.value.any {
+            it.status == DownloadStatus.Queued ||
+                it.status == DownloadStatus.Downloading ||
+                it.status == DownloadStatus.Muxing
+        }
+
+    private fun hasAnyPartialStageFiles(stageDir: File): Boolean {
+        if (!stageDir.exists() || !stageDir.isDirectory) return false
+        stageDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.endsWith(".part") && f.length() > 0L) return true
+            if (f.isDirectory && f.name == "hls_segs") {
+                val hasSeg = f.listFiles()?.any { seg ->
+                    seg.isFile && (seg.name.endsWith(".seg") || seg.name.endsWith("_init.mp4")) && seg.length() > 0L
+                } == true
+                if (hasSeg) return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun <T> retryWithBackoff(
+        ctrl: JobControl,
+        genId: Long,
+        maxAttempts: Int = 5,
+        block: suspend (attempt: Int) -> T
+    ): T {
+        var lastErr: Exception = IOException("Network request failed")
+        for (attempt in 1..maxAttempts) {
+            if (ctrl.shouldStop(genId)) throw CancellationException("Download stopped")
+            try {
+                return block(attempt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastErr = e
+                val msg = e.message.orEmpty()
+                if (ctrl.shouldStop(genId)) throw CancellationException("Download stopped")
+                if (msg.contains("HTTP 404") || msg.contains("HTTP 410") || msg.contains("HTTP 401")) {
+                    throw e
+                }
+                if (attempt < maxAttempts) {
+                    val backoffMs = (2000L shl minOf(attempt - 1, 4)).coerceAtMost(30_000L)
+                    delay(backoffMs)
+                }
+            }
+        }
+        throw lastErr
+    }
+
+    private fun isNetworkConnected(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     private fun startJobWorker(
         jobId: Long,
         anime: AnimeSearchResult,
@@ -622,6 +684,14 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                             if (ctrl.shouldStop(genId)) break
                             if (!triedUrls.add(cand.videoUrl)) continue
                             if (attemptIdx > 0) {
+                                // Preserve partial progress on disk when offline or when a single candidate fails mid-download.
+                                if (hasAnyPartialStageFiles(stage) && !isNetworkConnected()) {
+                                    break
+                                }
+                                if (hasAnyPartialStageFiles(stage)) {
+                                    // Do not wipe saved segments/part file when trying another server blindly.
+                                    break
+                                }
                                 cleanupStaging(jobId)
                                 stage.mkdirs()
                                 ctrl.authoritativeTotal.set(false)
@@ -647,7 +717,8 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         }
 
                         // If only explicitCandidate was given and it failed, resolve Miruro/Cinema candidates for fallback
-                        if (resultTriple == null && explicitCandidate != null && !ctrl.shouldStop(genId)) {
+                        if (resultTriple == null && explicitCandidate != null && !ctrl.shouldStop(genId) && isNetworkConnected()) {
+                            val hadPartial = hasAnyPartialStageFiles(stage)
                             val fallbackList = runCatching {
                                 fetchCandidatesFor(resolvedAnime, epNo, settings)
                             }.getOrDefault(emptyList())
@@ -656,7 +727,10 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                     cand.quality.equals(explicitCandidate.quality, ignoreCase = true) &&
                                     cand.videoUrl !in triedUrls
                             }
-                            val orderedFallback = if (fallbackList.isNotEmpty()) {
+                            val orderedFallback = if (hadPartial) {
+                                // Strictly preserve partial progress: only refresh the same server/quality URL!
+                                listOfNotNull(sameServerRefresh)
+                            } else if (fallbackList.isNotEmpty()) {
                                 val primaryIdx = MiruroClient.selectQualityIndex(fallbackList, qualityPref)
                                 buildList {
                                     if (sameServerRefresh != null) add(sameServerRefresh)
@@ -668,11 +742,11 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                                 }
                             } else emptyList()
 
-                            var preserveFirstStaging = sameServerRefresh != null
+                            var preserveFirstStaging = sameServerRefresh != null || hadPartial
                             for (cand in orderedFallback) {
                                 if (ctrl.shouldStop(genId)) break
                                 if (!triedUrls.add(cand.videoUrl)) continue
-                                if (preserveFirstStaging && cand == sameServerRefresh) {
+                                if (preserveFirstStaging && (cand == sameServerRefresh || hadPartial)) {
                                     preserveFirstStaging = false
                                 } else {
                                     cleanupStaging(jobId)
@@ -980,6 +1054,7 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         var consecutiveFailures = 0
         var totalReconnects = 0
         var consecutive416Unknown = 0
+        var transient403Count = 0
         var lastMadeProgress = false
         var emaSpeed = 0.0
         var lastTick = System.currentTimeMillis()
@@ -990,9 +1065,9 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             if (ctrl.shouldStop(genId)) return
             if (totalReconnects > 0) {
                 val backoffMs = if (lastMadeProgress) {
-                    400L
+                    500L
                 } else {
-                    (800L shl minOf((consecutiveFailures - 1).coerceAtLeast(0), 4)).coerceAtMost(12_000L)
+                    (2000L shl minOf((consecutiveFailures - 1).coerceAtLeast(0), 4)).coerceAtMost(30_000L)
                 }
                 delay(backoffMs)
                 if (ctrl.shouldStop(genId)) return
@@ -1058,11 +1133,19 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                         return@use
                     }
                     consecutive416Unknown = 0
-                    if (resp.code in setOf(401, 403, 404, 410, 451)) {
+                    if (resp.code == 403) {
+                        transient403Count++
+                        if (transient403Count > 2) {
+                            consecutiveFailures = 999
+                        }
+                        throw IOException("Server rejected stream (HTTP 403)")
+                    }
+                    if (resp.code in setOf(401, 404, 410, 451)) {
                         // Permanent URL failure (expired token / missing); fail fast so next server candidate can run
                         consecutiveFailures = 999
                         throw IOException("Server rejected stream (HTTP ${resp.code})")
                     }
+                    transient403Count = 0
                     if (!resp.isSuccessful) {
                         throw IOException("HTTP ${resp.code}")
                     }
@@ -1189,12 +1272,16 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val headers = buildHeaders(candidate)
         val segsDir = File(stageDir, "hls_segs").apply { mkdirs() }
 
-        val videoPl = resolveHlsPlaylistData(candidate.videoUrl, headers)
+        val videoPl = retryWithBackoff(ctrl, genId, maxAttempts = 5) {
+            resolveHlsPlaylistData(candidate.videoUrl, headers)
+        }
         val videoSegs = videoPl.segments
         if (videoSegs.isEmpty()) throw IOException("No HLS segments found in playlist")
         val effAudioUrl = candidate.audioUrl.ifBlank { videoPl.embeddedAudioPlaylistUrl.orEmpty() }
         val audioPl = if (effAudioUrl.isNotBlank()) {
-            resolveHlsPlaylistData(effAudioUrl, headers)
+            retryWithBackoff(ctrl, genId, maxAttempts = 5) {
+                resolveHlsPlaylistData(effAudioUrl, headers)
+            }
         } else HlsPlaylistData(emptyList())
         val audioSegs = audioPl.segments
 
@@ -1219,19 +1306,21 @@ class DownloadManager(private val appContext: Context, private val store: Store)
             ctrl.authoritativeTotal.set(true)
         }
 
-        // Fetch fMP4 init segments (#EXT-X-MAP) if present
+        // Fetch fMP4 init segments (#EXT-X-MAP) if present (with retries)
         val vInitFile = videoPl.initMapUrl?.let { mapUrl ->
             val f = File(segsDir, "v_init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                val initBytes = HttpClient.getBytesStreaming(
-                    mapUrl,
-                    headers,
-                    connectTimeoutSec = 15,
-                    readTimeoutSec = 30,
-                    rangeHeader = videoPl.initByteRangeHeader,
-                    shouldCancel = { ctrl.shouldStop(genId) },
-                    activeCalls = ctrl.activeCalls
-                )
+                val initBytes = retryWithBackoff(ctrl, genId, maxAttempts = 5) {
+                    HttpClient.getBytesStreaming(
+                        mapUrl,
+                        headers,
+                        connectTimeoutSec = 15,
+                        readTimeoutSec = 30,
+                        rangeHeader = videoPl.initByteRangeHeader,
+                        shouldCancel = { ctrl.shouldStop(genId) },
+                        activeCalls = ctrl.activeCalls
+                    )
+                }
                 f.writeBytes(initBytes)
             }
             f
@@ -1239,15 +1328,17 @@ class DownloadManager(private val appContext: Context, private val store: Store)
         val aInitFile = audioPl.initMapUrl?.let { mapUrl ->
             val f = File(segsDir, "a_init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                val initBytes = HttpClient.getBytesStreaming(
-                    mapUrl,
-                    headers,
-                    connectTimeoutSec = 15,
-                    readTimeoutSec = 30,
-                    rangeHeader = audioPl.initByteRangeHeader,
-                    shouldCancel = { ctrl.shouldStop(genId) },
-                    activeCalls = ctrl.activeCalls
-                )
+                val initBytes = retryWithBackoff(ctrl, genId, maxAttempts = 5) {
+                    HttpClient.getBytesStreaming(
+                        mapUrl,
+                        headers,
+                        connectTimeoutSec = 15,
+                        readTimeoutSec = 30,
+                        rangeHeader = audioPl.initByteRangeHeader,
+                        shouldCancel = { ctrl.shouldStop(genId) },
+                        activeCalls = ctrl.activeCalls
+                    )
+                }
                 f.writeBytes(initBytes)
             }
             f
@@ -1354,94 +1445,107 @@ class DownloadManager(private val appContext: Context, private val store: Store)
                 ).filter { (_, _, targetFile) -> !(targetFile.exists() && targetFile.length() > 0L) }
 
             val nextTaskIdx = AtomicInteger(0)
+            val abortWorkers = AtomicBoolean(false)
+            val firstError = AtomicReference<Exception?>(null)
             val workerCount = minOf(4, allTasks.size)
-            (0 until workerCount).map {
-                async(Dispatchers.IO) {
-                    while (true) {
-                        if (ctrl.shouldStop(genId)) return@async
-                        val taskIdx = nextTaskIdx.getAndIncrement()
-                        if (taskIdx >= allTasks.size) break
-                        val (isVideo, seg, targetFile) = allTasks[taskIdx]
-                        var lastErr: Exception? = null
-                        var succeeded = false
-                        for (attempt in 1..10) {
-                            if (ctrl.shouldStop(genId)) return@async
-                            var attemptBytes = 0L
-                            try {
-                                var bytes = HttpClient.getBytesStreaming(
-                                    url = seg.url,
-                                    headers = headers,
-                                    connectTimeoutSec = 15,
-                                    readTimeoutSec = 30,
-                                    rangeHeader = seg.byteRangeHeader,
-                                    shouldCancel = { ctrl.shouldStop(genId) },
-                                    activeCalls = ctrl.activeCalls
-                                ) { chunkLen ->
-                                    attemptBytes += chunkLen
-                                    downloadedBytes.addAndGet(chunkLen)
-                                }
-                                if (seg.keyUrl != null) {
-                                    val key = keyCache.getOrPut(seg.keyUrl) {
-                                        HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 12)
+            supervisorScope {
+                (0 until workerCount).map {
+                    async(Dispatchers.IO) {
+                        while (true) {
+                            if (ctrl.shouldStop(genId) || abortWorkers.get()) return@async
+                            val taskIdx = nextTaskIdx.getAndIncrement()
+                            if (taskIdx >= allTasks.size) break
+                            val (isVideo, seg, targetFile) = allTasks[taskIdx]
+                            var lastErr: Exception? = null
+                            var succeeded = false
+                            var seg403Count = 0
+                            for (attempt in 1..6) {
+                                if (ctrl.shouldStop(genId) || abortWorkers.get()) return@async
+                                var attemptBytes = 0L
+                                try {
+                                    var bytes = HttpClient.getBytesStreaming(
+                                        url = seg.url,
+                                        headers = headers,
+                                        connectTimeoutSec = 15,
+                                        readTimeoutSec = 30,
+                                        rangeHeader = seg.byteRangeHeader,
+                                        shouldCancel = { ctrl.shouldStop(genId) },
+                                        activeCalls = ctrl.activeCalls
+                                    ) { chunkLen ->
+                                        attemptBytes += chunkLen
+                                        downloadedBytes.addAndGet(chunkLen)
                                     }
-                                    bytes = decryptAes128(bytes, key, seg.ivHex, seg.index)
-                                }
-                                if (bytes.isEmpty()) throw IOException("Empty HLS segment ${seg.index}")
-                                val part = File(targetFile.parentFile, "${targetFile.name}.part")
-                                part.writeBytes(bytes)
-                                if (!part.renameTo(targetFile)) {
-                                    targetFile.writeBytes(bytes)
-                                    part.delete()
-                                }
-                                val segLen = bytes.size.toLong()
-                                val diff = segLen - attemptBytes
-                                if (diff != 0L) {
-                                    downloadedBytes.addAndGet(diff)
-                                }
-                                if (isVideo) {
-                                    completedVideoBytes.addAndGet(segLen)
-                                    completedVideoCount.incrementAndGet()
-                                } else {
-                                    completedAudioBytes.addAndGet(segLen)
-                                    completedAudioCount.incrementAndGet()
-                                }
-                                succeeded = true
-                                break
-                            } catch (e: CancellationException) {
-                                if (attemptBytes > 0L) {
-                                    downloadedBytes.addAndGet(-attemptBytes)
-                                }
-                                throw e
-                            } catch (e: Exception) {
-                                if (attemptBytes > 0L) {
-                                    downloadedBytes.addAndGet(-attemptBytes)
-                                }
-                                lastErr = e
-                                if (ctrl.shouldStop(genId)) return@async
-                                val msg = e.message.orEmpty()
-                                if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
+                                    if (seg.keyUrl != null) {
+                                        val key = keyCache.getOrPut(seg.keyUrl) {
+                                            HttpClient.getBytes(seg.keyUrl, headers, timeoutSec = 12)
+                                        }
+                                        bytes = decryptAes128(bytes, key, seg.ivHex, seg.index)
+                                    }
+                                    if (bytes.isEmpty()) throw IOException("Empty HLS segment ${seg.index}")
+                                    val part = File(targetFile.parentFile, "${targetFile.name}.part")
+                                    part.writeBytes(bytes)
+                                    if (!part.renameTo(targetFile)) {
+                                        targetFile.writeBytes(bytes)
+                                        part.delete()
+                                    }
+                                    val segLen = bytes.size.toLong()
+                                    val diff = segLen - attemptBytes
+                                    if (diff != 0L) {
+                                        downloadedBytes.addAndGet(diff)
+                                    }
+                                    if (isVideo) {
+                                        completedVideoBytes.addAndGet(segLen)
+                                        completedVideoCount.incrementAndGet()
+                                    } else {
+                                        completedAudioBytes.addAndGet(segLen)
+                                        completedAudioCount.incrementAndGet()
+                                    }
+                                    succeeded = true
+                                    break
+                                } catch (e: CancellationException) {
+                                    if (attemptBytes > 0L) {
+                                        downloadedBytes.addAndGet(-attemptBytes)
+                                    }
                                     throw e
+                                } catch (e: Exception) {
+                                    if (attemptBytes > 0L) {
+                                        downloadedBytes.addAndGet(-attemptBytes)
+                                    }
+                                    lastErr = e
+                                    if (ctrl.shouldStop(genId)) return@async
+                                    val msg = e.message.orEmpty()
+                                    if (msg.contains("HTTP 403")) {
+                                        seg403Count++
+                                        if (seg403Count > 2) break
+                                    } else if (msg.contains("HTTP 401") || msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
+                                        break
+                                    }
+                                    if (attempt < 6) {
+                                        val retryAfterSec = Regex("""Retry-After:\s*(\d+)""")
+                                            .find(msg)
+                                            ?.groupValues
+                                            ?.getOrNull(1)
+                                            ?.toLongOrNull()
+                                            ?.coerceIn(2L, 30L)
+                                        val backoffMs = when {
+                                            retryAfterSec != null -> retryAfterSec * 1000L
+                                            msg.contains("HTTP 429") -> (2000L * attempt).coerceAtMost(30_000L)
+                                            else -> (2000L shl minOf(attempt - 1, 4)).coerceAtMost(30_000L)
+                                        }
+                                        delay(backoffMs)
+                                    }
                                 }
-                                val retryAfterSec = Regex("""Retry-After:\s*(\d+)""")
-                                    .find(msg)
-                                    ?.groupValues
-                                    ?.getOrNull(1)
-                                    ?.toLongOrNull()
-                                    ?.coerceIn(2L, 15L)
-                                val backoffMs = when {
-                                    retryAfterSec != null -> retryAfterSec * 1000L
-                                    msg.contains("HTTP 429") -> (2000L * attempt).coerceAtMost(10_000L)
-                                    else -> (300L shl minOf(attempt - 1, 5)).coerceAtMost(10_000L)
-                                }
-                                delay(backoffMs)
+                            }
+                            if (!succeeded) {
+                                firstError.compareAndSet(null, lastErr ?: IOException("Failed HLS segment ${seg.index}"))
+                                abortWorkers.set(true)
+                                return@async
                             }
                         }
-                        if (!succeeded) {
-                            throw lastErr ?: IOException("Failed HLS segment ${seg.index}")
-                        }
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+            firstError.get()?.let { throw it }
         } finally {
             progressJob.cancel()
         }

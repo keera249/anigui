@@ -1,0 +1,11 @@
+{
+  "name": "e-ma",
+  "private": true,
+  "version": "2.3.2",
+  "description": "E-MA Web App PWA & Landing Page workspace",
+  "scripts": {
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "typecheck:web": "npm --prefix web run typecheck"
+  }
+}

@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -560,51 +562,6 @@ fun DetailsScreen(
                 }
             }
 
-            // Next Episode Countdown Pill Banner (auto-hidden for movies & ended shows)
-            val nextEp = ui.detailsNextEpisode
-            if (nextEp != null && !isMovieView && nextEp.anilistId == anime.anilistId.removePrefix("al:").trim()) {
-                var countdownNowSec by remember(nextEp.anilistId, nextEp.airingAtUnix) { mutableLongStateOf(nowUnix()) }
-                LaunchedEffect(nextEp.anilistId, nextEp.airingAtUnix) {
-                    while (true) {
-                        delay(60_000L)
-                        countdownNowSec = nowUnix()
-                    }
-                }
-                val bannerText = NextEpisodeCountdownFormatter.formatBanner(nextEp, countdownNowSec, s.isArabic)
-                if (!bannerText.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .liquidGlassSurface(
-                                tier = GlassTier.Elevated,
-                                shape = RoundedCornerShape(AniRadii.Pill),
-                                accentBorder = AniColors.Accent.copy(alpha = 0.55f),
-                                solidFill = AniColors.AccentSubtle.copy(alpha = 0.35f),
-                                solidBorder = AniColors.Accent.copy(alpha = 0.45f)
-                            )
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Schedule,
-                            contentDescription = null,
-                            tint = AniColors.AccentHover,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = bannerText,
-                            color = AniColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
             // Primary CTA Bar
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
@@ -867,6 +824,73 @@ fun DetailsScreen(
                         }
                     }
                 )
+            }
+
+            // Live Next Episode Countdown Banner (ongoing Anime & TV Series only)
+            val nextEp = ui.detailsNextEpisode
+            if (nextEp != null && !isMovieView && nextEp.anilistId == anime.anilistId.removePrefix("al:").trim()) {
+                var countdownNowSec by remember(nextEp.anilistId, nextEp.airingAtUnix, nextEp.dateOnly) {
+                    mutableLongStateOf(nowUnix())
+                }
+                LaunchedEffect(nextEp.anilistId, nextEp.airingAtUnix, nextEp.dateOnly) {
+                    while (true) {
+                        val diff = nextEp.airingAtUnix - countdownNowSec
+                        val delayMs = if (!nextEp.dateOnly && diff in 1L..3600L) 1_000L else 30_000L
+                        delay(delayMs)
+                        countdownNowSec = nowUnix()
+                    }
+                }
+                val countdown = NextEpisodeCountdownFormatter.formatDetailsCountdown(nextEp, countdownNowSec, s.isArabic)
+                if (countdown != null) {
+                    val iconVec = when {
+                        countdown.justAired -> Icons.Rounded.CheckCircle
+                        countdown.isSeries -> Icons.Rounded.Event
+                        else -> Icons.Rounded.Schedule
+                    }
+                    val iconTint = if (countdown.justAired) Color(0xFF10B981) else AniColors.AccentHover
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(AniRadii.Card),
+                                solidFill = AniColors.BgSurface,
+                                solidBorder = Color.White.copy(alpha = 0.10f)
+                            )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = iconVec,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = countdown.primary,
+                                color = AniColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!countdown.subtext.isNullOrBlank()) {
+                                Text(
+                                    text = countdown.subtext,
+                                    color = AniColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Episodes Section

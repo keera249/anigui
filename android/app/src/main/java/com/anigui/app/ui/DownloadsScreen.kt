@@ -1452,13 +1452,22 @@ private fun ActiveDownloadCard(
                 accentBorder = when (job.status) {
                     DownloadStatus.Downloading -> AniColors.Accent
                     DownloadStatus.Muxing -> AniColors.BadgeBlue
+                    DownloadStatus.Failed -> AniColors.BadgeWarn
                     else -> null
                 },
                 solidFill = AniColors.BgSurface,
                 solidBorder = when (job.status) {
                     DownloadStatus.Downloading -> AniColors.Accent
                     DownloadStatus.Muxing -> AniColors.BadgeBlue
+                    DownloadStatus.Failed -> AniColors.BadgeWarn
                     else -> AniColors.BorderSubtle
+                }
+            )
+            .then(
+                if (job.status == DownloadStatus.Failed) {
+                    Modifier.clickable(onClick = onResume)
+                } else {
+                    Modifier
                 }
             )
             .padding(12.dp),
@@ -1514,7 +1523,7 @@ private fun ActiveDownloadCard(
         } else if (job.totalBytes > 0L) {
             LiquidGlassProgressBar(
                 progress = job.progressFraction,
-                color = if (job.status == DownloadStatus.Paused) AniColors.BadgeWarn else AniColors.Accent,
+                color = if (job.status == DownloadStatus.Paused || job.status == DownloadStatus.Failed) AniColors.BadgeWarn else AniColors.Accent,
                 isAnimating = job.status == DownloadStatus.Downloading,
                 height = 6.dp
             )

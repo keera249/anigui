@@ -417,6 +417,89 @@ pub struct StartupOptions {
 }
 
 const STATUS_BANNER_AUTO_DISMISS: Duration = Duration::from_secs(3);
+const TOP_NOTIFICATION_AUTO_DISMISS: Duration = Duration::from_secs(3);
+const TOP_NOTIFICATION_FADE_OUT: Duration = Duration::from_millis(220);
+
+#[derive(Debug, Clone)]
+pub struct TopBannerTimer {
+    pub key: String,
+    pub elapsed: Duration,
+    pub last_tick: Instant,
+    pub hovered: bool,
+    pub exiting_since: Option<Instant>,
+}
+
+impl TopBannerTimer {
+    fn new(key: String, now: Instant) -> Self {
+        Self {
+            key,
+            elapsed: Duration::ZERO,
+            last_tick: now,
+            hovered: false,
+            exiting_since: None,
+        }
+    }
+
+    /// Advances the timer, returns `(alpha, should_dismiss, next_repaint_delay)`.
+    fn step(&mut self, now: Instant) -> (f32, bool, Option<Duration>) {
+        let dt = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+
+        if let Some(exit_start) = self.exiting_since {
+            let exit_elapsed = now.saturating_duration_since(exit_start);
+            if exit_elapsed >= TOP_NOTIFICATION_FADE_OUT {
+                return (0.0, true, None);
+            }
+            let frac = 1.0 - (exit_elapsed.as_secs_f32() / TOP_NOTIFICATION_FADE_OUT.as_secs_f32());
+            return (frac.clamp(0.0, 1.0), false, Some(Duration::from_millis(16)));
+        }
+
+        if !self.hovered {
+            self.elapsed = self.elapsed.saturating_add(dt);
+        }
+        if self.elapsed >= TOP_NOTIFICATION_AUTO_DISMISS {
+            self.exiting_since = Some(now);
+            return (1.0, false, Some(Duration::from_millis(16)));
+        }
+        let repaint = if self.hovered {
+            None
+        } else {
+            Some(TOP_NOTIFICATION_AUTO_DISMISS.saturating_sub(self.elapsed) + Duration::from_millis(16))
+        };
+        (1.0, false, repaint)
+    }
+}
+
+fn dir_has_partial_download(part_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(part_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".part"))
+            && p.metadata().is_ok_and(|m| m.len() > 0)
+        {
+            return true;
+        }
+        if p.is_dir() && p.file_name().is_some_and(|n| n == "hls_segs") {
+            if let Ok(segs) = std::fs::read_dir(&p) {
+                for s in segs.flatten() {
+                    let sp = s.path();
+                    if sp.is_file()
+                        && sp
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().ends_with(".ts"))
+                        && sp.metadata().is_ok_and(|m| m.len() > 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone)]
 pub struct BookmarkModalState {
@@ -663,6 +746,8 @@ pub struct EmaApp {
     pub watch_party_join_code_input: String,
     pub watch_party_banner_invite: Option<WatchInviteItem>,
     pub social_notification_banner: Option<SocialNotificationEvent>,
+    watch_party_banner_timer: Option<TopBannerTimer>,
+    social_banner_timer: Option<TopBannerTimer>,
     social_notification_queue: VecDeque<SocialNotificationEvent>,
     seen_watch_invite_ids: HashSet<i64>,
     last_social_poll_at: Option<Instant>,
@@ -949,6 +1034,8 @@ impl EmaApp {
             watch_party_join_code_input: String::new(),
             watch_party_banner_invite: None,
             social_notification_banner: None,
+            watch_party_banner_timer: None,
+            social_banner_timer: None,
             social_notification_queue: VecDeque::new(),
             seen_watch_invite_ids: HashSet::new(),
             last_social_poll_at: None,
@@ -1571,6 +1658,8 @@ impl EmaApp {
         self.watch_party_join_code_input.clear();
         self.watch_party_banner_invite = None;
         self.social_notification_banner = None;
+        self.watch_party_banner_timer = None;
+        self.social_banner_timer = None;
         self.social_notification_queue.clear();
         self.seen_watch_invite_ids.clear();
         self.active_broadcast = None;
@@ -5492,8 +5581,15 @@ impl EmaApp {
             self.resume_download(paused_id, ctx);
             return;
         }
-        self.downloads
-            .retain(|d| !(same_ep(d) && matches!(d.status, DownloadStatus::Failed(_))));
+        if let Some(failed_id) = self
+            .downloads
+            .iter()
+            .find(|d| same_ep(d) && matches!(d.status, DownloadStatus::Failed(_)))
+            .map(|d| d.id)
+        {
+            self.resume_download(failed_id, ctx);
+            return;
+        }
 
         let id = self.next_download_id;
         self.next_download_id += 1;
@@ -5635,7 +5731,11 @@ impl EmaApp {
                             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
                         }
                         if reset_before_first || attempt_idx > 0 {
-                            // Clear previous partial video staging before trying another server
+                            if dir_has_partial_download(&item.control.part_dir) {
+                                // Never wipe partial progress on transient network drops; surface as Paused/Failed for resume.
+                                return Err(last_err);
+                            }
+                            // Clear empty staging before trying another server
                             cleanup_staging_dir(&item.control.part_dir);
                             item.control.reset_progress();
                         }
@@ -5705,6 +5805,7 @@ impl EmaApp {
                     }
                 };
 
+                let had_partial = dir_has_partial_download(&item.control.part_dir);
                 let mut seen_urls: HashSet<String> = HashSet::new();
                 if let Some(ref bad) = failed_candidate {
                     seen_urls.insert(bad.video_url.clone());
@@ -5721,14 +5822,16 @@ impl EmaApp {
                         preserve_first_staging = true;
                     }
                 }
-                if let Some(pref_i) = select_closest_quality_index(&list, &quality_pref)
-                    && seen_urls.insert(list[pref_i].video_url.clone())
-                {
-                    ordered_indices.push(pref_i);
-                }
-                for (i, c) in list.iter().enumerate() {
-                    if seen_urls.insert(c.video_url.clone()) {
-                        ordered_indices.push(i);
+                if !had_partial {
+                    if let Some(pref_i) = select_closest_quality_index(&list, &quality_pref)
+                        && seen_urls.insert(list[pref_i].video_url.clone())
+                    {
+                        ordered_indices.push(pref_i);
+                    }
+                    for (i, c) in list.iter().enumerate() {
+                        if seen_urls.insert(c.video_url.clone()) {
+                            ordered_indices.push(i);
+                        }
                     }
                 }
                 if ordered_indices.is_empty() {
@@ -5736,7 +5839,7 @@ impl EmaApp {
                         DownloadFailure::Error("No valid stream found".to_string())
                     }));
                 }
-                let reset_before_first = failed_candidate.is_some() && !preserve_first_staging;
+                let reset_before_first = failed_candidate.is_some() && !preserve_first_staging && !had_partial;
                 try_candidate_list(&list, &ordered_indices, reset_before_first)
             })();
 
@@ -8999,9 +9102,16 @@ impl EmaApp {
             .any(|d| matches!(d.status, DownloadStatus::Downloading | DownloadStatus::Queued))
         {
             ctx.request_repaint_after(Duration::from_millis(160));
-        } else if matches!(self.tab, NavTab::Home | NavTab::Details | NavTab::Lists)
-            && (!self.next_episode_map.is_empty() || self.details_next_episode.is_some())
-        {
+        } else if self.tab == NavTab::Details {
+            if let Some(ref info) = self.details_next_episode {
+                let diff = info.airing_at_unix as i64 - crate::next_episode::now_unix_secs() as i64;
+                if !info.date_only && diff > 0 && diff <= 3600 {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(30));
+                }
+            }
+        } else if matches!(self.tab, NavTab::Home | NavTab::Lists) && !self.next_episode_map.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(60));
         }
 
@@ -9487,7 +9597,7 @@ impl EmaApp {
                 }
             });
 
-        // Subtle In-App Watch Party Invite Banner
+        // Subtle In-App Watch Party Invite Banner (auto-dismiss after 3s, pauses on hover)
         if let Some(banner_inv) = self.watch_party_banner_invite.clone() {
             let already_in_room = self
                 .watch_party_room
@@ -9496,192 +9606,279 @@ impl EmaApp {
             let expired = banner_inv.expires_at > 0 && banner_inv.expires_at <= unix_now();
             if already_in_room || expired {
                 self.watch_party_banner_invite = None;
+                self.watch_party_banner_timer = None;
             } else {
-                let banner_fill = if theme::is_liquid_glass() {
-                    theme::glass_elevated_fill()
+                let now = Instant::now();
+                let key = format!("wp:{}", banner_inv.id);
+                let timer = self
+                    .watch_party_banner_timer
+                    .get_or_insert_with(|| TopBannerTimer::new(key.clone(), now));
+                if timer.key != key {
+                    *timer = TopBannerTimer::new(key, now);
+                }
+                let (alpha, should_dismiss, repaint_after) = timer.step(now);
+                if should_dismiss {
+                    // Only hide the top banner; keep the invite in Friends -> Watch Invites!
+                    self.watch_party_banner_invite = None;
+                    self.watch_party_banner_timer = None;
                 } else {
-                    theme::BG_ELEVATED
-                };
-                egui::Panel::top("watch_party_invite_banner")
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(banner_fill)
-                            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                            .outer_margin(Margin::symmetric(10, 4))
-                            .inner_margin(Margin::symmetric(14, 8))
-                            .stroke(Stroke::new(1.0, theme::accent())),
-                    )
-                    .show(root_ui, |ui| {
-                        let invite_text = if rtl {
-                            ui_text(
-                                lang,
-                                &format!(
-                                    "«{} يدعوك لمشاهدة {}»",
-                                    banner_inv.sender_name, banner_inv.title
-                                ),
-                            )
-                        } else {
-                            format!(
-                                "«{} {} {}»",
-                                banner_inv.sender_name,
-                                t_raw(lang, "wp.invites_you"),
-                                banner_inv.title
-                            )
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}  {invite_text}", icons::TELEVISION))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(theme::secondary_button(t(lang, "wp.ignore")))
-                                    .clicked()
-                                {
-                                    self.dismiss_watch_party_invite_action(
-                                        Some(banner_inv.id),
-                                        Some(banner_inv.room_id.clone()),
-                                        ctx.clone(),
-                                    );
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.watch_party_busy,
-                                        theme::primary_button(icon_label(
-                                            lang,
-                                            icons::PLAY,
-                                            t_raw(lang, "wp.join_now"),
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    self.join_watch_party_from_invite_action(
-                                        &banner_inv,
-                                        ctx.clone(),
-                                    );
-                                }
+                    if let Some(delay) = repaint_after {
+                        ctx.request_repaint_after(delay);
+                    }
+                    let base_fill = if theme::is_liquid_glass() {
+                        theme::glass_elevated_fill()
+                    } else {
+                        theme::BG_ELEVATED
+                    };
+                    let banner_fill = base_fill.linear_multiply(alpha);
+                    let border_col = theme::accent().linear_multiply(alpha);
+                    let text_col = theme::TEXT_PRIMARY.linear_multiply(alpha);
+                    let slide_top = if alpha < 1.0 {
+                        (4.0 - (1.0 - alpha) * 14.0).round() as i8
+                    } else {
+                        4
+                    };
+                    let panel_resp = egui::Panel::top("watch_party_invite_banner")
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(banner_fill)
+                                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                .outer_margin(Margin { left: 10, right: 10, top: slide_top, bottom: 4 })
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .stroke(Stroke::new(1.0, border_col)),
+                        )
+                        .show(root_ui, |ui| {
+                            let invite_text = if rtl {
+                                ui_text(
+                                    lang,
+                                    &format!(
+                                        "«{} يدعوك لمشاهدة {}»",
+                                        banner_inv.sender_name, banner_inv.title
+                                    ),
+                                )
+                            } else {
+                                format!(
+                                    "«{} {} {}»",
+                                    banner_inv.sender_name,
+                                    t_raw(lang, "wp.invites_you"),
+                                    banner_inv.title
+                                )
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}  {invite_text}", icons::TELEVISION))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(theme::secondary_button(icons::X.to_string()))
+                                        .clicked()
+                                    {
+                                        self.watch_party_banner_invite = None;
+                                        self.watch_party_banner_timer = None;
+                                    }
+                                    if ui
+                                        .add(theme::secondary_button(t(lang, "wp.ignore")))
+                                        .clicked()
+                                    {
+                                        self.watch_party_banner_timer = None;
+                                        self.dismiss_watch_party_invite_action(
+                                            Some(banner_inv.id),
+                                            Some(banner_inv.room_id.clone()),
+                                            ctx.clone(),
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.watch_party_busy,
+                                            theme::primary_button(icon_label(
+                                                lang,
+                                                icons::PLAY,
+                                                t_raw(lang, "wp.join_now"),
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.watch_party_banner_timer = None;
+                                        self.join_watch_party_from_invite_action(
+                                            &banner_inv,
+                                            ctx.clone(),
+                                        );
+                                    }
+                                });
                             });
                         });
-                    });
+                    if let Some(ref mut t) = self.watch_party_banner_timer {
+                        t.hovered = ctx
+                            .pointer_hover_pos()
+                            .is_some_and(|p| panel_resp.response.rect.contains(p));
+                    }
+                }
             }
+        } else {
+            self.watch_party_banner_timer = None;
         }
 
-        // In-App Social Notification Banner (Friend Requests / Accepted / Recommendations)
+        // In-App Social Notification Banner (Friend Requests / Accepted / Recommendations — auto-dismiss after 3s, pauses on hover)
         if self.watch_party_banner_invite.is_none() {
             if let Some(social_ev) = self.social_notification_banner.clone() {
-                let banner_fill = if theme::is_liquid_glass() {
-                    theme::glass_elevated_fill()
-                } else {
-                    theme::BG_ELEVATED
+                let now = Instant::now();
+                let key = match &social_ev {
+                    SocialNotificationEvent::FriendRequest(r) => format!("fr:{}", r.friendship_id),
+                    SocialNotificationEvent::FriendAccepted(f) => format!("fa:{}", f.id),
+                    SocialNotificationEvent::Recommendation(r) => format!("rec:{}", r.id),
+                    SocialNotificationEvent::WatchInvite(w) => format!("wi:{}", w.id),
                 };
-                egui::Panel::top("social_notification_banner")
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(banner_fill)
-                            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                            .outer_margin(Margin::symmetric(10, 4))
-                            .inner_margin(Margin::symmetric(14, 8))
-                            .stroke(Stroke::new(1.0, theme::accent())),
-                    )
-                    .show(root_ui, |ui| {
-                        let (title_text, body_text) =
-                            notifications::format_social_notification(lang, &social_ev);
-                        let icon_glyph = match social_ev {
-                            SocialNotificationEvent::FriendRequest(_) => icons::USER_PLUS,
-                            SocialNotificationEvent::FriendAccepted(_) => icons::USERS_THREE,
-                            SocialNotificationEvent::Recommendation(_) => icons::PAPER_PLANE_TILT,
-                            SocialNotificationEvent::WatchInvite(_) => icons::TELEVISION,
-                        };
-                        let shaped_msg = if body_text.is_empty() {
-                            ui_text(lang, &title_text)
-                        } else if matches!(social_ev, SocialNotificationEvent::Recommendation(_)) {
-                            ui_text(lang, &format!("{title_text}: {body_text}"))
-                        } else {
-                            ui_text(lang, &body_text)
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{icon_glyph}  {shaped_msg}"))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(theme::secondary_button(t(lang, "notif.dismiss")))
-                                    .clicked()
-                                {
-                                    self.advance_social_notification_banner();
-                                }
-                                match social_ev {
-                                    SocialNotificationEvent::FriendRequest(ref req) => {
-                                        if ui
-                                            .add(theme::secondary_button(t(lang, "notif.view")))
-                                            .clicked()
-                                        {
-                                            self.advance_social_notification_banner();
-                                            self.friends_subtab = 1;
-                                            self.tab = NavTab::Friends;
-                                            self.refresh_social_inbox_async(ctx.clone());
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.social_action_busy,
-                                                theme::primary_button(icon_label(
-                                                    lang,
-                                                    icons::CHECK,
-                                                    t_raw(lang, "friends.accept"),
-                                                )),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.advance_social_notification_banner();
-                                            self.respond_friend_request_action(
-                                                req.friendship_id,
-                                                true,
-                                                ctx.clone(),
-                                            );
-                                        }
+                let timer = self
+                    .social_banner_timer
+                    .get_or_insert_with(|| TopBannerTimer::new(key.clone(), now));
+                if timer.key != key {
+                    *timer = TopBannerTimer::new(key, now);
+                }
+                let (alpha, should_dismiss, repaint_after) = timer.step(now);
+                if should_dismiss {
+                    // Only hide the banner; notification stays accessible in Friends/Inbox!
+                    self.advance_social_notification_banner();
+                    self.social_banner_timer = None;
+                } else {
+                    if let Some(delay) = repaint_after {
+                        ctx.request_repaint_after(delay);
+                    }
+                    let base_fill = if theme::is_liquid_glass() {
+                        theme::glass_elevated_fill()
+                    } else {
+                        theme::BG_ELEVATED
+                    };
+                    let banner_fill = base_fill.linear_multiply(alpha);
+                    let border_col = theme::accent().linear_multiply(alpha);
+                    let text_col = theme::TEXT_PRIMARY.linear_multiply(alpha);
+                    let slide_top = if alpha < 1.0 {
+                        (4.0 - (1.0 - alpha) * 14.0).round() as i8
+                    } else {
+                        4
+                    };
+                    let panel_resp = egui::Panel::top("social_notification_banner")
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(banner_fill)
+                                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                .outer_margin(Margin { left: 10, right: 10, top: slide_top, bottom: 4 })
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .stroke(Stroke::new(1.0, border_col)),
+                        )
+                        .show(root_ui, |ui| {
+                            let (title_text, body_text) =
+                                notifications::format_social_notification(lang, &social_ev);
+                            let icon_glyph = match social_ev {
+                                SocialNotificationEvent::FriendRequest(_) => icons::USER_PLUS,
+                                SocialNotificationEvent::FriendAccepted(_) => icons::USERS_THREE,
+                                SocialNotificationEvent::Recommendation(_) => icons::PAPER_PLANE_TILT,
+                                SocialNotificationEvent::WatchInvite(_) => icons::TELEVISION,
+                            };
+                            let shaped_msg = if body_text.is_empty() {
+                                ui_text(lang, &title_text)
+                            } else if matches!(social_ev, SocialNotificationEvent::Recommendation(_)) {
+                                ui_text(lang, &format!("{title_text}: {body_text}"))
+                            } else {
+                                ui_text(lang, &body_text)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{icon_glyph}  {shaped_msg}"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(theme::secondary_button(t(lang, "notif.dismiss")))
+                                        .clicked()
+                                    {
+                                        self.social_banner_timer = None;
+                                        self.advance_social_notification_banner();
                                     }
-                                    SocialNotificationEvent::FriendAccepted(_) => {
-                                        if ui
-                                            .add(theme::primary_button(t(lang, "notif.view")))
-                                            .clicked()
-                                        {
-                                            self.advance_social_notification_banner();
-                                            self.friends_subtab = 1;
-                                            self.tab = NavTab::Friends;
-                                            self.refresh_social_inbox_async(ctx.clone());
+                                    match social_ev {
+                                        SocialNotificationEvent::FriendRequest(ref req) => {
+                                            if ui
+                                                .add(theme::secondary_button(t(lang, "notif.view")))
+                                                .clicked()
+                                            {
+                                                self.social_banner_timer = None;
+                                                self.advance_social_notification_banner();
+                                                self.friends_subtab = 1;
+                                                self.tab = NavTab::Friends;
+                                                self.refresh_social_inbox_async(ctx.clone());
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.social_action_busy,
+                                                    theme::primary_button(icon_label(
+                                                        lang,
+                                                        icons::CHECK,
+                                                        t_raw(lang, "friends.accept"),
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.social_banner_timer = None;
+                                                self.advance_social_notification_banner();
+                                                self.respond_friend_request_action(
+                                                    req.friendship_id,
+                                                    true,
+                                                    ctx.clone(),
+                                                );
+                                            }
                                         }
+                                        SocialNotificationEvent::FriendAccepted(_) => {
+                                            if ui
+                                                .add(theme::primary_button(t(lang, "notif.view")))
+                                                .clicked()
+                                            {
+                                                self.social_banner_timer = None;
+                                                self.advance_social_notification_banner();
+                                                self.friends_subtab = 1;
+                                                self.tab = NavTab::Friends;
+                                                self.refresh_social_inbox_async(ctx.clone());
+                                            }
+                                        }
+                                        SocialNotificationEvent::Recommendation(ref rec) => {
+                                            if ui
+                                                .add(theme::secondary_button(t(lang, "notif.inbox")))
+                                                .clicked()
+                                            {
+                                                self.social_banner_timer = None;
+                                                self.advance_social_notification_banner();
+                                                self.friends_subtab = 0;
+                                                self.tab = NavTab::Friends;
+                                                self.refresh_social_inbox_async(ctx.clone());
+                                            }
+                                            if ui
+                                                .add(theme::primary_button(t(lang, "notif.open")))
+                                                .clicked()
+                                            {
+                                                self.social_banner_timer = None;
+                                                self.advance_social_notification_banner();
+                                                self.open_recommendation_details_action(
+                                                    rec,
+                                                    ctx.clone(),
+                                                );
+                                            }
+                                        }
+                                        SocialNotificationEvent::WatchInvite(_) => {}
                                     }
-                                    SocialNotificationEvent::Recommendation(ref rec) => {
-                                        if ui
-                                            .add(theme::secondary_button(t(lang, "notif.inbox")))
-                                            .clicked()
-                                        {
-                                            self.advance_social_notification_banner();
-                                            self.friends_subtab = 0;
-                                            self.tab = NavTab::Friends;
-                                            self.refresh_social_inbox_async(ctx.clone());
-                                        }
-                                        if ui
-                                            .add(theme::primary_button(t(lang, "notif.open")))
-                                            .clicked()
-                                        {
-                                            self.advance_social_notification_banner();
-                                            self.open_recommendation_details_action(
-                                                rec,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                    }
-                                    SocialNotificationEvent::WatchInvite(_) => {}
-                                }
+                                });
                             });
                         });
-                    });
+                    if let Some(ref mut t) = self.social_banner_timer {
+                        t.hovered = ctx
+                            .pointer_hover_pos()
+                            .is_some_and(|p| panel_resp.response.rect.contains(p));
+                    }
+                }
+            } else {
+                self.social_banner_timer = None;
             }
         }
 
@@ -13766,6 +13963,8 @@ mod tests {
             watch_party_join_code_input: String::new(),
             watch_party_banner_invite: None,
             social_notification_banner: None,
+            watch_party_banner_timer: None,
+            social_banner_timer: None,
             social_notification_queue: VecDeque::new(),
             seen_watch_invite_ids: HashSet::new(),
             last_social_poll_at: None,

@@ -1034,9 +1034,6 @@ pub fn render_admin_users_view(
         .show(ui, |ui| {
         render_my_profile_card(app, ui, ctx);
         ui.add_space(14.0);
-        let own_stats = crate::stats::compute_watch_stats(&app.library, &app.history, &app.cw_hidden);
-        crate::views::stats::render_watch_stats_card(app, ui, &own_stats, ctx);
-        ui.add_space(12.0);
         crate::views::stats::render_monthly_recap_section(app, ui, ctx);
         ui.add_space(14.0);
         crate::views::stats::render_bookmarks_showcase(app, ui, ctx);

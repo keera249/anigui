@@ -306,6 +306,9 @@ class MainActivity : ComponentActivity() {
         vm.onStoragePermissionCompleted()
         vm.resumePendingApkInstall()
         vm.onAppResumed()
+        if ((application as EmaApp).downloadManager.hasRunningJobs()) {
+            DownloadForegroundService.ensureRunning(this)
+        }
     }
 
     override fun onStop() {

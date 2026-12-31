@@ -1685,7 +1685,7 @@ pub fn render_downloads(app: &mut EmaApp, ui: &mut egui::Ui, ctx: &egui::Context
                         ui.add_space(6.0);
 
                         // Progress Bar + Percentage (kept strictly LTR for progress reading)
-                        let bar_col = if matches!(item.status, DownloadStatus::Paused) {
+                        let bar_col = if matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed(_)) {
                             theme::BADGE_WARN
                         } else {
                             theme::accent()

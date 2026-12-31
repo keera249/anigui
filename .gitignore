@@ -24,3 +24,7 @@ android/.idea/
 android/*.iml
 .wrangler/
 server/.wrangler/
+server/wrangler.local.toml
+dist-web/
+web/node_modules/
+node_modules/

@@ -17,10 +17,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -102,7 +105,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -840,279 +848,307 @@ fun EmaRoot(
                     }
                     }
 
-                    // Subtle In-App Watch Party Invite Banner when a new invite arrives
+                    // Subtle In-App Watch Party Invite Banner (auto-dismiss after 3s, swipe-to-dismiss)
                     val bannerInvite = ui.watchPartyBannerInvite
-                    if (!inFullscreenPlayer && bannerInvite != null && ui.watchPartyRoom?.roomId != bannerInvite.roomId) {
-                        val bannerShape = RoundedCornerShape(AniRadii.Card)
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .liquidGlassSurface(
-                                    tier = GlassTier.Modal,
-                                    shape = bannerShape,
-                                    accentBorder = AniColors.Accent.copy(alpha = 0.75f),
-                                    solidFill = Color(0xF2121724),
-                                    solidBorder = AniColors.Accent
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    val showWatchInviteBanner = !inFullscreenPlayer && bannerInvite != null && ui.watchPartyRoom?.roomId != bannerInvite.roomId
+                    AutoDismissTopBanner(
+                        bannerKey = bannerInvite?.id ?: -1L,
+                        visible = showWatchInviteBanner,
+                        onDismiss = { vm.dismissWatchPartyBanner() },
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    ) {
+                        if (bannerInvite != null) {
+                            val bannerShape = RoundedCornerShape(AniRadii.Card)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .liquidGlassSurface(
+                                        tier = GlassTier.Modal,
+                                        shape = bannerShape,
+                                        accentBorder = AniColors.Accent.copy(alpha = 0.75f),
+                                        solidFill = Color(0xF2121724),
+                                        solidBorder = AniColors.Accent
+                                    )
+                                    .clickable { vm.joinWatchPartyFromInvite(bannerInvite) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                AvatarCircle(
-                                    avatar = bannerInvite.senderAvatar,
-                                    name = bannerInvite.senderName,
-                                    isAdmin = false,
-                                    size = 30.dp
-                                )
-                                Text(
-                                    text = "«${bannerInvite.senderName} ${strings.watchPartyInvitesYouToWatch} ${bannerInvite.title}»",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { vm.dismissWatchPartyBanner() },
-                                    modifier = Modifier.size(24.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                    AvatarCircle(
+                                        avatar = bannerInvite.senderAvatar,
+                                        name = bannerInvite.senderName,
+                                        isAdmin = false,
+                                        size = 30.dp
+                                    )
+                                    Text(
+                                        text = "«${bannerInvite.senderName} ${strings.watchPartyInvitesYouToWatch} ${bannerInvite.title}»",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { vm.dismissWatchPartyBanner() },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                    }
                                 }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    shape = AniButtonShape,
-                                    onClick = { vm.joinWatchPartyFromInvite(bannerInvite) },
-                                    enabled = !ui.watchPartyBusy,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = AniColors.Accent,
-                                        contentColor = AniColors.OnAccent
-                                    ),
-                                    modifier = Modifier.weight(1f).height(34.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(strings.watchPartyJoinNow, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    shape = AniButtonShape,
-                                    onClick = { vm.dismissWatchPartyInvite(bannerInvite.id, bannerInvite.roomId) },
-                                    modifier = Modifier.weight(0.75f).height(34.dp)
-                                ) {
-                                    Text(strings.watchPartyIgnore, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    Button(
+                                        shape = AniButtonShape,
+                                        onClick = { vm.joinWatchPartyFromInvite(bannerInvite) },
+                                        enabled = !ui.watchPartyBusy,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AniColors.Accent,
+                                            contentColor = AniColors.OnAccent
+                                        ),
+                                        modifier = Modifier.weight(1f).height(34.dp)
+                                    ) {
+                                        Text(strings.watchPartyJoinNow, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        shape = AniButtonShape,
+                                        onClick = { vm.dismissWatchPartyInvite(bannerInvite.id, bannerInvite.roomId) },
+                                        modifier = Modifier.weight(0.75f).height(34.dp)
+                                    ) {
+                                        Text(strings.watchPartyIgnore, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // In-App Social Notification Banner (Friend Request / Accepted / Recommendation)
+                    // In-App Social Notification Banner (Friend Request / Accepted / Recommendation — auto-dismiss after 3s, swipe-to-dismiss)
                     val socialBanner = ui.socialNotificationBanner
-                    if (!inFullscreenPlayer && bannerInvite == null && socialBanner != null) {
-                        val socialShape = RoundedCornerShape(AniRadii.Card)
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .liquidGlassSurface(
-                                    tier = GlassTier.Modal,
-                                    shape = socialShape,
-                                    accentBorder = AniColors.Accent.copy(alpha = 0.75f),
-                                    solidFill = Color(0xF2121724),
-                                    solidBorder = AniColors.Accent
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            when (socialBanner) {
-                                is SocialBannerAlert.FriendRequest -> {
-                                    val req = socialBanner.request
-                                    val sender = req.name.ifBlank { req.userId }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        AvatarCircle(
-                                            avatar = req.avatar,
-                                            name = sender,
-                                            isAdmin = false,
-                                            size = 30.dp
-                                        )
-                                        Text(
-                                            text = String.format(
-                                                if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US,
-                                                strings.notifSocialFriendReqBody,
-                                                sender
-                                            ),
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        IconButton(
-                                            onClick = { vm.dismissSocialNotificationBanner() },
-                                            modifier = Modifier.size(24.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    val showSocialBanner = !inFullscreenPlayer && !showWatchInviteBanner && socialBanner != null
+                    val socialBannerKey = when (socialBanner) {
+                        is SocialBannerAlert.FriendRequest -> "fr:${socialBanner.request.friendshipId}"
+                        is SocialBannerAlert.FriendAccepted -> "fa:${socialBanner.friend.id}"
+                        is SocialBannerAlert.Recommendation -> "rec:${socialBanner.recommendation.id}"
+                        null -> "none"
+                    }
+                    AutoDismissTopBanner(
+                        bannerKey = socialBannerKey,
+                        visible = showSocialBanner,
+                        onDismiss = { vm.dismissSocialNotificationBanner() },
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    ) {
+                        if (socialBanner != null) {
+                            val socialShape = RoundedCornerShape(AniRadii.Card)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .liquidGlassSurface(
+                                        tier = GlassTier.Modal,
+                                        shape = socialShape,
+                                        accentBorder = AniColors.Accent.copy(alpha = 0.75f),
+                                        solidFill = Color(0xF2121724),
+                                        solidBorder = AniColors.Accent
+                                    )
+                                    .clickable {
+                                        when (socialBanner) {
+                                            is SocialBannerAlert.FriendRequest -> vm.openFriendsSubTabFromBanner(1)
+                                            is SocialBannerAlert.FriendAccepted -> vm.openFriendsSubTabFromBanner(1)
+                                            is SocialBannerAlert.Recommendation -> vm.openRecommendationFromBanner(socialBanner.recommendation)
                                         }
                                     }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.acceptFriendRequestFromBanner(req) },
-                                            enabled = !ui.socialActionBusy,
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = AniColors.Accent,
-                                                contentColor = AniColors.OnAccent
-                                            ),
-                                            modifier = Modifier.weight(1f).height(34.dp)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                when (socialBanner) {
+                                    is SocialBannerAlert.FriendRequest -> {
+                                        val req = socialBanner.request
+                                        val sender = req.name.ifBlank { req.userId }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(strings.accept, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                        }
-                                        OutlinedButton(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.openFriendsSubTabFromBanner(1) },
-                                            modifier = Modifier.weight(0.75f).height(34.dp)
-                                        ) {
-                                            Text(strings.socialBannerView, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                                is SocialBannerAlert.FriendAccepted -> {
-                                    val friend = socialBanner.friend
-                                    val name = friend.name.ifBlank { friend.id }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        AvatarCircle(
-                                            avatar = friend.avatar,
-                                            name = name,
-                                            isAdmin = false,
-                                            size = 30.dp
-                                        )
-                                        Text(
-                                            text = String.format(
-                                                if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US,
-                                                strings.notifSocialFriendAcceptedBody,
-                                                name
-                                            ),
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        IconButton(
-                                            onClick = { vm.dismissSocialNotificationBanner() },
-                                            modifier = Modifier.size(24.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.openFriendsSubTabFromBanner(1) },
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = AniColors.Accent,
-                                                contentColor = AniColors.OnAccent
-                                            ),
-                                            modifier = Modifier.weight(1f).height(34.dp)
-                                        ) {
-                                            Text(strings.socialBannerView, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                        }
-                                        OutlinedButton(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.dismissSocialNotificationBanner() },
-                                            modifier = Modifier.weight(0.75f).height(34.dp)
-                                        ) {
-                                            Text(strings.watchPartyIgnore, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                                is SocialBannerAlert.Recommendation -> {
-                                    val rec = socialBanner.recommendation
-                                    val sender = rec.senderName.ifBlank { rec.senderId }
-                                    val kindLabel = when {
-                                        rec.mediaType.equals("movie", ignoreCase = true) || rec.mediaId.startsWith("mv_") -> strings.notifSocialKindMovie
-                                        rec.mediaType.equals("series", ignoreCase = true) || rec.mediaId.startsWith("tv_") -> strings.notifSocialKindSeries
-                                        else -> strings.notifSocialKindAnime
-                                    }
-                                    val loc = if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US
-                                    val headline = String.format(loc, strings.notifSocialRecommendTitle, sender, kindLabel)
-                                    val detailLine = if (rec.note.isNotBlank()) "${rec.title} — ${rec.note.trim()}" else rec.title
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        AvatarCircle(
-                                            avatar = rec.senderAvatar,
-                                            name = sender,
-                                            isAdmin = false,
-                                            size = 30.dp
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
+                                            AvatarCircle(
+                                                avatar = req.avatar,
+                                                name = sender,
+                                                isAdmin = false,
+                                                size = 30.dp
+                                            )
                                             Text(
-                                                text = headline,
+                                                text = String.format(
+                                                    if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US,
+                                                    strings.notifSocialFriendReqBody,
+                                                    sender
+                                                ),
                                                 color = Color.White,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 13.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = detailLine,
-                                                color = AniColors.TextSecondary,
-                                                fontSize = 12.sp,
                                                 maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
                                             )
+                                            IconButton(
+                                                onClick = { vm.dismissSocialNotificationBanner() },
+                                                modifier = Modifier.size(24.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                            }
                                         }
-                                        IconButton(
-                                            onClick = { vm.dismissSocialNotificationBanner() },
-                                            modifier = Modifier.size(24.dp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                            Button(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.acceptFriendRequestFromBanner(req) },
+                                                enabled = !ui.socialActionBusy,
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = AniColors.Accent,
+                                                    contentColor = AniColors.OnAccent
+                                                ),
+                                                modifier = Modifier.weight(1f).height(34.dp)
+                                            ) {
+                                                Text(strings.accept, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                            }
+                                            OutlinedButton(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.openFriendsSubTabFromBanner(1) },
+                                                modifier = Modifier.weight(0.75f).height(34.dp)
+                                            ) {
+                                                Text(strings.socialBannerView, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            }
                                         }
                                     }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.openRecommendationFromBanner(rec) },
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = AniColors.Accent,
-                                                contentColor = AniColors.OnAccent
-                                            ),
-                                            modifier = Modifier.weight(1f).height(34.dp)
+                                    is SocialBannerAlert.FriendAccepted -> {
+                                        val friend = socialBanner.friend
+                                        val name = friend.name.ifBlank { friend.id }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(strings.socialBannerOpen, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                            AvatarCircle(
+                                                avatar = friend.avatar,
+                                                name = name,
+                                                isAdmin = false,
+                                                size = 30.dp
+                                            )
+                                            Text(
+                                                text = String.format(
+                                                    if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US,
+                                                    strings.notifSocialFriendAcceptedBody,
+                                                    name
+                                                ),
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            IconButton(
+                                                onClick = { vm.dismissSocialNotificationBanner() },
+                                                modifier = Modifier.size(24.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                            }
                                         }
-                                        OutlinedButton(
-                                            shape = AniButtonShape,
-                                            onClick = { vm.openFriendsSubTabFromBanner(0) },
-                                            modifier = Modifier.weight(0.75f).height(34.dp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(strings.inboxTab, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            Button(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.openFriendsSubTabFromBanner(1) },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = AniColors.Accent,
+                                                    contentColor = AniColors.OnAccent
+                                                ),
+                                                modifier = Modifier.weight(1f).height(34.dp)
+                                            ) {
+                                                Text(strings.socialBannerView, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                            }
+                                            OutlinedButton(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.dismissSocialNotificationBanner() },
+                                                modifier = Modifier.weight(0.75f).height(34.dp)
+                                            ) {
+                                                Text(strings.watchPartyIgnore, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                    is SocialBannerAlert.Recommendation -> {
+                                        val rec = socialBanner.recommendation
+                                        val sender = rec.senderName.ifBlank { rec.senderId }
+                                        val kindLabel = when {
+                                            rec.mediaType.equals("movie", ignoreCase = true) || rec.mediaId.startsWith("mv_") -> strings.notifSocialKindMovie
+                                            rec.mediaType.equals("series", ignoreCase = true) || rec.mediaId.startsWith("tv_") -> strings.notifSocialKindSeries
+                                            else -> strings.notifSocialKindAnime
+                                        }
+                                        val loc = if (strings.isArabic) java.util.Locale("ar") else java.util.Locale.US
+                                        val headline = String.format(loc, strings.notifSocialRecommendTitle, sender, kindLabel)
+                                        val detailLine = if (rec.note.isNotBlank()) "${rec.title} — ${rec.note.trim()}" else rec.title
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            AvatarCircle(
+                                                avatar = rec.senderAvatar,
+                                                name = sender,
+                                                isAdmin = false,
+                                                size = 30.dp
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = headline,
+                                                    color = Color.White,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = detailLine,
+                                                    color = AniColors.TextSecondary,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { vm.dismissSocialNotificationBanner() },
+                                                modifier = Modifier.size(24.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Close, null, tint = AniColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Button(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.openRecommendationFromBanner(rec) },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = AniColors.Accent,
+                                                    contentColor = AniColors.OnAccent
+                                                ),
+                                                modifier = Modifier.weight(1f).height(34.dp)
+                                            ) {
+                                                Text(strings.socialBannerOpen, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                            }
+                                            OutlinedButton(
+                                                shape = AniButtonShape,
+                                                onClick = { vm.openFriendsSubTabFromBanner(0) },
+                                                modifier = Modifier.weight(0.75f).height(34.dp)
+                                            ) {
+                                                Text(strings.inboxTab, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            }
                                         }
                                     }
                                 }
@@ -1818,6 +1854,68 @@ private fun BurgerMenuItemRow(
                     .clip(CircleShape)
                     .background(AniColors.Accent)
             )
+        }
+    }
+}
+
+@Composable
+private fun AutoDismissTopBanner(
+    bannerKey: Any,
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    var dragX by remember(bannerKey) { mutableFloatStateOf(0f) }
+    var dragY by remember(bannerKey) { mutableFloatStateOf(0f) }
+    var isDragging by remember(bannerKey) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val dismissUpPx = with(density) { 36.dp.toPx() }
+    val dismissSidePx = with(density) { 56.dp.toPx() }
+
+    LaunchedEffect(bannerKey, visible, isDragging) {
+        if (visible && !isDragging) {
+            delay(3_000L)
+            onDismiss()
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(animationSpec = tween(220)) { -it } + fadeIn(tween(220)),
+        exit = slideOutVertically(animationSpec = tween(220)) { -it } + fadeOut(tween(220)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(dragX.roundToInt(), dragY.roundToInt()) }
+                .pointerInput(bannerKey) {
+                    detectDragGestures(
+                        onDragStart = { isDragging = true },
+                        onDragCancel = {
+                            isDragging = false
+                            dragX = 0f
+                            dragY = 0f
+                        },
+                        onDragEnd = {
+                            val shouldDismiss = dragY < -dismissUpPx || abs(dragX) > dismissSidePx
+                            isDragging = false
+                            if (shouldDismiss) {
+                                onDismiss()
+                            }
+                            dragX = 0f
+                            dragY = 0f
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            dragX += dragAmount.x
+                            dragY = (dragY + dragAmount.y).coerceAtMost(0f)
+                        }
+                    )
+                }
+        ) {
+            content()
         }
     }
 }

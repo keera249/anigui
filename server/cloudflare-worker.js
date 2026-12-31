@@ -3,16 +3,642 @@
 // via binding `DB`, with seamless fallback to KV (`ANI_SYNC`) for accounts/states.
 // Required Worker Secret when bootstrapping a fresh empty database: ADMIN_BOOTSTRAP_PIN (or ADMIN_BOOTSTRAP_PIN_HASH).
 
-function getCorsHeaders(env) {
+function getCorsHeaders(env, request = null) {
   const headers = {
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS, HEAD",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
   };
-  const origin = String(env?.CORS_ORIGIN ?? "").trim();
-  if (origin) {
-    headers["Access-Control-Allow-Origin"] = origin;
+  const rawOrigin = String(env?.CORS_ORIGIN ?? "").trim();
+  if (!rawOrigin || rawOrigin === "*") {
+    headers["Access-Control-Allow-Origin"] = "*";
+  } else {
+    const allowed = rawOrigin
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const reqOrigin = request?.headers?.get?.("Origin") || "";
+    if (reqOrigin && allowed.includes(reqOrigin)) {
+      headers["Access-Control-Allow-Origin"] = reqOrigin;
+      headers["Vary"] = "Origin";
+    } else if (allowed.length > 0) {
+      headers["Access-Control-Allow-Origin"] = allowed[0];
+    }
   }
   return headers;
+}
+
+const DEFAULT_PROXY_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+function isPrivateOrLoopbackHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0" || h === "::1" || h === "::") {
+    return true;
+  }
+  // IPv6 private/link-local/loopback
+  if (h.includes(":")) {
+    if (
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      h.startsWith("fe80:") ||
+      h.startsWith("::ffff:127.") ||
+      h.startsWith("::ffff:10.") ||
+      h.startsWith("::ffff:192.168.") ||
+      h.startsWith("::ffff:169.254.")
+    ) {
+      return true;
+    }
+    const mapped172 = h.match(/^::ffff:172\.(\d+)\./);
+    if (mapped172) {
+      const oct2 = Number(mapped172[1]);
+      if (oct2 >= 16 && oct2 <= 31) return true;
+    }
+  }
+  // IPv4 private/loopback/link-local
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+function isAllowedProxyTarget(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    return null;
+  }
+  return parsed;
+}
+
+function buildProxiedUrl(workerOrigin, absUrl, referer, origin, ua = "", isHls = false) {
+  const params = new URLSearchParams();
+  params.set("url", absUrl);
+  if (referer) params.set("referer", referer);
+  if (origin) params.set("origin", origin);
+  if (ua) params.set("ua", ua);
+  if (isHls) params.set("hls", "1");
+  return `${workerOrigin}/api/proxy?${params.toString()}`;
+}
+
+function sanitizeDispositionFilename(raw) {
+  const cleaned = String(raw || "")
+    .replace(/[\r\n\0-\x1F\x7F]+/g, " ")
+    .replace(/[\/\\:*?"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180) || "ema_download.mp4";
+  const ascii = cleaned.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "ema_download.mp4";
+  const utf8 = encodeURIComponent(cleaned);
+  return { ascii, utf8 };
+}
+
+function resolveRelativeUrl(rawRef, baseUrl) {
+  const trimmed = String(rawRef || "").trim();
+  if (!trimmed) return trimmed;
+  if (trimmed.startsWith("data:") || trimmed.startsWith("blob:")) return trimmed;
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+function isSubtitleExtUrl(rawUrl) {
+  try {
+    const p = new URL(rawUrl).pathname.toLowerCase();
+    return p.endsWith(".vtt") || p.endsWith(".srt") || p.endsWith(".ass");
+  } catch {
+    return false;
+  }
+}
+
+function rewriteM3u8Manifest(manifestText, baseUrl, workerOrigin, referer, origin, ua = "") {
+  const lines = String(manifestText || "").split(/\r?\n/);
+  let expectVariantPlaylist = false;
+  return lines
+    .map((rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return rawLine;
+      if (line.startsWith("#")) {
+        const upper = line.toUpperCase();
+        if (upper.startsWith("#EXT-X-STREAM-INF:")) {
+          expectVariantPlaylist = true;
+        }
+        const tagExpectsHls =
+          upper.startsWith("#EXT-X-MEDIA:") ||
+          upper.startsWith("#EXT-X-I-FRAME-STREAM-INF:");
+        // Rewrite URI="..." and URI='...' attributes inside #EXT-X-MEDIA, #EXT-X-KEY, #EXT-X-MAP, #EXT-X-I-FRAME-STREAM-INF, #EXT-X-SESSION-KEY, etc.
+        if (/URI\s*=\s*["']/i.test(line)) {
+          return rawLine.replace(/URI\s*=\s*(["'])([^"']+)\1/gi, (_match, quote, rawUri) => {
+            const abs = resolveRelativeUrl(rawUri, baseUrl);
+            if (!isAllowedProxyTarget(abs)) return `URI=${quote}${rawUri}${quote}`;
+            const childIsHls = tagExpectsHls && !isSubtitleExtUrl(abs);
+            return `URI=${quote}${buildProxiedUrl(workerOrigin, abs, referer, origin, ua, childIsHls)}${quote}`;
+          });
+        }
+        return rawLine;
+      }
+      const abs = resolveRelativeUrl(line, baseUrl);
+      const isVariant = expectVariantPlaylist;
+      expectVariantPlaylist = false;
+      if (!isAllowedProxyTarget(abs)) return rawLine;
+      return buildProxiedUrl(workerOrigin, abs, referer, origin, ua, isVariant);
+    })
+    .join("\n");
+}
+
+function decodeSubtitleBytes(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder("windows-1256").decode(bytes);
+    } catch {
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    }
+  }
+}
+
+function convertAssToVtt(rawText) {
+  const cleaned = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = cleaned.split("\n");
+  const formatTime = (t) => {
+    const m = String(t || "").trim().match(/^(\d+):(\d{2}):(\d{2})[.,](\d{1,3})$/);
+    if (!m) return null;
+    const h = m[1].padStart(2, "0");
+    const ms = m[4].length === 2 ? `${m[4]}0` : m[4].padEnd(3, "0").slice(0, 3);
+    return `${h}:${m[2]}:${m[3]}.${ms}`;
+  };
+  let out = "WEBVTT\n\n";
+  let idx = 1;
+  for (const line of lines) {
+    if (!line.startsWith("Dialogue:")) continue;
+    const rest = line.slice(9).trim();
+    const parts = rest.split(",");
+    if (parts.length < 10) continue;
+    const start = formatTime(parts[1]);
+    const end = formatTime(parts[2]);
+    if (!start || !end) continue;
+    const text = parts
+      .slice(9)
+      .join(",")
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/\\N/g, "\n")
+      .replace(/\\n/g, "\n")
+      .replace(/\\h/g, " ")
+      .trim();
+    if (!text) continue;
+    out += `${idx++}\n${start} --> ${end}\n${text}\n\n`;
+  }
+  return out;
+}
+
+function isZipBuffer(buf) {
+  if (!buf || buf.byteLength < 4) return false;
+  const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  return b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
+}
+
+async function extractSubtitleFromZip(arrayBuffer, preferredEp = "") {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return null;
+
+  const cdCount = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (cdOffset >= bytes.length) return null;
+
+  const entries = [];
+  let cursor = cdOffset;
+  const nameDecoder = new TextDecoder("utf-8", { fatal: false });
+  for (let i = 0; i < cdCount && cursor + 46 <= bytes.length; i++) {
+    if (view.getUint32(cursor, true) !== 0x02014b50) break;
+    const method = view.getUint16(cursor + 10, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localHeaderOffset = view.getUint32(cursor + 42, true);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.length) break;
+    const name = nameDecoder.decode(bytes.subarray(nameStart, nameEnd));
+    cursor = nameEnd + extraLen + commentLen;
+
+    const lower = name.toLowerCase();
+    if (lower.startsWith("__macosx/") || name.endsWith("/")) continue;
+    if (!/\.(srt|vtt|ass)$/.test(lower)) continue;
+    if (method !== 0 && method !== 8) continue;
+    entries.push({ name, lower, method, compressedSize, uncompressedSize, localHeaderOffset });
+  }
+  if (entries.length === 0) return null;
+
+  const epNumMatch = String(preferredEp || "").match(/(\d{1,4})$/);
+  const epNum = epNumMatch ? Number(epNumMatch[1]) : null;
+  const scoreEntry = (entry) => {
+    let score = 0;
+    if (entry.lower.endsWith(".srt")) score += 3;
+    else if (entry.lower.endsWith(".vtt")) score += 4;
+    else if (entry.lower.endsWith(".ass")) score += 2;
+    if (epNum !== null && Number.isFinite(epNum)) {
+      const epStr = String(epNum);
+      const epPad = epStr.padStart(2, "0");
+      const reSE = new RegExp(`s\\d{1,2}\\s*e0*${epStr}(?:\\D|$)`, "i");
+      const reE = new RegExp(`(?:^|\\D)(?:ep?|episode)\\s*0*${epStr}(?:\\D|$)`, "i");
+      const reBare = new RegExp(`(?:^|[\\s._\\-])(?:${epPad}|${epStr})(?:[\\s._\\-]|\\.|$)`, "i");
+      if (reSE.test(entry.name)) score += 100;
+      else if (reE.test(entry.name)) score += 80;
+      else if (reBare.test(entry.name)) score += 40;
+    }
+    if (/\b(?:ar|ara|arabic)\b/i.test(entry.name)) score += 10;
+    return score * 1_000_000 + Math.min(entry.uncompressedSize, 999_999);
+  };
+
+  entries.sort((a, b) => scoreEntry(b) - scoreEntry(a));
+  const chosen = entries[0];
+
+  const lh = chosen.localHeaderOffset;
+  if (lh + 30 > bytes.length || view.getUint32(lh, true) !== 0x04034b50) return null;
+  const lhNameLen = view.getUint16(lh + 26, true);
+  const lhExtraLen = view.getUint16(lh + 28, true);
+  const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+  const dataEnd = dataStart + chosen.compressedSize;
+  if (dataEnd > bytes.length) return null;
+
+  const slice = bytes.subarray(dataStart, dataEnd);
+  let rawOut;
+  if (chosen.method === 0) {
+    rawOut = slice;
+  } else {
+    const ds = new DecompressionStream("deflate-raw");
+    const resp = new Response(new Response(slice).body.pipeThrough(ds));
+    rawOut = new Uint8Array(await resp.arrayBuffer());
+  }
+  return {
+    filename: chosen.name,
+    text: decodeSubtitleBytes(rawOut),
+    isAss: chosen.lower.endsWith(".ass"),
+  };
+}
+
+function convertSrtToVtt(rawText) {
+  const cleaned = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (/^\s*WEBVTT\b/i.test(cleaned)) {
+    return cleaned;
+  }
+  const converted = cleaned.replace(
+    /(\d{2}:\d{2}:\d{2}),(\d{3})(\s*-->\s*\d{2}:\d{2}:\d{2}),(\d{3})/g,
+    "$1.$2$3.$4",
+  );
+  return `WEBVTT\n\n${converted.trim()}\n`;
+}
+
+async function handleProxyRequest(request, url, env) {
+  const cors = getCorsHeaders(env, request);
+  const rawTarget = url.searchParams.get("url") || "";
+  const targetParsed = isAllowedProxyTarget(rawTarget);
+  if (!targetParsed) {
+    return new Response(
+      JSON.stringify({ error: "Invalid or disallowed proxy target URL." }),
+      {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...cors,
+        },
+      },
+    );
+  }
+
+  const rawReferer = String(url.searchParams.get("referer") || "").trim();
+  const safeReferer = rawReferer && isAllowedProxyTarget(rawReferer) ? rawReferer : "";
+  const rawOrigin = String(url.searchParams.get("origin") || "").trim();
+  let safeOrigin = "";
+  if (rawOrigin && isAllowedProxyTarget(rawOrigin)) {
+    try {
+      safeOrigin = new URL(rawOrigin).origin;
+    } catch {
+      safeOrigin = "";
+    }
+  } else if (safeReferer) {
+    try {
+      safeOrigin = new URL(safeReferer).origin;
+    } catch {
+      safeOrigin = "";
+    }
+  }
+  const customUa = String(url.searchParams.get("ua") || "").trim();
+  const forceVtt = url.searchParams.get("vtt") === "1";
+  const hlsHint = url.searchParams.get("hls") === "1";
+  const isDownload = url.searchParams.get("download") === "1";
+  const rawFilename = String(url.searchParams.get("filename") || "").trim();
+
+  const upstreamHeaders = new Headers();
+  upstreamHeaders.set("User-Agent", customUa || DEFAULT_PROXY_UA);
+  upstreamHeaders.set("Accept", "*/*");
+  upstreamHeaders.set("Accept-Language", "en-US,en;q=0.9");
+  if (safeReferer) upstreamHeaders.set("Referer", safeReferer);
+  if (safeOrigin) upstreamHeaders.set("Origin", safeOrigin);
+
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader) {
+    upstreamHeaders.set("Range", rangeHeader);
+  }
+
+  let upstream;
+  try {
+    upstream = await fetch(targetParsed.toString(), {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: upstreamHeaders,
+      redirect: "follow",
+    });
+  } catch (err) {
+    return new Response(
+      JSON.stringify({ error: "Upstream fetch failed", detail: String(err?.message || err) }),
+      {
+        status: 502,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...cors,
+        },
+      },
+    );
+  }
+
+  const finalUrl = upstream.url || targetParsed.toString();
+  const finalParsed = isAllowedProxyTarget(finalUrl);
+  if (!finalParsed) {
+    return new Response(
+      JSON.stringify({ error: "Upstream redirected to a disallowed host." }),
+      {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...cors,
+        },
+      },
+    );
+  }
+
+  const contentType = String(upstream.headers.get("Content-Type") || "").toLowerCase();
+  const contentLengthRaw = upstream.headers.get("Content-Length");
+  const contentLength = contentLengthRaw ? Number(contentLengthRaw) : 0;
+  const pathnameLower = finalParsed.pathname.toLowerCase();
+  const targetPathLower = targetParsed.pathname.toLowerCase();
+  const searchLower = `${finalParsed.search} ${targetParsed.search}`.toLowerCase();
+
+  const explicitM3u8 =
+    !isDownload &&
+    request.method !== "HEAD" &&
+    (hlsHint ||
+      pathnameLower.endsWith(".m3u8") ||
+      targetPathLower.endsWith(".m3u8") ||
+      pathnameLower.endsWith(".m3u") ||
+      targetPathLower.endsWith(".m3u") ||
+      pathnameLower.includes("/playlist/") ||
+      targetPathLower.includes("/playlist/") ||
+      pathnameLower.includes("/hls/") ||
+      targetPathLower.includes("/hls/") ||
+      pathnameLower.endsWith("/master.txt") ||
+      targetPathLower.endsWith("/master.txt") ||
+      pathnameLower.endsWith("/index.txt") ||
+      targetPathLower.endsWith("/index.txt") ||
+      searchLower.includes("m3u8") ||
+      contentType.includes("mpegurl") ||
+      contentType.includes("x-mpegurl"));
+
+  if (explicitM3u8) {
+    const text = await upstream.text();
+    if (text.includes("#EXTM3U")) {
+      const workerOrigin = url.origin;
+      const rewritten = rewriteM3u8Manifest(text, finalUrl, workerOrigin, safeReferer, safeOrigin, customUa);
+      return new Response(rewritten, {
+        status: upstream.status,
+        headers: {
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...cors,
+        },
+      });
+    }
+    return new Response(text, {
+      status: upstream.status,
+      headers: {
+        "Content-Type": upstream.headers.get("Content-Type") || "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...cors,
+      },
+    });
+  }
+
+  const looksLikeSubtitle =
+    !isDownload &&
+    request.method !== "HEAD" &&
+    (forceVtt ||
+      pathnameLower.endsWith(".srt") ||
+      pathnameLower.endsWith(".vtt") ||
+      pathnameLower.endsWith(".ass") ||
+      targetPathLower.endsWith(".srt") ||
+      targetPathLower.endsWith(".vtt") ||
+      targetPathLower.endsWith(".ass"));
+
+  if (looksLikeSubtitle && upstream.ok) {
+    const buf = await upstream.arrayBuffer();
+    let subText = "";
+    let isAss = pathnameLower.endsWith(".ass") || targetPathLower.endsWith(".ass");
+    if (isZipBuffer(buf)) {
+      const preferredEp = url.searchParams.get("ep") || "";
+      const extracted = await extractSubtitleFromZip(buf, preferredEp);
+      if (!extracted) {
+        return new Response(
+          JSON.stringify({ error: "No .srt/.vtt/.ass subtitle found inside ZIP archive." }),
+          {
+            status: 422,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              ...cors,
+            },
+          },
+        );
+      }
+      subText = extracted.text;
+      isAss = extracted.isAss;
+    } else {
+      subText = decodeSubtitleBytes(buf);
+    }
+    const vttText = isAss ? convertAssToVtt(subText) : convertSrtToVtt(subText);
+    return new Response(vttText, {
+      status: upstream.status,
+      headers: {
+        "Content-Type": "text/vtt; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+        ...cors,
+      },
+    });
+  }
+
+  const outHeaders = new Headers();
+  for (const h of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]) {
+    const val = upstream.headers.get(h);
+    if (val) outHeaders.set(h, val);
+  }
+  if (isDownload) {
+    const { ascii, utf8 } = sanitizeDispositionFilename(rawFilename);
+    outHeaders.set("Content-Disposition", `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`);
+  }
+  for (const [k, v] of Object.entries(cors)) {
+    outHeaders.set(k, v);
+  }
+
+  // Sniff extensionless HLS manifests without buffering binary video streams in Worker memory.
+  const isBinaryExt = /\.(ts|m4s|mp4|mkv|webm|m4a|mp3|aac|jpg|jpeg|png|webp|gif|zip|woff2?|ttf|otf|ico)$/.test(pathnameLower);
+  const isMediaMime = contentType.startsWith("video/") || contentType.startsWith("audio/") || contentType.startsWith("image/");
+  const canSniffM3u8 =
+    !isDownload &&
+    request.method !== "HEAD" &&
+    upstream.ok &&
+    upstream.body &&
+    !isBinaryExt &&
+    !isMediaMime &&
+    (!contentLength || contentLength <= 2 * 1024 * 1024);
+
+  if (canSniffM3u8) {
+    const reader = upstream.body.getReader();
+    const first = await reader.read();
+    if (first.done || !first.value) {
+      return new Response(null, { status: upstream.status, headers: outHeaders });
+    }
+    const firstChunk = first.value;
+    const headText = new TextDecoder("utf-8", { fatal: false })
+      .decode(firstChunk.subarray(0, Math.min(firstChunk.byteLength, 256)))
+      .replace(/^\uFEFF/, "")
+      .trimStart();
+
+    if (headText.startsWith("#EXTM3U")) {
+      const chunks = [firstChunk];
+      let totalBytes = firstChunk.byteLength;
+      const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+      while (totalBytes < MAX_MANIFEST_BYTES) {
+        const next = await reader.read();
+        if (next.done) break;
+        if (next.value) {
+          chunks.push(next.value);
+          totalBytes += next.value.byteLength;
+        }
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      const manifestText = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+      const rewritten = rewriteM3u8Manifest(manifestText, finalUrl, url.origin, safeReferer, safeOrigin, customUa);
+      return new Response(rewritten, {
+        status: upstream.status,
+        headers: {
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...cors,
+        },
+      });
+    }
+
+    const passthrough = new ReadableStream({
+      start(controller) {
+        controller.enqueue(firstChunk);
+      },
+      async pull(controller) {
+        try {
+          const next = await reader.read();
+          if (next.done) {
+            controller.close();
+          } else if (next.value) {
+            controller.enqueue(next.value);
+          }
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(passthrough, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  }
+
+  return new Response(request.method === "HEAD" ? null : upstream.body, {
+    status: upstream.status,
+    headers: outHeaders,
+  });
+}
+
+async function handleSubdlSearch(request, url, env) {
+  const apiKey = String(env?.SUBDL_API_KEY || "").trim();
+  if (!apiKey) {
+    return jsonResponse({ ok: true, configured: false, subtitles: [] }, 200, env);
+  }
+  const subdlUrl = new URL("https://api.subdl.com/api/v1/subtitles");
+  subdlUrl.searchParams.set("api_key", apiKey);
+  for (const key of ["imdb_id", "tmdb_id", "film_name", "type", "season_number", "episode_number", "languages", "subs_per_page"]) {
+    const val = url.searchParams.get(key);
+    if (val && val.trim()) {
+      subdlUrl.searchParams.set(key, key === "languages" ? val.trim().toUpperCase() : val.trim());
+    }
+  }
+  if (!subdlUrl.searchParams.has("languages")) {
+    subdlUrl.searchParams.set("languages", "AR");
+  }
+  try {
+    const upstream = await fetch(subdlUrl.toString(), {
+      headers: { "User-Agent": DEFAULT_PROXY_UA, Accept: "application/json" },
+    });
+    const text = await upstream.text();
+    return new Response(text, {
+      status: upstream.status,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=1800",
+        ...getCorsHeaders(env, request),
+      },
+    });
+  } catch (err) {
+    return jsonResponse(
+      { ok: false, configured: true, error: String(err?.message || err), subtitles: [] },
+      502,
+      env,
+    );
+  }
 }
 
 const NORMAL_WRITE_THROTTLE_SECS = 60;
@@ -1763,7 +2389,18 @@ function isValidHttpUrl(raw) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: getCorsHeaders(env) });
+      return new Response(null, { status: 204, headers: getCorsHeaders(env, request) });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/api/proxy") {
+      return handleProxyRequest(request, url, env);
+    }
+
+    if (request.method === "GET" && path === "/api/subtitles/subdl") {
+      return handleSubdlSearch(request, url, env);
     }
 
     if (!env.DB && !env.ANI_SYNC) {
@@ -1773,9 +2410,6 @@ export default {
         env,
       );
     }
-
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
 
     try {
       if (request.method === "GET" && path === "/health") {

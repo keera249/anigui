@@ -1734,6 +1734,33 @@ fn spawn_hls_size_probe(
     });
 }
 
+fn fetch_resolved_hls_playlist_with_retry(
+    agent: &ureq::Agent,
+    playlist_url: &str,
+    candidate: &StreamCandidate,
+    control: &DownloadControl,
+    gen_id: u64,
+    max_attempts: u32,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    for attempt in 0..max_attempts {
+        if control.should_stop_for_generation(gen_id) {
+            return None;
+        }
+        if attempt > 0 {
+            let backoff = Duration::from_secs((2u64 << (attempt - 1).min(4)).min(30));
+            if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
+                return None;
+            }
+        }
+        if let Some(res) =
+            fetch_resolved_hls_playlist_with_audio(agent, playlist_url, candidate, 0)
+        {
+            return Some(res);
+        }
+    }
+    None
+}
+
 fn download_direct_mp4_resumable(
     candidate: &StreamCandidate,
     part_mp4: &Path,
@@ -1751,6 +1778,7 @@ fn download_direct_mp4_resumable(
     let mut consecutive_no_progress = 0u32;
     let mut total_reconnects = 0u32;
     let mut consecutive_416_unknown = 0u32;
+    let mut transient_403_count = 0u32;
     let mut last_attempt_made_progress = false;
 
     while consecutive_no_progress < MAX_CONSECUTIVE_NO_PROGRESS
@@ -1766,9 +1794,11 @@ fn download_direct_mp4_resumable(
 
         if total_reconnects > 0 {
             let backoff = if last_attempt_made_progress {
-                Duration::from_millis(400)
+                Duration::from_millis(500)
             } else {
-                Duration::from_secs(1u64 << consecutive_no_progress.saturating_sub(1).min(4))
+                Duration::from_secs(
+                    (2u64 << consecutive_no_progress.saturating_sub(1).min(4)).min(30),
+                )
             };
             if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 if control.is_cancelled() {
@@ -1828,7 +1858,17 @@ fn download_direct_mp4_resumable(
                 }
                 continue;
             }
-            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 403 | 404 | 410 | 451) => {
+            Err(ureq::Error::Status(403, _)) => {
+                transient_403_count += 1;
+                if transient_403_count > 2 {
+                    return Err(DownloadFailure::Error("Direct HTTP status 403".to_string()));
+                }
+                consecutive_no_progress += 1;
+                total_reconnects += 1;
+                last_err = "Direct HTTP status 403".to_string();
+                continue;
+            }
+            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 404 | 410 | 451) => {
                 return Err(DownloadFailure::Error(format!("Direct HTTP status {code}")));
             }
             Err(e) => {
@@ -2239,11 +2279,11 @@ fn download_via_ytdlp(
                 "--progress-template",
                 "download:ANI_PROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
                 "--socket-timeout",
-                "10",
+                "30",
                 "--retries",
-                "4",
+                "5",
                 "--fragment-retries",
-                "4",
+                "5",
                 "--retry-sleep",
                 "http:exp=1:12",
                 "--retry-sleep",
@@ -2357,7 +2397,6 @@ fn download_via_ffmpeg(
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
         if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
-            let _ = std::fs::remove_file(&part_mp4);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
         if attempt > 0 {
@@ -2367,7 +2406,6 @@ fn download_via_ffmpeg(
                     cleanup_staging_dir(&ctx.control.part_dir);
                     return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
                 }
-                let _ = std::fs::remove_file(&part_mp4);
                 return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
             }
         }
@@ -2499,7 +2537,6 @@ fn download_via_ffmpeg(
             return Err(DownloadFailure::Stopped(DownloadStopReason::Cancelled));
         }
         if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
-            let _ = std::fs::remove_file(&part_mp4);
             return Err(DownloadFailure::Stopped(DownloadStopReason::Paused));
         }
         if status.is_some_and(|s| s.success()) && part_mp4.is_file() {
@@ -2579,8 +2616,9 @@ where
     let tmp_path = dest_path.with_extension("ts.part");
     let mut last_err = String::from("Segment HTTP failed");
     let mut retry_after_secs: Option<u64> = None;
+    let mut transient_403_count = 0u32;
 
-    for attempt in 0..10u32 {
+    for attempt in 0..6u32 {
         if control.is_cancelled() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(SegmentDownloadError::Stopped(DownloadStopReason::Cancelled));
@@ -2593,9 +2631,9 @@ where
             let backoff = if let Some(ra) = retry_after_secs.take() {
                 Duration::from_secs(ra)
             } else if last_err.contains("HTTP 429") {
-                Duration::from_millis(2000 * (attempt.min(5) as u64)).min(Duration::from_secs(10))
+                Duration::from_millis(2000 * (attempt.min(5) as u64)).min(Duration::from_secs(30))
             } else {
-                Duration::from_millis(300 * (1u64 << (attempt - 1).min(5))).min(Duration::from_secs(10))
+                Duration::from_secs((2u64 << (attempt - 1).min(4)).min(30))
             };
             if !sleep_interruptible(control, backoff) || control.is_stale_generation(gen_id) {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -2608,8 +2646,19 @@ where
         }
 
         let resp = match apply_stream_headers(agent.get(url), candidate).call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 403 | 404 | 410 | 451) => {
+            Ok(r) => {
+                transient_403_count = 0;
+                r
+            }
+            Err(ureq::Error::Status(403, _)) => {
+                transient_403_count += 1;
+                if transient_403_count > 2 {
+                    return Err(SegmentDownloadError::Fatal("Segment HTTP 403".to_string()));
+                }
+                last_err = "Segment HTTP 403".to_string();
+                continue;
+            }
+            Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 404 | 410 | 451) => {
                 return Err(SegmentDownloadError::Fatal(format!("Segment HTTP {code}")));
             }
             Err(ureq::Error::Status(429, resp)) => {
@@ -2766,14 +2815,28 @@ fn download_via_hls_parallel(
     ctx: &DownloadJobContext<'_>,
     ffmpeg_path: &Path,
 ) -> ParallelHlsOutcome {
-    const PARALLEL_WORKERS: usize = 5;
+    const PARALLEL_WORKERS: usize = 4;
 
     let probe_agent = crate::http::shared_probe_agent();
     let dl_agent = crate::http::shared_download_agent();
 
     let Some((v_resolved_url, v_text, v_bw, embedded_audio_url)) =
-        fetch_resolved_hls_playlist_with_audio(probe_agent, &ctx.candidate.video_url, ctx.candidate, 0)
+        fetch_resolved_hls_playlist_with_retry(
+            dl_agent,
+            &ctx.candidate.video_url,
+            ctx.candidate,
+            ctx.control,
+            ctx.gen_id,
+            5,
+        )
     else {
+        if ctx.control.is_cancelled() {
+            cleanup_staging_dir(&ctx.control.part_dir);
+            return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
+        }
+        if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
+            return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
+        }
         return ParallelHlsOutcome::Unsupported;
     };
     let Some(v_urls) = parse_simple_hls_segments(&v_resolved_url, &v_text) else {
@@ -2788,8 +2851,22 @@ fn download_via_hls_parallel(
 
     let (a_resolved_pair, a_urls) = if let Some(audio_url) = eff_audio_url {
         let Some((a_resolved_url, a_text, a_bw, _)) =
-            fetch_resolved_hls_playlist_with_audio(probe_agent, audio_url, ctx.candidate, 0)
+            fetch_resolved_hls_playlist_with_retry(
+                dl_agent,
+                audio_url,
+                ctx.candidate,
+                ctx.control,
+                ctx.gen_id,
+                5,
+            )
         else {
+            if ctx.control.is_cancelled() {
+                cleanup_staging_dir(&ctx.control.part_dir);
+                return ParallelHlsOutcome::Stopped(DownloadStopReason::Cancelled);
+            }
+            if ctx.control.is_paused() || ctx.control.is_stale_generation(ctx.gen_id) {
+                return ParallelHlsOutcome::Stopped(DownloadStopReason::Paused);
+            }
             return ParallelHlsOutcome::Unsupported;
         };
         let Some(urls) = parse_simple_hls_segments(&a_resolved_url, &a_text) else {
